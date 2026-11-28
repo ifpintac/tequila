@@ -35,6 +35,7 @@
 //! scratched part across a room: a slightly duller surface, not glitter.
 
 use crate::cycles::noise::NoiseSettings;
+use crate::cycles::ops::{MathOp, VectorMathOp};
 use crate::cycles::voronoi::VoronoiSettings;
 use tequila_core::math::{vec3, Vec3};
 
@@ -376,7 +377,8 @@ impl Scratches {
         self.layers.clamp(1, 3) as usize
     }
 
-    fn half_length(&self) -> f32 {
+    /// The longest a scratch is from its middle, in cells.
+    pub fn half_length(&self) -> f32 {
         HALF_LENGTH * self.length.clamp(0.05, 1.0)
     }
 
@@ -395,6 +397,21 @@ impl Scratches {
         let width = layer.width * (1.0 - dv * 0.25);
         let depth = 1.0 - dv * 0.5;
         (density * shell * along * width * depth * layer.strength).clamp(0.0, 1.0)
+    }
+
+    /// Each layer's [`Self::layer_mean`], nought past the layers there are:
+    /// what the graphics card's port reads as constants.
+    pub fn layer_means(&self) -> [f32; 3] {
+        let mut means = [0.0; 3];
+        for (i, m) in means.iter_mut().enumerate().take(self.layer_count()) {
+            *m = self.layer_mean(&self.layer(i));
+        }
+        means
+    }
+
+    /// The number of layers drawn, 1 to 3.
+    pub fn layers_drawn(&self) -> usize {
+        self.layer_count()
     }
 
     /// The share of the surface the scratches cover on average, weighted by
@@ -1079,6 +1096,11 @@ fn a3(v: Vec3) -> [f32; 3] {
     [v.x, v.y, v.z]
 }
 
+fn vector_op(op: VectorMathOp, a: Vec3, b: Vec3, c: Vec3, param: f32) -> Vec3 {
+    let ([x, y, z], _) = op.apply(a3(a), a3(b), a3(c), param);
+    vec3(x, y, z)
+}
+
 impl Ops for Eval {
     type S = f32;
     type V = Vec3;
@@ -1104,73 +1126,74 @@ impl Ops for Eval {
     fn convexity(&mut self, radius: f32) -> f32 {
         (self.point.curvature * radius).clamp(0.0, 1.0)
     }
+    // Each one Tequila's own Math or Vector Math node (`crate::cycles::ops`),
+    // as the processor's graphs and the card run them, so a pattern here is
+    // the same number as the nodes the card and Cycles build of it.
     fn add(&mut self, a: f32, b: f32) -> f32 {
-        a + b
+        MathOp::Add.apply(a, b, 0.0)
     }
     fn sub(&mut self, a: f32, b: f32) -> f32 {
-        a - b
+        MathOp::Subtract.apply(a, b, 0.0)
     }
     fn mul(&mut self, a: f32, b: f32) -> f32 {
-        a * b
+        MathOp::Multiply.apply(a, b, 0.0)
     }
     fn div(&mut self, a: f32, b: f32) -> f32 {
-        if b != 0.0 { a / b } else { 0.0 }
+        MathOp::Divide.apply(a, b, 0.0)
     }
     fn madd(&mut self, a: f32, b: f32, c: f32) -> f32 {
-        a * b + c
+        MathOp::MultiplyAdd.apply(a, b, c)
     }
     fn min(&mut self, a: f32, b: f32) -> f32 {
-        a.min(b)
+        MathOp::Minimum.apply(a, b, 0.0)
     }
     fn abs(&mut self, a: f32) -> f32 {
-        a.abs()
+        MathOp::Absolute.apply(a, 0.0, 0.0)
     }
     fn sqrt(&mut self, a: f32) -> f32 {
-        a.max(0.0).sqrt()
+        MathOp::Sqrt.apply(a, 0.0, 0.0)
     }
     fn inv_sqrt(&mut self, a: f32) -> f32 {
-        if a > 0.0 { 1.0 / a.sqrt() } else { 0.0 }
+        MathOp::InvSqrt.apply(a, 0.0, 0.0)
     }
     fn sin(&mut self, a: f32) -> f32 {
-        a.sin()
+        MathOp::Sine.apply(a, 0.0, 0.0)
     }
     fn cos(&mut self, a: f32) -> f32 {
-        a.cos()
+        MathOp::Cosine.apply(a, 0.0, 0.0)
     }
     fn less(&mut self, a: f32, b: f32) -> f32 {
-        (a < b) as i32 as f32
+        MathOp::LessThan.apply(a, b, 0.0)
     }
     fn smooth(&mut self, x: f32, from: f32, to: f32, low: f32, high: f32) -> f32 {
         crate::cycles::ops::map_range(crate::cycles::ops::MapRangeKind::Smoothstep, x, from, to, low, high, 4.0, true)
     }
     fn vadd(&mut self, a: Vec3, b: Vec3) -> Vec3 {
-        a + b
+        vector_op(VectorMathOp::Add, a, b, Vec3::ZERO, 0.0)
     }
     fn vsub(&mut self, a: Vec3, b: Vec3) -> Vec3 {
-        a - b
+        vector_op(VectorMathOp::Subtract, a, b, Vec3::ZERO, 0.0)
     }
     fn vmadd(&mut self, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-        vec3(a.x * b.x + c.x, a.y * b.y + c.y, a.z * b.z + c.z)
+        vector_op(VectorMathOp::MultiplyAdd, a, b, c, 0.0)
     }
     fn vscale(&mut self, v: Vec3, s: f32) -> Vec3 {
-        v * s
+        vector_op(VectorMathOp::Scale, v, Vec3::ZERO, Vec3::ZERO, s)
     }
     fn vfloor(&mut self, v: Vec3) -> Vec3 {
-        vec3(v.x.floor(), v.y.floor(), v.z.floor())
+        vector_op(VectorMathOp::Floor, v, Vec3::ZERO, Vec3::ZERO, 0.0)
     }
     fn dot(&mut self, a: Vec3, b: Vec3) -> f32 {
-        a.x * b.x + a.y * b.y + a.z * b.z
+        VectorMathOp::DotProduct.apply(a3(a), a3(b), [0.0; 3], 0.0).1
     }
     fn cross(&mut self, a: Vec3, b: Vec3) -> Vec3 {
-        // In single precision, as Cycles' Vector Math has it.
-        vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+        vector_op(VectorMathOp::CrossProduct, a, b, Vec3::ZERO, 0.0)
     }
     fn length(&mut self, v: Vec3) -> f32 {
-        (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+        VectorMathOp::Length.apply(a3(v), [0.0; 3], [0.0; 3], 0.0).1
     }
     fn normalize(&mut self, v: Vec3) -> Vec3 {
-        let l = self.length(v);
-        if l != 0.0 { v * (1.0 / l) } else { v }
+        vector_op(VectorMathOp::Normalize, v, Vec3::ZERO, Vec3::ZERO, 0.0)
     }
     fn component(&mut self, v: Vec3, axis: usize) -> f32 {
         match axis {

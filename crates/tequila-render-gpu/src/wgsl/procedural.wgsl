@@ -15,6 +15,7 @@
 // or so from the platform's sinf the processor's Gabor reads.
 //#include nodes
 //#include textures
+//#include wear
 
 // procedural.rs's patterns, by program.rs's procedural_code.
 const TQ_SCRATCHES: u32 = 0u;
@@ -32,6 +33,7 @@ const TQ_CAMOUFLAGE: u32 = 11u;
 const TQ_CONTOUR: u32 = 12u;
 const TQ_WEAVE: u32 = 13u;
 const TQ_MESH: u32 = 14u;
+const TQ_WEAR_SCRATCHES: u32 = 15u;
 
 // OP_PROCEDURAL's settings: the step in bits 0-1.
 const TQ_STAGE: u32 = 0u;
@@ -373,6 +375,12 @@ fn tq_stage(settings: u32, a: array<vec4<f32>, 10>) -> vec4<f32> {
     // A solid pattern's point: on the plane z = 0 of a mapping's space.
     let p = select(a[0].xyz, vec3<f32>(a[0].xy, 0.0), mapped);
     switch pattern {
+        case TQ_WEAR_SCRATCHES: {
+            // wear.wgsl's scratches: the point (a mapping's on its plane),
+            // its normal and footprint, the numbers, the layers' means and
+            // the seed; the direction the step.
+            return vec4<f32>(wr_scratches(p, a[1].xyz, a[2].x, a[3], a[4], a[5], a[6], tq_seed(a[7]), step));
+        }
         case TQ_SCRATCHES: {
             // Flat: on the mapping's (u, v), or the part's x-z plane.
             let ab = select(a[0].xz, a[0].xy, mapped);

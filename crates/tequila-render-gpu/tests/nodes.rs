@@ -657,6 +657,92 @@ fn tequilas_procedurals_are_the_processors() {
     compare_all(&h, "Tequila's procedurals", &cases, NOISE);
 }
 
+/// A wear pattern of kind `which` (`tequila_texture::wear`), its settings
+/// at random about the menu's defaults.
+fn random_wear(rng: &mut Pcg32, which: usize) -> Procedural {
+    use tequila_texture::wear::{Dust, EdgeWear, Fingerprints, ScratchDirection, Scratches, Scuffs};
+    let around = |rng: &mut Pcg32, v: f32| v * uniform(rng, 0.3, 3.0);
+    match which {
+        0 => {
+            let d = Scratches::default();
+            let s = Scratches {
+                frequency: around(rng, d.frequency),
+                density: around(rng, d.density).min(1.0),
+                length: around(rng, d.length).min(1.0),
+                width: around(rng, d.width),
+                bend: around(rng, d.bend).min(1.0),
+                wobble: around(rng, d.wobble).min(1.0),
+                ..d
+            };
+            let direction = [ScratchDirection::Random, ScratchDirection::AlongX, ScratchDirection::AlongY, ScratchDirection::AlongZ, ScratchDirection::Swirl][(rng.next_u32() % 5) as usize];
+            Procedural::WearScratches(Scratches { direction, layers: 1 + rng.next_u32() % 3, ..s })
+        }
+        1 => {
+            let d = Dust::default();
+            Procedural::Dust(Dust { frequency: around(rng, d.frequency), amount: around(rng, d.amount).min(1.0), specks: around(rng, d.specks).min(1.0), speck_frequency: around(rng, d.speck_frequency), ..d })
+        }
+        2 => {
+            let d = Fingerprints::default();
+            Procedural::Fingerprints(Fingerprints { frequency: around(rng, d.frequency), prints: around(rng, d.prints).min(1.0), smears: around(rng, d.smears).min(1.0), ridges: around(rng, d.ridges).min(1.0), ..d })
+        }
+        3 => {
+            let d = Scuffs::default();
+            Procedural::Scuffs(Scuffs { frequency: around(rng, d.frequency), coverage: uniform(rng, 0.5, 1.0), stretch: around(rng, d.stretch).min(1.0), streaks: around(rng, d.streaks).min(1.0), ..d })
+        }
+        _ => {
+            let d = EdgeWear::default();
+            Procedural::EdgeWear(EdgeWear { radius: around(rng, d.radius), amount: around(rng, d.amount).min(1.0), breakup: around(rng, d.breakup).min(1.0), frequency: around(rng, d.frequency), ..d })
+        }
+    }
+}
+
+/// The wear patterns (`tequila_texture::wear`), built as the card's own
+/// instructions from their one formula (scratches in its own code,
+/// `wear.wgsl`), give the processor's value: on a
+/// part, where they read its footprint, normal, facing and curvature, and
+/// through a mapping, where they read a flat face.
+#[test]
+fn the_wear_patterns_are_the_processors() {
+    let Some(h) = harness() else { return };
+    let mut rng = Pcg32::new(31, 7);
+    let mut cases = Vec::new();
+    // Scuffs (3) show only near their cells' planes, so they take more
+    // points.
+    let count = |which: usize| if which == 3 { 8000 } else { 1600 };
+    let mut ranges = Vec::new();
+    for which in 0..5 {
+        let start = cases.len();
+        for i in 0..count(which) {
+            let procedural = random_wear(&mut rng, which);
+            let seed = if rng.next_f32() < 0.2 { rng.next_u32() % 16 } else { rng.next_u32() };
+            let mapping = (i % 4 == 3).then(|| Box::new(random_mapping(&mut rng)));
+            let label = format!("{procedural:?} seed {seed} mapping {:?}", mapping.as_ref().map(|m| m.projection));
+            let program = program_of(vec![Instruction::Evaluate { dst: Register(0), procedural: Box::new(procedural), seed, mapping }], 1, Some(Register(0)), None);
+            let reach = if rng.next_f32() < 0.8 { 0.15 } else { 1.0 };
+            let mut point = random_point(&mut rng, reach);
+            // A curvature an edge of a few millimetres has, where edge wear
+            // reads it, and a footprint from a close-up to across a room.
+            point.curvature = uniform(&mut rng, -100.0, 1000.0);
+            point.footprint = 10f32.powf(uniform(&mut rng, -6.0, -2.0));
+            let label = format!("{label} at {:?} scale {} footprint {} curvature {}", point.position, point.scale, point.footprint, point.curvature);
+            cases.push(Case { program, surface: flat_surface(&point), point, normal: None, heights: None, slack: None, label });
+        }
+        ranges.push(start..cases.len());
+    }
+    // Most of a part is unmarked: say how much of each pattern is not.
+    let value = |c: &Case| {
+        let (mut registers, mut scratch) = (Registers::new(), Material::default());
+        shade(&c.program, &TextureTable::new(), &c.point, &mut registers, &mut scratch);
+        registers.value(Register(0)).as_float()
+    };
+    for (which, range) in (0..5).zip(ranges) {
+        let total = range.len();
+        let marked = cases[range].iter().filter(|c| value(c) != 0.0).count();
+        eprintln!("wear pattern {which}: {marked} of {total} points marked");
+    }
+    compare_all(&h, "the wear patterns", &cases, NOISE);
+}
+
 /// The patterns the card has no port of are refused by name, and stage 1's
 /// lowering refuses every one as it did.
 #[test]
@@ -665,9 +751,7 @@ fn unported_patterns_are_refused() {
     for procedural in Procedural::catalog() {
         let program = program_of(vec![Instruction::Evaluate { dst: Register(0), procedural: Box::new(procedural), seed: 3, mapping: None }], 1, Some(Register(0)), None);
         assert_eq!(program::lower(&program), Err(Refusal::Instruction("a Tequila procedural")));
-        // Nor the wear patterns (`tequila_texture::wear`), which the
-        // processor and Cycles render.
-        let ported = !matches!(procedural, Procedural::WoodAdvanced { .. }) && !procedural.is_wear();
+        let ported = !matches!(procedural, Procedural::WoodAdvanced { .. });
         match program::lower_with(&program, Pictures::On(&pictures)) {
             Ok(Some(_)) => assert!(ported, "{} runs on the card", procedural.label()),
             Err(Refusal::Procedural(name)) => assert!(!ported && name == procedural.label(), "{} is refused", procedural.label()),
