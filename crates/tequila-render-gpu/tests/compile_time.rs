@@ -395,6 +395,24 @@ fn renderer_for(name: &str) -> Option<GpuRenderer> {
     Some(GpuRenderer::with_kernel(gpu, &snapshot, Some(KernelFeatures::ALL)))
 }
 
+/// Each joined source in `TEQUILA_KERNEL_FILES` (separated by `;`) as the
+/// whole kernel as one pipeline, cold, once each: for weighing ways to write
+/// a part of the kernel against the compiler (`docs/07` R3, the split: the
+/// square root). Run by hand: `cargo test --test compile_time -- --ignored
+/// --nocapture kernel_files`.
+#[test]
+#[ignore]
+fn the_kernel_files_compile_in() {
+    let Some(renderer) = renderer_for("grey_product") else { return };
+    let salt = salt();
+    let files = std::env::var("TEQUILA_KERNEL_FILES").expect("TEQUILA_KERNEL_FILES names the joined sources");
+    for (k, path) in files.split(';').enumerate() {
+        let text = std::fs::read_to_string(path).expect("the joined source reads");
+        let t = cold_compile_time_edited_of(&renderer, salt.wrapping_add(k as u32 * 7919), &|_| text.clone(), KernelFeatures::ALL).as_secs_f64();
+        eprintln!("{path}: {t:.2} s");
+    }
+}
+
 fn salt() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() ^ d.as_secs() as u32)
 }
