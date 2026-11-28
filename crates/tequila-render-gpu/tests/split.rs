@@ -222,4 +222,8 @@ same! {
     the_textured_product_split: "textured_product",
     the_product_on_its_floor_split: "product_floor",
     a_liquid_in_glass_split: "liquid_in_glass",
+    // Cutouts a program drives: a shadow ray of the shade meeting one sends
+    // the lane back to set its segment out again, the crossing asked about.
+    a_cut_out_grille_split: "cutout_grille",
+    cut_glass_split: "cut_glass",
 }
