@@ -226,4 +226,6 @@ same! {
     // the lane back to set its segment out again, the crossing asked about.
     a_cut_out_grille_split: "cutout_grille",
     cut_glass_split: "cut_glass",
+    // Cutaways: hits that are a cutter's cap, carried with their cap.
+    cutaways_split: "cutaways",
 }

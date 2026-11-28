@@ -220,6 +220,9 @@ fn a_cutaway_shadow_ray_is_the_processors() {
         };
         let to = if pairs.len() % 3 == 0 { vec3(-2.0 + 4.0 * rng.next_f32(), 3.0, -2.0 + 4.0 * rng.next_f32()) } else { around(&mut rng) };
         let to_normal = (from - to).normalize();
+        // A step off its surface, as whoever traces a shadow ray takes its
+        // start since #179 (`shadow_ray` takes it as given, on both).
+        let from = tequila_core::math::offset_ray_origin(from, normal);
         pairs.push((from, normal, to, to_normal));
     }
     let mut words: Vec<u32> = Vec::with_capacity(pairs.len() * 16);
