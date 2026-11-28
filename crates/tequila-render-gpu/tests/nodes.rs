@@ -696,8 +696,9 @@ fn random_wear(rng: &mut Pcg32, which: usize) -> Procedural {
     }
 }
 
-/// The wear patterns (`tequila_texture::wear`) but scratches, built as the
-/// card's own instructions from their one formula, give the processor's value: on a
+/// The wear patterns (`tequila_texture::wear`), built as the card's own
+/// instructions from their one formula (scratches in its own code,
+/// `wear.wgsl`), give the processor's value: on a
 /// part, where they read its footprint, normal, facing and curvature, and
 /// through a mapping, where they read a flat face.
 #[test]
@@ -705,11 +706,11 @@ fn the_wear_patterns_are_the_processors() {
     let Some(h) = harness() else { return };
     let mut rng = Pcg32::new(31, 7);
     let mut cases = Vec::new();
-    // Scratches (0) are the processor's still. Scuffs (3) show only near
-    // their cells' planes, so they take more points.
+    // Scuffs (3) show only near their cells' planes, so they take more
+    // points.
     let count = |which: usize| if which == 3 { 8000 } else { 1600 };
     let mut ranges = Vec::new();
-    for which in 1..5 {
+    for which in 0..5 {
         let start = cases.len();
         for i in 0..count(which) {
             let procedural = random_wear(&mut rng, which);
@@ -734,7 +735,7 @@ fn the_wear_patterns_are_the_processors() {
         shade(&c.program, &TextureTable::new(), &c.point, &mut registers, &mut scratch);
         registers.value(Register(0)).as_float()
     };
-    for (which, range) in (1..5).zip(ranges) {
+    for (which, range) in (0..5).zip(ranges) {
         let total = range.len();
         let marked = cases[range].iter().filter(|c| value(c) != 0.0).count();
         eprintln!("wear pattern {which}: {marked} of {total} points marked");
@@ -750,9 +751,7 @@ fn unported_patterns_are_refused() {
     for procedural in Procedural::catalog() {
         let program = program_of(vec![Instruction::Evaluate { dst: Register(0), procedural: Box::new(procedural), seed: 3, mapping: None }], 1, Some(Register(0)), None);
         assert_eq!(program::lower(&program), Err(Refusal::Instruction("a Tequila procedural")));
-        // Nor scratches, slower on the card as instructions than on the
-        // processor (program.rs's `wear`).
-        let ported = !matches!(procedural, Procedural::WoodAdvanced { .. } | Procedural::WearScratches(_));
+        let ported = !matches!(procedural, Procedural::WoodAdvanced { .. });
         match program::lower_with(&program, Pictures::On(&pictures)) {
             Ok(Some(_)) => assert!(ported, "{} runs on the card", procedural.label()),
             Err(Refusal::Procedural(name)) => assert!(!ported && name == procedural.label(), "{} is refused", procedural.label()),

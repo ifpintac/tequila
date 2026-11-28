@@ -207,6 +207,9 @@ pub const PATTERN_CAMOUFLAGE: u32 = 11;
 pub const PATTERN_CONTOUR: u32 = 12;
 pub const PATTERN_WEAVE: u32 = 13;
 pub const PATTERN_MESH: u32 = 14;
+/// The wear patterns' scratches (`wear.wgsl`'s `wr_scratches`), in the
+/// kernel's own code; the stage the direction.
+pub const PATTERN_WEAR_SCRATCHES: u32 = 15;
 /// The most octaves a fractal's settings word holds.
 pub const MAX_OCTAVES: u32 = (1 << 24) - 1;
 
@@ -1394,17 +1397,45 @@ impl Builder<'_> {
         }
     }
 
+    /// Scratches (`wear.wgsl`'s `wr_scratches`): the point, its normal and
+    /// footprint (a flat face through a mapping: up, none), and the pattern's
+    /// numbers clamped as `Scratches` clamps them.
+    fn wear_scratches(&mut self, s: &tequila_texture::wear::Scratches, seed: u32, point: Operand, mapped: bool) -> Result<Held, Refusal> {
+        use tequila_texture::wear::ScratchDirection;
+        let (normal, footprint) = if mapped {
+            (self.constant([0.0, 0.0, 1.0, 0.0]), self.constant([0.0; 4]))
+        } else {
+            let (n, _) = self.push(OP_INPUT, point_input_code(PointInput::ObjectNormal), Vec::new(), false)?;
+            let (f, _) = self.push(OP_INPUT, INPUT_FOOTPRINT, Vec::new(), false)?;
+            (Operand { source: Source::Virtual(n), mode: MODE_AS_IS }, Operand { source: Source::Virtual(f), mode: MODE_AS_IS })
+        };
+        let c1 = self.constant([s.frequency.max(1e-4), s.density.clamp(0.0, 1.0), s.half_length(), s.length_variation.clamp(0.0, 1.0)]);
+        let c2 = self.constant([s.width.max(1e-5), s.taper.clamp(0.0, 0.95), s.fade.clamp(0.02, 1.0), s.bend.clamp(0.0, 1.0) * 1.6]);
+        let c3 = self.constant([s.wobble.clamp(0.0, 1.0), s.spread.clamp(0.0, 1.0), s.depth_variation.clamp(0.0, 1.0), s.layers_drawn() as f32]);
+        let [m0, m1, m2] = s.layer_means();
+        let means = self.constant([m0, m1, m2, 0.0]);
+        let seed = self.seed(seed);
+        let direction = match s.direction {
+            ScratchDirection::Random => 0,
+            ScratchDirection::AlongX => 1,
+            ScratchDirection::AlongY => 2,
+            ScratchDirection::AlongZ => 3,
+            ScratchDirection::Swirl => 4,
+        };
+        let (d, _) = self.push(OP_PROCEDURAL, settings::procedural_stage(PATTERN_WEAR_SCRATCHES, direction, Axis::Y, mapped), vec![point, normal, footprint, c1, c2, c3, means, seed], false)?;
+        Ok(Self::virtual_held(d, Ty::Float, MODE_AS_IS))
+    }
+
     /// A wear pattern (`tequila_texture::wear`): its one formula, built as
     /// the card's own Math, Vector Math, Map Range and noise instructions,
     /// as the Cycles translation builds it as nodes ([`WearOps`]).
     fn wear(&mut self, procedural: &Procedural, seed: u32, point: Operand, mapped: bool) -> Result<Held, Refusal> {
-        // Scratches are left to the processor: built of instructions they
-        // take some 3,000 words a layer, eight cells of a long formula with
-        // nothing skipped, and measured on an M3 Max they rendered 5 to 40
-        // times slower on the card than on the processor (docs/07 §2.6, item
-        // 4). They wait for a port in the kernel's own code, after the split.
-        if let Procedural::WearScratches(_) = procedural {
-            return Err(Refusal::Procedural(procedural.label()));
+        // Scratches in the kernel's own code (`wear.wgsl`): built of
+        // instructions they took some 3,000 words a layer, eight cells of a
+        // long formula with nothing skipped, and rendered 5 to 40 times
+        // slower on the card than on the processor (docs/07 §2.6, item 4).
+        if let Procedural::WearScratches(s) = procedural {
+            return self.wear_scratches(s, seed, point, mapped);
         }
         let mut ops = WearOps { b: self, point, mapped, failed: None, inputs: [None; 5] };
         let value = match procedural {

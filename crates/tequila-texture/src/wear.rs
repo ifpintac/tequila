@@ -377,7 +377,8 @@ impl Scratches {
         self.layers.clamp(1, 3) as usize
     }
 
-    fn half_length(&self) -> f32 {
+    /// The longest a scratch is from its middle, in cells.
+    pub fn half_length(&self) -> f32 {
         HALF_LENGTH * self.length.clamp(0.05, 1.0)
     }
 
@@ -396,6 +397,21 @@ impl Scratches {
         let width = layer.width * (1.0 - dv * 0.25);
         let depth = 1.0 - dv * 0.5;
         (density * shell * along * width * depth * layer.strength).clamp(0.0, 1.0)
+    }
+
+    /// Each layer's [`Self::layer_mean`], nought past the layers there are:
+    /// what the graphics card's port reads as constants.
+    pub fn layer_means(&self) -> [f32; 3] {
+        let mut means = [0.0; 3];
+        for (i, m) in means.iter_mut().enumerate().take(self.layer_count()) {
+            *m = self.layer_mean(&self.layer(i));
+        }
+        means
+    }
+
+    /// The number of layers drawn, 1 to 3.
+    pub fn layers_drawn(&self) -> usize {
+        self.layer_count()
     }
 
     /// The share of the surface the scratches cover on average, weighted by
