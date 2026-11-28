@@ -12,6 +12,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod clock;
+pub mod exact;
 pub mod guard;
 pub mod ids;
 pub mod math;

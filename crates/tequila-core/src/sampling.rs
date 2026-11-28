@@ -72,7 +72,9 @@ pub fn sample_henyey_greenstein(forward: Vec3, g: f32, u: Vec2) -> Vec3 {
     let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
     let phi = TAU * u.y;
     let frame = crate::math::Onb::from_normal(forward);
-    frame.to_world(vec3(sin_theta * phi.cos(), sin_theta * phi.sin(), cos_theta))
+    // Correctly rounded (crate::exact), as the card's walks turn.
+    let (sin, cos) = crate::exact::sin_cos(phi);
+    frame.to_world(vec3(sin_theta * cos, sin_theta * sin, cos_theta))
 }
 
 pub fn sample_cosine_hemisphere(u: Vec2) -> Vec3 {

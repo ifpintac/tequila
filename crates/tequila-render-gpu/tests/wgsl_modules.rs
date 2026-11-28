@@ -25,6 +25,33 @@ fn the_kernels_variants_compile_for_vulkan_and_metal() {
     }
 }
 
+/// The transport kernel fits in Metal's argument table. A Metal kernel has
+/// 31 buffer slots, a ray-tracing scene taking one like any buffer, and
+/// wgpu keeps two of them for itself (`wgpu-hal`'s `MAX_BUFFERS - 2`), so a
+/// pipeline with more than 29 is refused on every Mac with a card - while
+/// Vulkan takes it, and so does GitHub's Mac, which has no ray tracing and
+/// skips the pictures. Counted here from the WGSL on any machine, so the
+/// kernel cannot outgrow the Mac unseen (`docs/07` §2.6).
+#[test]
+fn the_transport_kernel_fits_metals_buffer_slots() {
+    const METAL_USABLE: usize = 31 - 2;
+    let source = shader::source("transport");
+    let module = naga::front::wgsl::parse_str(&source).expect("transport.wgsl parses");
+    let buffers: Vec<String> = module
+        .global_variables
+        .iter()
+        .filter(|(_, g)| g.binding.is_some())
+        .filter(|(_, g)| match g.space {
+            naga::AddressSpace::Storage { .. } | naga::AddressSpace::Uniform => true,
+            naga::AddressSpace::Handle => matches!(module.types[g.ty].inner, naga::TypeInner::AccelerationStructure { .. }),
+            _ => false,
+        })
+        .map(|(_, g)| g.name.clone().unwrap_or_default())
+        .collect();
+    eprintln!("the transport kernel binds {} buffers of Metal's {METAL_USABLE}", buffers.len());
+    assert!(buffers.len() <= METAL_USABLE, "the transport kernel binds {} buffers, more than the {METAL_USABLE} a Mac gives it: {buffers:?}", buffers.len());
+}
+
 /// Parse, validate, apply the pipeline constants (each its default where
 /// `kernel` is none, as a kernel built with no constants has them) and
 /// write `source` out as SPIR-V and Metal.

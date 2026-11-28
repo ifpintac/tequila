@@ -715,22 +715,24 @@ fn division_and_the_arctangent_are_the_processors() {
         2,
         &[(16, &[0u32]), (17, &tequila_render_gpu::textures::header_tables())],
     );
-    let (mut division, mut arctangent, mut processor_misrounds) = (Vec::new(), Vec::new(), 0usize);
+    let (mut division, mut arctangent, mut system_matches) = (Vec::new(), Vec::new(), 0usize);
     for (i, (a, b)) in pairs.iter().enumerate() {
         let (d, t) = (f32::from_bits(got[2 * i]), f32::from_bits(got[2 * i + 1]));
         if d.to_bits() != (a / b).to_bits() && !(d.is_nan() && (a / b).is_nan()) {
             division.push(format!("  {a:e} / {b:e}: card {d:e}, processor {:e}", a / b));
         }
-        if t.to_bits() != a.atan2(*b).to_bits() {
-            let correct = (*a as f64).atan2(*b as f64) as f32;
-            if t.to_bits() == correct.to_bits() {
-                processor_misrounds += 1;
+        // The processor's arctangent is tequila_core::exact's, correctly
+        // rounded on every system (Apple's atan2f is not, at the half turn).
+        let processor = tequila_core::exact::atan2(*a, *b);
+        if t.to_bits() != processor.to_bits() {
+            if a.atan2(*b).to_bits() == t.to_bits() {
+                system_matches += 1;
             }
-            arctangent.push(format!("  atan2({a:e}, {b:e}): card {t:e}, processor {:e}, correctly rounded {correct:e}", a.atan2(*b)));
+            arctangent.push(format!("  atan2({a:e}, {b:e}): card {t:e}, processor {processor:e}, the system's atan2f {:e}", a.atan2(*b)));
         }
     }
     eprintln!(
-        "division: {} of {} unlike the processor's; atan2: {} unlike, of which the processor's is the one not correctly rounded {processor_misrounds} times",
+        "division: {} of {} unlike the processor's; atan2: {} unlike, of which the system's atan2f is the card's {system_matches} times",
         division.len(),
         pairs.len(),
         arctangent.len()
@@ -744,6 +746,8 @@ fn division_and_the_arctangent_are_the_processors() {
 
 /// The tri-planar weights' powf is the processor's to the bit, all but
 /// about once in ten thousand (its own rounding, a hair from a midpoint).
+/// The processor's is tequila_core::exact's, correctly rounded on every
+/// system: Apple's powf is an ulp out about one time in two hundred.
 #[test]
 fn the_tri_planar_power_is_the_processors() {
     let Some(h) = Harness::for_test() else { return };
@@ -760,7 +764,7 @@ fn the_tri_planar_power_is_the_processors() {
     let got = h.run_wgsl_with(&["textures"], "cy_zero = inp(2u); outf(0u, tex_powf(inf(0u), inf(1u)));", &inputs, 3, 1, &[(16, &[0u32]), (17, &tequila_render_gpu::textures::header_tables())]);
     let mut unlike = Vec::new();
     for ((x, k), g) in pairs.iter().zip(&got) {
-        let (g, want) = (f32::from_bits(*g), x.powf(*k));
+        let (g, want) = (f32::from_bits(*g), tequila_core::exact::powf(*x, *k));
         // Below the smallest normal float the weight is nought on the card.
         if g.to_bits() != want.to_bits() && !(want < 1.2e-38 && g == 0.0) {
             unlike.push(format!("  {x:e}^{k}: card {g:e}, processor {want:e}"));

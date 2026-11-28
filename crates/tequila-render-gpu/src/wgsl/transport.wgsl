@@ -801,13 +801,16 @@ fn walk_ray(w: Walk) -> WalkEnd {
     var counts: array<u32, 4>;
     var used = 0u;
     let limit = select(MAX_CUTOUT_CROSSINGS, 32u, mode == WALK_MEDIA);
+    // ---- The transport's one ray query ----
+    // Declared once, before the loop: a ray query declared in the loop is
+    // set back to nothing on each pass, which Metal refuses (its queries
+    // cannot be assigned). Each pass starts it afresh.
+    var rq: ray_query;
     for (var crossing = 0u; crossing < limit; crossing++) {
         if (FEATURE_CUTOUTS && mode == WALK_COVERAGE && through.x < 1e-4) {
             out.through = vec3<f32>(1.0);
             return out;
         }
-        // ---- The transport's one ray query ----
-        var rq: ray_query;
         rayQueryInitialize(&rq, scene_tlas, RayDesc(flags, mask, 0.0, remaining, origin, direction));
         rayQueryProceed(&rq);
         let hit = rayQueryGetCommittedIntersection(&rq);

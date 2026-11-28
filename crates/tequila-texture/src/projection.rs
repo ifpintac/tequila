@@ -382,7 +382,9 @@ impl Mapping {
             Projection::Cylindrical => {
                 let (a, b) = self.axis.across(point.position);
                 (
-                    b.atan2(a) / std::f32::consts::TAU + 0.5,
+                    // Correctly rounded, as the card's: at the seam an ulp
+                    // is the other edge of the picture.
+                    tequila_core::exact::atan2(b, a) / std::f32::consts::TAU + 0.5,
                     self.axis.of(point.position),
                 )
             }
@@ -398,7 +400,7 @@ impl Mapping {
                 } else {
                     let direction = point.position / radius;
                     (
-                        direction.z.atan2(direction.x) / std::f32::consts::TAU + 0.5,
+                        tequila_core::exact::atan2(direction.z, direction.x) / std::f32::consts::TAU + 0.5,
                         direction.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI,
                     )
                 }
@@ -481,7 +483,8 @@ impl Mapping {
             z: point.normal.z.abs(),
         };
         let k = self.blend_sharpness.max(1.0);
-        let mut weights = [n.x.powf(k), n.y.powf(k), n.z.powf(k)];
+        let power = tequila_core::exact::powf;
+        let mut weights = [power(n.x, k), power(n.y, k), power(n.z, k)];
         let total: f32 = weights.iter().sum();
         // A normal exactly on a diagonal, or a degenerate one, still has to
         // produce something rather than dividing by zero.
