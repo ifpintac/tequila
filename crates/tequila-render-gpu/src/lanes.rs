@@ -51,7 +51,6 @@ const GROUPS: &[(u32, &str, bool)] = &[
     (32, "light.wanted || colliding", false),
     (64, "phase == PH_BEVEL", false),
     (128, "phase >= PH_HIT", false),
-    (256, "want == WANT_CROSSING", false),
     (512, "seg_drawn", false),
     (1024, "spectral_on", true),
 ];
@@ -79,6 +78,9 @@ const OPTIONAL: &[(&str, &str, &str, &str)] = &[
     // and frame are a surface's.
     ("LightSampleAt", "bsdf", "!v.medium", ""),
     ("LightSampleAt", "f", "!v.medium", ""),
+    // What only a cutter's cap keeps in a hit.
+    ("RayIntersection", "geometry_index", "v.primitive_index == CAP_PRIMITIVE", ""),
+    ("RayIntersection", "object_to_world", "v.primitive_index == CAP_PRIMITIVE", ""),
 ];
 
 /// Every variable a lane keeps: where it is declared, its name, its WGSL
@@ -125,8 +127,11 @@ const KEPT: &[(Scope, &str, &str, u32)] = &[
     (Scope::Private, "cut_next", "u32", 0),
     (Scope::Private, "cut_wanted", "bool", 0),
     (Scope::Private, "cut_known_opacity", "array<f32, 32>", 8),
-    (Scope::Private, "cut_hit", "RayIntersection", 256),
-    (Scope::Private, "cut_direction", "vec3<f32>", 256),
+    // The crossing a program is to be asked about: kept wherever programs
+    // drive cutouts, as a shadow ray of the shade's can meet one and the
+    // lane then leaves as the segment sets out again.
+    (Scope::Private, "cut_hit", "RayIntersection", 8),
+    (Scope::Private, "cut_direction", "vec3<f32>", 8),
     (Scope::Private, "spectral_lambda", "vec4<f32>", 1024),
     (Scope::Private, "spectral_u", "vec4<f32>", 1024),
     (Scope::Private, "spectral_film_r", "vec4<f32>", 1024),
@@ -175,6 +180,10 @@ const RAY_INTERSECTION: &[(&str, &str)] = &[
     ("instance_custom_data", "u32"),
     ("primitive_index", "u32"),
     ("barycentrics", "vec2<f32>"),
+    // A cutter's cap (cut_judge): its material, and its normal, point and
+    // magnitude in the first three columns.
+    ("geometry_index", "u32"),
+    ("object_to_world", "mat4x3<f32>"),
 ];
 
 /// The request a lane leaves for the programs (`program_main`), in its
