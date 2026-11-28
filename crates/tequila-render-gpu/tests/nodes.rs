@@ -34,7 +34,10 @@ use tequila_texture::projection::{Mapping, PointWorld, Projection, RayKind, Surf
 /// Words an item gives back: the material (40 floats), the bump's height
 /// here, the Tangent drawn (world space), the shading normal, the heights a
 /// step along.
-const OUT: usize = 49;
+/// The material's floats (40), the bump's height, the tangent, the normal,
+/// the heights a step along, and the subsurface colour and the walk's
+/// albedo (49-54).
+const OUT: usize = 55;
 /// Words an item takes: graphs.rs's, then the point's curvature, occlusion,
 /// closeness and vertex colour.
 const IN: usize = 137;
@@ -112,7 +115,9 @@ fn kernel_body() -> String {
     outf(40u, r.here);
     outf(41u, r.drawn.x); outf(42u, r.drawn.y); outf(43u, r.drawn.z);
     outf(44u, r.normal.x); outf(45u, r.normal.y); outf(46u, r.normal.z);
-    outf(47u, r.heights.x); outf(48u, r.heights.y);",
+    outf(47u, r.heights.x); outf(48u, r.heights.y);
+    outf(49u, r.material.subsurface_color.x); outf(50u, r.material.subsurface_color.y); outf(51u, r.material.subsurface_color.z);
+    outf(52u, r.material.subsurface_albedo.x); outf(53u, r.material.subsurface_albedo.y); outf(54u, r.material.subsurface_albedo.z);",
         v3(11),
         v3(15),
         v3(23),
@@ -180,6 +185,13 @@ fn processor(case: &Case) -> [f32; OUT] {
     out[44..47].copy_from_slice(&[n.x, n.y, n.z]);
     if let Some(h) = case.heights {
         out[47..49].copy_from_slice(&h);
+    }
+    // Where the program drives the subsurface colour: it, and the walk's
+    // albedo made from it. The card's material starts at nought.
+    if register(Param::SubsurfaceColor).is_some() {
+        let m = GpuMaterial::from_material(&material);
+        out[49..52].copy_from_slice(&m.subsurface_color[..3]);
+        out[52..55].copy_from_slice(&m.subsurface_albedo[..3]);
     }
     out
 }
@@ -304,7 +316,9 @@ fn compare(harness: &Harness, name: &str, cases: &[Case], bound: Bound, normal_b
             if k == 40 && case.normal.is_some() && case.heights.is_none() {
                 continue;
             }
-            let b = if k >= 47 {
+            let b = if k >= 49 {
+                bound
+            } else if k >= 47 {
                 match case.heights {
                     Some(_) => HEIGHTS,
                     None => continue,
@@ -655,6 +669,40 @@ fn tequilas_procedurals_are_the_processors() {
         }
     }
     compare_all(&h, "Tequila's procedurals", &cases, NOISE);
+}
+
+/// A program driving the subsurface colour gives the processor's colour and
+/// the walk's albedo made from it (`openpbr::walk_albedo`, each step a Math
+/// instruction on the card): over colours a little past 0 to 1 and the
+/// whole range of anisotropy.
+#[test]
+fn a_driven_subsurface_colour_is_the_processors() {
+    use tequila_materials::graph::Value;
+    let Some(h) = harness() else { return };
+    let mut rng = Pcg32::new(41, 3);
+    let mut cases = Vec::new();
+    for _ in 0..6000 {
+        let colour = Spectrum { r: uniform(&mut rng, -0.2, 1.2), g: uniform(&mut rng, -0.2, 1.2), b: uniform(&mut rng, -0.2, 1.2) };
+        // Exactly nought and one now and then.
+        let colour = match rng.next_u32() % 8 {
+            0 => Spectrum { r: 0.0, ..colour },
+            1 => Spectrum { g: 1.0, ..colour },
+            _ => colour,
+        };
+        let constants = Material {
+            subsurface_weight: uniform(&mut rng, 0.05, 1.0),
+            subsurface_scatter_anisotropy: uniform(&mut rng, -1.0, 1.0),
+            subsurface_radius: Spectrum { r: uniform(&mut rng, 0.001, 0.1), g: uniform(&mut rng, 0.001, 0.1), b: uniform(&mut rng, 0.001, 0.1) },
+            ..Material::default()
+        };
+        let label = format!("subsurface colour {colour:?} anisotropy {}", constants.subsurface_scatter_anisotropy);
+        let mut program = program_of(vec![Instruction::Load { dst: Register(0), value: Value::Color(colour) }], 1, None, None);
+        program.driven = vec![(Param::SubsurfaceColor, Register(0))];
+        program.constants = constants;
+        let point = random_point(&mut rng, 0.15);
+        cases.push(Case { program, surface: flat_surface(&point), point, normal: None, heights: None, slack: None, label });
+    }
+    compare_all(&h, "a driven subsurface colour", &cases, NOISE);
 }
 
 /// The patterns the card has no port of are refused by name, and stage 1's

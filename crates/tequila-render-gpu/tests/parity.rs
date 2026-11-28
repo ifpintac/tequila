@@ -595,9 +595,8 @@ fn subsurface_wall(variant: usize) {
                 && tequila_render_gpu::material::GpuMaterial::supports(m)
                 && m.fuzz_density <= 0.0
                 && m.flake_weight <= 1e-4
-                // Its colour its constants' (the card refuses a program
-                // that drives it: the walk follows the colour to the bit,
-                // and the interpreter's is not, docs/07).
+                // Its colour its constants' (a program that drives it is
+                // `a_driven_subsurface_wall`'s).
                 && !program.driven.iter().any(|(param, _)| *param == tequila_materials::material_type::Param::SubsurfaceColor)
         })
         .collect();
@@ -613,6 +612,42 @@ fn subsurface_wall(variant: usize) {
     eprintln!("subsurface wall {variant} (of {} presets): {}", runnable.len(), names.join(", "));
     let camera = document.cameras.active().camera;
     same_shot(Shot { name: format!("subsurface_wall_{variant}"), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
+}
+
+/// The Headphones in the library's presets whose graph drives the
+/// subsurface colour (marble, jade, tortoiseshell...), each part in one of
+/// them in turn: the walk under each point takes its albedo from the colour
+/// there (`openpbr::walk_albedo`).
+#[test]
+fn a_driven_subsurface_wall_is_the_processors_picture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
+    let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
+    let mut pictures = tequila_render_gpu::textures::CardPictures::default();
+    pictures.finish();
+    let driven: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| {
+            let Ok(program) = entry.graph.compile() else { return false };
+            let m = &program.constants;
+            program.driven.iter().any(|(param, _)| *param == tequila_materials::material_type::Param::SubsurfaceColor)
+                && tequila_render_gpu::program::lower_with(&program, tequila_render_gpu::textures::Pictures::On(&pictures)).is_ok()
+                && tequila_render_gpu::material::GpuMaterial::supports(m)
+                && m.fuzz_density <= 0.0
+                && m.flake_weight <= 1e-4
+        })
+        .collect();
+    assert!(driven.len() >= 12, "the card runs {} presets that drive the subsurface colour", driven.len());
+    let keys: Vec<_> = document.materials.keys().collect();
+    let mut names = Vec::new();
+    for (j, key) in keys.iter().enumerate() {
+        let entry = &driven[j % driven.len()];
+        names.push(entry.name.clone());
+        document.materials.insert_with_key(*key, entry.definition());
+    }
+    eprintln!("driven subsurface wall: {}", names.join(", "));
+    let camera = document.cameras.active().camera;
+    same_shot(Shot { name: "driven_subsurface_wall".to_string(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
 }
 
 /// How many walls the presets with subsurface scattering are spread over.
