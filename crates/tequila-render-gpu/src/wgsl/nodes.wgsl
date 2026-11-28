@@ -253,28 +253,19 @@ fn cy_trig(xx: f32) -> vec2<f32> {
 // under the smallest normal float, so the root is taken of a times 2^64 and
 // brought back by 2^-32, both exact. (The card flushes subnormals to nought.)
 fn cy_sqrt(a: f32) -> f32 {
-    if (a > 0.0 && a < 8.6736174e-19) {
-        return cy_sqrt_normal(a * 18446744073709551616.0) * 2.3283064365386963e-10;
-    }
-    return cy_sqrt_normal(a);
-}
-
-fn cy_sqrt_normal(a: f32) -> f32 {
-    let s = sqrt(a);
-    if (!(s > 0.0 && s < 1e38)) {
-        return s;
-    }
-    let r = fma(-s, s, a);
+    // One body, without branches: the kernel calls it from some fifty
+    // places, and each inlines it.
+    let tiny = a > 0.0 && a < 8.6736174e-19;
+    let x = select(a, a * 18446744073709551616.0, tiny);
+    let s = sqrt(x);
+    let r = fma(-s, s, x);
     let bits = bitcast<u32>(s);
     let lower = bitcast<f32>(bits - 1u);
     let upper = bitcast<f32>(bits + 1u);
-    if (r + s * (s - lower) <= 0.0) {
-        return lower;
-    }
-    if (r - s * (upper - s) > 0.0) {
-        return upper;
-    }
-    return s;
+    var t = select(s, lower, r + s * (s - lower) <= 0.0);
+    t = select(t, upper, r - s * (upper - s) > 0.0);
+    t = select(s, t, s > 0.0 && s < 1e38);
+    return select(t, t * 2.3283064365386963e-10, tiny);
 }
 
 // atan2f to a couple of units in the last place (Cephes' atanf, its
