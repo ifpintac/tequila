@@ -30,7 +30,7 @@ fn the_kernels_variants_compile_for_vulkan_and_metal() {
 /// with none.
 #[test]
 fn the_split_compiles_for_vulkan_and_metal() {
-    let source = shader::source("transport");
+    let source = shader::split_source("transport");
     for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
         for (stage, entry) in [(1, "stage_main"), (2, "program_main"), (3, "stage_main")] {
             translate(&format!("transport-{label}-split{stage}"), &source, Some((kernel, stage, entry)));
@@ -50,7 +50,7 @@ fn translate(name: &str, source: &str, kernel: Option<(KernelFeatures, u32, &str
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}.wgsl does not validate:\n{}", e.emit_to_string(source)));
     let mut constants: naga::back::PipelineConstants = kernel.map(|(k, _, _)| k.constants()).unwrap_or_default().into_iter().map(|(n, v)| (n.to_string(), v)).collect();
-    if let Some((_, stage, _)) = kernel {
+    if let Some((_, stage @ 1.., _)) = kernel {
         constants.insert("SPLIT_STAGE".to_string(), stage as f64);
     }
     let entry = kernel.map(|(_, _, entry)| (naga::ShaderStage::Compute, entry));

@@ -476,7 +476,7 @@ impl KernelCache {
         hash.write(card.as_bytes());
         let card = hash.0;
         let mut hash = Fnv::default();
-        hash.write(crate::shader::source("transport").as_bytes());
+        hash.write(crate::shader::split_source("transport").as_bytes());
         KernelCache { dir: dir.into(), prefix: format!("transport-{card:016x}-{:016x}", hash.0) }
     }
 

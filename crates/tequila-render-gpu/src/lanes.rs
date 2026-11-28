@@ -520,7 +520,7 @@ mod tests {
 
     #[test]
     fn every_kept_struct_is_declared_and_its_codecs_are_written() {
-        let source = crate::shader::source("transport");
+        let source = crate::shader::split_source("transport");
         assert!(source.contains("fn lw_PathState(v: PathState)"), "the codecs are written into the transport");
         assert!(source.contains("fn lr_ProgShaded() -> ProgShaded"));
         assert!(!source.contains("//#lanes "), "no placeholder is left");

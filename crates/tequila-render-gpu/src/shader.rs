@@ -54,9 +54,72 @@ pub fn source(name: &str) -> String {
     let mut done: Vec<&str> = Vec::new();
     let mut out = String::new();
     join(name, &mut done, &mut Vec::new(), &mut out);
-    // What a lane carries between the transport's pipelines, written out
-    // from the structs' declarations (`crate::lanes`).
-    crate::lanes::expand(&hoist_enables(&out))
+    split_lines(&hoist_enables(&out), false)
+}
+
+/// [`source`] as the transport's split pipelines build it (`docs/07` D5,
+/// `crate::lanes`): with the lines `//#if split` keeps, and what a lane
+/// carries between the pipelines written out from the structs'
+/// declarations. [`source`] is the kernel as one pipeline, with none of the
+/// split's code, so the driver builds it exactly as before the split: left
+/// in behind constants that leave it out, the split's code cost the
+/// Headphones' variant 15% of its speed.
+pub fn split_source(name: &str) -> String {
+    let mut done: Vec<&str> = Vec::new();
+    let mut out = String::new();
+    join(name, &mut done, &mut Vec::new(), &mut out);
+    crate::lanes::expand(&split_lines(&hoist_enables(&out), true))
+}
+
+/// The lines between `//#if split` and `//#else` (or `//#endif`) kept where
+/// `split`, those between `//#else` and `//#endif` where not, and the
+/// directives dropped; not split, the shade's gate on the turn's steps
+/// (`SPLIT_STAGE != SPLIT_SHADE && `) taken out of the lines that carry it.
+fn split_lines(text: &str, split: bool) -> String {
+    if !text.contains("//#if split") {
+        return text.to_string();
+    }
+    #[derive(PartialEq)]
+    enum Part {
+        Both,
+        Split,
+        Whole,
+    }
+    let mut part = Part::Both;
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        match line.trim() {
+            "//#if split" => {
+                assert!(part == Part::Both, "a //#if split inside another");
+                part = Part::Split;
+            }
+            "//#else" => {
+                assert!(part == Part::Split, "a //#else outside a //#if split");
+                part = Part::Whole;
+            }
+            "//#endif" => {
+                assert!(part != Part::Both, "a //#endif with no //#if split");
+                part = Part::Both;
+            }
+            _ => {
+                let keep = match part {
+                    Part::Both => true,
+                    Part::Split => split,
+                    Part::Whole => !split,
+                };
+                if keep {
+                    if split {
+                        out.push_str(line);
+                    } else {
+                        out.push_str(&line.replace("SPLIT_STAGE != SPLIT_SHADE && ", ""));
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    assert!(part == Part::Both, "a //#if split that is never closed");
+    out
 }
 
 /// WGSL's `enable` directives must come before anything else in a module,
@@ -127,6 +190,21 @@ fn join(name: &str, done: &mut Vec<&'static str>, path: &mut Vec<String>, out: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kernel as one pipeline carries none of the split's code, which
+    /// is the split's pipelines' alone.
+    #[test]
+    fn the_kernel_as_one_pipeline_has_none_of_the_split() {
+        let whole = source("transport");
+        for split_only in ["SPLIT_STAGE", "fn stage_main", "fn program_main", "lane_parked", "//#if", "//#else", "//#endif", "//#lanes"] {
+            assert!(!whole.contains(split_only), "the split's {split_only:?} is in the kernel as one pipeline");
+        }
+        let split = split_source("transport");
+        assert!(split.contains("override SPLIT_STAGE") && split.contains("fn stage_main") && split.contains("fn program_main"));
+        for directive in ["//#if", "//#else", "//#endif", "//#lanes"] {
+            assert!(!split.contains(directive), "a {directive} is left in the split's source");
+        }
+    }
 
     #[test]
     fn a_module_comes_after_what_it_includes_and_each_comes_once() {

@@ -208,6 +208,55 @@ fn what_the_split_saves_to_compile() {
     }
 }
 
+/// The kernel as one pipeline against the one in `TEQUILA_KERNEL_BEFORE`
+/// (main's joined source, say): each bench scene's own variant built from
+/// each, the same picture to the bit, and the time each takes to render it,
+/// 64 samples at 960x540, interleaved (`TEQUILA_ROUNDS`, 5). What the
+/// split's code, which the one pipeline leaves out, costs the variants the
+/// renderer renders with. Run by hand: `cargo test --release --test split
+/// -- --ignored --nocapture as_before`.
+#[test]
+#[ignore]
+fn the_kernel_as_one_renders_as_before() {
+    let Ok(path) = std::env::var("TEQUILA_KERNEL_BEFORE") else { return };
+    let before = std::fs::read_to_string(path).expect("the kernel before reads");
+    let rounds: usize = std::env::var("TEQUILA_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let samples: u32 = 64;
+    let names = std::env::var("TEQUILA_SCENES").unwrap_or_else(|_| "simple_product,lamp_lit,headphones".to_string());
+    let (width, height) = (960usize, 540usize);
+    for name in names.split(',').map(str::trim) {
+        let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+        let (scene, settings) = bench_shot(name);
+        let mut renderer = GpuRenderer::new(gpu, &scene);
+        let variant = renderer.kernel;
+        let mut times: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut pictures: [Option<Framebuffer>; 2] = [None, None];
+        for round in 0..rounds {
+            let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+            for which in order {
+                if which == 0 {
+                    let source = before.clone();
+                    renderer.set_kernel_edited(variant, &move |_| source.clone());
+                } else {
+                    renderer.set_kernel_edited(variant, &|s| s);
+                }
+                let mut warm = Framebuffer::new(width, height);
+                renderer.render_pass(&mut warm, &settings, 4);
+                let mut framebuffer = Framebuffer::new(width, height);
+                let started = std::time::Instant::now();
+                renderer.render_pass(&mut framebuffer, &settings, samples);
+                times[which].push(started.elapsed().as_secs_f64());
+                pictures[which] = Some(framebuffer);
+            }
+        }
+        let (a, b) = (pictures[0].as_ref().unwrap(), pictures[1].as_ref().unwrap());
+        let apart = a.pixels().iter().zip(b.pixels()).filter(|(p, q)| bits(p) != bits(q)).count();
+        let (old, new) = (median(&times[0]), median(&times[1]));
+        eprintln!("{name} ({}): before {old:.3} s, now {new:.3} s ({:.3} of before); {apart} pixels apart", variant.names(), new / old);
+        assert_eq!(apart, 0, "{name}: the kernel as one pipeline is not the picture it was");
+    }
+}
+
 macro_rules! same {
     ($($test:ident: $scene:expr),* $(,)?) => {$(
         #[test]
