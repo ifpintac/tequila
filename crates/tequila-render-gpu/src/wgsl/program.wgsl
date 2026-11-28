@@ -167,6 +167,8 @@ fn prog_point_input(code: u32, pt: ProgPoint) -> vec4<f32> {
         case 11u: { return vec4<f32>(pt.object_random); }
         case 12u: { return vec4<f32>(pt.object_color, 0.0); }
         case 13u: { return vec4<f32>(pt.object_number); }
+        // program.rs's INPUT_FOOTPRINT: the footprint in scene units.
+        case 19u: { return vec4<f32>(pt.footprint * pt.scale); }
         default: { return vec4<f32>(select(0.0, 1.0, pt.ray == code - 14u)); }
     }
 }

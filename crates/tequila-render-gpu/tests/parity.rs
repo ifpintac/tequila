@@ -1006,9 +1006,15 @@ fn newly_on_the_card(program: &tequila_materials::graph::CompiledGraph) -> bool 
         && matches!(tequila_render_gpu::program::lower_with(program, tequila_render_gpu::textures::Pictures::On(&pictures)), Ok(Some(_)))
 }
 
+/// Whether a program reads a wear pattern (`tequila_texture::wear`).
+fn worn(program: &tequila_materials::graph::CompiledGraph) -> bool {
+    use tequila_materials::graph::Instruction;
+    program.instructions.iter().any(|i| matches!(i, Instruction::Evaluate { procedural, .. } if procedural.is_wear()))
+}
+
 /// A wall of the presets the card has run since R3's procedural nodes
 /// (`newly_on_the_card`: Tequila's procedurals, Wave, Gabor, the curvature
-/// and the baked occlusion), the Headphones' parts and camera as the preset
+/// and the baked occlusion; the worn ones are `a_worn_wall`'s), the Headphones' parts and camera as the preset
 /// walls have them, opaque and glowing nowhere: wall `variant` of
 /// [`NEW_WALLS`], which between them wear every one of those presets.
 fn new_preset_wall(variant: usize) {
@@ -1021,6 +1027,7 @@ fn new_preset_wall(variant: usize) {
             let Ok(program) = entry.graph.compile() else { return false };
             let m = &program.constants;
             newly_on_the_card(&program)
+                && !worn(&program)
                 && tequila_render_gpu::material::GpuMaterial::supports(m)
                 && m.transmission_weight == 0.0
                 && m.emission_luminance <= 0.0
@@ -1063,6 +1070,37 @@ fn another_wall_of_the_new_presets_is_the_processors_picture() {
 #[test]
 fn a_third_wall_of_the_new_presets_is_the_processors_picture() {
     new_preset_wall(2);
+}
+
+/// The Headphones in the library's worn presets alone that the card runs,
+/// those whose program reads a wear pattern (`tequila_texture::wear`: dust,
+/// fingerprints, scuffs, worn edges; scratches are the processor's still),
+/// each part in one of them in turn.
+#[test]
+fn a_worn_wall_is_the_processors_picture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
+    let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
+    let worn: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| {
+            let Ok(program) = entry.graph.compile() else { return false };
+            worn(&program) && newly_on_the_card(&program)
+        })
+        .collect();
+    assert!(worn.len() >= 2, "the card runs {} worn presets", worn.len());
+    let keys: Vec<_> = document.materials.keys().collect();
+    let mut names = Vec::new();
+    for (j, key) in keys.iter().enumerate() {
+        let entry = &worn[j % worn.len()];
+        let mut definition = entry.definition();
+        definition.graph.material_mut().edge_radius = 0.0;
+        names.push(entry.name.clone());
+        document.materials.insert_with_key(*key, definition);
+    }
+    eprintln!("worn wall: {}", names.join(", "));
+    let camera = document.cameras.active().camera;
+    same_shot(Shot { name: "worn_wall".to_string(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
 }
 
 /// How many walls the presets newly on the card are spread over.
@@ -1401,3 +1439,4 @@ fn a_scene_drawn_again_is_the_same_picture() {
     }
     assert_eq!(differing, 0, "{name}: {differing} of {} renders are not the first one's picture", times - 1);
 }
+

@@ -41,6 +41,7 @@ use tequila_texture::mip::Wrap;
 use tequila_texture::noise::{Basis, Fractal, Metric};
 use tequila_texture::procedural::{CellOutput, HoleShape, Procedural, WeavePattern};
 use tequila_texture::projection::{Axis, Mapping, Projection};
+use tequila_texture::wear;
 use crate::textures::{Pictures, MAX_PYRAMIDS};
 
 /// The registers the card has: `program.wgsl`'s `prog_regs`.
@@ -287,6 +288,11 @@ pub const LEGACY_CHANNEL: u32 = 6;
 pub const LEGACY_BUMP: u32 = 7;
 
 /// The code `program.wgsl`'s point inputs know a `PointInput` by.
+/// An input the card's programs read that no node asks for: the ray's
+/// footprint in scene units (`shade::wear_point`'s), for the wear patterns.
+/// Past `point_input_code`'s, which end at 18.
+pub const INPUT_FOOTPRINT: u32 = 19;
+
 pub fn point_input_code(input: PointInput) -> u32 {
     use PointInput::*;
     match input {
@@ -731,6 +737,245 @@ impl Held {
     }
 }
 
+/// [`wear::Ops`] on the card: each step one instruction of the program, a
+/// number held in every lane and a vector in the first three. The first
+/// refusal (too many operands) is kept, and the pattern refused with it.
+struct WearOps<'b, 'a> {
+    b: &'b mut Builder<'a>,
+    /// The point the pattern reads: the part's own, or a mapping's.
+    point: Operand,
+    mapped: bool,
+    failed: Option<Refusal>,
+    /// The normal, the world's normal, the footprint, nought and the
+    /// combined mapped point, each worked out once.
+    inputs: [Option<Operand>; 5],
+}
+
+impl WearOps<'_, '_> {
+    fn op(&mut self, op: u32, settings: u32, operands: Vec<Operand>) -> Operand {
+        match self.b.push(op, settings, operands, false) {
+            Ok((d, _)) => Operand { source: Source::Virtual(d), mode: MODE_AS_IS },
+            Err(why) => {
+                self.failed.get_or_insert(why);
+                self.b.constant([0.0; 4])
+            }
+        }
+    }
+
+    fn zero(&mut self) -> Operand {
+        self.b.constant([0.0; 4])
+    }
+
+    fn math(&mut self, op: MathOp, a: Operand, b: Operand, c: Operand) -> Operand {
+        self.op(OP_MATH, settings::math(op, false), vec![a, b, c])
+    }
+
+    fn vector_math(&mut self, op: VectorMathOp, a: Operand, b: Operand, c: Operand, s: Operand) -> Operand {
+        self.op(OP_VECTOR_MATH, vector_math_code(op), vec![a, b, c, s])
+    }
+
+    /// Lane `k` of a vector, in every lane.
+    fn lane(v: Operand, k: u32) -> Operand {
+        match v.mode {
+            MODE_AS_IS => Operand { mode: MODE_LANE0 + k, ..v },
+            // A number held in every lane is its own lanes.
+            _ => v,
+        }
+    }
+
+    fn input(&mut self, slot: usize, code: u32) -> Operand {
+        if let Some(held) = self.inputs[slot] {
+            return held;
+        }
+        let held = self.op(OP_INPUT, code, Vec::new());
+        self.inputs[slot] = Some(held);
+        held
+    }
+}
+
+impl wear::Ops for WearOps<'_, '_> {
+    type S = Operand;
+    type V = Operand;
+
+    fn num(&mut self, x: f32) -> Operand {
+        self.b.constant([x; 4])
+    }
+    fn vector(&mut self, v: tequila_core::math::Vec3) -> Operand {
+        self.b.constant([v.x, v.y, v.z, 0.0])
+    }
+
+    // Through a mapping the pattern reads a flat face looking up from its u
+    // and v, as `Procedural::evaluate` does: no footprint, no curvature.
+    fn position(&mut self) -> Operand {
+        if !self.mapped {
+            return self.point;
+        }
+        if let Some(held) = self.inputs[4] {
+            return held;
+        }
+        let (u, v, z) = (Self::lane(self.point, 0), Self::lane(self.point, 1), self.zero());
+        let held = self.op(OP_COMBINE_XYZ, 0, vec![u, v, z]);
+        self.inputs[4] = Some(held);
+        held
+    }
+    fn normal(&mut self) -> Operand {
+        if self.mapped {
+            return self.b.constant([0.0, 0.0, 1.0, 0.0]);
+        }
+        self.input(0, point_input_code(PointInput::ObjectNormal))
+    }
+    fn up(&mut self) -> Operand {
+        if self.mapped {
+            return self.num(1.0);
+        }
+        let normal = self.input(1, point_input_code(PointInput::Normal));
+        Self::lane(normal, 1)
+    }
+    fn footprint(&mut self) -> Operand {
+        if self.mapped {
+            return self.zero();
+        }
+        self.input(2, INPUT_FOOTPRINT)
+    }
+    fn convexity(&mut self, radius: f32) -> Operand {
+        if self.mapped {
+            return self.zero();
+        }
+        // The Curvature node's Convex mask, its contrast 1.
+        let c = self.b.constant([radius.max(0.0), 1.0, 0.0, 0.0]);
+        self.op(OP_ATTRIBUTE, ATTRIBUTE_CURVATURE, vec![c])
+    }
+
+    fn add(&mut self, a: Operand, b: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::Add, a, b, z)
+    }
+    fn sub(&mut self, a: Operand, b: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::Subtract, a, b, z)
+    }
+    fn mul(&mut self, a: Operand, b: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::Multiply, a, b, z)
+    }
+    fn div(&mut self, a: Operand, b: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::Divide, a, b, z)
+    }
+    fn madd(&mut self, a: Operand, b: Operand, c: Operand) -> Operand {
+        self.math(MathOp::MultiplyAdd, a, b, c)
+    }
+    fn min(&mut self, a: Operand, b: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::Minimum, a, b, z)
+    }
+    fn abs(&mut self, a: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::Absolute, a, z, z)
+    }
+    fn sqrt(&mut self, a: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::Sqrt, a, z, z)
+    }
+    fn inv_sqrt(&mut self, a: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::InvSqrt, a, z, z)
+    }
+    fn sin(&mut self, a: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::Sine, a, z, z)
+    }
+    fn cos(&mut self, a: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::Cosine, a, z, z)
+    }
+    fn less(&mut self, a: Operand, b: Operand) -> Operand {
+        let z = self.zero();
+        self.math(MathOp::LessThan, a, b, z)
+    }
+    fn smooth(&mut self, x: Operand, from: Operand, to: Operand, low: Operand, high: Operand) -> Operand {
+        let steps = self.num(4.0);
+        self.op(OP_MAP_RANGE, settings::map_range(MapRangeKind::Smoothstep, true), vec![x, from, to, low, high, steps])
+    }
+
+    fn vadd(&mut self, a: Operand, b: Operand) -> Operand {
+        let z = self.zero();
+        self.vector_math(VectorMathOp::Add, a, b, z, z)
+    }
+    fn vsub(&mut self, a: Operand, b: Operand) -> Operand {
+        let z = self.zero();
+        self.vector_math(VectorMathOp::Subtract, a, b, z, z)
+    }
+    fn vmadd(&mut self, a: Operand, b: Operand, c: Operand) -> Operand {
+        let z = self.zero();
+        self.vector_math(VectorMathOp::MultiplyAdd, a, b, c, z)
+    }
+    fn vscale(&mut self, v: Operand, s: Operand) -> Operand {
+        let z = self.zero();
+        self.vector_math(VectorMathOp::Scale, v, z, z, s)
+    }
+    fn vfloor(&mut self, v: Operand) -> Operand {
+        let z = self.zero();
+        self.vector_math(VectorMathOp::Floor, v, z, z, z)
+    }
+    fn dot(&mut self, a: Operand, b: Operand) -> Operand {
+        let z = self.zero();
+        self.vector_math(VectorMathOp::DotProduct, a, b, z, z)
+    }
+    fn cross(&mut self, a: Operand, b: Operand) -> Operand {
+        let z = self.zero();
+        self.vector_math(VectorMathOp::CrossProduct, a, b, z, z)
+    }
+    fn length(&mut self, v: Operand) -> Operand {
+        let z = self.zero();
+        self.vector_math(VectorMathOp::Length, v, z, z, z)
+    }
+    fn normalize(&mut self, v: Operand) -> Operand {
+        let z = self.zero();
+        self.vector_math(VectorMathOp::Normalize, v, z, z, z)
+    }
+    fn component(&mut self, v: Operand, axis: usize) -> Operand {
+        Self::lane(v, axis.min(2) as u32)
+    }
+    fn combine(&mut self, x: Operand, y: Operand, z: Operand) -> Operand {
+        self.op(OP_COMBINE_XYZ, 0, vec![x, y, z])
+    }
+
+    // White Noise's Color with its Value in lane 0: Cycles' colour hash
+    // starts with the value's hash.
+    fn white(&mut self, key: Operand) -> (Operand, Operand) {
+        let z = self.zero();
+        let colour = self.op(OP_WHITE_NOISE, settings::white_noise(3, true), vec![key, z]);
+        (colour, Self::lane(colour, 0))
+    }
+    // The Noise Texture: 3D fBM, normalized, at scale 1 (the point comes
+    // scaled), lacunarity 2, offset 0, gain 1, no distortion.
+    fn noise(&mut self, p: Operand, detail: f32, roughness: f32) -> Operand {
+        let (z, one) = (self.zero(), self.num(1.0));
+        let (detail, roughness, two) = (self.num(detail), self.num(roughness), self.num(2.0));
+        self.op(OP_NOISE, settings::noise(3, FractalKind::Fbm, true, false), vec![p, z, one, detail, roughness, two, z, one, z])
+    }
+    // The Voronoi Texture, F1, Euclidean, at scale 1: the distance in lane
+    // 3 of the colour's register, the position in a second.
+    fn voronoi(&mut self, p: Operand) -> (Operand, Operand, Operand) {
+        let (z, one) = (self.zero(), self.num(1.0));
+        let (half, two) = (self.num(0.5), self.num(2.0));
+        let operands = vec![p, z, one, z, half, two, one, half, one];
+        match self.b.push(OP_VORONOI, settings::voronoi(3, VoronoiFeature::F1, VoronoiMetric::Euclidean, false, true), operands, true) {
+            Ok((d, d2)) => {
+                let colour = Operand { source: Source::Virtual(d), mode: MODE_AS_IS };
+                let position = Operand { source: Source::Virtual(d2.expect("a position register")), mode: MODE_AS_IS };
+                (Self::lane(colour, 3), colour, position)
+            }
+            Err(why) => {
+                self.failed.get_or_insert(why);
+                let z = self.zero();
+                (z, z, z)
+            }
+        }
+    }
+}
+
 struct Op {
     op: u32,
     settings: u32,
@@ -1144,7 +1389,34 @@ impl Builder<'_> {
                 let (d, _) = self.push(OP_PROCEDURAL, settings::procedural_stage(PATTERN_MESH, which, Axis::Y, mapped), vec![point, c, o, s], false)?;
                 Ok(number(d))
             }
+            ref wear if wear.is_wear() => self.wear(wear, seed, point, mapped),
             ref other => Err(Refusal::Procedural(other.label())),
+        }
+    }
+
+    /// A wear pattern (`tequila_texture::wear`): its one formula, built as
+    /// the card's own Math, Vector Math, Map Range and noise instructions,
+    /// as the Cycles translation builds it as nodes ([`WearOps`]).
+    fn wear(&mut self, procedural: &Procedural, seed: u32, point: Operand, mapped: bool) -> Result<Held, Refusal> {
+        // Scratches are left to the processor: built of instructions they
+        // take some 3,000 words a layer, eight cells of a long formula with
+        // nothing skipped, and measured on an M3 Max they rendered 5 to 40
+        // times slower on the card than on the processor (docs/07 §2.6, item
+        // 4). They wait for a port in the kernel's own code, after the split.
+        if let Procedural::WearScratches(_) = procedural {
+            return Err(Refusal::Procedural(procedural.label()));
+        }
+        let mut ops = WearOps { b: self, point, mapped, failed: None, inputs: [None; 5] };
+        let value = match procedural {
+            Procedural::Dust(d) => wear::dust(&mut ops, d, seed),
+            Procedural::Fingerprints(f) => wear::fingerprints(&mut ops, f, seed),
+            Procedural::Scuffs(s) => wear::scuffs(&mut ops, s, seed),
+            Procedural::EdgeWear(e) => wear::edge_wear(&mut ops, e, seed),
+            other => return Err(Refusal::Procedural(other.label())),
+        };
+        match ops.failed {
+            Some(why) => Err(why),
+            None => Ok(Held { operand: value, ty: Ty::Float }),
         }
     }
 
