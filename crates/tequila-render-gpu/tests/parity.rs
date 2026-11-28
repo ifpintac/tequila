@@ -84,6 +84,10 @@ const SPLIT_SAMPLES: u32 = 16;
 /// many pixels are apart.
 fn same_split(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
     let samples = samples.min(SPLIT_SAMPLES);
+    if !tequila_render_gpu::transport::split_fits(&renderer.gpu) {
+        eprintln!("{name}: this card does not take the split's pipelines; its whole kernel is one pipeline");
+        return 0;
+    }
     {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Back to the scene's own variant.
@@ -1392,4 +1396,51 @@ fn a_preset_as_program_or_surface() {
             same_shot(Shot { name: format!("pos_{constant}"), document, camera, width: 160, height: 90, samples: 128, seed: 7, cache: MeshCache::new() });
         }
     }
+}
+
+/// The card drawing a scene again, with the same kernel, gives the same
+/// picture to the bit. Run by hand: on an M3 Max about one render in thirty
+/// of `bevelled_product` has one 4x4 block of pixels - a quarter of a
+/// workgroup, half of a SIMD group - a hair from the others' (`docs/07` §2.6,
+/// open item 8). TEQUILA_REPEAT_SCENE names the scene, TEQUILA_REPEAT_TIMES
+/// how many renders, and TEQUILA_REPEAT_WHOLE=1 draws with the whole kernel.
+#[test]
+#[ignore = "by hand: the Mac's rare differing blocks (docs/07 2.6, item 8)"]
+fn a_scene_drawn_again_is_the_same_picture() {
+    let name = std::env::var("TEQUILA_REPEAT_SCENE").unwrap_or("bevelled_product".into());
+    let times: usize = std::env::var("TEQUILA_REPEAT_TIMES").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let scene = parity::scene(&name).expect("the parity set has it");
+    let document = scene.document();
+    let camera = scene.camera(&document);
+    let mut cache = scene.cache();
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let mut environments = tequila_scene::environment::EnvironmentCache::new();
+    let environment = environments.environment(&document.environment);
+    let (mut snapshot, _) = snapshot(&document, environment, &mut cache);
+    snapshot.background = parity::background(&document);
+    let config = parity::config(&document);
+    let mut renderer = renderer(gpu, &snapshot);
+    renderer.accumulate_on_card = false;
+    let settings = FrameSettings { camera, config, scene_seed: scene.seed, reject_fireflies: true, clamp_direct: None, clamp_indirect: None };
+    if std::env::var("TEQUILA_REPEAT_WHOLE").is_ok_and(|v| v == "1") { renderer.set_kernel(KernelFeatures::ALL); }
+    let bits = |p: &tequila_render_core::framebuffer::Pixel| [p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.coverage_sum.to_bits(), p.samples];
+    let mut first = Framebuffer::new(scene.width, scene.height);
+    renderer.render_pass(&mut first, &settings, scene.samples);
+    let mut differing = 0;
+    for t in 1..times {
+        let mut again = Framebuffer::new(scene.width, scene.height);
+        renderer.render_pass(&mut again, &settings, scene.samples);
+        let idx: Vec<usize> = first.pixels().iter().zip(again.pixels()).enumerate().filter(|(_, (a, b))| bits(a) != bits(b)).map(|(i, _)| i).collect();
+        let xy: Vec<(usize, usize)> = idx.iter().map(|i| (i % scene.width as usize, i / scene.width as usize)).collect();
+        if idx.is_empty() {
+            continue;
+        }
+        differing += 1;
+        eprintln!("{name} render {t}: {} pixels differ from the first: {:?}", idx.len(), &xy[..xy.len().min(40)]);
+        for &i in idx.iter().take(4) {
+            let (a, b) = (&first.pixels()[i], &again.pixels()[i]);
+            eprintln!("  pixel {i}: first sum {:?} samples {} coverage {}; again sum {:?} samples {} coverage {}", a.sum, a.samples, a.coverage_sum, b.sum, b.samples, b.coverage_sum);
+        }
+    }
+    assert_eq!(differing, 0, "{name}: {differing} of {} renders are not the first one's picture", times - 1);
 }

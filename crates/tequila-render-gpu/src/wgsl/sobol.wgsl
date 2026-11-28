@@ -1,17 +1,16 @@
 // Owen-scrambled Sobol': tequila_core::sobol, bit for bit, reading the
-// processor's own byte tables (tables.rs, @group(1) @binding(0)).
+// processor's own byte tables (tables.wgsl, from TABLES_SOBOL).
 //#include rng
+//#include tables
 
 const NUM_BASE_DIMENSIONS: u32 = 4u;
 
-@group(1) @binding(0) var<storage, read> sobol_tables: array<u32>;
-
 fn sobol_u32(index: u32, dimension: u32) -> u32 {
-    let base = dimension * 1024u;
-    return sobol_tables[base + (index & 0xffu)]
-        ^ sobol_tables[base + 256u + ((index >> 8u) & 0xffu)]
-        ^ sobol_tables[base + 512u + ((index >> 16u) & 0xffu)]
-        ^ sobol_tables[base + 768u + (index >> 24u)];
+    let base = TABLES_SOBOL + dimension * 1024u;
+    return shared_tables[base + (index & 0xffu)]
+        ^ shared_tables[base + 256u + ((index >> 8u) & 0xffu)]
+        ^ shared_tables[base + 512u + ((index >> 16u) & 0xffu)]
+        ^ shared_tables[base + 768u + (index >> 24u)];
 }
 
 fn laine_karras_permutation(v: u32, seed: u32) -> u32 {

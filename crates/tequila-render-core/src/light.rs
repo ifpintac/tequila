@@ -515,7 +515,10 @@ impl SphericalRectangle {
         // Compute cu, the azimuthal coordinate, by inverting the spherical
         // excess.
         let au = u.x * self.solid_angle + self.k;
-        let fu = (au.cos() * self.b0 - self.b1) / au.sin();
+        // Correctly rounded on every system (tequila_core::exact), as the
+        // card's are: fu divides by sin(au), small at the far edge.
+        let (sin, cos) = tequila_core::exact::sin_cos(au);
+        let fu = (cos * self.b0 - self.b1) / sin;
         let cu = (1.0f32).copysign(fu) / (fu * fu + self.b0 * self.b0).sqrt();
         let cu = cu.clamp(-1.0, 1.0);
 

@@ -22,8 +22,13 @@ fn the_transport_kernel_compiles_in_reasonable_time() {
     let (snapshot, _) = snapshot(&document, environment, &mut MeshCache::new());
     let renderer = GpuRenderer::new(gpu, &snapshot);
     let salt = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() ^ d.as_secs() as u32);
-    let times: Vec<f64> = (0..2).map(|i| cold_split_compile_time_of(&renderer, salt.wrapping_add(i), KernelFeatures::ALL).as_secs_f64()).collect();
-    eprintln!("the transport kernel, split, compiles cold in {:.2} s and {:.2} s", times[0], times[1]);
+    // As the renderer builds it: split where the card takes the split's
+    // pipelines, else one pipeline.
+    let split = tequila_render_gpu::transport::split_fits(&renderer.gpu);
+    let times: Vec<f64> = (0..2)
+        .map(|i| if split { cold_split_compile_time_of(&renderer, salt.wrapping_add(i), KernelFeatures::ALL) } else { cold_compile_time(&renderer, salt.wrapping_add(i)) }.as_secs_f64())
+        .collect();
+    eprintln!("the transport kernel{} compiles cold in {:.2} s and {:.2} s", if split { ", split," } else { "" }, times[0], times[1]);
     assert!(times.iter().all(|t| *t < 60.0), "the transport kernel takes {times:?} s to compile");
 }
 

@@ -7,8 +7,13 @@
 
 @group(2) @binding(0) var<storage, read> env_image: array<vec4<f32>>;
 @group(2) @binding(1) var<storage, read> env_camera_image: array<vec4<f32>>;
-@group(2) @binding(2) var<storage, read> env_f32: array<f32>;
-@group(2) @binding(3) var<storage, read> env_u32: array<u32>;
+// The tables, floats and whole numbers alike, as 32-bit words in one
+// buffer (environment.rs): Metal gives a kernel 31 buffers, wgpu keeps two.
+@group(2) @binding(2) var<storage, read> env_words: array<u32>;
+
+fn env_f32(i: u32) -> f32 {
+    return bitcast<f32>(env_words[i]);
+}
 
 const PI: f32 = 3.14159265358979323846;
 const TAU: f32 = 6.28318530717958647692;
@@ -136,13 +141,13 @@ fn facing_bin(n: vec3<f32>) -> u32 {
     return (face * 8u + ca) * 8u + cb;
 }
 
-// find_interval over env_f32[offset .. offset + count + 1].
+// find_interval over env_f32 from offset to offset + count + 1.
 fn find_interval(offset: u32, count: u32, u: f32) -> u32 {
     var lo = 0u;
     var hi = count;
     while (lo + 1u < hi) {
         let mid = (lo + hi) / 2u;
-        if (env_f32[offset + mid] <= u) {
+        if (env_f32(offset + mid) <= u) {
             lo = mid;
         } else {
             hi = mid;
@@ -152,8 +157,8 @@ fn find_interval(offset: u32, count: u32, u: f32) -> u32 {
 }
 
 fn segment_offset(offset: u32, i: u32, u: f32) -> f32 {
-    let c0 = env_f32[offset + i];
-    let width = env_f32[offset + i + 1u] - c0;
+    let c0 = env_f32(offset + i);
+    let width = env_f32(offset + i + 1u) - c0;
     if (width > 0.0) {
         return clamp((u - c0) / width, 0.0, ONE_MINUS_EPS);
     }
@@ -182,13 +187,13 @@ fn env_pdf_facing(world_direction: vec3<f32>, normal: vec3<f32>) -> f32 {
     let h = frame.env_height;
     let x = min(u32(max(uv.x * f32(w), 0.0)), w - 1u);
     let y = min(u32(max(uv.y * f32(h), 0.0)), h - 1u);
-    let t = env_u32[frame.off_tile_row + y] * frame.env_tiles_x + env_u32[frame.off_tile_column + x];
-    let chance = env_f32[choices + t + 1u] - env_f32[choices + t];
-    let power = env_f32[frame.off_power + t];
+    let t = env_words[frame.off_tile_row + y] * frame.env_tiles_x + env_words[frame.off_tile_column + x];
+    let chance = env_f32(choices + t + 1u) - env_f32(choices + t);
+    let power = env_f32(frame.off_power + t);
     if (!(chance > 0.0 && power > 0.0)) {
         return 0.0;
     }
-    return chance * env_f32[frame.off_luminance + y * w + x] * f32(w * h) / (((power * 2.0) * PI) * PI);
+    return chance * env_f32(frame.off_luminance + y * w + x) * f32(w * h) / (((power * 2.0) * PI) * PI);
 }
 
 struct EnvSample {
@@ -207,7 +212,7 @@ fn env_sample_facing(normal: vec3<f32>, u: vec2<f32>) -> EnvSample {
     }
     let choices = choices_of(normal);
     let n_tiles = tiles();
-    if (!(env_f32[choices + n_tiles] > 0.0)) {
+    if (!(env_f32(choices + n_tiles) > 0.0)) {
         return none;
     }
     let t = find_interval(choices, n_tiles, u.x);
@@ -219,9 +224,9 @@ fn env_sample_facing(normal: vec3<f32>, u: vec2<f32>) -> EnvSample {
     let x0 = tx * w / frame.env_tiles_x;
     let x1 = (tx + 1u) * w / frame.env_tiles_x;
     let y0 = ty * h / frame.env_tiles_y;
-    let rows = frame.off_rows + env_u32[frame.off_row_start + t];
+    let rows = frame.off_rows + env_words[frame.off_row_start + t];
     let row_count = (ty + 1u) * h / frame.env_tiles_y - y0;
-    let total = env_f32[rows + row_count];
+    let total = env_f32(rows + row_count);
     if (!(total > 0.0)) {
         return none;
     }
@@ -230,7 +235,7 @@ fn env_sample_facing(normal: vec3<f32>, u: vec2<f32>) -> EnvSample {
     let dy = segment_offset(rows, ry, along);
     let y = y0 + ry;
     let row = frame.off_cdf + y * (w + 1u);
-    let across = env_f32[row + x0] + ux * (env_f32[row + x1] - env_f32[row + x0]);
+    let across = env_f32(row + x0) + ux * (env_f32(row + x1) - env_f32(row + x0));
     let x = clamp(find_interval(row, w, across), x0, x1 - 1u);
     let dx = segment_offset(row, x, across);
     let uv = vec2<f32>((f32(x) + dx) / f32(w), (f32(y) + dy) / f32(h));
@@ -254,7 +259,7 @@ fn env_pdf_whole(world_direction: vec3<f32>) -> f32 {
     let h = frame.env_height;
     let x = min(u32(max(uv.x * f32(w), 0.0)), w - 1u);
     let y = min(u32(max(uv.y * f32(h), 0.0)), h - 1u);
-    return env_f32[frame.off_luminance + y * w + x] * f32(w * h) / (((frame.env_weighted_sum * 2.0) * PI) * PI);
+    return env_f32(frame.off_luminance + y * w + x) * f32(w * h) / (((frame.env_weighted_sum * 2.0) * PI) * PI);
 }
 
 // Environment::pdf_facing with the facing optional: a zero `normal` is the

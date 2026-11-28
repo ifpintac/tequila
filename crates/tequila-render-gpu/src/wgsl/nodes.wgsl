@@ -242,12 +242,30 @@ fn cy_trig(xx: f32) -> vec2<f32> {
     return vec2<f32>(sine, cosine);
 }
 
-// A square root rounded as Rust rounds it: the card's, corrected by its
-// remainder.
+// A square root rounded as Rust rounds it, correctly: the card's (within an
+// ulp), then a step to a neighbour if the true root is past the midpoint
+// between them. r = a - s^2 is exact (fma), and a - m^2 for the midpoint m
+// below is r + s (s - lower) less a quarter of that ulp squared, which only
+// decides a sum of exactly nought (the same above). A correction by the
+// remainder alone, s + r / 2s, rounds a near-midpoint the wrong way:
+// sqrt(0.99999994) came out 1 where it is 0.99999994, and a walk's guide
+// with it (docs/07 §2.6). Below 2^-60 the remainder's last bits would fall
+// under the smallest normal float, so the root is taken of a times 2^64 and
+// brought back by 2^-32, both exact. (The card flushes subnormals to nought.)
 fn cy_sqrt(a: f32) -> f32 {
-    let s = sqrt(a);
-    let r = fma(-s, s, a);
-    return select(s, s + r * (0.5 / s), s > 0.0 && s < 1e38);
+    // One body, without branches: the kernel calls it from some fifty
+    // places, and each inlines it.
+    let tiny = a > 0.0 && a < 8.6736174e-19;
+    let x = select(a, a * 18446744073709551616.0, tiny);
+    let s = sqrt(x);
+    let r = fma(-s, s, x);
+    let bits = bitcast<u32>(s);
+    let lower = bitcast<f32>(bits - 1u);
+    let upper = bitcast<f32>(bits + 1u);
+    var t = select(s, lower, r + s * (s - lower) <= 0.0);
+    t = select(t, upper, r - s * (upper - s) > 0.0);
+    t = select(s, t, s > 0.0 && s < 1e38);
+    return select(t, t * 2.3283064365386963e-10, tiny);
 }
 
 // atan2f to a couple of units in the last place (Cephes' atanf, its
