@@ -28,26 +28,79 @@ fn the_transport_kernel_compiles_in_reasonable_time() {
 }
 
 /// The whole kernel as one pipeline, as it was before the split and as the
-/// differential tests still build it, against the split, interleaved
-/// (`TEQUILA_COMPILE_ROUNDS`, 3): what the split saves. Run by hand: `cargo
-/// test --test compile_time -- --ignored --nocapture one_and_split`.
+/// differential tests still build it, against the split; and, where
+/// `TEQUILA_KERNEL_BEFORE` names another joined source (main's, say), that
+/// kernel as one pipeline, which is what the 60 s ceiling held before the
+/// split. Interleaved, every other round in the opposite order
+/// (`TEQUILA_COMPILE_ROUNDS`, 3), the medians and each one's share of the
+/// first at the end. Run by hand: `cargo test --test compile_time --
+/// --ignored --nocapture one_and_split`.
 #[test]
 #[ignore]
 fn the_whole_kernel_as_one_and_split() {
     let Some(renderer) = renderer_for("grey_product") else { return };
+    let renderer = &renderer;
     let salt = salt();
     let rounds: u32 = std::env::var("TEQUILA_COMPILE_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
-    let mut times = [Vec::new(), Vec::new()];
+    let before = std::env::var("TEQUILA_KERNEL_BEFORE").ok().map(|path| std::fs::read_to_string(path).expect("the kernel before reads"));
+    let mut cases: Vec<(String, Box<dyn Fn(u32) -> std::time::Duration + '_>)> = Vec::new();
+    if let Some(before) = before {
+        cases.push(("before, one pipeline".to_string(), Box::new(move |s| cold_compile_time_edited_of(renderer, s, &|_| before.clone(), KernelFeatures::ALL))));
+    }
+    cases.push(("one pipeline".to_string(), Box::new(move |s| cold_compile_time(renderer, s))));
+    cases.push(("split".to_string(), Box::new(move |s| cold_split_compile_time_of(renderer, s, KernelFeatures::ALL))));
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); cases.len()];
     for round in 0..rounds {
-        let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
-        for which in order {
-            let s = salt.wrapping_add((round * 2 + which as u32) * 7919);
-            let t = if which == 0 { cold_compile_time(&renderer, s) } else { cold_split_compile_time_of(&renderer, s, KernelFeatures::ALL) }.as_secs_f64();
-            eprintln!("round {round}, {}: {t:.2} s", if which == 0 { "one pipeline" } else { "split" });
-            times[which].push(t);
+        let mut order: Vec<usize> = (0..cases.len()).collect();
+        if round % 2 == 1 {
+            order.reverse();
+        }
+        for k in order {
+            let s = salt.wrapping_add((round * cases.len() as u32 + k as u32) * 7919);
+            let t = (cases[k].1)(s).as_secs_f64();
+            eprintln!("round {round}, {}: {t:.2} s", cases[k].0);
+            times[k].push(t);
         }
     }
-    for (name, mut t) in ["one pipeline", "split"].into_iter().zip(times) {
+    let median = |t: &Vec<f64>| {
+        let mut t = t.clone();
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2]
+    };
+    let first = median(&times[0]);
+    for ((name, _), t) in cases.iter().zip(&times) {
+        eprintln!("the whole kernel, {name}: median {:.2} s of {:?}, {:.2} of the first", median(t), t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>(), median(t) / first);
+    }
+}
+
+/// What the cutaways cost the whole kernel's cold compile, split and as one
+/// pipeline: each with and without `FEATURE_CUTAWAYS`, interleaved
+/// (`TEQUILA_COMPILE_ROUNDS`, 3). Run by hand: `cargo test --test
+/// compile_time -- --ignored --nocapture cutaways_cost`.
+#[test]
+#[ignore]
+fn what_the_cutaways_cost_to_compile() {
+    let Some(renderer) = renderer_for("grey_product") else { return };
+    let salt = salt();
+    let rounds: u32 = std::env::var("TEQUILA_COMPILE_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let without = KernelFeatures::ALL.without(KernelFeatures::CUTAWAYS);
+    let cases: Vec<(&str, bool, KernelFeatures)> =
+        vec![("split", true, KernelFeatures::ALL), ("split, no cutaways", true, without), ("one pipeline", false, KernelFeatures::ALL), ("one pipeline, no cutaways", false, without)];
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); cases.len()];
+    for round in 0..rounds {
+        let mut order: Vec<usize> = (0..cases.len()).collect();
+        if round % 2 == 1 {
+            order.reverse();
+        }
+        for k in order {
+            let (name, split, kernel) = cases[k];
+            let s = salt.wrapping_add((round * cases.len() as u32 + k as u32) * 7919);
+            let t = if split { cold_split_compile_time_of(&renderer, s, kernel) } else { cold_compile_time_of(&renderer, s, kernel) }.as_secs_f64();
+            eprintln!("round {round}, {name}: {t:.2} s");
+            times[k].push(t);
+        }
+    }
+    for ((name, _, _), mut t) in cases.into_iter().zip(times) {
         t.sort_by(f64::total_cmp);
         eprintln!("the whole kernel, {name}: median {:.2} s of {:?}", t[t.len() / 2], t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>());
     }
