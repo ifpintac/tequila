@@ -35,15 +35,30 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// reaches, so both draw the same samples in the same order, and the two
 /// should be one picture to the bit. How many pixels are apart, and by how
 /// much; asserted at the end of the shot, once its parity is said.
+///
+/// The whole kernel is the one a scene is started with: split where the
+/// card takes the split's pipelines (`docs/07` D5), as one pipeline where it
+/// does not. On an NVIDIA card the whole kernel as one pipeline compiles in
+/// 104 s and renders about a thousand times slower since main's correctly
+/// rounded square root (`docs/07` R3, the split), and four scenes at once
+/// ran past Windows' two seconds until the card dropped out.
 fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
     // The scene's variant, widened to what the frame's camera reaches.
     let variant = renderer.kernel | renderer.frame_features(settings, card.width, card.height);
+    let split = tequila_render_gpu::transport::split_fits(&renderer.gpu);
     {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        renderer.set_kernel(KernelFeatures::ALL);
+        if split {
+            renderer.set_split_edited(KernelFeatures::ALL, &|source| source);
+        } else {
+            renderer.set_kernel(KernelFeatures::ALL);
+        }
     }
     let mut whole = Framebuffer::new(card.width, card.height);
     renderer.render_pass(&mut whole, settings, samples);
+    if split {
+        renderer.set_split(false);
+    }
     let bits = |p: &tequila_render_core::framebuffer::Pixel| {
         [p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(), p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples]
     };
@@ -59,8 +74,9 @@ fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Frame
     }
     let n = card.pixels().len() as f64;
     eprintln!(
-        "{name}: its kernel keeps {}; {differing} pixels apart from the whole kernel's picture (mean {:.6} against {:.6}, mean |difference| {:.2e}, worst {:.2e})",
+        "{name}: its kernel keeps {}; {differing} pixels apart from the whole kernel's picture{} (mean {:.6} against {:.6}, mean |difference| {:.2e}, worst {:.2e})",
         variant.names(),
+        if split { ", split" } else { "" },
         mean_variant / (3.0 * n),
         mean_whole / (3.0 * n),
         sum / n,
@@ -1169,6 +1185,7 @@ fn bevel_wall(variant: usize) {
 fn a_bevel_wall_is_the_processors_picture() {
     bevel_wall(0);
 }
+
 
 #[test]
 fn another_bevel_wall_is_the_processors_picture() {
