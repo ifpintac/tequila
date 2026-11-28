@@ -102,7 +102,11 @@ fn what_the_cutaways_cost_to_compile() {
     }
     for ((name, _, _), mut t) in cases.into_iter().zip(times) {
         t.sort_by(f64::total_cmp);
-        eprintln!("the whole kernel, {name}: median {:.2} s of {:?}", t[t.len() / 2], t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>());
+        t[t.len() / 2]
+    };
+    let first = median(&times[0]);
+    for ((name, _), t) in cases.iter().zip(&times) {
+        eprintln!("the whole kernel, {name}: median {:.2} s of {:?}, {:.2} of the first", median(t), t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>(), median(t) / first);
     }
 }
 

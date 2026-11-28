@@ -615,7 +615,7 @@ impl Aside {
         let thread = std::thread::Builder::new()
             .name("transport kernel, split".into())
             .spawn(move || {
-                let _split = split_pipelines_kept(&device, &layout, None, &crate::shader::source("transport"), kernel, Some(&cache));
+                let _split = split_pipelines_kept(&device, &layout, None, &crate::shader::split_source("transport"), kernel, Some(&cache));
             })
             .ok();
         Aside { kernel, take_up: false, ready: std::sync::Arc::new(std::sync::OnceLock::new()), thread: std::sync::Mutex::new(thread) }
@@ -656,7 +656,7 @@ fn kept_kernel(device: &wgpu::Device, layout: &wgpu::PipelineLayout, features: K
         let aside = (!cache.knows_split(all)).then(|| Aside::spawn_split(device, layout, cache, all));
         return (features, Some(pipeline), None, aside);
     }
-    let split = split_pipelines_kept(device, layout, None, &crate::shader::source("transport"), all, Some(cache));
+    let split = split_pipelines_kept(device, layout, None, &crate::shader::split_source("transport"), all, Some(cache));
     (all, None, Some((all, split)), Some(Aside::spawn(device, layout, cache, features, true)))
 }
 
@@ -833,7 +833,7 @@ pub fn cold_split_compile_time_of(renderer: &GpuRenderer, salt: u32, kernel: Ker
 
 /// [`cold_split_compile_time_of`] of the kernel's source as `edit` leaves it.
 pub fn cold_split_compile_time_edited_of(renderer: &GpuRenderer, salt: u32, edit: &dyn Fn(String) -> String, kernel: KernelFeatures) -> std::time::Duration {
-    let source = edit(crate::shader::source("transport"));
+    let source = edit(crate::shader::split_source("transport"));
     let started = std::time::Instant::now();
     let _split = split_pipelines(&renderer.gpu.device, &renderer.layout, Some(salt), &source, kernel);
     renderer.gpu.wait();
@@ -844,7 +844,7 @@ pub fn cold_split_compile_time_edited_of(renderer: &GpuRenderer, salt: u32, edit
 /// one after another: the trace, the programs (none for a kernel without
 /// them) and the shade.
 pub fn cold_split_stage_times_of(renderer: &GpuRenderer, salt: u32, kernel: KernelFeatures) -> [Option<std::time::Duration>; 3] {
-    let source = crate::shader::source("transport");
+    let source = crate::shader::split_source("transport");
     let mut times = [None; 3];
     for (i, stage) in [SPLIT_TRACE, SPLIT_PROGRAMS, SPLIT_SHADE].into_iter().enumerate() {
         if stage == SPLIT_PROGRAMS && !kernel.contains(KernelFeatures::PROGRAMS) {
@@ -897,9 +897,14 @@ impl LaneTools {
 /// How many bytes of lanes the split may hold at once: lanes enough for the
 /// card to be busy, few enough for any card's memory.
 const LANE_BUDGET: u64 = 384 << 20;
-/// The rounds of the split's dispatches queued before the lanes still
-/// going are counted.
-const SPLIT_ROUNDS: u32 = 16;
+/// The most rounds of the split's dispatches queued in one submission
+/// before the lanes still going are counted. A dispatch's first submission
+/// queues one, and each after it as many as the last one's pace says take
+/// [`DISPATCH_SECONDS`], at most twice as many: a round of the whole kernel
+/// split on the Headphones takes 0.14 s, where one of a plain scene's
+/// variant takes a millisecond, and 64 of the first ran past Windows' two
+/// seconds and the card was reset.
+const SPLIT_ROUNDS_MOST: u32 = 64;
 
 /// The lanes of the split, kept between passes: their buffer, how many it
 /// holds, a lane's words, and the buffer their counts come back in.
@@ -1207,7 +1212,7 @@ impl GpuRenderer {
             ],
         });
         let lane_words = {
-            let source = crate::shader::source("transport");
+            let source = crate::shader::split_source("transport");
             (crate::lanes::state_words(&source), crate::lanes::mailbox_words(&source))
         };
         let lanes_unused = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1398,7 +1403,7 @@ impl GpuRenderer {
             self.split_only = true;
             return;
         }
-        self.split = on.then(|| (kernel, split_pipelines(&self.gpu.device, &self.layout, None, &crate::shader::source("transport"), kernel)));
+        self.split = on.then(|| (kernel, split_pipelines(&self.gpu.device, &self.layout, None, &crate::shader::split_source("transport"), kernel)));
         self.split_only = on;
         self.split_widened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     }
@@ -1408,7 +1413,7 @@ impl GpuRenderer {
     #[doc(hidden)]
     pub fn set_split_edited(&mut self, kernel: KernelFeatures, edit: &dyn Fn(String) -> String) {
         let kernel = kernel | self.features;
-        self.split = Some((kernel, split_pipelines(&self.gpu.device, &self.layout, None, &edit(crate::shader::source("transport")), kernel)));
+        self.split = Some((kernel, split_pipelines(&self.gpu.device, &self.layout, None, &edit(crate::shader::split_source("transport")), kernel)));
         self.split_only = true;
         self.split_widened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     }
@@ -1430,7 +1435,7 @@ impl GpuRenderer {
         if let Some((_, split)) = widened.iter().find(|(k, _)| *k == wide) {
             return split.clone();
         }
-        let split = split_pipelines(&self.gpu.device, &self.layout, None, &crate::shader::source("transport"), wide);
+        let split = split_pipelines(&self.gpu.device, &self.layout, None, &crate::shader::split_source("transport"), wide);
         widened.push((wide, split.clone()));
         split
     }
@@ -1495,8 +1500,11 @@ impl GpuRenderer {
         let mut first = true;
         let traced = std::env::var_os("TEQUILA_SPLIT_TRACE").is_some().then(std::time::Instant::now);
         let mut submits = 0;
+        let mut queued = 0;
+        let mut rounds = 1u32;
         loop {
             submits += 1;
+            queued += rounds;
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("transport split") });
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("transport split"), timestamp_writes: None });
@@ -1513,7 +1521,7 @@ impl GpuRenderer {
                 // Each round, every lane waiting for a pipeline goes on in
                 // it: the programs, the trace, then the shade, so a segment
                 // the trace takes to its vertex is shaded in the same round.
-                for _ in 0..SPLIT_ROUNDS {
+                for _ in 0..rounds {
                     for pipeline in [split.programs.as_ref(), Some(&split.trace), Some(&split.shade)].into_iter().flatten() {
                         pass.set_pipeline(pipeline);
                         pass.dispatch_workgroups(groups, 1, 1);
@@ -1521,6 +1529,7 @@ impl GpuRenderer {
                 }
             }
             encoder.copy_buffer_to_buffer(&buffers.lanes, 0, &buffers.counts_back, 0, 128);
+            let begun = std::time::Instant::now();
             self.gpu.queue.submit(Some(encoder.finish()));
             buffers.counts_back.slice(..).map_async(wgpu::MapMode::Read, |r| {
                 if let Err(why) = r {
@@ -1529,6 +1538,9 @@ impl GpuRenderer {
             });
             self.gpu.wait();
             self.check_device();
+            // The next submission's rounds, by this one's pace.
+            let per_round = begun.elapsed().as_secs_f64() / rounds as f64;
+            rounds = ((DISPATCH_SECONDS / per_round.max(1e-6)) as u32).clamp(1, (rounds * 2).min(SPLIT_ROUNDS_MOST));
             let going = {
                 let view = buffers.counts_back.slice(..).get_mapped_range().expect("the lanes' counts are mapped");
                 bytemuck::cast_slice::<u8, u32>(&view[..])[5]
@@ -1539,7 +1551,7 @@ impl GpuRenderer {
             }
         }
         if let Some(started) = traced {
-            eprintln!("  split: {lanes} pixels, {set_out} lanes, {submits} x {SPLIT_ROUNDS} rounds, {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+            eprintln!("  split: {lanes} pixels, {set_out} lanes, {queued} rounds in {submits} submissions, {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
         }
     }
 
@@ -1844,10 +1856,7 @@ impl GpuRenderer {
             // up to `batch` samples of the whole frame, else one sample of
             // every `stride`-th row at a time. Each pixel still takes its
             // samples in order, so the picture is the same however it is cut.
-            // Split, every pixel and `batch` samples at once: the split's own
-            // dispatches are each a step of a segment, however much it does.
             let work = self.dispatch_work.load(std::sync::atomic::Ordering::Relaxed).clamp(width as u64, most);
-            let work = if split.is_some() { most } else { work };
             let count = ((work / pixels as u64) as u32).clamp(1, batch.min(samples - done));
             let rows = if count > 1 { height } else { ((work / width as u64) as usize).clamp(1, height) };
             let stride = height.div_ceil(rows);
