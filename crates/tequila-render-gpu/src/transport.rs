@@ -901,7 +901,7 @@ impl GpuRenderer {
         });
         let environment_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("environment"),
-            entries: &[entry(0, storage(true)), entry(1, storage(true)), entry(2, storage(true)), entry(3, storage(true))],
+            entries: &[entry(0, storage(true)), entry(1, storage(true)), entry(2, storage(true))],
         });
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame"),
@@ -983,8 +983,7 @@ impl GpuRenderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: environment.image.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: environment.camera_image.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: environment.floats.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: environment.ints.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: environment.words.as_entire_binding() },
             ],
         });
         GpuRenderer {

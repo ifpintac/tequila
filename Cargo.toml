@@ -74,3 +74,4 @@ debug = 1
 [patch.crates-io]
 vdb-rs = { path = "vendor/vdb-rs" }
 truck-stepio = { path = "vendor/truck-stepio" }
+wgpu-hal = { path = "vendor/wgpu-hal" }

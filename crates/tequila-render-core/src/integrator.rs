@@ -14,6 +14,7 @@ use crate::material::Scattering;
 use crate::scene::ShadowCatcher;
 use crate::shade;
 use crate::settings::{IntegratorConfig, ShadowGlass};
+use tequila_core::exact;
 use tequila_core::ids::InstanceId;
 use tequila_core::math::{offset_ray_origin_at, Onb, Ray, Vec2, Vec3};
 use tequila_core::sampler::Sampler;
@@ -1186,7 +1187,7 @@ fn trace<C: PathColour>(
                 None => (1.0, None),
             };
             let channels = <C::Value as Carried>::CHANNELS;
-            let survive = |t: f32| C::Value::from_channels(|c| (-sigma.channel(c) * t).exp());
+            let survive = |t: f32| C::Value::from_channels(|c| exact::exp(-sigma.channel(c) * t));
             // Flights along this one ray until a real collision or the
             // surface. Null collisions (a Volume Map's medium, tracked at its
             // densest) carry the path on along the same line, so they are
@@ -4188,9 +4189,12 @@ impl WalkGuide {
             return None;
         }
         // Meng et al.'s fit (their equation 67), as Cycles has it.
-        let diffusion = 1.0 / (1.0 - alpha.powf(2.44294 - 0.0215813 * alpha + 0.578637 / alpha)).sqrt();
-        let phase_log = ((diffusion + 1.0) / (diffusion - 1.0)).ln();
-        let share = 1.0 - walk.anisotropy.abs().powf(0.125).max(0.5);
+        // The powers, logarithms, exponentials and sines of a walk are
+        // correctly rounded (tequila_core::exact), as the card's are: a turn
+        // multiplies an ulp a hundredfold, and Apple's own are an ulp out.
+        let diffusion = 1.0 / (1.0 - exact::powf(alpha, 2.44294 - 0.0215813 * alpha + 0.578637 / alpha)).sqrt();
+        let phase_log = exact::ln((diffusion + 1.0) / (diffusion - 1.0));
+        let share = 1.0 - exact::powf(walk.anisotropy.abs(), 0.125).max(0.5);
         if !(diffusion > 1.0 && diffusion.is_finite() && phase_log > 0.0 && phase_log.is_finite() && share > 0.0) {
             return None;
         }
@@ -4223,7 +4227,7 @@ impl WalkGuide {
         let backward_fraction = match self.opposite {
             Some(opposite) => {
                 let x = (at - self.entry).dot(-self.normal).clamp(0.0, opposite);
-                1.0 / (1.0 + ((opposite - 2.0 * x) / self.diffusion).exp())
+                1.0 / (1.0 + exact::exp((opposite - 2.0 * x) / self.diffusion))
             }
             None => 0.0,
         };
@@ -4233,13 +4237,14 @@ impl WalkGuide {
         let (next, cos_theta) = if guided {
             // Dwivedi's distribution about the entry's normal, mirrored to
             // head across.
-            let mut cos_theta = (v - (v + 1.0) * (-u.x * self.phase_log).exp()).clamp(-1.0, 1.0);
+            let mut cos_theta = (v - (v + 1.0) * exact::exp(-u.x * self.phase_log)).clamp(-1.0, 1.0);
             if backward {
                 cos_theta = -cos_theta;
             }
             let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
             let phi = std::f32::consts::TAU * u.y;
-            let next = Onb::from_normal(self.normal).to_world(Vec3 { x: sin_theta * phi.cos(), y: sin_theta * phi.sin(), z: cos_theta });
+            let (sin, cos) = exact::sin_cos(phi);
+            let next = Onb::from_normal(self.normal).to_world(Vec3 { x: sin_theta * cos, y: sin_theta * sin, z: cos_theta });
             (next, cos_theta)
         } else {
             let next = tequila_core::sampling::sample_henyey_greenstein(forward, g, u);
@@ -4272,7 +4277,7 @@ impl GuidedTurn {
     /// cancels.
     fn density<V: Carried>(&self, chance: V, sigma: V, t: f32, collided: bool) -> f32 {
         let flight = |s: f32| {
-            let past = (-s * t).exp();
+            let past = exact::exp(-s * t);
             if collided {
                 s * past
             } else {
@@ -4334,7 +4339,7 @@ fn walk_flight<V: Carried>(throughput: V, albedo: V, sigma: V, stretch: f32, (pi
             break;
         }
     }
-    let depth = -(1.0 - along).max(1e-12).ln() / (sigma.channel(channel) * stretch).max(1e-9);
+    let depth = -exact::ln((1.0 - along).max(1e-12)) / (sigma.channel(channel) * stretch).max(1e-9);
     (chance, depth)
 }
 

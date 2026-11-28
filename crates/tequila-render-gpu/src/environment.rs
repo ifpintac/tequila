@@ -45,8 +45,8 @@ pub struct EnvLayout {
 pub struct GpuEnvironment {
     pub image: wgpu::Buffer,
     pub camera_image: wgpu::Buffer,
-    pub floats: wgpu::Buffer,
-    pub ints: wgpu::Buffer,
+    /// The tables and the tiles, as 32-bit words (`env_words`).
+    pub words: wgpu::Buffer,
     pub layout: EnvLayout,
 }
 
@@ -83,20 +83,19 @@ impl GpuEnvironment {
         let off_choice = push_f(t.choice);
         let off_marginal = push_f(t.marginal_cdf);
         let off_upward = push_f(t.upward_cdf);
-        let mut ints: Vec<u32> = Vec::new();
+        // The whole numbers follow the floats in the same buffer, as words
+        // (environment.wgsl's env_words): Metal gives a kernel 31 buffers.
+        let mut words: Vec<u32> = floats.iter().map(|f| f.to_bits()).collect();
         let mut push_u = |values: &mut dyn Iterator<Item = u32>| {
-            let at = ints.len() as u32;
-            ints.extend(values);
+            let at = words.len() as u32;
+            words.extend(values);
             at
         };
         let off_tile_column = push_u(&mut t.tile_of_column.iter().map(|&v| v as u32));
         let off_tile_row = push_u(&mut t.tile_of_row.iter().map(|&v| v as u32));
         let off_row_start = push_u(&mut t.row_start.iter().map(|&v| v as u32));
-        if floats.is_empty() {
-            floats.push(0.0);
-        }
-        if ints.is_empty() {
-            ints.push(0);
+        if words.is_empty() {
+            words.push(0);
         }
         let rows = |m: &tequila_core::math::Mat4| [m.m[0], m.m[1], m.m[2]];
         let mut layout = EnvLayout {
@@ -139,8 +138,7 @@ impl GpuEnvironment {
         GpuEnvironment {
             image: init("environment", bytemuck::cast_slice(&lit)),
             camera_image: init("environment, seen", bytemuck::cast_slice(&seen)),
-            floats: init("environment tables", bytemuck::cast_slice(&floats)),
-            ints: init("environment tiles", bytemuck::cast_slice(&ints)),
+            words: init("environment tables", bytemuck::cast_slice(&words)),
             layout,
         }
     }

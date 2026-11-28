@@ -330,6 +330,62 @@ fn build(m: &Material, floor: f32, aimed: bool, inside: bool, wo: Vec3) -> OpenP
     }
 }
 
+/// A sample the processor cannot resolve at the last bit of its direction,
+/// compared where the card's sample went. Near an index of one, through a
+/// highlight a few millionths of a radian wide (an anisotropy near one at a
+/// low roughness), the generalized half vector all but cancels, and the
+/// processor's own value and density move by several percent for its
+/// direction moving an ulp: measured, an item whose card direction was an
+/// ulp from the processor's in x and y read 4.02e9 on the card against
+/// 4.32e9, and the processor evaluated at the card's direction read 4.02e9
+/// to four parts in a hundred thousand (`docs/07` §2.6). Such an item - one
+/// whose processor value moves past the tight bound for an ulp in any
+/// component of its direction - has its sampled value and density taken
+/// from the processor at the card's direction, which must still be within
+/// the direction's bound of the processor's; the bounds are unchanged.
+fn at_the_cards_direction(mut want: Vec<Vec<f32>>, card: &[u32], n: usize, kept: &[(OpenPbrBsdf, Vec3)]) -> Vec<Vec<f32>> {
+    let mut unresolved = 0;
+    for (i, e) in want.iter_mut().enumerate() {
+        let c: Vec<f32> = card[i * n..(i + 1) * n].iter().map(|b| f32::from_bits(*b)).collect();
+        if e[4] != 1.0 || c[4] != 1.0 || e[12] != 0.0 || c[12] != 0.0 {
+            continue;
+        }
+        let (bsdf, wo) = &kept[i];
+        let wi = vec3(e[5], e[6], e[7]);
+        let value = |wi: Vec3| {
+            let f = bsdf.eval(*wo, wi);
+            [f.r, f.g, f.b, bsdf.pdf(*wo, wi)]
+        };
+        let here = value(wi);
+        // Only where the sample's value is the evaluation at its direction.
+        if (0..4).any(|k| (here[k] - e[8 + k]).abs() > 1e-6 + 1e-6 * e[8 + k].abs()) {
+            continue;
+        }
+        let step = |x: f32, k: i32| f32::from_bits((x.to_bits() as i32 + k) as u32);
+        let moved = (0..3)
+            .flat_map(|axis| [-1, 1].map(move |k| (axis, k)))
+            .map(|(axis, k)| {
+                let mut w = wi;
+                match axis {
+                    0 => w.x = step(w.x, k),
+                    1 => w.y = step(w.y, k),
+                    _ => w.z = step(w.z, k),
+                }
+                let there = value(w);
+                (0..4).map(|j| (there[j] - here[j]).abs() / here[j].abs().max(1e-30)).fold(0.0f32, f32::max)
+            })
+            .fold(0.0f32, f32::max);
+        let card_wi = vec3(c[5], c[6], c[7]);
+        if moved > 2e-3 && (card_wi - wi).abs().max_component() <= 2e-4 {
+            let there = value(card_wi);
+            e[8..12].copy_from_slice(&there);
+            unresolved += 1;
+        }
+    }
+    println!("{unresolved} samples the processor cannot resolve at the last bit of their direction, compared at the card's");
+    want
+}
+
 /// The stack's words: eval rgb, pdf, the sample's eleven, the reflection's
 /// roughness (-1 for none), albedo rgb; `pdf_reflection` at the
 /// integrator's seeing share, `eval_selective` diffuse alone and the rest
@@ -400,6 +456,7 @@ fn the_stack_of(seed: u64, aimed: bool, make: fn(&mut Pcg32) -> Material, name: 
     assert_eq!(MATERIAL_WORDS, 104);
     let mut rng = Pcg32::new(seed, 1);
     let (mut inputs, mut want, mut cases) = (Vec::new(), Vec::new(), Vec::new());
+    let mut kept = Vec::new();
     let (mut through, mut deltas, mut misses, mut dropped, mut inside_count, mut walks) = (0, 0, 0, 0, 0, 0);
     for _ in 0..N {
         let m = make(&mut rng);
@@ -445,6 +502,7 @@ fn the_stack_of(seed: u64, aimed: bool, make: fn(&mut Pcg32) -> Material, name: 
             && m.base_weight > 0.0
             && m.geometry_occlusion > 0.0) as usize;
         cases.push(format!("aimed {aimed} inside {inside} floor {floor} wo {wo:?} wi {wi:?} u {u:?} uc {uc} material {gpu:?}"));
+        kept.push((bsdf, wo));
     }
     let base = MATERIAL_WORDS;
     let body = format!(
@@ -495,6 +553,7 @@ fn the_stack_of(seed: u64, aimed: bool, make: fn(&mut Pcg32) -> Material, name: 
             e
         })
         .collect();
+    let want = at_the_cards_direction(want, &out, words.len(), &kept);
     println!(
         "{name}: {through} samples through ({walks} into a walk), {deltas} delta, {misses} without a sample, {inside_count} from inside, {dropped} stacks dropping the diffuse"
     );

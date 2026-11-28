@@ -11,6 +11,7 @@
 pub const MODULES: &[(&str, &str)] = &[
     ("rng", include_str!("wgsl/rng.wgsl")),
     ("features", include_str!("wgsl/features.wgsl")),
+    ("tables", include_str!("wgsl/tables.wgsl")),
     ("sobol", include_str!("wgsl/sobol.wgsl")),
     ("sampler", include_str!("wgsl/sampler.wgsl")),
     ("scene", include_str!("wgsl/scene.wgsl")),

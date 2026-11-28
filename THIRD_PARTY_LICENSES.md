@@ -160,6 +160,7 @@ POSSIBILITY OF SUCH DAMAGE.
 | `blosc-src` | MIT; builds c-blosc (BSD-3-Clause) and LZ4 (BSD-2-Clause) from source | Blosc decompression of VDB files |
 | `bitvec`, `glam`, `half`, `bytemuck`, `byteorder`, `flate2`, `thiserror`, `log` | MIT OR Apache-2.0 (bitvec: MIT) | `vdb-rs`'s own dependencies |
 | `truck-stepio` (vendored in `vendor/truck-stepio` with one fix, see its `TEQUILA-PATCH.md`), `truck-base`, `truck-geometry`, `truck-geotrait`, `truck-topology`, `truck-modeling`, `truck-polymesh`, `truck-meshalgo`, `truck-derivers` | Apache-2.0 | STEP import: B-rep conversion and tessellation (`tequila-import`) |
+| `wgpu-hal` 30.0.1 (vendored in `vendor/wgpu-hal` with one change, see its `TEQUILA-PATCH.md`) | MIT OR Apache-2.0 | The graphics card's Metal and Vulkan backends for Tequila's own GPU renderer (`tequila-render-gpu`) |
 | `ruststep`, `ruststep-derive` | Apache-2.0 | Parsing STEP exchange files |
 | `spade`, `robust` | MIT OR Apache-2.0 | Constrained Delaunay triangulation of STEP faces |
 | `ufbx` | MIT OR Unlicense; builds [ufbx](https://github.com/ufbx/ufbx) 0.23 (one C file, MIT OR Unlicense) from source with `cc` | FBX import (`tequila-import`) |
