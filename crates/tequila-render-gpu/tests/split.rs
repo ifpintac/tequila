@@ -48,6 +48,10 @@ fn apart(name: &str) -> (usize, usize) {
         clamp_indirect: None,
     };
     let mut renderer = GpuRenderer::new(gpu, &snapshot);
+    if !tequila_render_gpu::transport::split_fits(&renderer.gpu) {
+        eprintln!("{name}: this card does not take the split's pipelines");
+        return (0, 0);
+    }
     let mut counted = [0usize; 2];
     for (k, on_card) in [false, true].into_iter().enumerate() {
         renderer.accumulate_on_card = on_card;

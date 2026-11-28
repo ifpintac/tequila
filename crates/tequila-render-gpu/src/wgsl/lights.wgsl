@@ -12,6 +12,7 @@
 // An IES lamp's light sample is lamps.wgsl's (lamp_sample), which reads its
 // profile from the links buffer: none here.
 //#include onb
+//#include media
 
 const LT_PI: f32 = 3.14159265358979323846;
 const LT_TAU: f32 = 6.28318530717958647692;
@@ -232,7 +233,12 @@ fn spherical_rectangle(l: GpuLight, at: vec3<f32>) -> SphericalRectangle {
 // SphericalRectangle::direction.
 fn spherical_rectangle_direction(l: GpuLight, r: SphericalRectangle, u: vec2<f32>) -> vec3<f32> {
     let au = u.x * r.solid_angle + r.k;
-    let fu = (cos(au) * r.b0 - r.b1) / sin(au);
+    // Sine and cosine correctly rounded (media.wgsl's md_sincos), as the
+    // processor's are (tequila_core::exact): fu divides by sin(au), small
+    // at the lamp's far edge, and a point drawn near it moved by sixty
+    // millionths of a turn for Metal's cosine being an ulp out (docs/07 §2.6).
+    let sc = md_sincos(au);
+    let fu = (sc.y * r.b0 - r.b1) / sc.x;
     let cu = clamp(lt_sign(fu) / sqrt(fu * fu + r.b0 * r.b0), -1.0, 1.0);
     let xu = clamp(-(cu * r.z0) / sqrt(max(1.0 - cu * cu, 1e-12)), r.x0, r.x1);
     let d = sqrt(xu * xu + r.z0 * r.z0);

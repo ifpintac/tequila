@@ -1,12 +1,11 @@
 // The fuzz layer: tequila_materials::lobes::Sheen, Zeltner sheen as linearly
 // transformed cosines, reading the processor's own tables (sheen::raw_tables:
 // Cycles' fitted a, b and albedo, and the average albedo per roughness row,
-// uploaded by tables.rs at @group(1) @binding(2)). Shading frame, z along
+// uploaded by tables.rs: tables.wgsl's sheen_table). Shading frame, z along
 // the normal; unlike the other lobes it answers in the lower hemisphere too,
 // mirrored, as the processor's does.
 //#include lobes
-
-@group(1) @binding(2) var<storage, read> sheen_tables: array<f32>;
+//#include tables
 
 const SHEEN_SIZE: u32 = 32u;
 // Where each table starts (tables.rs checks): the three fitted tables end
@@ -55,8 +54,8 @@ fn sheen_lookup(table: u32, cos_o: f32, roughness: f32) -> f32 {
     let x = sheen_cell(cos_o);
     let y = sheen_cell(roughness);
     let base = SHEEN_LTC + table * SHEEN_SIZE * SHEEN_SIZE;
-    let row0 = sheen_tables[base + y.i0 * SHEEN_SIZE + x.i0] * (1.0 - x.t) + sheen_tables[base + y.i0 * SHEEN_SIZE + x.i1] * x.t;
-    let row1 = sheen_tables[base + y.i1 * SHEEN_SIZE + x.i0] * (1.0 - x.t) + sheen_tables[base + y.i1 * SHEEN_SIZE + x.i1] * x.t;
+    let row0 = sheen_table(base + y.i0 * SHEEN_SIZE + x.i0) * (1.0 - x.t) + sheen_table(base + y.i0 * SHEEN_SIZE + x.i1) * x.t;
+    let row1 = sheen_table(base + y.i1 * SHEEN_SIZE + x.i0) * (1.0 - x.t) + sheen_table(base + y.i1 * SHEEN_SIZE + x.i1) * x.t;
     return row0 * (1.0 - y.t) + row1 * y.t;
 }
 
@@ -88,7 +87,7 @@ fn sheen_average_albedo(roughness: f32) -> f32 {
     let i = min(u32(y), SHEEN_SIZE - 1u);
     let j = min(i + 1u, SHEEN_SIZE - 1u);
     let t = y - f32(i);
-    return sheen_tables[SHEEN_AVERAGE + i] * (1.0 - t) + sheen_tables[SHEEN_AVERAGE + j] * t;
+    return sheen_table(SHEEN_AVERAGE + i) * (1.0 - t) + sheen_table(SHEEN_AVERAGE + j) * t;
 }
 
 fn sheen_hemispherical_albedo(l: Sheen) -> f32 {

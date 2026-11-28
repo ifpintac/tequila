@@ -288,6 +288,31 @@ fn a_walks_flight_is_the_processors() {
     report("flights within 1e-6, densities within 1e-5", outside, N, &cases);
 }
 
+/// The card's square root (cy_sqrt) is Rust's, correctly rounded, over
+/// every kind of normal float: near one, where a guide's 1 / sqrt(1 - a^p)
+/// decides whether it is made at all (sqrt(0.99999994) once came out 1), at
+/// the smallest normals, where the remainder would underflow, and at the
+/// largest. Subnormals the card flushes to nought.
+#[test]
+fn the_square_root_is_correctly_rounded() {
+    let Some(h) = Harness::for_test() else { return };
+    let mut xs: Vec<f32> = (0..2_000_000u32).map(|i| f32::from_bits(0x3E80_0000 + i * 23)).collect();
+    xs.extend((0..300_000u32).map(|i| f32::from_bits(1.0f32.to_bits() - i)));
+    xs.extend((0..300_000u32).map(|i| f32::from_bits(0x0080_0000 + i * 97)));
+    xs.extend((0..300_000u32).map(|i| f32::from_bits(0x2000_0000 + i * 4099)));
+    xs.extend((0..300_000u32).map(|i| f32::from_bits(0x7F7F_FFFF - i * 50)));
+    let inputs: Vec<u32> = xs.iter().map(|a| a.to_bits()).collect();
+    let card = run_media(&h, "outf(0u, cy_sqrt(inf(0u)));", &inputs, 1, 1);
+    let wrong: Vec<String> = xs
+        .iter()
+        .zip(&card)
+        .filter(|(x, c)| x.sqrt().to_bits() != **c)
+        .take(8)
+        .map(|(x, c)| format!("  sqrt({x:e}): card {:e}, Rust {:e}", f32::from_bits(*c), x.sqrt()))
+        .collect();
+    assert!(wrong.is_empty(), "square roots unlike Rust's:\n{}", wrong.join("\n"));
+}
+
 /// A walk under a surface guided back towards where it came in
 /// (`WalkGuide`): the guide made for a medium (its diffusion length, its
 /// logarithm, its share of guided turns), the first flight's look ahead, a

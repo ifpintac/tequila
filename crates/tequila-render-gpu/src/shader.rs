@@ -11,6 +11,7 @@
 pub const MODULES: &[(&str, &str)] = &[
     ("rng", include_str!("wgsl/rng.wgsl")),
     ("features", include_str!("wgsl/features.wgsl")),
+    ("tables", include_str!("wgsl/tables.wgsl")),
     ("sobol", include_str!("wgsl/sobol.wgsl")),
     ("sampler", include_str!("wgsl/sampler.wgsl")),
     ("scene", include_str!("wgsl/scene.wgsl")),
@@ -69,6 +70,18 @@ pub fn split_source(name: &str) -> String {
     let mut out = String::new();
     join(name, &mut done, &mut Vec::new(), &mut out);
     crate::lanes::expand(&split_lines(&hoist_enables(&out), true))
+}
+
+/// The buffers a joined source binds - its storage and uniform buffers and
+/// its acceleration structures - each a slot of the 29 a Metal pipeline has
+/// (`wgsl_modules.rs`' `the_transport_kernel_fits_metals_buffer_slots`
+/// counts them through naga).
+pub fn bound_buffers(source: &str) -> usize {
+    source
+        .lines()
+        .map(str::trim_start)
+        .filter(|l| l.starts_with('@') && l.contains("@binding(") && (l.contains("var<storage") || l.contains("var<uniform") || l.contains("acceleration_structure")))
+        .count()
 }
 
 /// The lines between `//#if split` and `//#else` (or `//#endif`) kept where

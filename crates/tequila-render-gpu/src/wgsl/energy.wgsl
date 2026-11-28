@@ -1,9 +1,8 @@
 // The GGX energy tables: tequila_materials::energy's lookups, reading its
-// own tables (GgxEnergyTable::raw, uploaded by tables.rs at @group(1)
-// @binding(1)), and the Kulla-Conty multiple-scattering terms.
+// own tables (GgxEnergyTable::raw, uploaded by tables.rs: tables.wgsl's
+// energy_table), and the Kulla-Conty multiple-scattering terms.
 //#include fresnel
-
-@group(1) @binding(1) var<storage, read> energy_tables: array<f32>;
+//#include tables
 
 const E_MU_STEPS: u32 = 32u;
 const E_ROUGHNESS_STEPS: u32 = 32u;
@@ -48,10 +47,10 @@ fn roughness_at(alpha: f32) -> GridAt {
 fn table2d(base: u32, r: GridAt, m: GridAt) -> f32 {
     let ri1 = min(r.i + 1u, E_ROUGHNESS_STEPS - 1u);
     let mi1 = min(m.i + 1u, E_MU_STEPS - 1u);
-    let v00 = energy_tables[base + r.i * E_MU_STEPS + m.i];
-    let v01 = energy_tables[base + r.i * E_MU_STEPS + mi1];
-    let v10 = energy_tables[base + ri1 * E_MU_STEPS + m.i];
-    let v11 = energy_tables[base + ri1 * E_MU_STEPS + mi1];
+    let v00 = energy_table(base + r.i * E_MU_STEPS + m.i);
+    let v01 = energy_table(base + r.i * E_MU_STEPS + mi1);
+    let v10 = energy_table(base + ri1 * E_MU_STEPS + m.i);
+    let v11 = energy_table(base + ri1 * E_MU_STEPS + mi1);
     let v0 = v00 + (v01 - v00) * m.f;
     let v1 = v10 + (v11 - v10) * m.f;
     return v0 + (v1 - v0) * r.f;
@@ -59,8 +58,8 @@ fn table2d(base: u32, r: GridAt, m: GridAt) -> f32 {
 
 fn table1d(base: u32, r: GridAt) -> f32 {
     let ri1 = min(r.i + 1u, E_ROUGHNESS_STEPS - 1u);
-    let a = energy_tables[base + r.i];
-    return a + (energy_tables[base + ri1] - a) * r.f;
+    let a = energy_table(base + r.i);
+    return a + (energy_table(base + ri1) - a) * r.f;
 }
 
 fn energy_white_directional(cos_theta: f32, alpha: f32) -> f32 {
@@ -96,10 +95,10 @@ fn energy_dielectric_directional(cos_theta: f32, alpha: f32, ior: f32) -> f32 {
     let ii1 = min(ii.i + 1u, E_IOR_STEPS - 1u);
     let mi1 = min(m.i + 1u, E_MU_STEPS - 1u);
     let b = E_DIELECTRIC;
-    let m00 = lerp1(energy_tables[b + (r.i * E_IOR_STEPS + ii.i) * E_MU_STEPS + m.i], energy_tables[b + (r.i * E_IOR_STEPS + ii.i) * E_MU_STEPS + mi1], m.f);
-    let m01 = lerp1(energy_tables[b + (r.i * E_IOR_STEPS + ii1) * E_MU_STEPS + m.i], energy_tables[b + (r.i * E_IOR_STEPS + ii1) * E_MU_STEPS + mi1], m.f);
-    let m10 = lerp1(energy_tables[b + (ri1 * E_IOR_STEPS + ii.i) * E_MU_STEPS + m.i], energy_tables[b + (ri1 * E_IOR_STEPS + ii.i) * E_MU_STEPS + mi1], m.f);
-    let m11 = lerp1(energy_tables[b + (ri1 * E_IOR_STEPS + ii1) * E_MU_STEPS + m.i], energy_tables[b + (ri1 * E_IOR_STEPS + ii1) * E_MU_STEPS + mi1], m.f);
+    let m00 = lerp1(energy_table(b + (r.i * E_IOR_STEPS + ii.i) * E_MU_STEPS + m.i), energy_table(b + (r.i * E_IOR_STEPS + ii.i) * E_MU_STEPS + mi1), m.f);
+    let m01 = lerp1(energy_table(b + (r.i * E_IOR_STEPS + ii1) * E_MU_STEPS + m.i), energy_table(b + (r.i * E_IOR_STEPS + ii1) * E_MU_STEPS + mi1), m.f);
+    let m10 = lerp1(energy_table(b + (ri1 * E_IOR_STEPS + ii.i) * E_MU_STEPS + m.i), energy_table(b + (ri1 * E_IOR_STEPS + ii.i) * E_MU_STEPS + mi1), m.f);
+    let m11 = lerp1(energy_table(b + (ri1 * E_IOR_STEPS + ii1) * E_MU_STEPS + m.i), energy_table(b + (ri1 * E_IOR_STEPS + ii1) * E_MU_STEPS + mi1), m.f);
     return clamp(lerp1(lerp1(m00, m01, ii.f), lerp1(m10, m11, ii.f), r.f), 0.0, 1.0);
 }
 
@@ -110,8 +109,8 @@ fn energy_dielectric_hemispherical(alpha: f32, ior: f32) -> f32 {
     let ii1 = min(ii.i + 1u, E_IOR_STEPS - 1u);
     let b = E_DIELECTRIC_AVERAGE;
     return clamp(lerp1(
-        lerp1(energy_tables[b + r.i * E_IOR_STEPS + ii.i], energy_tables[b + r.i * E_IOR_STEPS + ii1], ii.f),
-        lerp1(energy_tables[b + ri1 * E_IOR_STEPS + ii.i], energy_tables[b + ri1 * E_IOR_STEPS + ii1], ii.f),
+        lerp1(energy_table(b + r.i * E_IOR_STEPS + ii.i), energy_table(b + r.i * E_IOR_STEPS + ii1), ii.f),
+        lerp1(energy_table(b + ri1 * E_IOR_STEPS + ii.i), energy_table(b + ri1 * E_IOR_STEPS + ii1), ii.f),
         r.f,
     ), 0.0, 1.0);
 }
@@ -127,10 +126,10 @@ fn energy_interface_directional(cos_theta: f32, alpha: f32, ior: f32, from_insid
     let b = E_INTERFACE;
     let r0 = (r.i * E_SIDES + side) * E_IOR_STEPS;
     let r1 = (ri1 * E_SIDES + side) * E_IOR_STEPS;
-    let m00 = lerp1(energy_tables[b + (r0 + ii.i) * E_MU_STEPS + m.i], energy_tables[b + (r0 + ii.i) * E_MU_STEPS + mi1], m.f);
-    let m01 = lerp1(energy_tables[b + (r0 + ii1) * E_MU_STEPS + m.i], energy_tables[b + (r0 + ii1) * E_MU_STEPS + mi1], m.f);
-    let m10 = lerp1(energy_tables[b + (r1 + ii.i) * E_MU_STEPS + m.i], energy_tables[b + (r1 + ii.i) * E_MU_STEPS + mi1], m.f);
-    let m11 = lerp1(energy_tables[b + (r1 + ii1) * E_MU_STEPS + m.i], energy_tables[b + (r1 + ii1) * E_MU_STEPS + mi1], m.f);
+    let m00 = lerp1(energy_table(b + (r0 + ii.i) * E_MU_STEPS + m.i), energy_table(b + (r0 + ii.i) * E_MU_STEPS + mi1), m.f);
+    let m01 = lerp1(energy_table(b + (r0 + ii1) * E_MU_STEPS + m.i), energy_table(b + (r0 + ii1) * E_MU_STEPS + mi1), m.f);
+    let m10 = lerp1(energy_table(b + (r1 + ii.i) * E_MU_STEPS + m.i), energy_table(b + (r1 + ii.i) * E_MU_STEPS + mi1), m.f);
+    let m11 = lerp1(energy_table(b + (r1 + ii1) * E_MU_STEPS + m.i), energy_table(b + (r1 + ii1) * E_MU_STEPS + mi1), m.f);
     return clamp(lerp1(lerp1(m00, m01, ii.f), lerp1(m10, m11, ii.f), r.f), 0.0, 1.0);
 }
 
