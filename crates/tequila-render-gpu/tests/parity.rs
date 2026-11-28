@@ -69,16 +69,30 @@ fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Frame
     differing
 }
 
+/// The samples of each scene the split is held to the variant over: its
+/// first, every pixel's, a path each through every part the scene reaches.
+/// The split renders walks many times slower (`docs/07` R3, the split), and
+/// all 256 of a subsurface wall's took the set from 35 minutes to hours;
+/// `tests/split.rs` holds six scenes' every sample.
+const SPLIT_SAMPLES: u32 = 16;
+
 /// The picture the scene's variant gives split into its pipelines (`docs/07`
-/// D5, `tequila_render_gpu::lanes`), against `card`, the variant's as one
-/// pipeline: a lane carries every variable from one pipeline to the next
-/// unchanged, so both trace the same paths with the same draws, and the two
-/// should be one picture to the bit. How many pixels are apart.
+/// D5, `tequila_render_gpu::lanes`), against the variant's as one pipeline,
+/// over its first [`SPLIT_SAMPLES`] samples: a lane carries every variable
+/// from one pipeline to the next unchanged, so both trace the same paths
+/// with the same draws, and the two should be one picture to the bit. How
+/// many pixels are apart.
 fn same_split(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
+    let samples = samples.min(SPLIT_SAMPLES);
     {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Back to the scene's own variant, then split.
+        // Back to the scene's own variant.
         renderer.set_kernel(KernelFeatures::NONE);
+    }
+    let mut one = Framebuffer::new(card.width, card.height);
+    renderer.render_pass(&mut one, settings, samples);
+    {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         renderer.set_split(true);
     }
     let mut split = Framebuffer::new(card.width, card.height);
@@ -87,8 +101,8 @@ fn same_split(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settin
     let bits = |p: &tequila_render_core::framebuffer::Pixel| {
         [p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(), p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples]
     };
-    let differing = card.pixels().iter().zip(split.pixels()).filter(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).count();
-    eprintln!("{name}: split into its pipelines, {differing} pixels apart from its picture as one");
+    let differing = one.pixels().iter().zip(split.pixels()).filter(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).count();
+    eprintln!("{name}: split into its pipelines, {differing} pixels apart from its picture as one over its first {samples} samples");
     differing
 }
 

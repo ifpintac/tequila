@@ -1855,6 +1855,11 @@ impl GpuRenderer {
             let work = self.dispatch_work.load(std::sync::atomic::Ordering::Relaxed).clamp(width as u64, most);
             let count = ((work / pixels as u64) as u32).clamp(1, batch.min(samples - done));
             let rows = if count > 1 { height } else { ((work / width as u64) as usize).clamp(1, height) };
+            // Split, never fewer rows than there are lanes for: a slice waits
+            // for its longest path, a walk's thousands of steps, and paced
+            // down by that wait it would leave most of the card idle (its
+            // submissions are paced apart, `split_dispatch`).
+            let rows = lane_buffers.as_ref().map_or(rows, |b| rows.max(b.capacity as usize / width).clamp(1, height));
             let stride = height.div_ceil(rows);
             for base in 0..stride {
                 let drawn = (height - base).div_ceil(stride);
