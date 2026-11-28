@@ -262,6 +262,18 @@ impl super::Device {
                 )
                 .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("MSL: {e:?}")))?;
 
+                // TEQUILA PATCH: never fuse a multiply and an add into one
+                // rounding unless the shader asks for fma(). Metal fuses by
+                // default; the processor (and the WGSL as written) rounds
+                // twice, and the fused result depends on how the compiler laid
+                // out the code around it, so two builds of the same kernel
+                // could disagree. Metal 3.2 (macOS 15) reads this pragma.
+                let source = if available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0) {
+                    format!("#pragma METAL fp contract(off)\n{source}")
+                } else {
+                    source
+                };
+
                 log::debug!(
                     "Naga generated shader for entry point '{}' and stage {:?}\n{}",
                     stage.entry_point,
