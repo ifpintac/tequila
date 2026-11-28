@@ -36,6 +36,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("emitters", include_str!("wgsl/emitters.wgsl")),
     ("media", include_str!("wgsl/media.wgsl")),
     ("transport", include_str!("wgsl/transport.wgsl")),
+    ("lanes", include_str!("wgsl/lanes.wgsl")),
 ];
 
 const INCLUDE: &str = "//#include ";
@@ -53,7 +54,9 @@ pub fn source(name: &str) -> String {
     let mut done: Vec<&str> = Vec::new();
     let mut out = String::new();
     join(name, &mut done, &mut Vec::new(), &mut out);
-    hoist_enables(&out)
+    // What a lane carries between the transport's pipelines, written out
+    // from the structs' declarations (`crate::lanes`).
+    crate::lanes::expand(&hoist_enables(&out))
 }
 
 /// WGSL's `enable` directives must come before anything else in a module,

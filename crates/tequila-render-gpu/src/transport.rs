@@ -503,7 +503,9 @@ pub struct GpuRenderer {
     /// The pictures they sample: the texels and the header
     /// (`crate::textures`).
     pub pictures: [wgpu::Buffer; 2],
-    pipeline: wgpu::ComputePipeline,
+    /// The kernel as one pipeline; none while the first build on a machine
+    /// renders split and builds it aside ([`GpuRenderer::with_cache`]).
+    pipeline: Option<wgpu::ComputePipeline>,
     layout: wgpu::PipelineLayout,
     scene_group: wgpu::BindGroup,
     environment_group: wgpu::BindGroup,
@@ -564,6 +566,21 @@ pub struct GpuRenderer {
     pub kernel_seconds: f64,
     /// A kernel being built aside ([`GpuRenderer::with_cache`]).
     aside: Option<Aside>,
+    /// The split kernel and the parts it keeps: the passes render with it
+    /// until the kernel as one pipeline is there (the first build on a
+    /// machine, [`GpuRenderer::with_cache`]), or always where `split_only`
+    /// ([`GpuRenderer::set_split`]); with the kernels widened to a frame's
+    /// parts, each built once.
+    split: Option<(KernelFeatures, SplitKernel)>,
+    split_only: bool,
+    split_widened: std::sync::Mutex<Vec<(KernelFeatures, SplitKernel)>>,
+    /// The split's own pipelines and its lanes, made at its first pass.
+    lane_tools: std::sync::OnceLock<LaneTools>,
+    lane_buffers: std::sync::Mutex<Option<LaneBuffers>>,
+    /// The words a lane keeps and its mailbox's (`crate::lanes`).
+    lane_words: (u32, u32),
+    /// The lanes' binding for the whole kernel, which reads none of it.
+    lanes_unused: wgpu::Buffer,
 }
 
 /// A kernel being built on a thread of its own while the renderer goes on
@@ -590,6 +607,19 @@ impl Aside {
             .ok();
         Aside { kernel, take_up, ready, thread: std::sync::Mutex::new(thread) }
     }
+
+    /// The kernel keeping `kernel` built split and kept, for the scenes
+    /// after: none renders with it here.
+    fn spawn_split(device: &wgpu::Device, layout: &wgpu::PipelineLayout, cache: &KernelCache, kernel: KernelFeatures) -> Aside {
+        let (device, layout, cache) = (device.clone(), layout.clone(), cache.clone());
+        let thread = std::thread::Builder::new()
+            .name("transport kernel, split".into())
+            .spawn(move || {
+                let _split = split_pipelines_kept(&device, &layout, None, &crate::shader::source("transport"), kernel, Some(&cache));
+            })
+            .ok();
+        Aside { kernel, take_up: false, ready: std::sync::Arc::new(std::sync::OnceLock::new()), thread: std::sync::Mutex::new(thread) }
+    }
 }
 
 /// How a renderer's kernel is chosen.
@@ -613,16 +643,21 @@ fn kept_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, cache: &K
 /// (see [`KernelCache`]): its own variant where this machine has built it,
 /// or where it has built nothing yet (then building the whole kernel aside,
 /// for the scenes after); else the whole kernel, which it has built, while
-/// its variant is built aside to take over.
-fn kept_kernel(device: &wgpu::Device, layout: &wgpu::PipelineLayout, features: KernelFeatures, cache: &KernelCache) -> (KernelFeatures, wgpu::ComputePipeline, Option<Aside>) {
-    if cache.knows(features) || !cache.knows(KernelFeatures::ALL) {
+/// its variant is built aside to take over. The whole kernel is the split
+/// one (`docs/07` D5): its pipelines compile at once, the whole in 0.58 of
+/// its time as one pipeline, and give its picture to the bit; a variant is
+/// one pipeline, which renders many times faster and compiles no slower.
+type Kernels = (KernelFeatures, Option<wgpu::ComputePipeline>, Option<(KernelFeatures, SplitKernel)>, Option<Aside>);
+
+fn kept_kernel(device: &wgpu::Device, layout: &wgpu::PipelineLayout, features: KernelFeatures, cache: &KernelCache) -> Kernels {
+    let all = KernelFeatures::ALL;
+    if cache.knows(features) || !cache.knows_split(all) {
         let pipeline = kept_pipeline(device, layout, cache, features);
-        let aside = (!cache.knows(KernelFeatures::ALL)).then(|| Aside::spawn(device, layout, cache, KernelFeatures::ALL, false));
-        (features, pipeline, aside)
-    } else {
-        let pipeline = kept_pipeline(device, layout, cache, KernelFeatures::ALL);
-        (KernelFeatures::ALL, pipeline, Some(Aside::spawn(device, layout, cache, features, true)))
+        let aside = (!cache.knows_split(all)).then(|| Aside::spawn_split(device, layout, cache, all));
+        return (features, Some(pipeline), None, aside);
     }
+    let split = split_pipelines_kept(device, layout, None, &crate::shader::source("transport"), all, Some(cache));
+    (all, None, Some((all, split)), Some(Aside::spawn(device, layout, cache, features, true)))
 }
 
 /// What [`floor_limits`] asks of a scene, read when it is uploaded.
@@ -669,33 +704,212 @@ fn build_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     salt: Option<u32>,
-    mut source: String,
+    source: String,
     kernel: KernelFeatures,
     cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::ComputePipeline {
+    build_stage(device, layout, salt, source, kernel, 0, cache)
+}
+
+/// The split's pipelines (`transport.wgsl`'s SPLIT_STAGE): the whole
+/// kernel is 0.
+pub const SPLIT_TRACE: u32 = 1;
+pub const SPLIT_PROGRAMS: u32 = 2;
+pub const SPLIT_SHADE: u32 = 3;
+
+/// The first test of the whole kernel's entry point, and of the split's,
+/// which a salt is added to. It must be there: when dispatches were cut by
+/// rows the whole kernel's read `id.y` no more, the salt went nowhere, and
+/// the driver's cache answered.
+const SALT_SITE: &str = "if (id.x >= frame.width || y >= frame.height) {";
+const SPLIT_SALT_SITE: &str = "if (lane == SPLIT_STAYS || frame.width == 0u) {";
+
+/// The transport's pipeline for `stage` (0, the whole kernel, or one of the
+/// split's), with the parts `kernel` keeps.
+fn build_stage(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    salt: Option<u32>,
+    mut source: String,
+    kernel: KernelFeatures,
+    stage: u32,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::ComputePipeline {
+    let entry = match stage {
+        0 => "transport_main",
+        SPLIT_PROGRAMS => "program_main",
+        _ => "stage_main",
+    };
     if let Some(salt) = salt {
-        // The entry point's first test, which the salt is added to. It must
-        // be there: when dispatches were cut by rows it read `id.y` no more,
-        // the salt went nowhere, and the driver's cache answered.
-        const FIRST: &str = "if (id.x >= frame.width || y >= frame.height) {";
-        assert!(source.contains(FIRST), "the transport's entry point no longer starts with {FIRST:?}: the salt has nowhere to go");
-        source = source.replace(FIRST, &format!("if (id.x >= frame.width || y >= frame.height || frame.width == {}u) {{", salt | 0x8000_0000));
+        let site = if stage == 0 { SALT_SITE } else { SPLIT_SALT_SITE };
+        assert!(source.contains(site), "the transport's entry point no longer starts with {site:?}: the salt has nowhere to go");
+        let salt = salt | 0x8000_0000;
+        source = source
+            .replace(SALT_SITE, &format!("if (id.x >= frame.width || y >= frame.height || frame.width == {salt}u) {{"))
+            .replace(SPLIT_SALT_SITE, &format!("if (lane == SPLIT_STAYS || frame.width == 0u || frame.width == {salt}u) {{"));
     }
     // The constants the source declares: one edited to measure what a part
-    // costs may have taken some out.
-    let constants: Vec<(&str, f64)> = kernel.constants().into_iter().filter(|(name, _)| source.contains(&format!("override {name}:"))).collect();
+    // costs may have taken some out, and one from before the split has no
+    // pipeline to name.
+    let mut constants: Vec<(&str, f64)> = kernel.constants().into_iter().filter(|(name, _)| source.contains(&format!("override {name}:"))).collect();
+    if source.contains("override SPLIT_STAGE:") {
+        constants.push(("SPLIT_STAGE", stage as f64));
+    }
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("transport"),
+        label: Some(entry),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("transport"),
+        label: Some(entry),
         layout: Some(layout),
         module: &module,
-        entry_point: Some("transport_main"),
+        entry_point: Some(entry),
         compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
         cache,
     })
+}
+
+/// The transport split into three pipelines (`docs/07` D5,
+/// [`crate::lanes`]): the trace, the shade and the programs, each a part of
+/// the whole kernel, compiled at once on threads of their own, so a cold
+/// build waits on the largest of them. The programs are left out of a
+/// kernel that keeps none.
+#[derive(Clone)]
+pub struct SplitKernel {
+    trace: wgpu::ComputePipeline,
+    programs: Option<wgpu::ComputePipeline>,
+    shade: wgpu::ComputePipeline,
+}
+
+/// The split's pipelines a kernel keeping `kernel` builds: the trace, the
+/// programs where it keeps them, the shade.
+pub fn split_stages(kernel: KernelFeatures) -> Vec<u32> {
+    let mut stages = vec![SPLIT_TRACE];
+    if kernel.contains(KernelFeatures::PROGRAMS) {
+        stages.push(SPLIT_PROGRAMS);
+    }
+    stages.push(SPLIT_SHADE);
+    stages
+}
+
+fn split_pipelines(device: &wgpu::Device, layout: &wgpu::PipelineLayout, salt: Option<u32>, source: &str, kernel: KernelFeatures) -> SplitKernel {
+    split_pipelines_kept(device, layout, salt, source, kernel, None)
+}
+
+/// [`split_pipelines`], each pipeline built through what `cache` keeps of
+/// it, and kept.
+fn split_pipelines_kept(device: &wgpu::Device, layout: &wgpu::PipelineLayout, salt: Option<u32>, source: &str, kernel: KernelFeatures, cache: Option<&KernelCache>) -> SplitKernel {
+    std::thread::scope(|scope| {
+        let build = |stage: u32| {
+            let source = source.to_string();
+            std::thread::Builder::new()
+                .name(format!("transport split {stage}"))
+                .spawn_scoped(scope, move || {
+                    let pipeline_cache = cache.and_then(|c| c.pipeline_cache_of(device, kernel, stage));
+                    let pipeline = build_stage(device, layout, salt, source, kernel, stage, pipeline_cache.as_ref());
+                    if let Some(c) = cache {
+                        c.keep_of(kernel, stage, pipeline_cache.as_ref());
+                    }
+                    pipeline
+                })
+                .expect("a thread for a pipeline")
+        };
+        let trace = build(SPLIT_TRACE);
+        let programs = kernel.contains(KernelFeatures::PROGRAMS).then(|| build(SPLIT_PROGRAMS));
+        let shade = build(SPLIT_SHADE);
+        SplitKernel {
+            trace: trace.join().expect("the trace builds"),
+            programs: programs.map(|p| p.join().expect("the programs build")),
+            shade: shade.join().expect("the shade builds"),
+        }
+    })
+}
+
+/// [`cold_compile_time_of`] of the split's pipelines, compiled at once: the
+/// wait a cold build of the split kernel is.
+pub fn cold_split_compile_time_of(renderer: &GpuRenderer, salt: u32, kernel: KernelFeatures) -> std::time::Duration {
+    cold_split_compile_time_edited_of(renderer, salt, &|s| s, kernel)
+}
+
+/// [`cold_split_compile_time_of`] of the kernel's source as `edit` leaves it.
+pub fn cold_split_compile_time_edited_of(renderer: &GpuRenderer, salt: u32, edit: &dyn Fn(String) -> String, kernel: KernelFeatures) -> std::time::Duration {
+    let source = edit(crate::shader::source("transport"));
+    let started = std::time::Instant::now();
+    let _split = split_pipelines(&renderer.gpu.device, &renderer.layout, Some(salt), &source, kernel);
+    renderer.gpu.wait();
+    started.elapsed()
+}
+
+/// How long each of the split's pipelines takes to compile cold on its own,
+/// one after another: the trace, the programs (none for a kernel without
+/// them) and the shade.
+pub fn cold_split_stage_times_of(renderer: &GpuRenderer, salt: u32, kernel: KernelFeatures) -> [Option<std::time::Duration>; 3] {
+    let source = crate::shader::source("transport");
+    let mut times = [None; 3];
+    for (i, stage) in [SPLIT_TRACE, SPLIT_PROGRAMS, SPLIT_SHADE].into_iter().enumerate() {
+        if stage == SPLIT_PROGRAMS && !kernel.contains(KernelFeatures::PROGRAMS) {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let _pipeline = build_stage(&renderer.gpu.device, &renderer.layout, Some(salt.wrapping_add(i as u32 * 7919)), source.clone(), kernel, stage, None);
+        renderer.gpu.wait();
+        times[i] = Some(started.elapsed());
+    }
+    times
+}
+
+/// The split's own small pipeline, the same for every kernel
+/// (`lanes.wgsl`): a dispatch's lanes set out.
+struct LaneTools {
+    layout: wgpu::BindGroupLayout,
+    seed: wgpu::ComputePipeline,
+}
+
+impl LaneTools {
+    fn new(device: &wgpu::Device) -> LaneTools {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lanes"),
+            entries: &[entry(0, storage(false))],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lanes"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lanes"),
+            source: wgpu::ShaderSource::Wgsl(crate::shader::source("lanes").into()),
+        });
+        let pipeline = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        LaneTools { seed: pipeline("seed"), layout }
+    }
+}
+
+/// How many bytes of lanes the split may hold at once: lanes enough for the
+/// card to be busy, few enough for any card's memory.
+const LANE_BUDGET: u64 = 384 << 20;
+/// The rounds of the split's dispatches queued before the lanes still
+/// going are counted.
+const SPLIT_ROUNDS: u32 = 16;
+
+/// The lanes of the split, kept between passes: their buffer, how many it
+/// holds, a lane's words, and the buffer their counts come back in.
+#[derive(Clone)]
+struct LaneBuffers {
+    capacity: u32,
+    stride: u32,
+    lanes: wgpu::Buffer,
+    counts_back: wgpu::Buffer,
+    tools_group: wgpu::BindGroup,
 }
 
 /// How long the transport kernel takes to compile on the renderer's card
@@ -912,6 +1126,8 @@ impl GpuRenderer {
                 ),
                 entry(1, storage(false)),
                 entry(2, storage(false)),
+                // The split's lanes (crate::lanes); a word for the whole kernel.
+                entry(3, storage(false)),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -942,10 +1158,10 @@ impl GpuRenderer {
             glass_flags: glass_scene.flags() | if cut_programs { SCENE_CUT_PROGRAMS } else { 0 } | background_flags,
         });
         let started = std::time::Instant::now();
-        let (kernel, pipeline, aside) = match choice {
+        let (kernel, pipeline, split, aside) = match choice {
             KernelChoice::Parts(kernel) => {
                 let kernel = kernel.map_or(features, |k| k | features);
-                (kernel, transport_pipeline(device, &layout, None, kernel), None)
+                (kernel, Some(transport_pipeline(device, &layout, None, kernel)), None, None)
             }
             KernelChoice::Kept(cache) => kept_kernel(device, &layout, features, cache),
         };
@@ -987,6 +1203,16 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry { binding: 3, resource: environment.ints.as_entire_binding() },
             ],
         });
+        let lane_words = {
+            let source = crate::shader::source("transport");
+            (crate::lanes::state_words(&source), crate::lanes::mailbox_words(&source))
+        };
+        let lanes_unused = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lanes, unused"),
+            size: 256,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         GpuRenderer {
             gpu,
             accumulate_on_card: true,
@@ -1022,6 +1248,13 @@ impl GpuRenderer {
             kernel,
             kernel_seconds,
             aside,
+            split,
+            split_only: false,
+            split_widened: std::sync::Mutex::new(Vec::new()),
+            lane_tools: std::sync::OnceLock::new(),
+            lane_buffers: std::sync::Mutex::new(None),
+            lane_words,
+            lanes_unused,
             background_flags,
             dome: scene.environment.dome(),
             widened: std::sync::Mutex::new(Vec::new()),
@@ -1140,7 +1373,7 @@ impl GpuRenderer {
     fn pipeline_for(&self, frame: KernelFeatures) -> wgpu::ComputePipeline {
         let kernel = self.kernel_now();
         if kernel.contains(frame) {
-            return self.pipeline_now().clone();
+            return self.pipeline_now().expect("the kernel as one pipeline is built").clone();
         }
         let wide = kernel | frame;
         let mut widened = self.widened.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1152,12 +1385,174 @@ impl GpuRenderer {
         pipeline
     }
 
-    /// The pipeline the next pass renders with.
-    fn pipeline_now(&self) -> &wgpu::ComputePipeline {
-        match &self.aside {
-            Some(aside) if aside.take_up => aside.ready.get().unwrap_or(&self.pipeline),
-            _ => &self.pipeline,
+    /// Render with the transport split into its pipelines (`docs/07` D5,
+    /// [`SplitKernel`]), built now for the parts the kernel keeps, or with
+    /// the whole kernel again: the same picture either way.
+    pub fn set_split(&mut self, on: bool) {
+        let kernel = self.kernel_now();
+        if on && self.split.as_ref().is_some_and(|(k, _)| *k == kernel) {
+            self.split_only = true;
+            return;
         }
+        self.split = on.then(|| (kernel, split_pipelines(&self.gpu.device, &self.layout, None, &crate::shader::source("transport"), kernel)));
+        self.split_only = on;
+        self.split_widened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+    }
+
+    /// [`GpuRenderer::set_split`] with the kernel's source as `edit` leaves
+    /// it, and the parts `kernel` keeps widened to the scene's.
+    #[doc(hidden)]
+    pub fn set_split_edited(&mut self, kernel: KernelFeatures, edit: &dyn Fn(String) -> String) {
+        let kernel = kernel | self.features;
+        self.split = Some((kernel, split_pipelines(&self.gpu.device, &self.layout, None, &edit(crate::shader::source("transport")), kernel)));
+        self.split_only = true;
+        self.split_widened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+    }
+
+    /// Whether the next pass renders split.
+    pub fn is_split(&self) -> bool {
+        self.renders_split()
+    }
+
+    /// The split kernel a pass reaching the frame's parts `frame` renders
+    /// with: [`GpuRenderer::pipeline_for`]'s, split.
+    fn split_for(&self, frame: KernelFeatures) -> SplitKernel {
+        let (kernel, split) = self.split.as_ref().expect("the renderer is split");
+        if kernel.contains(frame) {
+            return split.clone();
+        }
+        let wide = *kernel | frame;
+        let mut widened = self.split_widened.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, split)) = widened.iter().find(|(k, _)| *k == wide) {
+            return split.clone();
+        }
+        let split = split_pipelines(&self.gpu.device, &self.layout, None, &crate::shader::source("transport"), wide);
+        widened.push((wide, split.clone()));
+        split
+    }
+
+    /// The split's lanes for a frame of `pixels`: as many as the frame has,
+    /// or as [`LANE_BUDGET`] and the card's largest binding hold.
+    fn lane_buffers(&self, pixels: usize) -> LaneBuffers {
+        let device = &self.gpu.device;
+        let stride = 4 + self.lane_words.0 + self.lane_words.1;
+        let per_lane = stride as u64 * 4;
+        let most = LANE_BUDGET.min(device.limits().max_storage_buffer_binding_size as u64).min(device.limits().max_buffer_size) - 128;
+        let capacity = (pixels as u64).min(most / per_lane).max(1) as u32;
+        let mut kept = self.lane_buffers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(buffers) = kept.as_ref() {
+            if buffers.capacity >= capacity && buffers.stride == stride {
+                return buffers.clone();
+            }
+        }
+        let tools = self.lane_tools.get_or_init(|| LaneTools::new(device));
+        let lanes = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lanes"),
+            size: 128 + capacity as u64 * per_lane,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let counts_back = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lanes' counts back"),
+            size: 128,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tools_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lanes"),
+            layout: &tools.layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: lanes.as_entire_binding() }],
+        });
+        let buffers = LaneBuffers { capacity, stride, lanes, counts_back, tools_group };
+        *kept = Some(buffers.clone());
+        buffers
+    }
+
+    /// One dispatch of the frame's rows as `frame_group`'s parameters have
+    /// them, `lanes` pixels, split: a lane for each pixel as far as the lanes
+    /// go set out, waiting for the trace; then rounds of the programs, the
+    /// trace and the shade, each over every lane and going on with those
+    /// that wait for it, a lane done with a pixel taking the next, until no
+    /// lane is still going.
+    fn split_dispatch(&self, split: &SplitKernel, buffers: &LaneBuffers, scene_group: &wgpu::BindGroup, frame_group: &wgpu::BindGroup, lanes: u32) {
+        let device = &self.gpu.device;
+        let tools = self.lane_tools.get().expect("the lanes' tools are made with their buffers");
+        // The counts: the capacity, the pixels, the next pixel, the lanes
+        // set out - one a pixel, as far as they go - and those still going.
+        let set_out = lanes.min(buffers.capacity);
+        let mut counts = [0u32; 32];
+        counts[0] = buffers.capacity;
+        counts[2] = lanes;
+        counts[3] = set_out;
+        counts[4] = set_out;
+        counts[5] = set_out;
+        self.gpu.queue.write_buffer(&buffers.lanes, 0, bytemuck::cast_slice(&counts));
+        let groups = set_out.div_ceil(64);
+        let mut first = true;
+        let traced = std::env::var_os("TEQUILA_SPLIT_TRACE").is_some().then(std::time::Instant::now);
+        let mut submits = 0;
+        loop {
+            submits += 1;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("transport split") });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("transport split"), timestamp_writes: None });
+                if first {
+                    pass.set_pipeline(&tools.seed);
+                    pass.set_bind_group(0, &buffers.tools_group, &[]);
+                    pass.dispatch_workgroups(groups, 1, 1);
+                    first = false;
+                }
+                pass.set_bind_group(0, scene_group, &[]);
+                pass.set_bind_group(1, &self.tables.bind_group, &[]);
+                pass.set_bind_group(2, &self.environment_group, &[]);
+                pass.set_bind_group(3, frame_group, &[]);
+                // Each round, every lane waiting for a pipeline goes on in
+                // it: the programs, the trace, then the shade, so a segment
+                // the trace takes to its vertex is shaded in the same round.
+                for _ in 0..SPLIT_ROUNDS {
+                    for pipeline in [split.programs.as_ref(), Some(&split.trace), Some(&split.shade)].into_iter().flatten() {
+                        pass.set_pipeline(pipeline);
+                        pass.dispatch_workgroups(groups, 1, 1);
+                    }
+                }
+            }
+            encoder.copy_buffer_to_buffer(&buffers.lanes, 0, &buffers.counts_back, 0, 128);
+            self.gpu.queue.submit(Some(encoder.finish()));
+            buffers.counts_back.slice(..).map_async(wgpu::MapMode::Read, |r| {
+                if let Err(why) = r {
+                    eprintln!("  the split's lanes were not counted: {why}");
+                }
+            });
+            self.gpu.wait();
+            self.check_device();
+            let going = {
+                let view = buffers.counts_back.slice(..).get_mapped_range().expect("the lanes' counts are mapped");
+                bytemuck::cast_slice::<u8, u32>(&view[..])[5]
+            };
+            buffers.counts_back.unmap();
+            if going == 0 {
+                break;
+            }
+        }
+        if let Some(started) = traced {
+            eprintln!("  split: {lanes} pixels, {set_out} lanes, {submits} x {SPLIT_ROUNDS} rounds, {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+
+    /// The kernel as one pipeline the next pass renders with: the one built
+    /// aside once it is ready, else the one built first; none while the
+    /// first build on a machine renders split.
+    fn pipeline_now(&self) -> Option<&wgpu::ComputePipeline> {
+        match &self.aside {
+            Some(aside) if aside.take_up => aside.ready.get().or(self.pipeline.as_ref()),
+            _ => self.pipeline.as_ref(),
+        }
+    }
+
+    /// Whether the next pass renders split: always where it was asked to,
+    /// else until the kernel as one pipeline is there.
+    fn renders_split(&self) -> bool {
+        self.split.is_some() && (self.split_only || self.pipeline_now().is_none())
     }
 
     /// Build the kernel again with the parts `kernel` keeps, widened to the
@@ -1167,8 +1562,8 @@ impl GpuRenderer {
         let kernel = kernel | self.features;
         self.wait_for_aside();
         self.aside = None;
-        if kernel != self.kernel {
-            self.pipeline = transport_pipeline(&self.gpu.device, &self.layout, None, kernel);
+        if kernel != self.kernel || self.pipeline.is_none() {
+            self.pipeline = Some(transport_pipeline(&self.gpu.device, &self.layout, None, kernel));
             self.kernel = kernel;
         }
     }
@@ -1180,7 +1575,7 @@ impl GpuRenderer {
         self.wait_for_aside();
         self.aside = None;
         self.kernel = kernel | self.features;
-        self.pipeline = transport_pipeline_of(&self.gpu.device, &self.layout, None, edit(crate::shader::source("transport")), self.kernel);
+        self.pipeline = Some(transport_pipeline_of(&self.gpu.device, &self.layout, None, edit(crate::shader::source("transport")), self.kernel));
     }
 
     /// [`floor_limits`] of the scene this renders, under `config`.
@@ -1416,6 +1811,13 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Taken up at the pass's start, so one pass is one kernel's; widened
+        // to the parts this frame's camera reaches that it left out. Split,
+        // the split's pipelines and the lanes they hand each other.
+        let frame_parts = self.frame_features(settings, width, height);
+        let split = self.renders_split().then(|| self.split_for(frame_parts));
+        let lane_buffers = split.as_ref().map(|_| self.lane_buffers(pixels));
+        let lanes = lane_buffers.as_ref().map(|b| b.lanes.clone());
         let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame"),
             layout: &self.frame_layout,
@@ -1423,11 +1825,13 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: pixel_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: lanes.as_ref().unwrap_or(&self.lanes_unused).as_entire_binding() },
             ],
         });
-        // Taken up at the pass's start, so one pass is one kernel's; widened
-        // to the parts this frame's camera reaches that it left out.
-        let pipeline = &self.pipeline_for(self.frame_features(settings, width, height));
+        let pipeline = &match split {
+            Some(_) => None,
+            None => Some(self.pipeline_for(frame_parts)),
+        };
         // The most a dispatch may do: every pixel, `batch` samples each.
         let most = pixels as u64 * batch as u64;
         let mut done = 0u32;
@@ -1436,7 +1840,10 @@ impl GpuRenderer {
             // up to `batch` samples of the whole frame, else one sample of
             // every `stride`-th row at a time. Each pixel still takes its
             // samples in order, so the picture is the same however it is cut.
+            // Split, every pixel and `batch` samples at once: the split's own
+            // dispatches are each a step of a segment, however much it does.
             let work = self.dispatch_work.load(std::sync::atomic::Ordering::Relaxed).clamp(width as u64, most);
+            let work = if split.is_some() { most } else { work };
             let count = ((work / pixels as u64) as u32).clamp(1, batch.min(samples - done));
             let rows = if count > 1 { height } else { ((work / width as u64) as usize).clamp(1, height) };
             let stride = height.div_ceil(rows);
@@ -1446,10 +1853,17 @@ impl GpuRenderer {
                 params.row_base = base as u32;
                 params.row_stride = stride as u32;
                 self.gpu.queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+                if let (Some(split), Some(buffers)) = (&split, &lane_buffers) {
+                    let begun = std::time::Instant::now();
+                    self.split_dispatch(split, buffers, self.scene_group_for(&settings.config), &frame_group, (width * drawn) as u32);
+                    self.check_device();
+                    self.timed(drawn as u64 * width as u64 * count as u64, begun.elapsed().as_secs_f64(), most);
+                    continue;
+                }
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("transport") });
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("transport"), timestamp_writes: None });
-                    pass.set_pipeline(pipeline);
+                    pass.set_pipeline(pipeline.as_ref().expect("the kernel as one pipeline"));
                     pass.set_bind_group(0, self.scene_group_for(&settings.config), &[]);
                     pass.set_bind_group(1, &self.tables.bind_group, &[]);
                     pass.set_bind_group(2, &self.environment_group, &[]);
@@ -1624,6 +2038,7 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: io.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: pixel.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.lanes_unused.as_entire_binding() },
             ],
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(entry) });

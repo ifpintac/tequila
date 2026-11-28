@@ -37,6 +37,79 @@
 // Where each material's program is (program.rs's GpuProgram), by material.
 @group(0) @binding(13) var<storage, read> scene_programs: array<GpuProgram>;
 
+// ---- The split (docs/07 D5, lanes.rs) -------------------------------------
+// Which pipeline this is: the whole kernel (0, `transport_main`), or one of
+// the split's three - the trace and the shade (`stage_main`), the programs
+// (`program_main`). A lane is a pixel taking its samples in order; where
+// its next step is another pipeline's it leaves at the top of path()'s turn
+// (`lane_parked`), its variables written into its words, and is taken up
+// there by that pipeline's next dispatch.
+override SPLIT_STAGE: u32 = 0u;
+const SPLIT_TRACE: u32 = 1u;
+const SPLIT_PROGRAMS: u32 = 2u;
+const SPLIT_SHADE: u32 = 3u;
+const SPLIT_STAYS: u32 = 0xFFFFFFFFu;
+// A lane's header: the pixel it renders (by its place among the dispatch's,
+// row by row), the sample it is at, its flags and the pipeline it waits
+// for (0 once it has no pixel left).
+const LANE_FRESH: u32 = 1u;
+const LANE_ANSWERED: u32 = 2u;
+const LANE_HEADER: u32 = 4u;
+
+// counts[0] the lanes' capacity, which is also the step from one of a
+// lane's words to the next; [2] the dispatch's pixels, [3] the next pixel
+// no lane has taken, [4] the lanes set out, [5] the lanes still going.
+// words: a lane's k-th word at k * capacity + the lane - the header, then
+// what it carries, then its mailbox for the programs - so that the lanes of
+// a dispatch, each an invocation of its own, read and write their k-th
+// words side by side. A lane whose pixel's samples are done takes the next
+// pixel, until there are none.
+struct Lanes {
+    counts: array<atomic<u32>, 32>,
+    words: array<u32>,
+};
+@group(3) @binding(3) var<storage, read_write> lanes: Lanes;
+
+var<private> lane_at: u32;
+var<private> lane_step: u32;
+var<private> lane_base: u32;
+var<private> lane_parked: u32;
+var<private> lane_answer: bool;
+var<private> lane_flags: u32;
+
+fn lw_u(v: u32) {
+    lanes.words[lane_at] = v;
+    lane_at += lane_step;
+}
+
+fn lr_u() -> u32 {
+    let v = lanes.words[lane_at];
+    lane_at += lane_step;
+    return v;
+}
+
+// The lane's `k`-th word.
+fn lane_word(lane: u32, k: u32) -> u32 {
+    return k * lane_step + lane;
+}
+
+// The lane handed to pipeline `stage`.
+fn lane_enqueue(stage: u32, lane: u32) {
+    lanes.words[lane_word(lane, 3u)] = stage;
+}
+
+// The lane this invocation works, if it is set out and waits for pipeline
+// `stage`; else SPLIT_STAYS.
+fn lane_taken(stage: u32, i: u32) -> u32 {
+    lane_step = atomicLoad(&lanes.counts[0]);
+    if (i >= atomicLoad(&lanes.counts[4]) || lanes.words[lane_word(i, 3u)] != stage) {
+        return SPLIT_STAYS;
+    }
+    return i;
+}
+
+//#lanes codecs
+
 struct Surface {
     position: vec3<f32>,
     magnitude: f32,
@@ -1088,6 +1161,9 @@ const PH_HIT: u32 = 7u;
 const PH_COVERED: u32 = 8u;
 const PH_PAST: u32 = 9u;
 const PH_GLOW: u32 = 10u;
+// The segment's vertex, its material known: the shade's, where the trace's
+// lane leaves for it (the split).
+const PH_VERTEX: u32 = 11u;
 
 // settings.rs's DEFAULT_PIXEL_SPREAD: the footprint a shadow ray's program
 // is read with.
@@ -2605,6 +2681,29 @@ fn material_at(hit: RayIntersection, surf: Surface, direction: vec3<f32>, ray: u
     return prog_shade(p, pt, base, s);
 }
 
+// What the one place a material's program runs asks of it (docs/07 §7):
+// the material at the segment's hit (ic:1626-1710), or a cutout's opacity
+// where a walk crossed it, as a shadow ray sees it (shading_point_along
+// with the default spread, ic:3404). The whole kernel's program site and
+// the split's programs (program_main) both ask through here.
+fn program_at(want: u32, hit: RayIntersection, surf: Surface, direction: vec3<f32>, ray: u32, rounded: vec3<f32>, crossed: RayIntersection, crossing: vec3<f32>) -> ProgShaded {
+    var at = hit;
+    var s = surf;
+    var along = direction;
+    var r = ray;
+    var spread = frame.pixel_spread;
+    var normal = rounded;
+    if (want == WANT_CROSSING) {
+        at = crossed;
+        along = crossing;
+        s = crossing_surface(crossed, crossing);
+        r = RAY_SHADOW;
+        spread = DEFAULT_PIXEL_SPREAD;
+        normal = s.shading;
+    }
+    return material_at(at, s, along, r, spread, normal);
+}
+
 // What a vertex does with the path: ends it, sends it on, or sends it on
 // once the reflection split off the first plain glass the camera sees has
 // been traced (SplitOff).
@@ -3583,28 +3682,41 @@ fn camera_ray(film: vec2<f32>, s: ptr<function, Sampler>) -> CameraRay {
 // lamps as a reflection, then the camera's taken up again with what it
 // brought, its Russian roulette drawn only then. Every path on the same
 // sampler, each first asking which media it starts in.
-fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
-    var s = sampler_new(x, y, sample_index, frame.scene_seed);
-    let j = filter_place(sampler_pixel_jitter(&s));
-    let film = vec2<f32>((f32(x) + j.x) / f32(frame.width), (f32(y) + j.y) / f32(frame.height));
-    camera_film = film;
-    // cy_exact's zero from a word the compiler cannot see is one (the
-    // frame's mode never sets its top bit): a program sets it too, but a
-    // variant without programs would otherwise know it, and the camera's
-    // arithmetic would fuse there as it does not in the whole kernel.
-    cy_zero = frame.mode & 0x80000000u;
-    let ray = camera_ray(film, &s);
-    // A spectral render's four wavelengths, one set for every path this
-    // sample traces: the camera's, the split's reflection, the floor's
-    // (each a trace of its own on the processor, drawing the same
-    // wavelength dimension).
-    spectral_on = FEATURE_SPECTRAL && (frame.mode & MODE_SPECTRAL) != 0u;
-    if (spectral_on) {
-        spectral_base = frame.spectral_base;
-        spectral_begin(sampler_wavelength(&s));
+fn path(x: u32, y: u32, sample_index: u32, resume: bool) -> PathOut {
+    // A lane taken up (the split, `resume`) goes on where it left, its
+    // variables read back below; the shade takes up lanes only.
+    var resuming = SPLIT_STAGE == SPLIT_SHADE || (SPLIT_STAGE != 0u && resume);
+    var s: Sampler;
+    var st: PathState;
+    if (!resuming) {
+        s = sampler_new(x, y, sample_index, frame.scene_seed);
+        let j = filter_place(sampler_pixel_jitter(&s));
+        let film = vec2<f32>((f32(x) + j.x) / f32(frame.width), (f32(y) + j.y) / f32(frame.height));
+        camera_film = film;
+        // cy_exact's zero from a word the compiler cannot see is one (the
+        // frame's mode never sets its top bit): a program sets it too, but a
+        // variant without programs would otherwise know it, and the camera's
+        // arithmetic would fuse there as it does not in the whole kernel.
+        cy_zero = frame.mode & 0x80000000u;
+        let ray = camera_ray(film, &s);
+        // A spectral render's four wavelengths, one set for every path this
+        // sample traces: the camera's, the split's reflection, the floor's
+        // (each a trace of its own on the processor, drawing the same
+        // wavelength dimension).
+        spectral_on = FEATURE_SPECTRAL && (frame.mode & MODE_SPECTRAL) != 0u;
+        if (spectral_on) {
+            spectral_base = frame.spectral_base;
+            spectral_begin(sampler_wavelength(&s));
+        }
+        st = path_start(ray.origin, ray.direction, frame.max_bounces, false, false);
+    } else {
+        cy_zero = frame.mode & 0x80000000u;
+        spectral_on = FEATURE_SPECTRAL && (frame.mode & MODE_SPECTRAL) != 0u;
+        if (spectral_on) {
+            spectral_base = frame.spectral_base;
+        }
     }
 
-    var st = path_start(ray.origin, ray.direction, frame.max_bounces, false, false);
     var background = vec3<f32>(0.0);
     var coverage = 0.0;
     // The floor a path ended on, and whether there is one.
@@ -3663,7 +3775,23 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
     var start_s: Sampler;
     var keep_cut = false;
     var out: PathOut;
+    if (resuming) {
+        lane_at = lane_base;
+        //#lanes load path
+        // Left as a segment set out: this pipeline sets it out.
+        if ((lane_flags & LANE_SETS_OUT) != 0u) {
+            resuming = false;
+        }
+    }
     loop {
+        // The shade's lane leaves for the trace as the next segment sets
+        // out, carrying path()'s own variables alone (the split).
+        if (SPLIT_STAGE == SPLIT_SHADE && !resuming) {
+            lane_at = lane_base;
+            //#lanes save path
+            lane_parked = SPLIT_TRACE;
+            break;
+        }
         // One segment of the path: `ended` false where the path goes on.
         // Its loop takes it a step at a time (`phase`, PH_*), and in each
         // turn, past the program and the segment's setting out, makes the
@@ -3694,16 +3822,18 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
         var w: Walk;
         var walking = false;
         var want = WANT_NONE;
-        if (keep_cut) {
-            want = WANT_CROSSING;
-        } else {
-            cut_known = 0u;
-        }
-        keep_cut = false;
-        cut_wanted = false;
-        if (FEATURE_CUT_PROGRAMS && (frame.glass_flags & SCENE_CUT_PROGRAMS) != 0u) {
-            start_st = st;
-            start_s = s;
+        if (!resuming) {
+            if (keep_cut) {
+                want = WANT_CROSSING;
+            } else {
+                cut_known = 0u;
+            }
+            keep_cut = false;
+            cut_wanted = false;
+            if (FEATURE_CUT_PROGRAMS && (frame.glass_flags & SCENE_CUT_PROGRAMS) != 0u) {
+                start_st = st;
+                start_s = s;
+            }
         }
         var seg_hit: RayIntersection;
         // A walk's flight drawn before the segment's ray was traced: whether
@@ -3742,34 +3872,51 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
         var seg_turn = false;
         var material: ProgShaded;
         let programs_cut = FEATURE_CUT_PROGRAMS && (frame.glass_flags & SCENE_CUT_PROGRAMS) != 0u;
-        if (FEATURE_PRODUCT_LIGHT && floor_resume) {
+        if (FEATURE_PRODUCT_LIGHT && floor_resume && !resuming) {
             seg_raw = floor_raw;
             seg_hit.instance_custom_data = floor_slot;
             phase = PH_FLOOR;
             at_step = 8u;
         }
+        if (resuming) {
+            // The shade takes a lane up only at its vertex.
+            if (SPLIT_STAGE == SPLIT_SHADE) {
+                //#lanes load vertex
+            } else {
+                //#lanes load segment
+            }
+            resuming = false;
+        }
         loop {
+            // ---- Where the trace's lane leaves for the programs (the split) --
+            // Where a program is asked for and its answer has not come, the
+            // lane writes what it carries (lanes.rs) and what the programs
+            // are asked, and leaves; it is taken up again at this turn. (The
+            // trace's lane leaves for the shade at the vertex, and the
+            // shade's for the trace as the next segment sets out.)
+            if (SPLIT_STAGE == SPLIT_TRACE && FEATURE_PROGRAMS && want != WANT_NONE && !lane_answer) {
+                lane_at = lane_base;
+                //#lanes save
+                lane_at = lane_base + LANE_STATE_WORDS * lane_step;
+                //#lanes request
+                lane_parked = SPLIT_PROGRAMS;
+                break;
+            }
             var found: WalkEnd;
             // ---- The one place a material's program runs (docs/07 §7) ----
             // The material at the segment's hit (ic:1626-1710), or a cutout's
             // opacity where a walk crossed it, as a shadow ray sees it
-            // (shading_point_along with the default spread, ic:3404).
-            if (FEATURE_PROGRAMS && want != WANT_NONE) {
-                var at = seg_hit;
-                var surf = seg_surf;
-                var along = st.direction;
-                var ray = st.ray;
-                var spread = frame.pixel_spread;
-                var rounded = seg_rounded;
-                if (want == WANT_CROSSING) {
-                    at = cut_hit;
-                    along = cut_direction;
-                    surf = crossing_surface(cut_hit, cut_direction);
-                    ray = RAY_SHADOW;
-                    spread = DEFAULT_PIXEL_SPREAD;
-                    rounded = surf.shading;
+            // (shading_point_along with the default spread, ic:3404); split,
+            // the programs' answer, read from the lane's mailbox.
+            if (SPLIT_STAGE != SPLIT_SHADE && FEATURE_PROGRAMS && want != WANT_NONE) {
+                var shaded: ProgShaded;
+                if (SPLIT_STAGE == 0u) {
+                    shaded = program_at(want, seg_hit, seg_surf, st.direction, st.ray, seg_rounded, cut_hit, cut_direction);
+                } else {
+                    lane_at = lane_base + LANE_STATE_WORDS * lane_step;
+                    shaded = lr_ProgShaded();
+                    lane_answer = false;
                 }
-                let shaded = material_at(at, surf, along, ray, spread, rounded);
                 if (want == WANT_CROSSING) {
                     cut_known_opacity[cut_known] = shaded.material.geometry_opacity;
                     cut_known += 1u;
@@ -3779,7 +3926,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 want = WANT_NONE;
             }
             // ---- The segment sets out ----
-            if (phase == PH_START) {
+            if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_START) {
                 // Asked once where a path sets out: by a walk where anything
                 // transmits, none where nothing does; along the line behind
                 // it.
@@ -3795,7 +3942,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     }
                 }
             }
-            if (phase == PH_START) {
+            if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_START) {
                 // A walk through a medium that scatters draws its next
                 // flight before its ray is traced, and traces it only as
                 // far as the flight goes (ic:968-1001): most flights end
@@ -3855,7 +4002,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 phase = PH_RAY;
             }
             // ---- The one place a walk along a ray is made (docs/07 D5) ----
-            if (walking) {
+            if (SPLIT_STAGE != SPLIT_SHADE && walking) {
                 found = walk_ray(w);
                 walking = false;
                 // Past a cutout a program drives whose opacity this pass does
@@ -3886,12 +4033,12 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 }
             }
             // ---- The media the path starts inside (enclosing_media) ----
-            if (FEATURE_GLASS && phase == PH_MEDIA) {
+            if (SPLIT_STAGE != SPLIT_SHADE && FEATURE_GLASS && phase == PH_MEDIA) {
                 st.media = found.media;
                 phase = PH_START;
                 continue;
             }
-            if (phase == PH_RAY) {
+            if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_RAY) {
                 seg_hit = found.hit;
                 if (programs_cut) {
                     seg_st = st;
@@ -3903,7 +4050,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 phase = PH_TRACED;
             }
             // ---- The segment's ray traced ----
-            if (phase == PH_TRACED) {
+            if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_TRACED) {
                 let hit = seg_hit;
                 let open = hit.kind == RAY_QUERY_INTERSECTION_NONE;
                 // The lamps met on the way, and the sky where the ray escapes;
@@ -4136,7 +4283,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 phase = select(PH_BODY, PH_FLOOR, FEATURE_FLOOR && inst.catcher != NO_CATCHER);
             }
             // ---- A floor met ----
-            if (FEATURE_FLOOR && phase == PH_FLOOR) {
+            if (SPLIT_STAGE != SPLIT_SHADE && FEATURE_FLOOR && phase == PH_FLOOR) {
                 let raw = seg_raw;
                 let inst = scene_instances[seg_hit.instance_custom_data];
                 let c = scene_catchers[inst.catcher];
@@ -4329,7 +4476,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 phase = PH_BODY;
             }
             // ---- On to the surface's material ----
-            if (phase == PH_BODY) {
+            if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_BODY) {
                 let hit = seg_hit;
                 let raw = seg_raw;
                 let inst = scene_instances[hit.instance_custom_data];
@@ -4419,7 +4566,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             // and of the bounce limit, as the processor shades it there too;
             // past the limit only where the program drives what is read
             // before it.
-            if (phase == PH_BEVEL) {
+            if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_BEVEL) {
                 let hit = seg_hit;
                 let inst = scene_instances[hit.instance_custom_data];
                 let base = scene_materials[inst.material];
@@ -4462,7 +4609,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             // walk, camera_coverage).
             let cutout = !colliding && FEATURE_CUTOUTS && (frame.glass_flags & SCENE_CUTOUTS) != 0u && material.material.geometry_opacity < 0.999;
             let covers = cutout && st.bounce == 0u && !st.reflected && !mirror && !product && settled < 0.0;
-            if (phase == PH_HIT) {
+            if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_HIT) {
                 if (seg_turn) {
                     material.normal = valid_for_reflection(seg_surf.geometric, -st.direction, material.normal);
                     seg_turn = false;
@@ -4475,7 +4622,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 }
                 phase = PH_COVERED;
             }
-            if (phase == PH_COVERED) {
+            if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_COVERED) {
                 if (cutout) {
                     let opacity = material.material.geometry_opacity;
                     let beyond = offset_at(seg_raw.position, -seg_surf.geometric, seg_raw.magnitude);
@@ -4497,7 +4644,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             }
             // The light past a part its shadow rays pass, where the path
             // stops at it (ic:1753-1801).
-            if (phase == PH_PAST) {
+            if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_PAST) {
                 if (FEATURE_PASSES_PARTS && (frame.lamp_flags & LAMPS_PASSES_PARTS) != 0u) {
                     let past = light_past_part(&st, seg_hit, seg_raw, material.material, at_i, at_step, at_carried, found);
                     if (past.wants) {
@@ -4518,7 +4665,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             // glass a glossy bounce saw against the one its straight line
             // meets (a walk); a stand-in its face as its lamp lights, falling
             // off to its edges.
-            if (phase == PH_GLOW) {
+            if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_GLOW) {
                 let hit = seg_hit;
                 let raw = seg_raw;
                 let inst = scene_instances[hit.instance_custom_data];
@@ -4576,6 +4723,15 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     }
                 }
             }
+            // The vertex is the shade's (the split): the trace's lane leaves
+            // for it here, carrying what the vertex reads.
+            if (SPLIT_STAGE == SPLIT_TRACE) {
+                phase = PH_VERTEX;
+                lane_at = lane_base;
+                //#lanes save vertex
+                lane_parked = SPLIT_SHADE;
+                break;
+            }
             // The vertex, then its light sample (ic:2043-2224), or the
             // collision's (ic:4123): direct_light's one call, which walks its
             // shadow rays itself (walk_ray).
@@ -4629,6 +4785,9 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 st = path_start(off.origin, off.direction, max(frame.max_bounces, 1u) - 1u, true, false);
                 ended = false;
             }
+            break;
+        }
+        if (SPLIT_STAGE != 0u && lane_parked != SPLIT_STAYS) {
             break;
         }
         if (keep_cut) {
@@ -4732,22 +4891,111 @@ fn transport_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = y * frame.width + id.x;
     let pixels = frame.width * frame.height;
     for (var i = 0u; i < frame.samples; i++) {
-        let out = path(id.x, y, frame.sample_base + i);
-        if ((frame.mode & 1u) != 0u) {
-            // How luminous the film finds the light a dispersed path
-            // carries (Pixel::accumulate_with's hue), 1 for any other.
-            var hue = 1.0;
-            if (FEATURE_SPECTRAL && spectral_on) {
-                hue = max(out.hue, 1e-3);
-            } else if (FEATURE_DISPERSION && out.wavelength > 0.0) {
-                hue = max(luminance(dispersion_weight(out.wavelength)), 1e-3);
-            }
-            accumulate(pixel, out.radiance, out.background, out.coverage, hue, FEATURE_SPECTRAL && spectral_on);
-        } else {
-            let at = (i * pixels + pixel) * 2u;
-            frame_samples[at] = vec4<f32>(out.radiance, out.coverage);
-            // A spectral sample's hue, else its wavelength.
-            frame_samples[at + 1u] = vec4<f32>(out.background, select(out.wavelength, out.hue, FEATURE_SPECTRAL && spectral_on));
-        }
+        let out = path(id.x, y, frame.sample_base + i, false);
+        sample_out(pixel, pixels, i, out);
     }
+}
+
+// A sample's light handed on: added to its pixel on the card, or written
+// out for the processor to add up.
+fn sample_out(pixel: u32, pixels: u32, i: u32, out: PathOut) {
+    if ((frame.mode & 1u) != 0u) {
+        // How luminous the film finds the light a dispersed path
+        // carries (Pixel::accumulate_with's hue), 1 for any other.
+        var hue = 1.0;
+        if (FEATURE_SPECTRAL && spectral_on) {
+            hue = max(out.hue, 1e-3);
+        } else if (FEATURE_DISPERSION && out.wavelength > 0.0) {
+            hue = max(luminance(dispersion_weight(out.wavelength)), 1e-3);
+        }
+        accumulate(pixel, out.radiance, out.background, out.coverage, hue, FEATURE_SPECTRAL && spectral_on);
+    } else {
+        let at = (i * pixels + pixel) * 2u;
+        frame_samples[at] = vec4<f32>(out.radiance, out.coverage);
+        // A spectral sample's hue, else its wavelength.
+        frame_samples[at + 1u] = vec4<f32>(out.background, select(out.wavelength, out.hue, FEATURE_SPECTRAL && spectral_on));
+    }
+}
+
+// ---- The split's pipelines (docs/07 D5, lanes.rs) -------------------------
+// The trace (SPLIT_STAGE 1) and the shade (3): each invocation takes a lane
+// of its queue (lanes.wgsl hands out the queues) and runs its samples on
+// from where it left, until its next step is another pipeline's or its
+// samples are done. A sample begins in the trace: the shade hands a lane
+// whose sample is done to the trace for its next.
+@compute @workgroup_size(64)
+fn stage_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let lane = lane_taken(SPLIT_STAGE, id.x);
+    if (lane == SPLIT_STAYS || frame.width == 0u) {
+        return;
+    }
+    var item = lanes.words[lane_word(lane, 0u)];
+    var i = lanes.words[lane_word(lane, 1u)];
+    let flags = lanes.words[lane_word(lane, 2u)];
+    var resume = (flags & LANE_FRESH) == 0u;
+    lane_answer = (flags & LANE_ANSWERED) != 0u;
+    lane_base = lane_word(lane, LANE_HEADER);
+    let pixels = frame.width * frame.height;
+    loop {
+        // The pixel's samples done: the next pixel no lane has taken, or
+        // none, and the lane is done.
+        if (i >= frame.samples) {
+            item = atomicAdd(&lanes.counts[3], 1u);
+            if (item >= atomicLoad(&lanes.counts[2])) {
+                lane_enqueue(0u, lane);
+                atomicSub(&lanes.counts[5], 1u);
+                return;
+            }
+            i = 0u;
+            resume = false;
+        }
+        if (SPLIT_STAGE == SPLIT_SHADE && !resume) {
+            lanes.words[lane_word(lane, 0u)] = item;
+            lanes.words[lane_word(lane, 1u)] = i;
+            lanes.words[lane_word(lane, 2u)] = LANE_FRESH;
+            lane_enqueue(SPLIT_TRACE, lane);
+            return;
+        }
+        let x = item % frame.width;
+        let y = frame.row_base + (item / frame.width) * frame.row_stride;
+        lane_parked = SPLIT_STAYS;
+        let out = path(x, y, frame.sample_base + i, resume);
+        if (lane_parked != SPLIT_STAYS) {
+            lanes.words[lane_word(lane, 0u)] = item;
+            lanes.words[lane_word(lane, 1u)] = i;
+            lanes.words[lane_word(lane, 2u)] = 0u;
+            lane_enqueue(lane_parked, lane);
+            return;
+        }
+        sample_out(y * frame.width + x, pixels, i, out);
+        resume = false;
+        i += 1u;
+    }
+}
+
+// The programs (SPLIT_STAGE 2): the interpreter, alone, for each lane that
+// asked - its material at its hit, or a cutout's opacity - its answer
+// written over the request, and the lane handed back to the trace.
+@compute @workgroup_size(64)
+fn program_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let lane = lane_taken(SPLIT_PROGRAMS, id.x);
+    if (lane == SPLIT_STAYS || frame.width == 0u) {
+        return;
+    }
+    lane_at = lane_word(lane, LANE_HEADER + LANE_STATE_WORDS);
+    var rq_want: u32;
+    var rq_seg_hit: RayIntersection;
+    var rq_seg_surf: Surface;
+    var rq_st_direction: vec3<f32>;
+    var rq_st_ray: u32;
+    var rq_seg_rounded: vec3<f32>;
+    var rq_cut_hit: RayIntersection;
+    var rq_cut_direction: vec3<f32>;
+    //#lanes take request
+    cy_zero = frame.mode & 0x80000000u;
+    let shaded = program_at(rq_want, rq_seg_hit, rq_seg_surf, rq_st_direction, rq_st_ray, rq_seg_rounded, rq_cut_hit, rq_cut_direction);
+    lane_at = lane_word(lane, LANE_HEADER + LANE_STATE_WORDS);
+    lw_ProgShaded(shaded);
+    lanes.words[lane_word(lane, 2u)] = LANE_ANSWERED;
+    lane_enqueue(SPLIT_TRACE, lane);
 }

@@ -453,7 +453,8 @@ impl ProgramOps {
 /// is, while the variant is built aside and taken up once it is ready (the
 /// same picture, so at any pass); else, the first time, the variant, the
 /// smallest cold compile there is, with the whole kernel built aside for
-/// the scenes after.
+/// the scenes after. The whole kernel is built split (`docs/07` D5,
+/// `crate::lanes`), a file for each of its pipelines.
 #[derive(Clone, Debug)]
 pub struct KernelCache {
     dir: std::path::PathBuf,
@@ -480,7 +481,16 @@ impl KernelCache {
     }
 
     fn path(&self, kernel: KernelFeatures) -> std::path::PathBuf {
-        self.dir.join(format!("{}-{}.bin", self.prefix, kernel.key()))
+        self.path_of(kernel, 0)
+    }
+
+    /// The file of `kernel` as one pipeline (`stage` 0), or of one of its
+    /// split pipelines (`crate::transport::SPLIT_TRACE` and the others).
+    fn path_of(&self, kernel: KernelFeatures, stage: u32) -> std::path::PathBuf {
+        match stage {
+            0 => self.dir.join(format!("{}-{}.bin", self.prefix, kernel.key())),
+            _ => self.dir.join(format!("{}-{}-split{stage}.bin", self.prefix, kernel.key())),
+        }
     }
 
     /// Whether this machine has built `kernel`.
@@ -488,13 +498,25 @@ impl KernelCache {
         self.path(kernel).is_file()
     }
 
+    /// Whether this machine has built `kernel` split (`docs/07` D5): each of
+    /// its pipelines.
+    pub fn knows_split(&self, kernel: KernelFeatures) -> bool {
+        crate::transport::split_stages(kernel).iter().all(|&stage| self.path_of(kernel, stage).is_file())
+    }
+
     /// The pipeline cache to build `kernel` with on `device`: what was kept
     /// of it, or an empty one; none where the device keeps none.
     pub fn pipeline_cache(&self, device: &wgpu::Device, kernel: KernelFeatures) -> Option<wgpu::PipelineCache> {
+        self.pipeline_cache_of(device, kernel, 0)
+    }
+
+    /// [`KernelCache::pipeline_cache`] of one of `kernel`'s pipelines,
+    /// `stage` (0 for the kernel as one).
+    pub fn pipeline_cache_of(&self, device: &wgpu::Device, kernel: KernelFeatures, stage: u32) -> Option<wgpu::PipelineCache> {
         if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
             return None;
         }
-        let data = std::fs::read(self.path(kernel)).ok().filter(|d| !d.is_empty());
+        let data = std::fs::read(self.path_of(kernel, stage)).ok().filter(|d| !d.is_empty());
         // SAFETY: the data is what `PipelineCache::get_data` gave on this
         // card with this driver for this kernel (the file's name says so),
         // or none. wgpu checks its header, and `fallback` starts an empty
@@ -504,8 +526,13 @@ impl KernelCache {
 
     /// Note that `kernel` has been built, keeping what `cache` holds.
     pub fn keep(&self, kernel: KernelFeatures, cache: Option<&wgpu::PipelineCache>) {
+        self.keep_of(kernel, 0, cache);
+    }
+
+    /// [`KernelCache::keep`] of one of `kernel`'s pipelines, `stage`.
+    pub fn keep_of(&self, kernel: KernelFeatures, stage: u32, cache: Option<&wgpu::PipelineCache>) {
         let data = cache.and_then(wgpu::PipelineCache::get_data).unwrap_or_default();
-        let path = self.path(kernel);
+        let path = self.path_of(kernel, stage);
         if std::fs::create_dir_all(&self.dir).is_err() {
             return;
         }

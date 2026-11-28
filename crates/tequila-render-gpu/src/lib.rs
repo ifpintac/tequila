@@ -44,6 +44,7 @@ pub mod device;
 pub mod emitters;
 pub mod environment;
 pub mod harness;
+pub mod lanes;
 pub mod lights;
 pub mod material;
 pub mod program;

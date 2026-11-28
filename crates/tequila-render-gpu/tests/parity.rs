@@ -69,6 +69,29 @@ fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Frame
     differing
 }
 
+/// The picture the scene's variant gives split into its pipelines (`docs/07`
+/// D5, `tequila_render_gpu::lanes`), against `card`, the variant's as one
+/// pipeline: a lane carries every variable from one pipeline to the next
+/// unchanged, so both trace the same paths with the same draws, and the two
+/// should be one picture to the bit. How many pixels are apart.
+fn same_split(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
+    {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Back to the scene's own variant, then split.
+        renderer.set_kernel(KernelFeatures::NONE);
+        renderer.set_split(true);
+    }
+    let mut split = Framebuffer::new(card.width, card.height);
+    renderer.render_pass(&mut split, settings, samples);
+    renderer.set_split(false);
+    let bits = |p: &tequila_render_core::framebuffer::Pixel| {
+        [p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(), p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples]
+    };
+    let differing = card.pixels().iter().zip(split.pixels()).filter(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).count();
+    eprintln!("{name}: split into its pipelines, {differing} pixels apart from its picture as one");
+    differing
+}
+
 #[test]
 fn the_grey_product_is_the_processors_picture() {
     same_picture("grey_product");
@@ -742,6 +765,7 @@ fn same_shot(mut scene: Shot) {
     renderer.render_pass(&mut card, &settings, scene.samples);
     let card_time = started.elapsed();
     let apart = same_as_the_whole_kernel(name, &mut renderer, &card, &settings, scene.samples);
+    let split_apart = same_split(name, &mut renderer, &card, &settings, scene.samples);
 
     let started = std::time::Instant::now();
     let intersector = EmbreeIntersector::build(&Device::shared().expect("an Embree device"), snapshot).expect("builds");
@@ -873,6 +897,7 @@ fn same_shot(mut scene: Shot) {
     // the same shadow, is 0.0015 here and passes the colour's bar.
     assert!(alpha_mean < 1e-4, "{name}: the alpha's mean absolute difference is {alpha_mean:.6}, not under 0.0001");
     assert_eq!(apart, 0, "{name}: the scene's variant of the kernel is not the whole kernel's picture at {apart} pixels");
+    assert_eq!(split_apart, 0, "{name}: the scene's variant split into its pipelines is not its picture at {split_apart} pixels");
 }
 
 /// The card adding its samples up, firefly rejection and all, gives the
