@@ -79,7 +79,10 @@ impl Default for RenderContext {
     }
 }
 
-/// Add `samples_per_pixel` samples to every live pixel of `framebuffer`.
+/// Add `samples_per_pixel` samples to every live pixel of `framebuffer`:
+/// once adaptive sampling is on, bring every live pixel to the most any
+/// pixel has and `samples_per_pixel` more, so that a pixel woken again
+/// catches up with the rest.
 ///
 /// Tiles are disjoint, so each is handed an exclusive slice of the buffer and
 /// no synchronization is needed inside the loop. Rayon may schedule them in
@@ -218,9 +221,20 @@ fn pass(
     unsafe impl Send for Shared {}
     unsafe impl Sync for Shared {}
 
-    let base = Shared(framebuffer.pixels_mut().as_mut_ptr());
     let adaptive_active = schedule.adaptive_sampling_active(framebuffer.max_samples());
     let threshold = context.config.adaptive_sampling_threshold;
+    // Once adaptive sampling is on, a pass brings every pixel still sampling
+    // to the same count - the most any pixel has, and this pass's samples on
+    // top - rather than adding as many to each. The pixels that never
+    // settled take this pass's samples, as before; one a noisy neighbour
+    // woke (`Framebuffer::update_adaptive_retirement`) catches up with them.
+    // Woken with the count it settled at, 16 for most, and then given only
+    // as many as the rest, it held the count shown - the fewest any live
+    // pixel has - at 16: the Headphones' Rendered view on the processor said
+    // 16 samples for as long as anyone watched, the picture refining under
+    // it, and a final render went on past the samples asked for until the
+    // woken pixels had them too.
+    let level = adaptive_active.then(|| framebuffer.max_samples() + samples_per_pixel);
 
     // The pass buffers ride along under the same safety argument as the beauty
     // pixels: the tiles partition the image, so no two tasks ever touch the
@@ -256,13 +270,74 @@ fn pass(
         tequila_render_core::spectral::prewarm();
     }
 
-    let stopped = std::sync::atomic::AtomicBool::new(false);
-    work.par_iter().for_each(|tile| {
-        if let Some(stop) = stop {
-            if stopped.load(std::sync::atomic::Ordering::Relaxed) || stop() {
-                stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-                return;
+    // `count` samples more for the pixel at `(x, y)`.
+    let sample = |x: usize, y: usize, pixel: &mut tequila_render_core::framebuffer::Pixel, count: u32| {
+        if count == 0 {
+            return;
+        }
+        let mut path_aovs = PathAovs::new(expressions.clone());
+        for _ in 0..count {
+            let sample_index = pixel.samples;
+            let mut sampler =
+                Sampler::new(x as u32, y as u32, sample_index, context.scene_seed);
+
+            // Filter importance sampling (§4.5): jitter the film point
+            // by the filter kernel rather than weighting afterwards,
+            // which keeps accumulation a plain running mean.
+            let jitter = filter.place(sampler.pixel_jitter());
+            let film = Vec2 {
+                x: (x as f32 + jitter.x) / width as f32,
+                y: (y as f32 + jitter.y) / height as f32,
+            };
+
+            let ray = context.camera.generate_ray(film, aspect, &mut sampler);
+            let mut result = trace_path_with_caustics(
+                intersector,
+                &context.config,
+                ray,
+                film,
+                &mut sampler,
+                &mut path_aovs,
+                caustic_map,
+            );
+            if want_occlusion {
+                result.occlusion = ambient_occlusion(
+                    intersector,
+                    &result,
+                    occlusion_radius,
+                    &mut sampler,
+                );
             }
+            pixel.accumulate_with(&result, context.reject_fireflies, None);
+            if let Some(aov_base) = &aov_base {
+                // SAFETY: the caller holds `(x, y)` alone (a tile's, or
+                // a woken pixel's), and every write below is at that pixel.
+                let buffers = unsafe { &mut *aov_base.0 };
+                buffers.accumulate(x, y, &result, &path_aovs.passes);
+                let object = buffers.object_id_of(result.object_id);
+                let material = buffers.material_id_of(result.material_id);
+                if let (Some(matte), Some(id)) = (&mut buffers.objects, object) {
+                    matte.accumulate(x, y, id, 1.0);
+                }
+                if let (Some(matte), Some(id)) = (&mut buffers.materials, material) {
+                    matte.accumulate(x, y, id, 1.0);
+                }
+            }
+        }
+    };
+
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let given_up = || match stop {
+        Some(stop) if stopped.load(std::sync::atomic::Ordering::Relaxed) || stop() => {
+            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    };
+    let base = Shared(framebuffer.pixels_mut().as_mut_ptr());
+    work.par_iter().for_each(|tile| {
+        if given_up() {
+            return;
         }
         let base = &base;
         for y in tile.y0..tile.y1 {
@@ -270,70 +345,37 @@ fn pass(
                 // SAFETY: `(x, y)` lies inside this tile, and tiles are
                 // disjoint, so this reference is exclusive.
                 let pixel = unsafe { &mut *base.0.add(y * width + x) };
-
-                if adaptive_active && pixel.retired {
-                    continue;
-                }
-
-                let mut path_aovs = PathAovs::new(expressions.clone());
-                for s in 0..samples_per_pixel {
-                    let sample_index = pixel.samples;
-                    let mut sampler =
-                        Sampler::new(x as u32, y as u32, sample_index, context.scene_seed);
-
-                    // Filter importance sampling (§4.5): jitter the film point
-                    // by the filter kernel rather than weighting afterwards,
-                    // which keeps accumulation a plain running mean.
-                    let jitter = filter.place(sampler.pixel_jitter());
-                    let film = Vec2 {
-                        x: (x as f32 + jitter.x) / width as f32,
-                        y: (y as f32 + jitter.y) / height as f32,
-                    };
-
-                    let ray = context.camera.generate_ray(film, aspect, &mut sampler);
-                    let mut result = trace_path_with_caustics(
-                        intersector,
-                        &context.config,
-                        ray,
-                        film,
-                        &mut sampler,
-                        &mut path_aovs,
-                        caustic_map,
-                    );
-                    if want_occlusion {
-                        result.occlusion = ambient_occlusion(
-                            intersector,
-                            &result,
-                            occlusion_radius,
-                            &mut sampler,
-                        );
-                    }
-                    pixel.accumulate_with(&result, context.reject_fireflies, None);
-                    if let Some(aov_base) = &aov_base {
-                        // SAFETY: the tile owns `(x, y)`, and every write below
-                        // is at that pixel.
-                        let buffers = unsafe { &mut *aov_base.0 };
-                        buffers.accumulate(x, y, &result, &path_aovs.passes);
-                        let object = buffers.object_id_of(result.object_id);
-                        let material = buffers.material_id_of(result.material_id);
-                        if let (Some(matte), Some(id)) = (&mut buffers.objects, object) {
-                            matte.accumulate(x, y, id, 1.0);
-                        }
-                        if let (Some(matte), Some(id)) = (&mut buffers.materials, material) {
-                            matte.accumulate(x, y, id, 1.0);
-                        }
-                    }
-                    let _ = s;
-                }
+                let count = match level {
+                    Some(_) if pixel.retired => continue,
+                    Some(level) => level.saturating_sub(pixel.samples),
+                    None => samples_per_pixel,
+                };
+                sample(x, y, pixel, count);
             }
         }
     });
 
-    let stopped = stopped.into_inner();
-    if !stopped && schedule.adaptive_sampling_active(framebuffer.max_samples()) {
-        framebuffer.update_adaptive_retirement(threshold, 16);
+    if !stopped.load(std::sync::atomic::Ordering::Relaxed) && schedule.adaptive_sampling_active(framebuffer.max_samples()) {
+        let woken = framebuffer.update_adaptive_retirement(threshold, 16);
+        // The pixels it woke catch up before the pass is done, so that every
+        // pixel live after it has the pass's count: the few a pass wakes,
+        // rather than another walk over every tile.
+        if let Some(level) = level.filter(|_| !woken.is_empty()) {
+            let base = Shared(framebuffer.pixels_mut().as_mut_ptr());
+            woken.par_iter().for_each(|&i| {
+                if given_up() {
+                    return;
+                }
+                let base = &base;
+                // SAFETY: each pixel is in the list once, so this reference
+                // is exclusive.
+                let pixel = unsafe { &mut *base.0.add(i) };
+                let count = level.saturating_sub(pixel.samples);
+                sample(i % width, i / width, pixel, count);
+            });
+        }
     }
-    !stopped
+    !stopped.into_inner()
 }
 
 /// Trace a pass's caustic photons and index them: `None` where the scene

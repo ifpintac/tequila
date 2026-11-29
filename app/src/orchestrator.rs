@@ -2299,6 +2299,71 @@ mod tests {
         assert_eq!(next.data[0], 2.0, "the picture asked for, not the one given up");
     }
 
+    /// A still Rendered view on Tequila's renderer on the processor keeps
+    /// adding samples past 16, where adaptive sampling begins: each picture
+    /// it puts up has more than the one before.
+    ///
+    /// The Headphones sample stopped there. A pixel that settled at 16 and
+    /// was woken by a noisy neighbour came back with its 16, and was given
+    /// only as many more each pass as the pixels that never settled: the
+    /// count shown, the fewest any pixel still sampling has, said 16 for as
+    /// long as anyone watched (nine passes, 12 s, at the window's 1920x1079),
+    /// while the picture refined under it, and trailed the picture by 20
+    /// samples and more after. Woken pixels now catch up with the rest in
+    /// the pass that wakes them (`tequila_render_cpu::render_pass`).
+    ///
+    /// The sample itself, small: the demo scene settles no pixel at all. The
+    /// renderer is deterministic, so where its pixels wake is the same each
+    /// run - here, seven pictures of 16 in a row before the fix.
+    #[test]
+    fn a_still_rendered_view_on_the_processor_keeps_adding_samples_past_16() {
+        let mut req = headphones_request(320, 180);
+        assert!(req.config.adaptive_sampling_threshold > 0.0, "the sample is lit to sample adaptively");
+        // A picture after every pass: denoised, only those a denoise is due
+        // for would go up.
+        req.denoise = false;
+        let renderer = Orchestrator::new();
+        renderer.submit(req);
+        let mut seen = 0;
+        let mut shown: Vec<u32> = Vec::new();
+        let mut settled = 0.0;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while shown.last().is_none_or(|&samples| samples < 48) {
+            assert!(Instant::now() < deadline, "the view did not get to 48 samples: {shown:?}");
+            if let Some(image) = renderer.take_image(&mut seen).filter(|image| image.resolution_divisor == 1) {
+                shown.push(image.samples);
+                settled = image.converged_fraction;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(shown.windows(2).all(|pair| pair[1] > pair[0]), "a picture with no more samples than the one before it: {shown:?}");
+        assert!(settled > 0.3, "adaptive sampling settled {:.0}% of the pixels, too few for this to say anything", settled * 100.0);
+    }
+
+    /// The Headphones sample as the window asks for it in a still Rendered
+    /// view on Tequila's renderer: its scene, camera and lighting.
+    fn headphones_request(width: usize, height: usize) -> RenderRequest {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/samples/Headphones.tequila");
+        let document = tequila_format::load(&path).expect("the Headphones sample").document;
+        let mut environments = tequila_scene::environment::EnvironmentCache::new();
+        let environment = environments.environment(&document.environment);
+        let (mut scene, _) = tequila_scene::snapshot::snapshot(&document, environment, &mut tequila_scene::snapshot::MeshCache::new());
+        scene.background = environments.background(&document.environment);
+        let mut config = document.lighting.config();
+        config.spectral = document.render.spectral;
+        RenderRequest {
+            camera: document.cameras.active().camera,
+            width,
+            height,
+            config,
+            scene: Arc::new(scene),
+            reject_fireflies: document.render.reject_fireflies,
+            clamp_indirect: document.render.clamp_indirect,
+            clamp_direct: document.render.clamp_direct,
+            ..request()
+        }
+    }
+
     fn request() -> RenderRequest {
         // The demo scene, which is still the fastest way to get real geometry
         // in front of the renderer in a test.
