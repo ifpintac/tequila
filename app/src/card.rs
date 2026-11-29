@@ -1,20 +1,20 @@
 //! Tequila's renderer on the graphics card, in the application (`docs/07`
-//! R4): final renders so far (R4.2). The card makes the processor's
-//! picture. A render it would make otherwise
+//! R4): final renders (R4.2) and the Rendered view (R4.3, R4.4). The card
+//! makes the processor's picture. A render it would make otherwise
 //! (`tequila_render_gpu::differences`), and one where there is no card it
 //! can use, the processor makes instead, and says why. A card that fails
 //! partway leaves the samples it made, and the processor goes on from them:
 //! both draw each pixel's samples in the same order (`docs/07` D7), so the
 //! picture is the one either would have made alone.
 
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use tequila_render_core::devices::{Choice, PROCESSOR};
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_cpu::RenderContext;
-use tequila_render_gpu::transport::{FrameSettings, GpuRenderer};
+use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, KeptPixels};
 use tequila_render_gpu::variants::KernelCache;
 use tequila_render_gpu::{GpuDevice, Needs};
 
@@ -53,21 +53,21 @@ fn card_for(choice: &Choice) -> Result<Option<(String, usize)>, String> {
     Ok(Some((card.name.clone(), ordinal)))
 }
 
-/// The card, kept from one render to the next, and which card was asked
-/// for: opening one takes a moment, and its driver keeps what it has built.
-/// Opened again when it was lost or another is chosen.
-static KEPT: Mutex<Option<(Option<(String, usize)>, GpuDevice)>> = Mutex::new(None);
+/// The cards opened, kept from one render to the next, each by which card
+/// was asked for (final renders and the view may ask for two): opening one
+/// takes a moment, and its driver keeps what it has built. Opened again
+/// when lost.
+static KEPT: Mutex<Vec<(Option<(String, usize)>, GpuDevice)>> = Mutex::new(Vec::new());
 
 fn device(wanted: Option<(String, usize)>) -> Result<GpuDevice, String> {
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((which, gpu)) = kept.as_ref() {
-        if *which == wanted && !gpu.is_lost() {
-            return Ok(gpu.clone());
-        }
+    kept.retain(|(_, gpu)| !gpu.is_lost());
+    if let Some((_, gpu)) = kept.iter().find(|(which, _)| *which == wanted) {
+        return Ok(gpu.clone());
     }
     let gpu = tequila_core::guard::catching(|| GpuDevice::on(Needs::RayQueries, wanted.as_ref().map(|(name, n)| (name.as_str(), *n))))
         .map_err(|why| failure("opening it", why))??;
-    *kept = Some((wanted, gpu.clone()));
+    kept.push((wanted, gpu.clone()));
     Ok(gpu)
 }
 
@@ -114,14 +114,7 @@ impl CardPass {
         let gpu = device(wanted)?;
         let differences = tequila_render_gpu::differences::differences(scene, &context.camera, &context.config, &gpu.device.limits(), width, height);
         if !differences.is_empty() {
-            let said: Vec<String> = differences
-                .iter()
-                .map(|d| match d.material {
-                    Some(m) => format!("{}: {}", name(m), d.what),
-                    None => d.what.clone(),
-                })
-                .collect();
-            return Err(format!("the graphics card can't make this picture as the processor does yet ({})", said.join("; ")));
+            return Err(said(&differences, name));
         }
         let card = gpu.info.name.trim().to_string();
         let cache = KernelCache::new(kernels(), &gpu.info);
@@ -162,6 +155,264 @@ impl CardPass {
         self.batch = wanted.clamp((self.batch / 2).max(1), self.batch * 2).clamp(1, CALL_SAMPLES);
         Ok(samples)
     }
+}
+
+/// Tequila's renderer on the graphics card in the Rendered view (`docs/07`
+/// R4.3, R4.4). The processor draws the view until the card is ready for
+/// its scene - set up on a thread of its own, so the view never waits on
+/// it - and the card takes over at the end of a pass; a camera that moves
+/// costs the card nothing more, a new scene is set up again. A scene, or a
+/// frame of it, that the card would draw otherwise than the processor
+/// (`tequila_render_gpu::differences`), and one it failed on, the processor
+/// draws, and the view says why.
+pub struct CardView {
+    /// The scene the card is ready for, and its renderer.
+    ready: Option<(Weak<SceneSnapshot>, GpuRenderer)>,
+    /// The scene being set up, since when, and the thread setting it up.
+    preparing: Option<Preparing>,
+    /// The scene the card does not draw, and why.
+    refused: Option<(Weak<SceneSnapshot>, String)>,
+    /// The card, by name, once one is open.
+    card: String,
+    /// The samples a still view's next call draws: as many as the card
+    /// makes in about [`VIEW_CALL_SECONDS`], as the calls so far timed it.
+    batch: u32,
+    /// The view's pixels' sums, kept on the card between calls (`docs/07`
+    /// R4.6).
+    kept: KeptPixels,
+}
+
+struct Preparing {
+    scene: Weak<SceneSnapshot>,
+    since: Instant,
+    thread: std::thread::JoinHandle<Result<(GpuRenderer, String), String>>,
+}
+
+/// Who draws a frame of the view.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewCard {
+    /// The card.
+    Draws,
+    /// The processor, while the card is got ready for the scene: for how
+    /// long so far.
+    Preparing(Duration),
+    /// The processor, and why: the card draws this otherwise, or failed.
+    Refused(String),
+}
+
+/// How long a call to the card should take in a still view: short, since a
+/// call cannot be given up and the next camera waits for it. The sums stay
+/// on the card between calls, so a call's own cost is small.
+const VIEW_CALL_SECONDS: f64 = 0.04;
+
+/// The most samples one call of the view draws.
+const VIEW_CALL_SAMPLES: u32 = 64;
+
+fn same(kept: &Weak<SceneSnapshot>, scene: &Arc<SceneSnapshot>) -> bool {
+    std::ptr::eq(kept.as_ptr(), Arc::as_ptr(scene))
+}
+
+impl CardView {
+    pub fn new() -> CardView {
+        CardView { ready: None, preparing: None, refused: None, card: String::new(), batch: 1, kept: KeptPixels::new() }
+    }
+
+    /// The card drawing the view, by name, while it does.
+    pub fn card(&self) -> &str {
+        if self.ready.is_some() { &self.card } else { "" }
+    }
+
+    /// Whether anything is held on the card, or being set up there.
+    pub fn holds(&self) -> bool {
+        self.ready.is_some() || self.preparing.is_some()
+    }
+
+    /// Let go of what the view holds on the card: a final render is
+    /// starting, or the view has shown something else a while. A scene
+    /// being set up finishes on its own and is let go of then.
+    pub fn let_go(&mut self) {
+        self.ready = None;
+        self.preparing = None;
+        self.refused = None;
+        self.kept = KeptPixels::new();
+    }
+
+    /// The samples each pixel of the view holds on the card, where the card
+    /// holds the view's sums.
+    pub fn samples(&self) -> Option<u32> {
+        self.kept.samples()
+    }
+
+    /// Who draws a `width` by `height` frame of `scene` from `context`, the
+    /// card `devices` chooses (Preferences › Rendering's view devices)
+    /// getting ready for it if it is not yet.
+    pub fn state(&mut self, scene: &Arc<SceneSnapshot>, context: &RenderContext, (width, height): (usize, usize), devices: &Choice) -> ViewCard {
+        if let Some((kept, why)) = &self.refused {
+            if same(kept, scene) {
+                return ViewCard::Refused(why.clone());
+            }
+            self.refused = None;
+        }
+        if let Some((kept, renderer)) = &self.ready {
+            if same(kept, scene) {
+                let found = tequila_render_gpu::differences::of_frame(renderer, &context.camera, &context.config, width, height);
+                return match found.is_empty() {
+                    true => ViewCard::Draws,
+                    false => ViewCard::Refused(said(&found, &|_| "a material".to_string())),
+                };
+            }
+            // Another scene's: what it holds on the card goes before the
+            // next is set up, so the two are never there at once.
+            self.ready = None;
+            self.kept = KeptPixels::new();
+        }
+        if let Some(preparing) = &self.preparing {
+            if !preparing.thread.is_finished() {
+                return ViewCard::Preparing(preparing.since.elapsed());
+            }
+            let preparing = self.preparing.take().expect("looked at above");
+            let ours = same(&preparing.scene, scene);
+            let done = preparing.thread.join().unwrap_or_else(|why| Err(failure("setting the scene up", why)));
+            if ours {
+                match done {
+                    Ok((renderer, card)) => {
+                        self.ready = Some((preparing.scene, renderer));
+                        self.card = card;
+                        return self.state(scene, context, (width, height), devices);
+                    }
+                    Err(why) => {
+                        self.refused = Some((preparing.scene, why.clone()));
+                        return ViewCard::Refused(why);
+                    }
+                }
+            }
+            // A scene since replaced: dropped, and this one set up.
+        }
+        let (scene, context, devices) = (scene.clone(), context.clone(), devices.clone());
+        let weak = Arc::downgrade(&scene);
+        let thread = std::thread::Builder::new()
+            .name("tequila-card-view".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(wait) = *VIEW_SETUP_DELAY.lock().unwrap() {
+                    std::thread::sleep(wait);
+                }
+                let begun = Instant::now();
+                let wanted = card_for(&devices)?;
+                let gpu = device(wanted)?;
+                let opened = begun.elapsed().as_secs_f64();
+                let found = tequila_render_gpu::differences::differences(&scene, &context.camera, &context.config, &gpu.device.limits(), width, height);
+                if !found.is_empty() {
+                    return Err(said(&found, &|_| "a material".to_string()));
+                }
+                let card = gpu.info.name.trim().to_string();
+                let cache = KernelCache::new(kernels(), &gpu.info);
+                let renderer = tequila_core::guard::catching(|| GpuRenderer::with_cache(gpu, &scene, &cache)).map_err(|why| failure("setting the scene up", why))?;
+                // Two samples of a small frame from the view's camera, so what
+                // the first pass makes - the pipelines its frame needs, the
+                // lanes - is made here, not on the render thread, and the
+                // card's pace is known: a renderer starts at a row a
+                // dispatch (`DISPATCH_SECONDS`), and its first pass of a
+                // view at 1920 x 1080 was a thousand dispatches, 1.7 s.
+                let settings = FrameSettings {
+                    camera: context.camera,
+                    config: context.config.clone(),
+                    scene_seed: context.scene_seed,
+                    reject_fireflies: context.reject_fireflies,
+                    clamp_direct: context.clamp_direct,
+                    clamp_indirect: context.clamp_indirect,
+                };
+                tequila_core::guard::catching(|| renderer.render_pass(&mut Framebuffer::new(512, 288), &settings, 2)).map_err(|why| failure("drawing its first pixels", why))?;
+                eprintln!("Tequila: {card} ready for the Rendered view in {:.2} s (the card opened in {opened:.2} s)", begun.elapsed().as_secs_f64());
+                Ok((renderer, card))
+            })
+            .expect("failed to spawn the card's set-up thread");
+        self.preparing = Some(Preparing { scene: weak, since: Instant::now(), thread });
+        ViewCard::Preparing(Duration::ZERO)
+    }
+
+    /// How many samples the view's next call draws, its pixels holding
+    /// `held`, at most `most`: one while the view moves and for a size's
+    /// first few, as the processor draws them, so the first picture comes
+    /// after one; then as many as the card makes in about
+    /// [`VIEW_CALL_SECONDS`].
+    pub fn next_samples(&self, held: u32, moving: bool, most: u32) -> u32 {
+        if moving || held < 4 { 1 } else { self.batch.min(most).max(1) }
+    }
+
+    /// `samples` more samples into every pixel of the view, for `scene` from
+    /// `context`, added to the sums the card keeps of the view (`docs/07`
+    /// R4.6) - taken from `framebuffer`, whose pixels must all hold one
+    /// count, where `fresh` says it was changed elsewhere since - and
+    /// brought back into it when `read_back`. Or why the card failed:
+    /// `scene` is then the processor's to draw, and `framebuffer` is as the
+    /// card last brought it back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(&mut self, scene: &Arc<SceneSnapshot>, framebuffer: &mut Framebuffer, context: &RenderContext, samples: u32, fresh: bool, read_back: bool) -> Result<(), String> {
+        let Some((kept_scene, renderer)) = self.ready.as_ref().filter(|(kept, _)| same(kept, scene)) else {
+            return Err("the graphics card is not ready for this scene".to_string());
+        };
+        if fresh {
+            self.kept.forget();
+        }
+        let settings = FrameSettings {
+            camera: context.camera,
+            config: context.config.clone(),
+            scene_seed: context.scene_seed,
+            reject_fireflies: context.reject_fireflies,
+            clamp_direct: context.clamp_direct,
+            clamp_indirect: context.clamp_indirect,
+        };
+        let begun = Instant::now();
+        #[cfg(test)]
+        let fails = VIEW_FAILS.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let kept = &mut self.kept;
+        let done = tequila_core::guard::catching(|| {
+            #[cfg(test)]
+            if fails {
+                panic!("the graphics card was lost during the render (a test's)");
+            }
+            renderer.render_pass_kept(kept, framebuffer, &settings, samples, read_back)
+        });
+        if let Err(why) = done {
+            let why = failure("drawing the view", why);
+            self.refused = Some((kept_scene.clone(), why.clone()));
+            self.ready = None;
+            self.kept = KeptPixels::new();
+            return Err(why);
+        }
+        crate::profile::record(if read_back { "card: call, read back" } else { "card: call" }, begun.elapsed().as_secs_f64() * 1000.0);
+        // Paced by the calls that bring nothing back, which take the time
+        // their samples take.
+        if !read_back {
+            let seconds = begun.elapsed().as_secs_f64();
+            let wanted = (samples as f64 * VIEW_CALL_SECONDS / seconds.max(1e-4)) as u32;
+            self.batch = wanted.clamp((self.batch / 2).max(1), self.batch * 2).clamp(1, VIEW_CALL_SAMPLES);
+        }
+        Ok(())
+    }
+}
+
+/// A test's: how long the card takes to be set up for the view, on top of
+/// its own time.
+#[cfg(test)]
+pub static VIEW_SETUP_DELAY: Mutex<Option<Duration>> = Mutex::new(None);
+
+/// A test's: the view's next call to the card fails as a lost card does.
+#[cfg(test)]
+pub static VIEW_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Why the processor makes a picture the card would make otherwise, each
+/// way said, `name` naming the materials.
+fn said(differences: &[tequila_render_gpu::differences::Difference], name: &dyn Fn(usize) -> String) -> String {
+    let said: Vec<String> = differences
+        .iter()
+        .map(|d| match d.material {
+            Some(m) => format!("{}: {}", name(m), d.what),
+            None => d.what.clone(),
+        })
+        .collect();
+    format!("the graphics card can't make this picture as the processor does yet ({})", said.join("; "))
 }
 
 /// What a panic in the card's code says, as the reason the processor took

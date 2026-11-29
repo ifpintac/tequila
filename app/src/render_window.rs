@@ -1718,8 +1718,8 @@ pub(crate) fn engine_choice(
             RenderEngine::Tequila => "Tequila's own path tracer, on the processor",
             RenderEngine::TequilaGpu => {
                 "Tequila's own path tracer on the graphics card: the same picture as on the processor, made faster. \
-                 Experimental. Final renders draw on the card; the Rendered view still draws on the processor. \
-                 What the card can't make the same yet, the processor renders, and the render says why."
+                 Experimental. Final renders and the Rendered view draw on the card; what the card can't make the \
+                 same yet, the processor renders, and says why."
             }
             RenderEngine::CyclesCpu => "Blender's Cycles, on the processor: slower, but it can hold scenes too big for the graphics card",
             RenderEngine::CyclesGpu => "Blender's Cycles, on the graphics card: usually several times faster",
