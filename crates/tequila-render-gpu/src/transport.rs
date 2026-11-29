@@ -261,7 +261,61 @@ pub struct PixelSums {
     pub squares_high: f32,
     pub squares_low: f32,
     pub samples: u32,
-    pub _pad: u32,
+    /// The part the first sample's camera ray met (`Pixel::first_instance`).
+    pub first_instance: u32,
+    /// The denoiser's guides, summed (`Pixel`'s `albedo_sum` and
+    /// `normal_sum`); `[3]` unused.
+    pub albedo: [f32; 4],
+    pub normal: [f32; 4],
+}
+
+/// The vec4s a sample written out for the processor to add up takes
+/// (`frame.wgsl`'s `SAMPLE_VECTORS`): its light and coverage, its background
+/// and its hue or wavelength, its albedo and the part met, its normal.
+const SAMPLE_VECTORS: usize = 4;
+
+/// The pixels' sums kept on the card from one pass to the next (`docs/07`
+/// R4.6), for a view that adds samples many times a second: a pass then
+/// brings each pixel's sums to the card only where they are not there
+/// already, and back only when asked ([`GpuRenderer::render_pass_kept`]).
+/// At 1920 x 1080 each way is 166 MB, and taking both on every pass held the
+/// Rendered view to a sample or two a second.
+#[derive(Default)]
+pub struct KeptPixels {
+    held: Option<Held>,
+}
+
+struct Held {
+    pixels: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    width: usize,
+    height: usize,
+    /// The samples each pixel holds on the card.
+    samples: u32,
+    /// Whether the framebuffer was changed since, elsewhere: the next pass
+    /// starts from it again.
+    stale: bool,
+}
+
+impl KeptPixels {
+    pub fn new() -> KeptPixels {
+        KeptPixels::default()
+    }
+
+    /// The framebuffer was changed other than by the card - cleared, resized,
+    /// added to by the processor - so the next pass starts from it. The
+    /// buffers are kept for it, where its size is theirs.
+    pub fn forget(&mut self) {
+        if let Some(held) = &mut self.held {
+            held.stale = true;
+        }
+    }
+
+    /// The samples each pixel holds on the card, where it holds the
+    /// framebuffer's sums.
+    pub fn samples(&self) -> Option<u32> {
+        self.held.as_ref().filter(|held| !held.stale).map(|held| held.samples)
+    }
 }
 
 const MODE_ON_CARD: u32 = 1;
@@ -1786,6 +1840,21 @@ impl GpuRenderer {
     /// accumulated in order. The framebuffer's pixels must all hold the same
     /// number of samples (a fresh one, or one only this has filled).
     pub fn render_pass(&self, framebuffer: &mut Framebuffer, settings: &FrameSettings, samples: u32) {
+        self.pass(framebuffer, settings, samples, None);
+    }
+
+    /// [`GpuRenderer::render_pass`] into the sums `kept` on the card for
+    /// `framebuffer`'s frame (`docs/07` R4.6): taken from `framebuffer` only
+    /// where `kept` does not hold them (the first pass, or one after
+    /// [`KeptPixels::forget`]), and brought back into it only when
+    /// `read_back`, else `framebuffer` is left as it was. The card adds the
+    /// samples up ([`GpuRenderer::accumulate_on_card`]).
+    pub fn render_pass_kept(&self, kept: &mut KeptPixels, framebuffer: &mut Framebuffer, settings: &FrameSettings, samples: u32, read_back: bool) {
+        assert!(self.accumulate_on_card, "the sums are kept on the card only where it adds them up");
+        self.pass(framebuffer, settings, samples, Some((kept, read_back)));
+    }
+
+    fn pass(&self, framebuffer: &mut Framebuffer, settings: &FrameSettings, samples: u32, mut kept: Option<(&mut KeptPixels, bool)>) {
         assert!(
             !settings.config.floor_reflection_only,
             "the floor's reflection alone is the processor's (tequila-render-cpu's floor.rs); the card renders the whole picture"
@@ -1806,19 +1875,29 @@ impl GpuRenderer {
         let (width, height) = (framebuffer.width, framebuffer.height);
         let pixels = width * height;
         let device = &self.gpu.device;
-        let start = framebuffer.pixels().first().map_or(0, |p| p.samples);
+        // Whether the sums kept on the card are this frame's, and the
+        // buffers kept for one of its size.
+        let sized = |held: &Held| held.width == width && held.height == height;
+        let holds = kept.as_ref().and_then(|(k, _)| k.held.as_ref()).is_some_and(|held| sized(held) && !held.stale);
+        let start = match kept.as_ref().and_then(|(k, _)| k.held.as_ref()).filter(|_| holds) {
+            Some(held) => held.samples,
+            None => framebuffer.pixels().first().map_or(0, |p| p.samples),
+        };
         let batch = SAMPLES_PER_DISPATCH.min(samples.max(1));
         let on_card = self.accumulate_on_card;
         // Each sample back, when the processor adds them up; else a word.
-        let sample_bytes = if on_card { 16 } else { (pixels * batch as usize * 2 * 16) as u64 };
+        let sample_bytes = if on_card { 16 } else { (pixels * batch as usize * SAMPLE_VECTORS * 16) as u64 };
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("samples"),
             size: sample_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        // The pixels' sums so far, when the card adds them up; else a pixel.
-        let sums: Vec<PixelSums> = if on_card {
+        // The pixels' sums so far, when the card adds them up and does not
+        // hold them already; else a pixel.
+        let sums: Vec<PixelSums> = if on_card && holds {
+            Vec::new()
+        } else if on_card {
             framebuffer
                 .pixels()
                 .iter()
@@ -1830,28 +1909,58 @@ impl GpuRenderer {
                         squares_high: high,
                         squares_low: (high as f64 - p.sum_squared_luminance) as f32,
                         samples: p.samples,
-                        _pad: 0,
+                        first_instance: p.first_instance,
+                        albedo: [p.albedo_sum.r, p.albedo_sum.g, p.albedo_sum.b, 0.0],
+                        normal: [p.normal_sum.x, p.normal_sum.y, p.normal_sum.z, 0.0],
                     }
                 })
                 .collect()
         } else {
             vec![PixelSums::default()]
         };
-        let pixel_bytes = (sums.len() * std::mem::size_of::<PixelSums>()) as u64;
-        let pixel_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("pixels"),
-                contents: bytemuck::cast_slice(&sums),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            },
-        );
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("read back"),
-            size: sample_bytes.max(pixel_bytes),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let pixel_bytes = (if on_card { pixels } else { 1 } * std::mem::size_of::<PixelSums>()) as u64;
+        // Kept, the buffers held for a frame of this size, made where there
+        // are none; the sums written in where they are not there already.
+        if let Some((kept, _)) = kept.as_mut() {
+            if !kept.held.as_ref().is_some_and(sized) {
+                let buffer = |label, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: pixel_bytes, usage, mapped_at_creation: false });
+                kept.held = Some(Held {
+                    pixels: buffer("kept pixels", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST),
+                    readback: buffer("kept read back", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+                    width,
+                    height,
+                    samples: start,
+                    stale: true,
+                });
+            }
+            let held = kept.held.as_ref().expect("made above");
+            if !holds {
+                self.gpu.queue.write_buffer(&held.pixels, 0, bytemuck::cast_slice(&sums));
+            }
+        }
+        let made;
+        let (pixel_buffer, readback) = match kept.as_ref().and_then(|(k, _)| k.held.as_ref()) {
+            Some(held) => (&held.pixels, &held.readback),
+            None => {
+                made = (
+                    wgpu::util::DeviceExt::create_buffer_init(
+                        device,
+                        &wgpu::util::BufferInitDescriptor {
+                            label: Some("pixels"),
+                            contents: bytemuck::cast_slice(&sums),
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                        },
+                    ),
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("read back"),
+                        size: sample_bytes.max(pixel_bytes),
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                );
+                (&made.0, &made.1)
+            }
+        };
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame"),
             size: std::mem::size_of::<FrameParams>() as u64,
@@ -1938,7 +2047,7 @@ impl GpuRenderer {
                 done += count;
                 continue;
             }
-            let used = (pixels * count as usize * 2 * 16) as u64;
+            let used = (pixels * count as usize * SAMPLE_VECTORS * 16) as u64;
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read back") });
             encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, used);
             self.gpu.queue.submit(Some(encoder.finish()));
@@ -1956,8 +2065,8 @@ impl GpuRenderer {
                 let spectral = self.spectral(&settings.config);
                 for (index, pixel) in framebuffer.pixels_mut().iter_mut().enumerate() {
                     for i in 0..count as usize {
-                        let at = (i * pixels + index) * 2;
-                        let (r, b) = (values[at], values[at + 1]);
+                        let at = (i * pixels + index) * SAMPLE_VECTORS;
+                        let (r, b, a, n) = (values[at], values[at + 1], values[at + 2], values[at + 3]);
                         let result = PathResult {
                             radiance: Spectrum { r: r[0], g: r[1], b: r[2] },
                             background: Spectrum { r: b[0], g: b[1], b: b[2] },
@@ -1968,6 +2077,11 @@ impl GpuRenderer {
                             // the firefly rejection judges it by.
                             wavelength: (!spectral && b[3] > 0.0).then_some(b[3]),
                             hue: spectral.then_some(b[3]),
+                            albedo: Spectrum { r: a[0], g: a[1], b: a[2] },
+                            normal: tequila_core::math::Vec3 { x: n[0], y: n[1], z: n[2] },
+                            // A part's index, exact as a float below 2^24;
+                            // below nought for none.
+                            object_id: if a[3] < 0.0 { u32::MAX } else { a[3] as u32 },
                             ..Default::default()
                         };
                         pixel.accumulate_with(&result, reject, None);
@@ -1977,9 +2091,16 @@ impl GpuRenderer {
             readback.unmap();
             done += count;
         }
-        if on_card {
+        let read_back = kept.as_ref().is_none_or(|(_, read)| *read);
+        if on_card && !read_back {
+            // Done before the call returns, so a call takes the time its
+            // samples take, and the next waits on none of this one's.
+            self.gpu.wait();
+            self.check_device();
+        }
+        if on_card && read_back {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read back") });
-            encoder.copy_buffer_to_buffer(&pixel_buffer, 0, &readback, 0, pixel_bytes);
+            encoder.copy_buffer_to_buffer(pixel_buffer, 0, readback, 0, pixel_bytes);
             self.gpu.queue.submit(Some(encoder.finish()));
             readback.slice(..pixel_bytes).map_async(wgpu::MapMode::Read, |r| {
                 if let Err(why) = r {
@@ -1998,9 +2119,18 @@ impl GpuRenderer {
                     pixel.coverage_sum = s.background[3];
                     pixel.sum_squared_luminance = s.squares_high as f64 - s.squares_low as f64;
                     pixel.samples = s.samples;
+                    pixel.first_instance = s.first_instance;
+                    pixel.albedo_sum = Spectrum { r: s.albedo[0], g: s.albedo[1], b: s.albedo[2] };
+                    pixel.normal_sum = tequila_core::math::Vec3 { x: s.normal[0], y: s.normal[1], z: s.normal[2] };
                 }
             }
             readback.unmap();
+        }
+        // The card holds the frame's sums now, these samples added.
+        if let Some((kept, _)) = kept.as_mut() {
+            let held = kept.held.as_mut().expect("made above");
+            held.samples = start + samples;
+            held.stale = false;
         }
     }
 

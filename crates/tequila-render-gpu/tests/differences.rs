@@ -41,7 +41,8 @@ fn what_the_card_leaves_out_is_said() {
     let found = differences(&snap, &camera, &config, &limits(), 64, 48);
     assert!(found.iter().any(|d| d.material.is_none() && d.what.contains("caustic")), "{found:?}");
     config.caustics = false;
-    // Its pixels' sums are 48 bytes each: 2 GiB holds about 44 million.
+    // Its pixels' sums and guides are 80 bytes each: 2 GiB holds about 26
+    // million.
     let found = differences(&snap, &camera, &config, &limits(), 10_000, 10_000);
     assert!(found.iter().any(|d| d.what.starts_with("a 10000 by 10000 picture takes")), "{found:?}");
     assert!(differences(&snap, &camera, &config, &limits(), 3840, 2160).is_empty(), "a 4K picture fits");

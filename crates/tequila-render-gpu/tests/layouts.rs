@@ -74,7 +74,7 @@ fn records_have_one_layout_on_both_sides() {
             cutters, dome_radius, dome_height, dome_flatten, spectral_base, filter_table,
         }
     );
-    layout!(&module, PixelSums { sum, background, squares_high, squares_low, samples, _pad });
+    layout!(&module, PixelSums { sum, background, squares_high, squares_low, samples, first_instance, albedo, normal });
     let source = shader::source("openpbr");
     let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
     layout!(

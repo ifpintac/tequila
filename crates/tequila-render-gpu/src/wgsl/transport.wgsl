@@ -327,6 +327,11 @@ struct PathOut {
     // Carrying wavelengths, how luminous the film finds the camera path's
     // light (PathResult::hue).
     hue: f32,
+    // The denoiser's guides (PathResult's albedo and normal), and the part
+    // the camera's ray met (object_id), NO_INSTANCE for none.
+    albedo: vec3<f32>,
+    normal: vec3<f32>,
+    object: u32,
 };
 
 fn is_finite(x: f32) -> bool {
@@ -2118,6 +2123,14 @@ struct PathState {
     // The walk under a surface the path came in on, guided back towards
     // where it came in (ic:822's WalkGuide; NO_WALK for none).
     guide: WalkGuide,
+    // The denoiser's guides (PathResult's albedo and normal), once set
+    // (`aov_set`, ic:944's guides_captured): the stack's albedo towards the
+    // way the path came and the shading normal at the first vertex that is
+    // more than mirrors and clear glass (ic:2123-2127), or the sky the path
+    // escapes to and the way back along it (ic:1382-1388).
+    aov_set: bool,
+    aov_albedo: vec3<f32>,
+    aov_normal: vec3<f32>,
 };
 
 // A path from `origin` along `direction` (trace's set-up): the camera's, a
@@ -2168,6 +2181,9 @@ fn path_start(origin: vec3<f32>, direction: vec3<f32>, max_bounces: u32, reflect
     st.lit_from = NO_SOLID;
     st.lit_pdf = 0.0;
     st.guide = md_no_guide();
+    st.aov_set = false;
+    st.aov_albedo = vec3<f32>(0.0);
+    st.aov_normal = vec3<f32>(0.0);
     return st;
 }
 
@@ -2395,6 +2411,14 @@ fn meet_and_escape(st: ptr<function, PathState>, hit: RayIntersection, start: u3
                 break;
             }
             emitted = past_the_scene((*st).specular_chain, bounce == 0u && !(*st).reflected, (*st).in_floor, (*st).origin, (*st).direction);
+            // A path that met nothing that gives the denoiser its guides
+            // escapes here: the sky's light as the albedo, the way back as
+            // the normal (ic:1382-1388).
+            if (!(*st).aov_set) {
+                (*st).aov_albedo = emitted;
+                (*st).aov_normal = -(*st).direction;
+                (*st).aov_set = true;
+            }
             if (all(emitted == vec3<f32>(0.0))) {
                 break;
             }
@@ -3474,6 +3498,13 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         }
         break;
     }
+    // The denoiser's guides here, at the first vertex that is more than
+    // mirrors and clear glass (ic:2123-2127).
+    if (!(*st).aov_set && !pure_delta(bsdf)) {
+        (*st).aov_albedo = openpbr_albedo(bsdf, wo);
+        (*st).aov_normal = shaded.normal;
+        (*st).aov_set = true;
+    }
     sampler_begin_bounce(s, bounce);
 
     // Next-event estimation (ic:2043-2224), but for a stack of mirrors
@@ -4085,17 +4116,23 @@ struct FloorSeen {
     // Whether the path that met it is the camera's, whose own hit the floor
     // gives the backdrop it leaves showing and the coverage.
     camera: bool,
+    // The denoiser's guides the path that met it had there, and the floor's
+    // shading normal, which with what it shows are the guides where the
+    // camera sees it (catch_shadow's guide, ic:3033-3051).
+    aov_set: bool,
+    aov_albedo: vec3<f32>,
+    aov_normal: vec3<f32>,
+    shading: vec3<f32>,
 };
 
-// floor_reflection after its path (ic:3034-3054) and catch_shadow after the
-// reflection (ic:2933-2952): nothing where the path escaped at its first
-// segment; else its share - the strength, by nearness, fading by the height
-// of what it met first, weakened by Fresnel - taken from what the floor
-// shows, and added to how much of the backdrop it hides.
-fn reflected_on(floor: FloorSeen, seen: vec3<f32>, escaped: bool, depth: f32) -> Caught {
+// floor_reflection after its path (ic:3034-3054): nothing (below nought)
+// where the path escaped at its first segment; else its share - the
+// strength, by nearness, fading by the height of what it met first,
+// weakened by Fresnel.
+fn reflected_share(floor: FloorSeen, escaped: bool, depth: f32) -> f32 {
     let c = floor.catcher;
     if (escaped) {
-        return floor.caught;
+        return -1.0;
     }
     var share = clamp(c.reflections, 0.0, 1.0) * floor.near;
     if (c.fade == FADE_BY_HEIGHT) {
@@ -4103,7 +4140,7 @@ fn reflected_on(floor: FloorSeen, seen: vec3<f32>, escaped: bool, depth: f32) ->
         let t = clamp(height / max(c.reflection_fade, 1e-6), 0.0, 1.0);
         share *= 1.0 - t * t * (3.0 - 2.0 * t);
         if (share <= 0.0) {
-            return floor.caught;
+            return -1.0;
         }
     }
     if (c.reflection_fresnel != 0u) {
@@ -4111,7 +4148,17 @@ fn reflected_on(floor: FloorSeen, seen: vec3<f32>, escaped: bool, depth: f32) ->
         let m = 1.0 - cosine;
         share *= 0.04 + 0.96 * (m * m * m * m * m);
     }
+    return share;
+}
+
+// catch_shadow after the reflection (ic:2933-2952): its share
+// (reflected_share, none below nought) taken from what the floor shows, and
+// added to how much of the backdrop it hides.
+fn reflected_on(floor: FloorSeen, seen: vec3<f32>, share: f32) -> Caught {
     let caught = floor.caught;
+    if (share < 0.0) {
+        return caught;
+    }
     return Caught(lerp3(caught.radiance, seen, share), caught.coverage + share * (1.0 - caught.coverage));
 }
 
@@ -4319,6 +4366,9 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
 //#endif
     var background = vec3<f32>(0.0);
     var coverage = 0.0;
+    // The part the camera's ray met (PathResult::object_id), NO_INSTANCE
+    // where it escaped.
+    var object = NO_INSTANCE;
     // The floor a path ended on, and whether there is one.
     var floor: FloorSeen;
     var on_floor = false;
@@ -4893,6 +4943,9 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         depth = hit.t;
                     } else if (!st.reflected && !product) {
                         coverage = select(1.0, settled, settled >= 0.0);
+                        // The part the camera's ray meets (ic:1441's
+                        // object_id), for the selection's outline.
+                        object = scene_instances[hit.instance_custom_data].instance;
                     }
                     // Held out (ic:1377-1382): a hole where a path first meets
                     // it, nothing past it, and where it is the camera's, no
@@ -4972,7 +5025,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     if (at_step == 2u) {
                         share = clamp(share, 0.0, 1.0);
                         let caught = Caught(lerp3(floor.behind, c.shadow_color.xyz, share), share);
-                        floor = FloorSeen(st.radiance, st.throughput, st.rad4, st.tp4, st.alone, st.bounce, floor.behind, caught, c, normal, view, 0.0, 1.0, !st.reflected);
+                        floor = FloorSeen(st.radiance, st.throughput, st.rad4, st.tp4, st.alone, st.bounce, floor.behind, caught, c, normal, view, 0.0, 1.0, !st.reflected, st.aov_set, st.aov_albedo, st.aov_normal, raw.shading);
                         on_floor = true;
                         at_step = 8u;
                         // What the product sends onto the floor (#171,
@@ -5467,12 +5520,45 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             st.wavelength = floor_wavelength_at;
             continue;
         }
+        // The denoiser's guides the path hands on: its own, or where it
+        // ended on a floor the camera sees, the floor's.
+        var aov_set = st.aov_set;
+        var aov_albedo = st.aov_albedo;
+        var aov_normal = st.aov_normal;
+        var aov_way = st.direction;
         if (on_floor) {
             var caught = floor.caught;
+            var share = -1.0;
             if (mirror) {
-                caught = reflected_on(floor, finished(result), escaped, depth);
+                share = reflected_share(floor, escaped, depth);
+                caught = reflected_on(floor, finished(result), share);
                 wavelength = floor_wavelength;
                 alone = floor_alone;
+            }
+            if (floor.bounce == 0u) {
+                // catch_shadow's guide (ic:3033-3051, set at ic:1532): what
+                // the floor shows and its shading normal, the reflection's
+                // own guides - its path's - taken in by the reflection's share.
+                aov_set = true;
+                aov_albedo = floor.caught.radiance;
+                aov_normal = floor.shading;
+                if (share >= 0.0) {
+                    let seen_albedo = select(vec3<f32>(0.0), st.aov_albedo, st.aov_set);
+                    let seen_normal = select(-st.direction, st.aov_normal, st.aov_set);
+                    let blended = floor.shading * (1.0 - share) + seen_normal * share;
+                    let length2 = dot(blended, blended);
+                    if (length2 > 0.0 && is_finite(length2)) {
+                        aov_normal = blended / sqrt(length2);
+                    }
+                    aov_albedo = lerp3(floor.caught.radiance, seen_albedo, share);
+                }
+            } else {
+                // Met past mirrors, as the camera sees it: the guides the
+                // path had there.
+                aov_set = floor.aov_set;
+                aov_albedo = floor.aov_albedo;
+                aov_normal = floor.aov_normal;
+                aov_way = floor.view;
             }
             if (FEATURE_SPECTRAL && spectral_on) {
                 // What the floor caught, then the backdrop it leaves
@@ -5512,12 +5598,14 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 if (FEATURE_SPECTRAL && spectral_on) {
                     parked_result = spectral_rgb(st.rad4);
                 }
-                out = PathOut(finished(parked_result + split_light), background, coverage, st.wavelength, spectral_hue(st.alone));
+                out = PathOut(finished(parked_result + split_light), background, coverage, st.wavelength, spectral_hue(st.alone), select(vec3<f32>(0.0), st.aov_albedo, st.aov_set), select(-st.direction, st.aov_normal, st.aov_set), object);
                 break;
             }
             continue;
         }
-        out = PathOut(finished(result + split_light), background, coverage, wavelength, spectral_hue(alone));
+        // Guides never set: no albedo, and the way back along the path's
+        // last ray as the normal (ic:2662-2664).
+        out = PathOut(finished(result + split_light), background, coverage, wavelength, spectral_hue(alone), select(vec3<f32>(0.0), aov_albedo, aov_set), select(-aov_way, aov_normal, aov_set), object);
         break;
     }
     return out;
@@ -5550,13 +5638,21 @@ fn sample_out(pixel: u32, pixels: u32, i: u32, out: PathOut) {
         } else if (FEATURE_DISPERSION && out.wavelength > 0.0) {
             hue = max(luminance(dispersion_weight(out.wavelength)), 1e-3);
         }
-        accumulate(pixel, out.radiance, out.background, out.coverage, hue, FEATURE_SPECTRAL && spectral_on);
+        accumulate(pixel, out.radiance, out.background, out.coverage, hue, FEATURE_SPECTRAL && spectral_on, out.albedo, out.normal, out.object);
     } else {
-        let at = (i * pixels + pixel) * 2u;
-        frame_samples[at] = vec4<f32>(out.radiance, out.coverage);
-        // A spectral sample's hue, else its wavelength.
-        frame_samples[at + 1u] = vec4<f32>(out.background, select(out.wavelength, out.hue, FEATURE_SPECTRAL && spectral_on));
+        write_sample(pixel, pixels, i, out);
     }
+}
+
+// A sample written out for the processor to add up, four vec4s: its light
+// and coverage; its background and its hue (spectral) or wavelength; its
+// albedo and the part met (exact below 2^24; -1 for none); its normal.
+fn write_sample(pixel: u32, pixels: u32, i: u32, out: PathOut) {
+    let at = (i * pixels + pixel) * SAMPLE_VECTORS;
+    frame_samples[at] = vec4<f32>(out.radiance, out.coverage);
+    frame_samples[at + 1u] = vec4<f32>(out.background, select(out.wavelength, out.hue, FEATURE_SPECTRAL && spectral_on));
+    frame_samples[at + 2u] = vec4<f32>(out.albedo, select(f32(out.object), -1.0, out.object == NO_INSTANCE));
+    frame_samples[at + 3u] = vec4<f32>(out.normal, 0.0);
 }
 
 // ---- The split's pipelines (docs/07 D5, lanes.rs) -------------------------
@@ -5653,13 +5749,20 @@ fn program_main(@builtin(global_invocation_id) id: vec3<u32>) {
             } else if (FEATURE_DISPERSION && out.wavelength > 0.0) {
                 hue = max(luminance(dispersion_weight(out.wavelength)), 1e-3);
             }
-            accumulate(pixel, out.radiance, out.background, out.coverage, hue, FEATURE_SPECTRAL && spectral_on);
+            accumulate(pixel, out.radiance, out.background, out.coverage, hue, FEATURE_SPECTRAL && spectral_on, out.albedo, out.normal, out.object);
         } else {
-            let at = (i * pixels + pixel) * 2u;
-            frame_samples[at] = vec4<f32>(out.radiance, out.coverage);
-            // A spectral sample's hue, else its wavelength.
-            frame_samples[at + 1u] = vec4<f32>(out.background, select(out.wavelength, out.hue, FEATURE_SPECTRAL && spectral_on));
+            write_sample(pixel, pixels, i, out);
         }
     }
+}
+
+// A sample written out for the processor to add up (the split's
+// write_sample).
+fn write_sample(pixel: u32, pixels: u32, i: u32, out: PathOut) {
+    let at = (i * pixels + pixel) * SAMPLE_VECTORS;
+    frame_samples[at] = vec4<f32>(out.radiance, out.coverage);
+    frame_samples[at + 1u] = vec4<f32>(out.background, select(out.wavelength, out.hue, FEATURE_SPECTRAL && spectral_on));
+    frame_samples[at + 2u] = vec4<f32>(out.albedo, select(f32(out.object), -1.0, out.object == NO_INSTANCE));
+    frame_samples[at + 3u] = vec4<f32>(out.normal, 0.0);
 }
 //#endif

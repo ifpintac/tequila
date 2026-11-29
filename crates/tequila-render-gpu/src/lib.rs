@@ -63,11 +63,3 @@ pub mod transport;
 pub mod variants;
 
 pub use device::{GpuDevice, Needs};
-
-/// How many samples of its own the processor makes the denoiser's guides -
-/// each pixel's albedo and normal - from when the card renders the picture
-/// (`docs/07` R4.2): the card makes none yet (R3's tier C), and these are
-/// the processor's own, each pixel's mean over its first samples, as the
-/// application and the command line make them. Guides are clean from
-/// four samples (`tequila_denoise::GUIDES_CLEAN_AT`).
-pub const GUIDE_SAMPLES: u32 = 16;
