@@ -281,7 +281,10 @@ usage: tequila [options]
       --alpha           keep the background transparent
       --engine NAME     tequila or cycles: render with Blender's Cycles,
                         when tequila_cycles.dll is installed (default: a
-                        project's own engine, else tequila)
+                        project's own engine, else tequila; a project saved
+                        with Tequila on the graphics card renders there,
+                        on the processor where the card would make its
+                        picture otherwise)
       --device NAME     Cycles: CPU, OPTIX, CUDA; Tequila's renderer: CPU,
                         or GPU (experimental, docs/07) - or the devices
                         --devices lists, between commas: cpu, gpu:2, or a
@@ -1445,11 +1448,66 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
         (Some(devices::Asked::Chosen(choice)), Some(catalogue)) => devices::card_for(catalogue, choice),
         _ => None,
     };
-    let on_card = options.device.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("gpu")) || chosen_card.is_some();
-    let card = if on_card {
-        let wanted = chosen_card.as_ref().map(|(name, ordinal)| (name.as_str(), *ordinal));
-        let gpu = tequila_render_gpu::GpuDevice::on(tequila_render_gpu::Needs::RayQueries, wanted)
-            .map_err(|why| format!("--device {}: {why}", options.device.as_deref().unwrap_or("GPU")))?;
+    // A project saved with Tequila's renderer on the graphics card, and no
+    // --device: there, as the application renders it - on the card
+    // Preferences › Rendering chose for final renders, else the best - and
+    // on the processor, saying why, where there is no card it can use or
+    // the card would make the picture otherwise (`docs/07` R4.2).
+    let project_card = project && options.device.is_none() && options.cycles.is_none() && settings.engine == tequila_scene::render::RenderEngine::TequilaGpu;
+    let saved_card = if project_card {
+        match devices::saved_final_choice() {
+            tequila_render_core::devices::Choice::Chosen(keys) if keys.iter().all(|k| k == tequila_render_core::devices::PROCESSOR) => {
+                Err("Preferences › Rendering has final renders on the processor".to_string())
+            }
+            choice => Ok(devices::card_for(&devices::with_cards_renderer(false), &choice)),
+        }
+    } else {
+        Ok(None)
+    };
+    let on_card = options.device.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("gpu")) || chosen_card.is_some() || project_card;
+    let opened = match (on_card, &saved_card) {
+        (false, _) => None,
+        (true, Err(why)) => {
+            println!("  {why}, so the processor renders");
+            None
+        }
+        (true, Ok(saved)) => {
+            let wanted = chosen_card.as_ref().or(saved.as_ref()).map(|(name, ordinal)| (name.as_str(), *ordinal));
+            match tequila_render_gpu::GpuDevice::on(tequila_render_gpu::Needs::RayQueries, wanted) {
+                Ok(gpu) => Some(gpu),
+                Err(why) if project_card => {
+                    println!("  {why}, so the processor renders");
+                    None
+                }
+                Err(why) => return Err(format!("--device {}: {why}", options.device.as_deref().unwrap_or("GPU"))),
+            }
+        }
+    };
+    // What of the picture the card would make otherwise: said, and for the
+    // project's own engine the processor's to make.
+    let opened = opened.and_then(|gpu| {
+        let differences = tequila_render_gpu::differences::differences(
+            tequila_render_core::intersect::Intersector::scene(&intersector),
+            &context.camera,
+            &context.config,
+            &gpu.device.limits(),
+            width,
+            height,
+        );
+        if project_card && !differences.is_empty() {
+            let said: Vec<String> = differences
+                .iter()
+                .map(|d| match d.material {
+                    Some(m) => format!("material {}: {}", m + 1, d.what),
+                    None => d.what.clone(),
+                })
+                .collect();
+            println!("  the graphics card can't make this picture as the processor does yet ({}), so the processor renders", said.join("; "));
+            return None;
+        }
+        Some(gpu)
+    });
+    let card = if let Some(gpu) = opened {
         println!(
             "  on the graphics card, {}: materials, glass among them, volumes that scatter, subsurface scattering, their patterns, pictures and bumps, rounded edges, glowing parts and cut-outs, the floor and the light the product sends onto it, the lamps, background colours and backplates, depth of field, shifted, orthographic and 360-degree cameras, pixel filters, a dome of a size, parts hidden from some rays and held out, shadow links, parts and lamps that cast no shadow, IES lamps, the floor's shadows from the lamps, direct lighting off, metallic flakes, thin films, dispersion, rendering by wavelength, cutaways; caustics, fibres and Volume Maps are still to come (docs/07 R3)",
             gpu.describe()
@@ -1466,10 +1524,6 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
     } else {
         None
     };
-    // The card returns no albedo or normals yet, which the denoiser's guides
-    // are made of.
-    let denoise = denoise && card.is_none();
-
     let mut framebuffer = Framebuffer::new(width, height);
     let render_start = Instant::now();
     println!(
@@ -1498,6 +1552,23 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
     }
     println!();
     let render_time = render_start.elapsed();
+    // The card makes no albedo or normal yet, which the denoiser's guides
+    // are: the processor's, each pixel's mean over a few samples of its own
+    // (`tequila_render_gpu::GUIDE_SAMPLES`), as the application makes them.
+    let guided = (denoise && card.is_some()).then(|| {
+        let guide_start = Instant::now();
+        let count = samples.min(tequila_render_gpu::GUIDE_SAMPLES);
+        let mut guide_context = context.clone();
+        guide_context.config.adaptive_sampling_threshold = 0.0;
+        let mut guides = Framebuffer::new(width, height);
+        render_pass(&intersector, &mut guides, &guide_context, &schedule, count);
+        for (pixel, guide) in framebuffer.pixels_mut().iter_mut().zip(guides.pixels()) {
+            pixel.albedo_sum = guide.mean_albedo() * pixel.samples as f32;
+            pixel.normal_sum = guide.normal_sum;
+        }
+        println!("  the denoiser's guides from {count} samples on the processor in {:.2} s", guide_start.elapsed().as_secs_f32());
+        count
+    });
 
     let denoised = if denoise {
         let denoise_start = Instant::now();
@@ -1517,7 +1588,7 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
                         // A project's own choice; otherwise, at a final
                         // render's sample count the guides are already
                         // clean, and prefiltering them is wasted effort.
-                        prefilter_guides: tequila_denoise::prefilter_guides(if project { settings.prefilter_guides } else { samples < 64 }, samples),
+                        prefilter_guides: tequila_denoise::prefilter_guides(if project { settings.prefilter_guides } else { guided.unwrap_or(samples) < 64 }, guided.unwrap_or(samples)),
                     },
                 )
                 .ok()

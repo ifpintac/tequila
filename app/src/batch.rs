@@ -89,6 +89,10 @@ pub enum BatchEvent {
         stopped: bool,
         /// An image per light group, when the render was asked to keep them.
         relight: Option<Box<Relight>>,
+        /// Where Tequila's renderer on the graphics card was asked for:
+        /// what rendered it, "on GeForce RTX 2060", or "on the processor"
+        /// and why.
+        note: Option<String>,
     },
     Failed {
         id: u64,
@@ -563,9 +567,39 @@ fn run(
     let mut schedule = ProgressiveSchedule::default();
     schedule.update(60_000);
 
+    // Tequila's renderer on the graphics card, where it makes this picture
+    // as the processor does; else the processor, and why, which the job
+    // says when it finishes.
+    let (mut card, mut note) = match engine {
+        RenderEngine::TequilaGpu => {
+            let _ = events.send(BatchEvent::Stage { id: job.id, label: "Preparing the graphics card" });
+            let name = |m: usize| match job.material_names.get(m).filter(|n| !n.trim().is_empty()) {
+                Some(name) => format!("\u{201c}{name}\u{201d}"),
+                None => format!("material {}", m + 1),
+            };
+            let scene = tequila_render_core::intersect::Intersector::scene(&intersector);
+            let begun = Instant::now();
+            match crate::card::CardPass::start(scene, &context, (settings.width, settings.height), &job.devices, &name) {
+                Ok(pass) => {
+                    eprintln!("Tequila: the scene on {} in {:.2} s", pass.card, begun.elapsed().as_secs_f64());
+                    let note = format!("on {}", pass.card);
+                    (Some(pass), Some(note))
+                }
+                Err(why) => {
+                    eprintln!("Tequila: {why}, so the processor renders");
+                    (None, Some(format!("on the processor: {why}")))
+                }
+            }
+        }
+        _ => (None, None),
+    };
+    // The denoiser's guides - each pixel's albedo and normal - which the
+    // card does not make yet: the processor's, from a few samples of its
+    // own made beside the card's (`GUIDE_SAMPLES`).
+    let guide_samples = settings.max_samples.min(GUIDE_SAMPLES);
+
     // The rendering's own time, which the time limit is measured on.
     let started = Clock::start(hold);
-    let halt;
     // In batches rather than one sample at a time, so the progress report and
     // the cancel check cost nothing measurable next to the rendering.
     const BATCH: u32 = 2;
@@ -575,62 +609,102 @@ fn run(
     let shown = std::cell::Cell::new(None);
     let stopping = || cancel.load(Ordering::Acquire);
     let _ = events.send(BatchEvent::Stage { id: job.id, label: "Rendering" });
-    loop {
-        let (samples, converged) = region_progress(&framebuffer, context.region);
-        let elapsed = started.elapsed();
-        if let Some(reason) = settings.stop_after(samples, elapsed, converged) {
-            halt = reason;
-            break;
-        }
-        if cancel.load(Ordering::Acquire) {
-            // A cancelled render is not a failed one — it stops for the same
-            // reason a time limit stops it, and it still writes what it has.
-            halt = Halt::Time;
-            break;
-        }
-        // Paused: held here, between passes, with every sample kept, and
-        // then everything above looked at again. Its picture is made again
-        // meanwhile if the Render window wants it at another size - zoomed
-        // in to look at its pixels.
-        let paused = begun.pause_point(job.id, events, "Rendering", &|| {
-            let wanted = preview_size(settings.width, settings.height, previews.fit());
-            if let Some(size) = wanted.filter(|size| shown.get() != Some(*size)) {
+    let (halt, guides) = std::thread::scope(|scope| {
+        let guides = (card.is_some() && settings.denoise).then(|| {
+            let (intersector, context, schedule) = (&intersector, &context, &schedule);
+            scope.spawn(move || guide_pass(intersector, context, schedule, (settings.width, settings.height), guide_samples, cancel, hold))
+        });
+        let halt = loop {
+            let (samples, converged) = region_progress(&framebuffer, context.region);
+            let elapsed = started.elapsed();
+            if let Some(reason) = settings.stop_after(samples, elapsed, converged) {
+                break reason;
+            }
+            if cancel.load(Ordering::Acquire) {
+                // A cancelled render is not a failed one — it stops for the same
+                // reason a time limit stops it, and it still writes what it has.
+                break Halt::Time;
+            }
+            // Paused: held here, between passes, with every sample kept, and
+            // then everything above looked at again. Its picture is made again
+            // meanwhile if the Render window wants it at another size - zoomed
+            // in to look at its pixels.
+            let paused = begun.pause_point(job.id, events, "Rendering", &|| {
+                let wanted = preview_size(settings.width, settings.height, previews.fit());
+                if let Some(size) = wanted.filter(|size| shown.get() != Some(*size)) {
+                    previews.show(live_preview(&job, &framebuffer, size));
+                    shown.set(Some(size));
+                }
+                stopping()
+            });
+            if paused {
+                continue;
+            }
+
+            let failed = match card.as_mut() {
+                // As many samples as the card makes in about a second.
+                Some(pass) => pass.render(&mut framebuffer, settings.max_samples.saturating_sub(samples).max(1)).err(),
+                None => {
+                    let remaining = settings.max_samples.saturating_sub(samples).min(BATCH).max(1);
+                    render_pass_with_aovs(
+                        &intersector,
+                        &mut framebuffer,
+                        aovs.as_mut().map(|buffers| (buffers, &set)),
+                        &context,
+                        &schedule,
+                        remaining,
+                    );
+                    None
+                }
+            };
+            // A card that failed partway: the processor goes on from its
+            // samples, which are the ones it would have made itself.
+            if let Some(why) = failed {
+                eprintln!("Tequila: {why}, so the processor renders the rest");
+                let _ = events.send(BatchEvent::Stage { id: job.id, label: "The graphics card failed: rendering on the processor" });
+                note = Some(format!("on the processor from {samples} samples: {why}"));
+                card = None;
+                continue;
+            }
+            let _ = events.send(BatchEvent::Progress {
+                id: job.id,
+                samples: region_progress(&framebuffer, context.region).0,
+                seconds: begun.elapsed().as_secs_f64(),
+            });
+            if let Some(size) = (samples == 0 || last_preview.elapsed().as_secs_f32() >= 1.0)
+                .then(|| preview_size(settings.width, settings.height, previews.fit()))
+                .flatten()
+            {
                 previews.show(live_preview(&job, &framebuffer, size));
                 shown.set(Some(size));
+                last_preview = Instant::now();
             }
-            stopping()
+        };
+        // The card's picture done before the guides: said while they finish.
+        let guides = guides.and_then(|guides| {
+            if !guides.is_finished() {
+                let _ = events.send(BatchEvent::Stage { id: job.id, label: "Making the denoiser's guides" });
+            }
+            guides.join().ok().flatten()
         });
-        if paused {
-            continue;
-        }
-
-        let remaining = settings.max_samples.saturating_sub(samples).min(BATCH).max(1);
-        render_pass_with_aovs(
-            &intersector,
-            &mut framebuffer,
-            aovs.as_mut().map(|buffers| (buffers, &set)),
-            &context,
-            &schedule,
-            remaining,
-        );
-        let _ = events.send(BatchEvent::Progress {
-            id: job.id,
-            samples: region_progress(&framebuffer, context.region).0,
-            seconds: begun.elapsed().as_secs_f64(),
-        });
-        if let Some(size) = (samples == 0 || last_preview.elapsed().as_secs_f32() >= 1.0)
-            .then(|| preview_size(settings.width, settings.height, previews.fit()))
-            .flatten()
-        {
-            previews.show(live_preview(&job, &framebuffer, size));
-            shown.set(Some(size));
-            last_preview = Instant::now();
-        }
-    }
+        (halt, guides)
+    });
 
     let samples = region_progress(&framebuffer, context.region).0;
+    if let Some(pass) = &card {
+        eprintln!("Tequila: on {}, {}; the job {:.2} s so far", pass.card, pass.said(samples), begun.elapsed().as_secs_f64());
+    }
     let stopped = cancel.load(Ordering::Acquire);
     if stopped && samples == 0 { return Err("Cancelled before any samples were rendered".into()); }
+    // The guides in the card's pixels, as means over its samples: the
+    // denoiser reads them as the processor's own.
+    let guided = guides.map(|guides| {
+        for (pixel, guide) in framebuffer.pixels_mut().iter_mut().zip(guides.pixels()) {
+            pixel.albedo_sum = guide.mean_albedo() * pixel.samples as f32;
+            pixel.normal_sum = guide.normal_sum;
+        }
+        guides.min_samples()
+    });
     let _ = events.send(BatchEvent::Stage { id: job.id, label: if settings.denoise { "Denoising" } else { "Saving image" } });
     if let Some(buffers) = &mut aovs {
         buffers.finish(samples);
@@ -639,7 +713,7 @@ fn run(
     // ---- The file ------------------------------------------------------
     let (path, format) = output_file(&job, samples)?;
 
-    let (color, alpha) = develop(&framebuffer, settings, settings.alpha_mode.transparent_background());
+    let (color, alpha) = develop(&framebuffer, settings, settings.alpha_mode.transparent_background(), guided.unwrap_or(framebuffer.min_samples()));
     let (color, alpha) = if settings.alpha_mode == AlphaMode::Silhouette {
         let _ = events.send(BatchEvent::Stage { id: job.id, label: "Cutting out" });
         tequila_render_cpu::Silhouette::trace(&intersector, &context.camera, settings.width, settings.height, SILHOUETTE_SAMPLES, context.scene_seed)
@@ -690,7 +764,7 @@ fn run(
         _ => output.write(&path, format).map_err(|e| e.to_string())?,
     }
 
-    write_sidecars(&path, &job, settings, samples, begun.elapsed().as_secs_f64(), halt)?;
+    write_sidecars(&path, &job, settings, samples, begun.elapsed().as_secs_f64(), halt, note.as_deref())?;
 
     // ---- Render layers -------------------------------------------------
     //
@@ -714,7 +788,7 @@ fn run(
             render_pass_with_aovs(&intersector, &mut layer, None, &context, &schedule, remaining);
         }
         // A layer always carries alpha, so its colour is its foreground.
-        let (color, alpha) = develop(&layer, settings, true);
+        let (color, alpha) = develop(&layer, settings, true, layer.min_samples());
         let output = RenderOutput {
             width: settings.width,
             height: settings.height,
@@ -746,6 +820,7 @@ fn run(
         halt,
         stopped: stopped || cancel.load(Ordering::Acquire),
         relight,
+        note,
     })
 }
 
@@ -820,7 +895,7 @@ fn render_wireframe(job: &BatchJob, events: &Sender<BatchEvent>, begun: Clock) -
     let (path, format) = output_file(job, 0)?;
     output.write(&path, format).map_err(|e| e.to_string())?;
     let seconds = begun.elapsed().as_secs_f64();
-    write_sidecars(&path, job, &job.settings, 0, seconds, Halt::Samples)?;
+    write_sidecars(&path, job, &job.settings, 0, seconds, Halt::Samples, None)?;
     Ok(BatchEvent::Finished {
         id: job.id,
         path: path.to_string_lossy().to_string(),
@@ -832,6 +907,7 @@ fn render_wireframe(job: &BatchJob, events: &Sender<BatchEvent>, begun: Clock) -
         halt: Halt::Samples,
         stopped: false,
         relight: None,
+        note: None,
     })
 }
 
@@ -860,6 +936,23 @@ pub(crate) fn cycles_here() -> &'static Result<bool, String> {
 /// renders on the processor.
 pub(crate) fn engine_for(settings: &RenderSettings, layers: bool) -> (RenderEngine, Option<String>) {
     let engine = settings.engine;
+    // Tequila's renderer on the graphics card makes the image alone so far
+    // (`docs/07` R3's tier C): what else a render asks, the same renderer
+    // makes on the processor. Whether the card makes this scene's picture
+    // as the processor does is known only from the scene, when it renders
+    // (`card::CardPass::start`).
+    if engine == RenderEngine::TequilaGpu {
+        if layers || settings.region.is_some() {
+            return (RenderEngine::Tequila, Some("layers and regions are rendered on the processor for now".into()));
+        }
+        if settings.effective_write_passes() || settings.relight {
+            return (RenderEngine::Tequila, Some("passes and light groups are rendered on the processor for now".into()));
+        }
+        return match crate::card::card_here() {
+            Ok(_) => (engine, None),
+            Err(why) => (RenderEngine::Tequila, Some(format!("{why}, so the processor renders"))),
+        };
+    }
     if !engine.is_cycles() {
         return (engine, None);
     }
@@ -1366,7 +1459,7 @@ fn finish_cycles(
     }
     // The whole job's time, to its file saved, not only Cycles' part.
     let seconds = begun.elapsed().as_secs_f64();
-    write_sidecars(&path, job, settings, rendered, seconds, halt)?;
+    write_sidecars(&path, job, settings, rendered, seconds, halt, None)?;
     let relight = match (passes, groups, settings.relight) {
         (Some(passes), Some(groups), true) => {
             let _ = events.send(BatchEvent::Stage { id: job.id, label: "Keeping light groups" });
@@ -1386,6 +1479,7 @@ fn finish_cycles(
         halt,
         stopped,
         relight,
+        note: None,
     })
 }
 
@@ -1973,14 +2067,52 @@ pub(crate) fn output_alpha(settings: &RenderSettings) -> OutputAlphaMode {
     }
 }
 
+/// How many samples of its own the processor makes the denoiser's guides
+/// from when the graphics card renders the picture, made while the card
+/// renders ([`tequila_render_gpu::GUIDE_SAMPLES`]).
+const GUIDE_SAMPLES: u32 = tequila_render_gpu::GUIDE_SAMPLES;
+
+/// The processor's guides for a `width` by `height` render from `context`:
+/// `samples` of its own in every pixel, held while the job is paused, none
+/// once it is cancelled.
+fn guide_pass(
+    intersector: &EmbreeIntersector,
+    context: &RenderContext,
+    schedule: &ProgressiveSchedule,
+    (width, height): (usize, usize),
+    samples: u32,
+    cancel: &AtomicBool,
+    hold: &Hold,
+) -> Option<Framebuffer> {
+    // Every pixel to the same count, as the card fills them.
+    let mut context = context.clone();
+    context.config.adaptive_sampling_threshold = 0.0;
+    let mut guides = Framebuffer::new(width, height);
+    let stopping = || cancel.load(Ordering::Acquire);
+    let begun = Instant::now();
+    while guides.min_samples() < samples {
+        hold.wait(&stopping);
+        if stopping() {
+            return None;
+        }
+        let next = (samples - guides.min_samples()).min(2);
+        render_pass_with_aovs(intersector, &mut guides, None, &context, schedule, next);
+    }
+    eprintln!("Tequila: the denoiser's guides from {samples} samples on the processor in {:.2} s", begun.elapsed().as_secs_f64());
+    Some(guides)
+}
+
 /// The colour and coverage a file gets from an accumulation buffer:
 /// denoised when asked for, and never into the buffer itself. With
 /// `foreground`, for a file with alpha, the colour leaves the background out
 /// ([`tequila_render_core::framebuffer::Pixel::mean_foreground`]).
+/// `guided` is the samples its guides, albedo and normal, are means of: its
+/// own, or the processor's few beside the card's ([`GUIDE_SAMPLES`]).
 fn develop(
     framebuffer: &Framebuffer,
     settings: &RenderSettings,
     foreground: bool,
+    guided: u32,
 ) -> (Vec<tequila_core::spectrum::Spectrum>, Vec<f32>) {
     // Denoised for the file, never into the accumulation buffer. §13: "applied
     // for display and for output, never into the accumulation buffer" —
@@ -2004,7 +2136,7 @@ fn develop(
                         // once, against a render that took minutes.
                         quality: tequila_denoise::Quality::High,
                         strength: settings.denoise_strength,
-                        prefilter_guides: tequila_denoise::prefilter_guides(settings.prefilter_guides, framebuffer.min_samples()),
+                        prefilter_guides: tequila_denoise::prefilter_guides(settings.prefilter_guides, guided),
                     },
                 )
                 .ok()
@@ -2115,6 +2247,7 @@ fn write_sidecars(
     samples: u32,
     seconds: f64,
     halt: Halt,
+    note: Option<&str>,
 ) -> Result<(), String> {
     if !settings.write_xmp && !settings.write_text_metadata {
         return Ok(());
@@ -2147,6 +2280,10 @@ fn write_sidecars(
         );
     if let Some(clamp) = settings.clamp_indirect {
         metadata.set("SampleClamp", format!("{clamp}"));
+    }
+    // Tequila's renderer on the graphics card asked for: what rendered it.
+    if let Some(note) = note {
+        metadata.set("RenderedOn", note.strip_prefix("on ").unwrap_or(note).to_string());
     }
 
     if settings.write_text_metadata {
@@ -7763,7 +7900,9 @@ mod tests {
         assert_eq!(RenderSettings::default().engine, RenderEngine::CyclesGpu);
         for engine in RenderEngine::ALL {
             let relit = RenderSettings { engine, relight: true, ..RenderSettings::default() };
-            let by_tequila = engine == RenderEngine::Tequila || !tequila_render_cycles::has_passes() || cycles_here().is_err();
+            // Tequila's renderer on the card hands light groups to itself on
+            // the processor.
+            let by_tequila = engine.is_tequila() || !tequila_render_cycles::has_passes() || cycles_here().is_err();
             assert_eq!(engine_for(&relit, false).0 == RenderEngine::Tequila, by_tequila, "{engine:?} with light groups");
             let plain = RenderSettings { engine, ..RenderSettings::default() };
             assert_eq!(engine_for(&plain, true).0, RenderEngine::Tequila, "{engine:?} with layers");
@@ -9504,5 +9643,166 @@ mod tests {
             _ => unreachable!(),
         }
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Whether there is no card here for Tequila's renderer: the test is
+    /// skipped, or fails where `TEQUILA_REQUIRE_RAY_QUERIES=1` says there
+    /// must be one.
+    fn no_card() -> bool {
+        match crate::card::card_here() {
+            Ok(_) => false,
+            Err(why) if std::env::var("TEQUILA_REQUIRE_RAY_QUERIES").is_ok_and(|v| v == "1") => panic!("TEQUILA_REQUIRE_RAY_QUERIES is set and {why}"),
+            Err(why) => {
+                eprintln!("skipped: {why}");
+                true
+            }
+        }
+    }
+
+    /// A finished render's picture, its note and its samples.
+    fn finished(renderer: &BatchRenderer) -> (Vec<u8>, Option<String>, u32) {
+        match wait_for_finish(renderer) {
+            BatchEvent::Finished { preview, note, samples, .. } => (preview, note, samples),
+            BatchEvent::Failed { message, .. } => panic!("the job failed: {message}"),
+            _ => unreachable!(),
+        }
+    }
+
+    /// How far apart two developed pictures are, as fractions of full
+    /// scale: the mean over every channel, the most, and the share of
+    /// pixels with a channel more than 0.02 apart.
+    fn apart(a: &[u8], b: &[u8]) -> (f64, f64, f64) {
+        assert_eq!(a.len(), b.len());
+        let mut sum = 0.0;
+        let mut most = 0.0f64;
+        let mut far = 0usize;
+        for (x, y) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            let mut pixel = 0.0f64;
+            for c in 0..3 {
+                let d = (x[c] as f64 - y[c] as f64).abs() / 255.0;
+                sum += d;
+                pixel = pixel.max(d);
+            }
+            most = most.max(pixel);
+            far += (pixel > 0.02) as usize;
+        }
+        let pixels = a.len() / 4;
+        (sum / (pixels * 3) as f64, most, far as f64 / pixels as f64)
+    }
+
+    /// The parity set's bar (`tequila-render-gpu`'s `tests/parity.rs`), here
+    /// on the developed pictures: a mean difference under 0.002, and at most
+    /// 0.1% of pixels more than 0.02 apart.
+    fn within_parity((mean, most, far): (f64, f64, f64), what: &str) {
+        eprintln!("{what}: {mean:.6} apart on average, at most {most:.4}, {:.3}% of pixels more than 0.02 apart", 100.0 * far);
+        assert!(mean < 0.002, "{what}: the mean difference is {mean:.6}, not under 0.002");
+        assert!(far <= 0.001, "{what}: {:.3}% of pixels are more than 0.02 apart, more than 0.1%", 100.0 * far);
+    }
+
+    /// Tequila's renderer on the graphics card makes a queued render the
+    /// processor's picture (`docs/07` R4.2): the demo scene at 64 samples,
+    /// adaptive sampling and the denoiser off, within the parity set's bar,
+    /// and the job says the card it rendered on.
+    #[test]
+    fn a_queued_render_on_the_card_is_the_processors_picture() {
+        if no_card() {
+            return;
+        }
+        let directory = scratch("tequila-batch-card");
+        let renderer = BatchRenderer::new();
+        let settings = |engine: RenderEngine| RenderSettings {
+            engine,
+            width: 96,
+            height: 64,
+            max_samples: 64,
+            adaptive: false,
+            denoise: false,
+            filename_template: engine.key().into(),
+            ..Default::default()
+        };
+        renderer.submit(job(1, &directory, settings(RenderEngine::TequilaGpu)));
+        let (card, note, samples) = finished(&renderer);
+        renderer.submit(job(2, &directory, settings(RenderEngine::Tequila)));
+        let (processor, processor_note, _) = finished(&renderer);
+        assert_eq!(samples, 64);
+        let note = note.expect("a render on the card says what it rendered on");
+        assert!(note.starts_with("on ") && !note.starts_with("on the processor"), "{note}");
+        assert_eq!(processor_note, None, "a render on the processor says nothing new");
+        within_parity(apart(&card, &processor), &format!("the card's render {note}"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A denoised render on the card, its guides the processor's from
+    /// `GUIDE_SAMPLES` samples, against the processor's own denoised render
+    /// of the same samples, its guides from all of them: the demo scene at
+    /// 64 samples, within the parity set's bar (`docs/07` R4.2 has the
+    /// Headphones sample's measurements).
+    #[test]
+    fn a_denoised_render_on_the_card_is_the_processors_picture() {
+        if no_card() {
+            return;
+        }
+        let directory = scratch("tequila-batch-card-denoised");
+        let renderer = BatchRenderer::new();
+        let settings = |engine: RenderEngine| RenderSettings {
+            engine,
+            width: 240,
+            height: 160,
+            max_samples: 64,
+            adaptive: false,
+            denoise: true,
+            filename_template: engine.key().into(),
+            ..Default::default()
+        };
+        renderer.submit(job(4, &directory, settings(RenderEngine::TequilaGpu)));
+        let (card, note, _) = finished(&renderer);
+        renderer.submit(job(5, &directory, settings(RenderEngine::Tequila)));
+        let (processor, _, _) = finished(&renderer);
+        let note = note.unwrap_or_default();
+        assert!(note.starts_with("on ") && !note.starts_with("on the processor"), "{note}");
+        within_parity(apart(&card, &processor), &format!("denoised, the card's render with the processor's guides of {GUIDE_SAMPLES} samples"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A render the card would make otherwise than the processor - here
+    /// with photon caustics, which it leaves out - the processor renders
+    /// instead, and the job says why.
+    #[test]
+    fn a_render_the_card_would_make_otherwise_is_the_processors() {
+        if no_card() {
+            return;
+        }
+        let directory = scratch("tequila-batch-card-otherwise");
+        let renderer = BatchRenderer::new();
+        let mut asked = job(3, &directory, RenderSettings { engine: RenderEngine::TequilaGpu, width: 32, height: 24, max_samples: 4, denoise: false, ..Default::default() });
+        asked.config.caustics = true;
+        renderer.submit(asked);
+        let (_, note, samples) = finished(&renderer);
+        let note = note.expect("the job says why the processor rendered it");
+        assert!(note.starts_with("on the processor: ") && note.contains("caustic"), "{note}");
+        assert_eq!(samples, 4);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// What Tequila's renderer on the card makes alone so far - the image -
+    /// it makes; layers, regions, passes and light groups the processor
+    /// does, saying so, as it does where there is no card.
+    #[test]
+    fn the_card_engine_leaves_what_it_does_not_make_to_the_processor() {
+        use tequila_scene::render::{OutputFormat, Region};
+        let card = RenderSettings { engine: RenderEngine::TequilaGpu, ..Default::default() };
+        let (engine, why) = engine_for(&card, false);
+        match crate::card::card_here() {
+            Ok(_) => assert_eq!((engine, why), (RenderEngine::TequilaGpu, None)),
+            Err(_) => assert!(engine == RenderEngine::Tequila && why.is_some_and(|w| w.ends_with("so the processor renders"))),
+        }
+        let region = RenderSettings { region: Some(Region { x: 0, y: 0, width: 8, height: 8 }), ..card.clone() };
+        let passes = RenderSettings { write_passes: true, format: OutputFormat::Exr, ..card.clone() };
+        let relit = RenderSettings { relight: true, ..card.clone() };
+        for (settings, layers) in [(&region, false), (&passes, false), (&relit, false), (&card, true)] {
+            let (engine, why) = engine_for(settings, layers);
+            assert_eq!(engine, RenderEngine::Tequila);
+            assert!(why.is_some_and(|w| w.ends_with("on the processor for now")));
+        }
     }
 }

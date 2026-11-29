@@ -1055,8 +1055,8 @@ pub struct QueueRender {
     pub denoise: Option<bool>,
     /// Which saved camera, by index. The active one when absent.
     pub camera: Option<usize>,
-    /// The engine, by its project-file name: `tequila`, `cycles-cpu` or
-    /// `cycles-gpu`. The document's when absent.
+    /// The engine, by its project-file name: `tequila`, `tequila-gpu`,
+    /// `cycles-cpu` or `cycles-gpu`. The document's when absent.
     pub engine: Option<String>,
     /// One render for every valid combination of the configurator, each
     /// from its own camera, instead of one of the scene as it is.

@@ -442,7 +442,9 @@ class Client:
     def queue(self, **job):
         """Render in the background with the document's settings. Optional:
         name, width, height, samples, folder, filename, denoise, camera, and
-        engine ('tequila', 'cycles-cpu' or 'cycles-gpu'). With
+        engine ('tequila', 'tequila-gpu', 'cycles-cpu' or 'cycles-gpu';
+        'tequila-gpu' is Tequila's renderer on the graphics card,
+        experimental). With
         configurations=True, one job per valid combination of the
         configurator, named by its choices ({configuration} in filename).
         studio='Right' (a name or index) renders one view as that Studio

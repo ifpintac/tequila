@@ -41,9 +41,13 @@
 //! - [`variants`]: the transport kernel built with only the parts a scene
 //!   uses, which the driver compiles in a fraction of the whole kernel's
 //!   time, and gives the whole kernel's picture.
+//! - [`differences`]: what of a render the card would make otherwise than
+//!   the processor, gathered before anything is uploaded, for an
+//!   application to give such a render to the processor (R4.2).
 
 pub mod cutaways;
 pub mod device;
+pub mod differences;
 pub mod emitters;
 pub mod environment;
 pub mod harness;
@@ -59,3 +63,11 @@ pub mod transport;
 pub mod variants;
 
 pub use device::{GpuDevice, Needs};
+
+/// How many samples of its own the processor makes the denoiser's guides -
+/// each pixel's albedo and normal - from when the card renders the picture
+/// (`docs/07` R4.2): the card makes none yet (R3's tier C), and these are
+/// the processor's own, each pixel's mean over its first samples, as the
+/// application and the command line make them. Guides are clean from
+/// four samples (`tequila_denoise::GUIDES_CLEAN_AT`).
+pub const GUIDE_SAMPLES: u32 = 16;

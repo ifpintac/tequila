@@ -12,7 +12,9 @@ pub enum Needs {
     Compute,
 }
 
-/// A wgpu device and its queue, with what was chosen and why.
+/// A wgpu device and its queue, with what was chosen and why. A clone is the
+/// same device, so an application can keep one across renders.
+#[derive(Clone)]
 pub struct GpuDevice {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,

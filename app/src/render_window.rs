@@ -1693,18 +1693,34 @@ pub(crate) fn engine_choice(
     engine: tequila_scene::render::RenderEngine,
 ) -> Option<tequila_scene::render::RenderEngine> {
     use tequila_scene::render::RenderEngine;
-    let unavailable = match (engine, crate::batch::cycles_here()) {
-        (RenderEngine::Tequila, _) => None,
-        (_, Err(why)) => Some(why.clone()),
-        (RenderEngine::CyclesGpu, Ok(false)) => Some("Cycles found no graphics card it can use".to_string()),
-        _ => None,
+    let unavailable = match engine {
+        RenderEngine::Tequila => None,
+        RenderEngine::TequilaGpu => crate::card::card_here().as_ref().err().map(|why| format!("{why}.")),
+        _ => match crate::batch::cycles_here() {
+            Err(why) => Some(why.clone()),
+            Ok(false) if engine == RenderEngine::CyclesGpu => Some("Cycles found no graphics card it can use".to_string()),
+            Ok(_) => None,
+        },
     };
-    let label = egui::SelectableLabel::new(current == engine, engine.label());
+    // Experimental, and said so (`docs/07` D10).
+    let label = if engine.is_experimental() {
+        egui::SelectableLabel::new(
+            current == engine,
+            egui::RichText::new(format!("{}  ·  experimental", engine.label())),
+        )
+    } else {
+        egui::SelectableLabel::new(current == engine, engine.label())
+    };
     let response = ui.add_enabled(unavailable.is_none(), label);
     let response = match &unavailable {
         Some(why) => response.on_disabled_hover_text(why),
         None => response.on_hover_text(match engine {
             RenderEngine::Tequila => "Tequila's own path tracer, on the processor",
+            RenderEngine::TequilaGpu => {
+                "Tequila's own path tracer on the graphics card: the same picture as on the processor, made faster. \
+                 Experimental. Final renders draw on the card; the Rendered view still draws on the processor. \
+                 What the card can't make the same yet, the processor renders, and the render says why."
+            }
             RenderEngine::CyclesCpu => "Blender's Cycles, on the processor: slower, but it can hold scenes too big for the graphics card",
             RenderEngine::CyclesGpu => "Blender's Cycles, on the graphics card: usually several times faster",
         }),
@@ -1719,8 +1735,9 @@ fn engine_picker(ui: &mut egui::Ui, settings: &mut RenderSettings) {
     use tequila_scene::render::RenderEngine;
     ui.horizontal(|ui| {
         ui.label("Engine");
+        let chosen = if settings.engine.is_experimental() { format!("{}  ·  experimental", settings.engine.label()) } else { settings.engine.label().to_string() };
         egui::ComboBox::from_id_salt("render-engine")
-            .selected_text(settings.engine.label())
+            .selected_text(chosen)
             .show_ui(ui, |ui| {
                 for engine in RenderEngine::ALL {
                     if let Some(picked) = engine_choice(ui, settings.engine, engine) {
