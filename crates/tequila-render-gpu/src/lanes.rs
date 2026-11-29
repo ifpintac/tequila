@@ -78,6 +78,9 @@ const OPTIONAL: &[(&str, &str, &str, &str)] = &[
     // and frame are a surface's.
     ("LightSampleAt", "bsdf", "!v.medium", ""),
     ("LightSampleAt", "f", "!v.medium", ""),
+    // What only a cutter's cap keeps in a hit.
+    ("RayIntersection", "geometry_index", "v.primitive_index == CAP_PRIMITIVE", ""),
+    ("RayIntersection", "object_to_world", "v.primitive_index == CAP_PRIMITIVE", ""),
 ];
 
 /// Every variable a lane keeps: where it is declared, its name, its WGSL
@@ -177,6 +180,10 @@ const RAY_INTERSECTION: &[(&str, &str)] = &[
     ("instance_custom_data", "u32"),
     ("primitive_index", "u32"),
     ("barycentrics", "vec2<f32>"),
+    // A cutter's cap (cut_judge): its material, and its normal, point and
+    // magnitude in the first three columns.
+    ("geometry_index", "u32"),
+    ("object_to_world", "mat4x3<f32>"),
 ];
 
 /// The request a lane leaves for the programs (`program_main`), in its

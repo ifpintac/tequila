@@ -142,9 +142,11 @@ impl KernelFeatures {
     /// The light the product sends onto a floor that shows it: its open
     /// irradiance and its path towards the product.
     pub const PRODUCT_LIGHT: KernelFeatures = part(32);
+    /// Cutaway volumes: every walk's query past what they cut, their caps.
+    pub const CUTAWAYS: KernelFeatures = part(33);
 
     /// Each part, with its constant's name in `features.wgsl`.
-    pub const NAMED: [(KernelFeatures, &'static str); 33] = [
+    pub const NAMED: [(KernelFeatures, &'static str); 34] = [
         (Self::GLASS, "FEATURE_GLASS"),
         (Self::PANES, "FEATURE_PANES"),
         (Self::CUTOUTS, "FEATURE_CUTOUTS"),
@@ -178,6 +180,7 @@ impl KernelFeatures {
         (Self::SCATTERING, "FEATURE_SCATTERING"),
         (Self::SUBSURFACE, "FEATURE_SUBSURFACE"),
         (Self::PRODUCT_LIGHT, "FEATURE_PRODUCT_LIGHT"),
+        (Self::CUTAWAYS, "FEATURE_CUTAWAYS"),
     ];
 
     /// The instructions' constant in `features.wgsl`.
@@ -324,6 +327,9 @@ impl KernelFeatures {
         // The floor's light from the product (the frame's
         // SCENE_PRODUCT_LIGHT, which a catcher's product_light sets).
         keep(r.glass_flags & SCENE_PRODUCT_LIGHT != 0 && r.instances.iter().any(|i| i.catcher != NO_CATCHER), Self::PRODUCT_LIGHT);
+        // cut_judge at walk_ray's query (the frame's `cutters`, which the
+        // scene's cutters set).
+        keep(r.cutters, Self::CUTAWAYS);
         // A floor under a dome of a size keeps the programs' interpreter
         // too, whether a program runs or not: without it the floor's
         // shadow under the dome came out otherwise (finite_dome: 7,269 of
@@ -407,6 +413,8 @@ pub struct SceneRecords<'a> {
     pub lamps_met_past: bool,
     /// Whether the glowing triangles' tree has leaves.
     pub emitters: bool,
+    /// Whether the card cuts by cutaway volumes (`FrameParams::cutters`).
+    pub cutters: bool,
     /// `FrameParams::glass_flags` as the scene sets them, whatever the
     /// configuration: `SCENE_TRANSMITS`, `SCENE_PANES`, `SCENE_CUTOUTS`,
     /// `SCENE_CUT_PROGRAMS`, `SCENE_BACKGROUND_COLOUR`, `SCENE_BACKPLATE`,
@@ -588,7 +596,7 @@ mod tests {
     }
 
     fn features(materials: &[GpuMaterial], programs: &ProgramTable, instances: &[GpuInstance], meshes: &[GpuMesh], lamps: u32, emitters: bool, glass_flags: u32) -> KernelFeatures {
-        KernelFeatures::of(&SceneRecords { materials, programs, instances, meshes, lamps, lamp_flags: 0, lamps_met_past: false, emitters, glass_flags })
+        KernelFeatures::of(&SceneRecords { materials, programs, instances, meshes, lamps, lamp_flags: 0, lamps_met_past: false, emitters, cutters: false, glass_flags })
     }
 
     /// A program of one instruction `op` with `operands` operands, writing

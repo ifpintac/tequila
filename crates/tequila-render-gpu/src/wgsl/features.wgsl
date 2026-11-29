@@ -115,3 +115,6 @@ override FEATURE_SUBSURFACE: bool = true;
 // would get in the open, and a path of its own from the floor towards the
 // product.
 override FEATURE_PRODUCT_LIGHT: bool = true;
+// Cutaway volumes: every walk's query past the surfaces inside them, a
+// cutter's boundary inside a part met as the part's cap.
+override FEATURE_CUTAWAYS: bool = true;
