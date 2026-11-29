@@ -35,15 +35,30 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// reaches, so both draw the same samples in the same order, and the two
 /// should be one picture to the bit. How many pixels are apart, and by how
 /// much; asserted at the end of the shot, once its parity is said.
+///
+/// The whole kernel is the one a scene is started with: split where the
+/// card takes the split's pipelines (`docs/07` D5), as one pipeline where it
+/// does not. On an NVIDIA card the whole kernel as one pipeline compiles in
+/// 104 s and renders about a thousand times slower since main's correctly
+/// rounded square root (`docs/07` R3, the split), and four scenes at once
+/// ran past Windows' two seconds until the card dropped out.
 fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
     // The scene's variant, widened to what the frame's camera reaches.
     let variant = renderer.kernel | renderer.frame_features(settings, card.width, card.height);
+    let split = tequila_render_gpu::transport::split_fits(&renderer.gpu);
     {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        renderer.set_kernel(KernelFeatures::ALL);
+        if split {
+            renderer.set_split_edited(KernelFeatures::ALL, &|source| source);
+        } else {
+            renderer.set_kernel(KernelFeatures::ALL);
+        }
     }
     let mut whole = Framebuffer::new(card.width, card.height);
     renderer.render_pass(&mut whole, settings, samples);
+    if split {
+        renderer.set_split(false);
+    }
     let bits = |p: &tequila_render_core::framebuffer::Pixel| {
         [p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(), p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples]
     };
@@ -59,13 +74,55 @@ fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Frame
     }
     let n = card.pixels().len() as f64;
     eprintln!(
-        "{name}: its kernel keeps {}; {differing} pixels apart from the whole kernel's picture (mean {:.6} against {:.6}, mean |difference| {:.2e}, worst {:.2e})",
+        "{name}: its kernel keeps {}; {differing} pixels apart from the whole kernel's picture{} (mean {:.6} against {:.6}, mean |difference| {:.2e}, worst {:.2e})",
         variant.names(),
+        if split { ", split" } else { "" },
         mean_variant / (3.0 * n),
         mean_whole / (3.0 * n),
         sum / n,
         worst
     );
+    differing
+}
+
+/// The samples of each scene the split is held to the variant over: its
+/// first, every pixel's, a path each through every part the scene reaches.
+/// The split renders walks many times slower (`docs/07` R3, the split), and
+/// all 256 of a subsurface wall's took the set from 35 minutes to hours;
+/// `tests/split.rs` holds six scenes' every sample.
+const SPLIT_SAMPLES: u32 = 16;
+
+/// The picture the scene's variant gives split into its pipelines (`docs/07`
+/// D5, `tequila_render_gpu::lanes`), against the variant's as one pipeline,
+/// over its first [`SPLIT_SAMPLES`] samples: a lane carries every variable
+/// from one pipeline to the next unchanged, so both trace the same paths
+/// with the same draws, and the two should be one picture to the bit. How
+/// many pixels are apart.
+fn same_split(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
+    let samples = samples.min(SPLIT_SAMPLES);
+    if !tequila_render_gpu::transport::split_fits(&renderer.gpu) {
+        eprintln!("{name}: this card does not take the split's pipelines; its whole kernel is one pipeline");
+        return 0;
+    }
+    {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Back to the scene's own variant.
+        renderer.set_kernel(KernelFeatures::NONE);
+    }
+    let mut one = Framebuffer::new(card.width, card.height);
+    renderer.render_pass(&mut one, settings, samples);
+    {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        renderer.set_split(true);
+    }
+    let mut split = Framebuffer::new(card.width, card.height);
+    renderer.render_pass(&mut split, settings, samples);
+    renderer.set_split(false);
+    let bits = |p: &tequila_render_core::framebuffer::Pixel| {
+        [p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(), p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples]
+    };
+    let differing = one.pixels().iter().zip(split.pixels()).filter(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).count();
+    eprintln!("{name}: split into its pipelines, {differing} pixels apart from its picture as one over its first {samples} samples");
     differing
 }
 
@@ -742,6 +799,7 @@ fn same_shot(mut scene: Shot) {
     renderer.render_pass(&mut card, &settings, scene.samples);
     let card_time = started.elapsed();
     let apart = same_as_the_whole_kernel(name, &mut renderer, &card, &settings, scene.samples);
+    let split_apart = same_split(name, &mut renderer, &card, &settings, scene.samples);
 
     let started = std::time::Instant::now();
     let intersector = EmbreeIntersector::build(&Device::shared().expect("an Embree device"), snapshot).expect("builds");
@@ -873,6 +931,7 @@ fn same_shot(mut scene: Shot) {
     // the same shadow, is 0.0015 here and passes the colour's bar.
     assert!(alpha_mean < 1e-4, "{name}: the alpha's mean absolute difference is {alpha_mean:.6}, not under 0.0001");
     assert_eq!(apart, 0, "{name}: the scene's variant of the kernel is not the whole kernel's picture at {apart} pixels");
+    assert_eq!(split_apart, 0, "{name}: the scene's variant split into its pipelines is not its picture at {split_apart} pixels");
 }
 
 /// The card adding its samples up, firefly rejection and all, gives the
@@ -1126,6 +1185,7 @@ fn bevel_wall(variant: usize) {
 fn a_bevel_wall_is_the_processors_picture() {
     bevel_wall(0);
 }
+
 
 #[test]
 fn another_bevel_wall_is_the_processors_picture() {

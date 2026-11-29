@@ -2,10 +2,12 @@
 //! (`docs/07` §7: one generic interpreter, one call site, so the kernel does
 //! not grow with every material). The driver keeps what it compiled, so the
 //! kernel is salted to be a new one each time; the time is printed, and held
-//! under a generous ceiling that a kernel which had doubled would break.
+//! under a generous ceiling that a kernel which had doubled would break. The
+//! whole kernel is built split (`docs/07` D5): its pipelines, compiled at
+//! once, are what a cold build waits on.
 
 use tequila_render_gpu::device::{self, Needs};
-use tequila_render_gpu::transport::{cold_compile_time, cold_compile_time_edited, cold_compile_time_edited_of, cold_compile_time_of, compile_time_of, GpuRenderer};
+use tequila_render_gpu::transport::{cold_compile_time, cold_compile_time_edited, cold_compile_time_edited_of, cold_compile_time_of, cold_split_compile_time_of, compile_time_of, GpuRenderer};
 use tequila_render_gpu::variants::KernelFeatures;
 use tequila_scene::parity;
 use tequila_scene::snapshot::{snapshot, MeshCache};
@@ -20,9 +22,60 @@ fn the_transport_kernel_compiles_in_reasonable_time() {
     let (snapshot, _) = snapshot(&document, environment, &mut MeshCache::new());
     let renderer = GpuRenderer::new(gpu, &snapshot);
     let salt = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() ^ d.as_secs() as u32);
-    let times: Vec<f64> = (0..2).map(|i| cold_compile_time(&renderer, salt.wrapping_add(i)).as_secs_f64()).collect();
-    eprintln!("the transport kernel compiles cold in {:.2} s and {:.2} s", times[0], times[1]);
+    // As the renderer builds it: split where the card takes the split's
+    // pipelines, else one pipeline.
+    let split = tequila_render_gpu::transport::split_fits(&renderer.gpu);
+    let times: Vec<f64> = (0..2)
+        .map(|i| if split { cold_split_compile_time_of(&renderer, salt.wrapping_add(i), KernelFeatures::ALL) } else { cold_compile_time(&renderer, salt.wrapping_add(i)) }.as_secs_f64())
+        .collect();
+    eprintln!("the transport kernel{} compiles cold in {:.2} s and {:.2} s", if split { ", split," } else { "" }, times[0], times[1]);
     assert!(times.iter().all(|t| *t < 60.0), "the transport kernel takes {times:?} s to compile");
+}
+
+/// The whole kernel as one pipeline, as it was before the split and as the
+/// differential tests still build it, against the split; and, where
+/// `TEQUILA_KERNEL_BEFORE` names another joined source (main's, say), that
+/// kernel as one pipeline, which is what the 60 s ceiling held before the
+/// split. Interleaved, every other round in the opposite order
+/// (`TEQUILA_COMPILE_ROUNDS`, 3), the medians and each one's share of the
+/// first at the end. Run by hand: `cargo test --test compile_time --
+/// --ignored --nocapture one_and_split`.
+#[test]
+#[ignore]
+fn the_whole_kernel_as_one_and_split() {
+    let Some(renderer) = renderer_for("grey_product") else { return };
+    let renderer = &renderer;
+    let salt = salt();
+    let rounds: u32 = std::env::var("TEQUILA_COMPILE_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let before = std::env::var("TEQUILA_KERNEL_BEFORE").ok().map(|path| std::fs::read_to_string(path).expect("the kernel before reads"));
+    let mut cases: Vec<(String, Box<dyn Fn(u32) -> std::time::Duration + '_>)> = Vec::new();
+    if let Some(before) = before {
+        cases.push(("before, one pipeline".to_string(), Box::new(move |s| cold_compile_time_edited_of(renderer, s, &|_| before.clone(), KernelFeatures::ALL))));
+    }
+    cases.push(("one pipeline".to_string(), Box::new(move |s| cold_compile_time(renderer, s))));
+    cases.push(("split".to_string(), Box::new(move |s| cold_split_compile_time_of(renderer, s, KernelFeatures::ALL))));
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); cases.len()];
+    for round in 0..rounds {
+        let mut order: Vec<usize> = (0..cases.len()).collect();
+        if round % 2 == 1 {
+            order.reverse();
+        }
+        for k in order {
+            let s = salt.wrapping_add((round * cases.len() as u32 + k as u32) * 7919);
+            let t = (cases[k].1)(s).as_secs_f64();
+            eprintln!("round {round}, {}: {t:.2} s", cases[k].0);
+            times[k].push(t);
+        }
+    }
+    let median = |t: &Vec<f64>| {
+        let mut t = t.clone();
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2]
+    };
+    let first = median(&times[0]);
+    for ((name, _), t) in cases.iter().zip(&times) {
+        eprintln!("the whole kernel, {name}: median {:.2} s of {:?}, {:.2} of the first", median(t), t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>(), median(t) / first);
+    }
 }
 
 /// What each part of the material programs costs the kernel's cold compile,
@@ -307,6 +360,24 @@ fn renderer_for(name: &str) -> Option<GpuRenderer> {
     let environment = environments.environment(&document.environment);
     let (snapshot, _) = snapshot(&document, environment, &mut cache);
     Some(GpuRenderer::with_kernel(gpu, &snapshot, Some(KernelFeatures::ALL)))
+}
+
+/// Each joined source in `TEQUILA_KERNEL_FILES` (separated by `;`) as the
+/// whole kernel as one pipeline, cold, once each: for weighing ways to write
+/// a part of the kernel against the compiler (`docs/07` R3, the split: the
+/// square root). Run by hand: `cargo test --test compile_time -- --ignored
+/// --nocapture kernel_files`.
+#[test]
+#[ignore]
+fn the_kernel_files_compile_in() {
+    let Some(renderer) = renderer_for("grey_product") else { return };
+    let salt = salt();
+    let files = std::env::var("TEQUILA_KERNEL_FILES").expect("TEQUILA_KERNEL_FILES names the joined sources");
+    for (k, path) in files.split(';').enumerate() {
+        let text = std::fs::read_to_string(path).expect("the joined source reads");
+        let t = cold_compile_time_edited_of(&renderer, salt.wrapping_add(k as u32 * 7919), &|_| text.clone(), KernelFeatures::ALL).as_secs_f64();
+        eprintln!("{path}: {t:.2} s");
+    }
 }
 
 fn salt() -> u32 {
