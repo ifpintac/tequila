@@ -31,6 +31,7 @@ mod composition;
 mod scripting_tab;
 mod batch;
 mod camera_tab;
+mod card;
 mod environment_tab;
 mod focus_pick;
 mod gizmo_ui;
@@ -4125,6 +4126,9 @@ impl TequilaApp {
             let on = match engine {
                 _ if fell_back => "Tequila",
                 tequila_scene::render::RenderEngine::Tequila => "Tequila",
+                // Final renders on the card; the view, on the processor until
+                // it is drawn there too (`docs/07` R4.3).
+                tequila_scene::render::RenderEngine::TequilaGpu => "Tequila · processor",
                 tequila_scene::render::RenderEngine::CyclesCpu => "Cycles · processor",
                 tequila_scene::render::RenderEngine::CyclesGpu => "Cycles · graphics card",
             };
@@ -6591,6 +6595,7 @@ impl TequilaApp {
                     halt,
                     stopped,
                     relight,
+                    note,
                 } => {
                     if let Some(relight) = relight {
                         self.render_window.set_relight(relight);
@@ -6612,6 +6617,16 @@ impl TequilaApp {
                             tequila_scene::render::Halt::Time => "stopped on time".into(),
                             tequila_scene::render::Halt::Converged => "converged".into(),
                         }};
+                        // Tequila's renderer on the graphics card asked for:
+                        // what rendered it, and why where it was the processor,
+                        // which is said as it finishes too: the job leaves the
+                        // queue for the gallery, and its message with it.
+                        if let Some(note) = note {
+                            if let Some(why) = note.strip_prefix("on the processor") {
+                                self.toasts.info(format!("{}: rendered on the processor{why}.", job.name));
+                            }
+                            job.message = if job.message.is_empty() { note } else { format!("{note} · {}", job.message) };
+                        }
                     }
                     let texture = (width > 0 && height > 0).then(|| {
                         ctx.load_texture(

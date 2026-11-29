@@ -177,8 +177,13 @@ pub struct Region {
 /// Which path tracer renders the final image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RenderEngine {
-    /// Tequila's own.
+    /// Tequila's own, on the processor.
     Tequila,
+    /// Tequila's own on the graphics card (`docs/07` R4), experimental: the
+    /// processor's picture, made on the card. What the card cannot make as
+    /// the processor makes it, and a render on a machine without a card it
+    /// can use, the processor renders (the app's `batch::engine_for`).
+    TequilaGpu,
     /// Cycles, Blender's path tracer, on the processor.
     CyclesCpu,
     /// Cycles on the graphics card: the default. Where there is no
@@ -190,12 +195,13 @@ pub enum RenderEngine {
 }
 
 impl RenderEngine {
-    pub const ALL: [RenderEngine; 3] = [RenderEngine::Tequila, RenderEngine::CyclesCpu, RenderEngine::CyclesGpu];
+    pub const ALL: [RenderEngine; 4] = [RenderEngine::Tequila, RenderEngine::TequilaGpu, RenderEngine::CyclesCpu, RenderEngine::CyclesGpu];
 
     /// How it is written in a project file.
     pub fn key(self) -> &'static str {
         match self {
             RenderEngine::Tequila => "tequila",
+            RenderEngine::TequilaGpu => "tequila-gpu",
             RenderEngine::CyclesCpu => "cycles-cpu",
             RenderEngine::CyclesGpu => "cycles-gpu",
         }
@@ -208,13 +214,26 @@ impl RenderEngine {
     pub fn label(self) -> &'static str {
         match self {
             RenderEngine::Tequila => "Tequila",
+            RenderEngine::TequilaGpu => "Tequila (graphics card)",
             RenderEngine::CyclesCpu => "Cycles (processor)",
             RenderEngine::CyclesGpu => "Cycles (graphics card)",
         }
     }
 
     pub fn is_cycles(self) -> bool {
-        self != RenderEngine::Tequila
+        matches!(self, RenderEngine::CyclesCpu | RenderEngine::CyclesGpu)
+    }
+
+    /// Tequila's own renderer, on the processor or on the graphics card:
+    /// one picture either way.
+    pub fn is_tequila(self) -> bool {
+        matches!(self, RenderEngine::Tequila | RenderEngine::TequilaGpu)
+    }
+
+    /// Still being brought up, and said so wherever it is chosen
+    /// (`docs/07` D10).
+    pub fn is_experimental(self) -> bool {
+        self == RenderEngine::TequilaGpu
     }
 
     /// The Cycles device it renders on. On the graphics card: Metal on a Mac;

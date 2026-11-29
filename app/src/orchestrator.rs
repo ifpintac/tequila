@@ -792,7 +792,7 @@ fn render_loop(shared: Arc<Shared>) {
             // denoiser, made the first time such a view is asked for, denoises
             // its frames, and lets a still view be traced at the screen's own
             // pixels (`RenderRequest::traced_size`).
-            if request.shading == Shading::Rendered && request.engine == tequila_scene::render::RenderEngine::Tequila && gpu_denoiser.is_none() {
+            if request.shading == Shading::Rendered && request.engine.is_tequila() && gpu_denoiser.is_none() {
                 gpu_denoiser = tequila_denoise::GpuDenoiser::shared().ok();
             }
             let sharp = gpu_denoiser.is_some();

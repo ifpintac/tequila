@@ -108,7 +108,9 @@ pub fn session_label(catalogue: &Catalogue, devices: &[(String, String, String)]
 /// traced on GeForce RTX 2060", "Path traced on the processor".
 pub fn path_traced(engine: RenderEngine, on: &str) -> String {
     match (engine, on) {
-        (RenderEngine::Tequila, _) | (_, "processor") => "Path traced on the processor".to_string(),
+        // Tequila's renderer on the card draws final renders there; the view
+        // is still drawn on the processor (`docs/07` R4.3).
+        (RenderEngine::Tequila | RenderEngine::TequilaGpu, _) | (_, "processor") => "Path traced on the processor".to_string(),
         (_, "") => "Path traced".to_string(),
         (_, on) => format!("Path traced on {on}"),
     }
@@ -149,6 +151,26 @@ pub fn render_window_line(ui: &mut egui::Ui, settings: &tequila_scene::render::R
     let (engine, _) = crate::batch::engine_for(settings, !settings.layers.is_empty());
     let (said, notes) = match engine {
         RenderEngine::Tequila => ("Renders on the processor.".to_string(), Vec::new()),
+        // The card the choice names, else the best there is; where the
+        // scene asks what the card can't make the same yet, the render
+        // says so and the processor makes it.
+        RenderEngine::TequilaGpu => match (choice, crate::card::card_here()) {
+            (Choice::Auto, Ok(card)) => (format!("Renders on {card}."), Vec::new()),
+            _ => match catalogue_now() {
+                Some(catalogue) => {
+                    let resolved = catalogue.resolve(choice);
+                    let card = resolved.keys.iter().find(|k| k.as_str() != tequila_render_core::devices::PROCESSOR).and_then(|k| catalogue.card(k));
+                    match card {
+                        Some(card) => (format!("Renders on {}.", card.name), Vec::new()),
+                        None => ("Renders on the processor: Preferences › Rendering has final renders there.".to_string(), Vec::new()),
+                    }
+                }
+                None => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                    ("Looking for this computer's devices…".to_string(), Vec::new())
+                }
+            },
+        },
         RenderEngine::CyclesCpu => ("Renders on the processor.".to_string(), Vec::new()),
         RenderEngine::CyclesGpu => match catalogue_now() {
             Some(catalogue) => {

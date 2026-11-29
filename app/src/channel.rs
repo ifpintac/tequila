@@ -1413,7 +1413,7 @@ fn queue(app: &mut TequilaApp, job: &tequila_scripting::protocol::QueueRender) -
     }
     if let Some(engine) = &job.engine {
         let Some(engine) = tequila_scene::render::RenderEngine::from_key(engine) else {
-            return Reply::Failed(format!("`{engine}` is not an engine: tequila, cycles-cpu or cycles-gpu"));
+            return Reply::Failed(format!("`{engine}` is not an engine: tequila, tequila-gpu, cycles-cpu or cycles-gpu"));
         };
         settings.engine = engine;
     }
