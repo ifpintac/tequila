@@ -189,9 +189,11 @@ const LAMPS_UNSAMPLED: u32 = 128u;
 const LAMPS_SKY_PAST_FLOORS: u32 = 256u;
 
 @group(3) @binding(0) var<uniform> frame: FrameParams;
-// Two vec4s a sample: radiance (and in w, 1 if the camera ray met
-// geometry), then the background a camera ray saw.
+// SAMPLE_VECTORS vec4s a sample: radiance (and in w, 1 if the camera ray
+// met geometry), the background a camera ray saw (and in w its hue or
+// wavelength), the denoiser's albedo (and in w the part met), its normal.
 @group(3) @binding(1) var<storage, read_write> frame_samples: array<vec4<f32>>;
+const SAMPLE_VECTORS: u32 = 4u;
 
 // Framebuffer's Pixel, as far as this transport fills it.
 struct PixelSums {
@@ -204,7 +206,13 @@ struct PixelSums {
     squares_high: f32,
     squares_low: f32,
     samples: u32,
-    _pad: u32,
+    // The part the first sample's camera ray met (Pixel::first_instance),
+    // NO_INSTANCE for none.
+    first_instance: u32,
+    // The denoiser's guides, summed (Pixel's albedo_sum and normal_sum); w
+    // unused.
+    albedo: vec4<f32>,
+    normal: vec4<f32>,
 };
 
 @group(3) @binding(2) var<storage, read_write> frame_pixels: array<PixelSums>;
@@ -218,11 +226,14 @@ fn luminance(c: vec3<f32>) -> f32 {
     return 0.2722287 * c.x + 0.6740818 * c.y + 0.0536895 * c.z;
 }
 
-// Pixel::accumulate_with for a sample with no hue, no wavelength and no
-// clamp: firefly rejection (k = 8 deviations, from the 16th sample on)
+// Pixel::accumulate_with for a sample with no clamp, its guides and the
+// part its first sample met too: firefly rejection (k = 8 deviations, from the 16th sample on)
 // judging only what the path found beyond the background.
-fn accumulate(pixel: u32, radiance_in: vec3<f32>, background: vec3<f32>, coverage: f32, hue: f32, signed: bool) {
+fn accumulate(pixel: u32, radiance_in: vec3<f32>, background: vec3<f32>, coverage: f32, hue: f32, signed: bool, albedo: vec3<f32>, normal: vec3<f32>, object: u32) {
     var p = frame_pixels[pixel];
+    if (p.samples == 0u) {
+        p.first_instance = object;
+    }
     var radiance = radiance_in;
     if ((frame.mode & 2u) != 0u && p.samples >= 16u) {
         // A spectral sample's kept signed (`signed`): its wavelengths can
@@ -254,6 +265,8 @@ fn accumulate(pixel: u32, radiance_in: vec3<f32>, background: vec3<f32>, coverag
     let t = p.squares_high + y;
     p.squares_low = (t - p.squares_high) - y;
     p.squares_high = t;
+    p.albedo = vec4<f32>(p.albedo.xyz + albedo, 0.0);
+    p.normal = vec4<f32>(p.normal.xyz + normal, 0.0);
     p.samples += 1u;
     frame_pixels[pixel] = p;
 }

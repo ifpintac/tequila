@@ -10,7 +10,7 @@ use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::settings::IntegratorConfig;
 
 use crate::textures::CardPictures;
-use crate::transport::{camera_limits, floor_limits, glass_limits, lower_programs_with, part_limits, pictures_on, PixelSums};
+use crate::transport::{camera_limits, floor_limits, glass_limits, lower_programs_with, part_limits, pictures_on, GpuRenderer, PixelSums};
 
 /// One way the card would render a scene otherwise than the processor.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,9 +40,35 @@ pub fn differences(scene: &SceneSnapshot, camera: &Camera, config: &IntegratorCo
         .chain(crate::lights::lamp_limits(scene, config))
         .chain(glass_limits(scene, config))
         .chain(crate::textures::texture_limits(scene, config))
-        .chain(part_limits(scene, config))
-        .chain(camera_limits(camera, config));
+        .chain(part_limits(scene, config));
     found.extend(said.map(|what| Difference { material: None, what: what.to_string() }));
+    found.extend(of_the_frame(camera, config, limits, width, height));
+    found
+}
+
+/// [`differences`] for a frame of the scene `renderer` is set up for, which
+/// knows what of the scene the limits read, and whose materials' programs
+/// were settled when it was (a refused one is the processor's from the
+/// start): what changes with the frame - the configuration, the camera and
+/// the size. Cheap enough for every frame of a view.
+pub fn of_frame(renderer: &GpuRenderer, camera: &Camera, config: &IntegratorConfig, width: usize, height: usize) -> Vec<Difference> {
+    let said = renderer
+        .floor_limits(config)
+        .into_iter()
+        .chain(renderer.lamp_limits(config))
+        .chain(renderer.glass_limits(config))
+        .chain(renderer.texture_limits(config))
+        .chain(renderer.part_limits(config));
+    let mut found: Vec<Difference> = said.map(|what| Difference { material: None, what: what.to_string() }).collect();
+    found.extend(of_the_frame(camera, config, &renderer.gpu.device.limits(), width, height));
+    found
+}
+
+/// What of a frame, whatever the scene, the card makes otherwise: the
+/// camera's limits, a frame too large for its buffers, and the floor's
+/// reflection alone.
+fn of_the_frame(camera: &Camera, config: &IntegratorConfig, limits: &wgpu::Limits, width: usize, height: usize) -> Vec<Difference> {
+    let mut found: Vec<Difference> = camera_limits(camera, config).into_iter().map(|what| Difference { material: None, what: what.to_string() }).collect();
     // Each pixel's sums are on the card for the whole pass
     // (`GpuRenderer::render_pass`), in one buffer.
     let bytes = (width as u64) * (height as u64) * std::mem::size_of::<PixelSums>() as u64;

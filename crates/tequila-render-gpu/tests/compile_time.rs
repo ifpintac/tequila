@@ -7,7 +7,7 @@
 //! once, are what a cold build waits on.
 
 use tequila_render_gpu::device::{self, Needs};
-use tequila_render_gpu::transport::{cold_compile_time, cold_compile_time_edited, cold_compile_time_edited_of, cold_compile_time_of, cold_split_compile_time_of, compile_time_of, GpuRenderer};
+use tequila_render_gpu::transport::{cold_compile_time, cold_compile_time_edited, cold_compile_time_edited_of, cold_compile_time_of, cold_split_compile_time_edited_of, cold_split_compile_time_of, compile_time_of, GpuRenderer};
 use tequila_render_gpu::variants::KernelFeatures;
 use tequila_scene::parity;
 use tequila_scene::snapshot::{snapshot, MeshCache};
@@ -963,5 +963,44 @@ fn what_cutaways_cost_to_compile() {
     for ((name, _, _), mut t) in cases.iter().zip(times) {
         t.sort_by(f64::total_cmp);
         eprintln!("{name}: median {:.2} s of {:?}", t[t.len() / 2], t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>());
+    }
+}
+
+/// What the denoiser's guides cost the whole kernel's cold compile, split as
+/// the renderer builds it (`docs/07` R4.3): the kernel as it is against the
+/// kernel with the stack's albedo at the guides' vertex left out (an
+/// albedo of nought there), the one piece of shading the guides add.
+/// Interleaved, every other round in the opposite order
+/// (`TEQUILA_COMPILE_ROUNDS`, 3), the medians at the end. Run by hand:
+/// `cargo test --test compile_time -- --ignored --nocapture what_the_guides`.
+#[test]
+#[ignore]
+fn what_the_guides_cost_to_compile() {
+    let Some(renderer) = renderer_for("grey_product") else { return };
+    let salt = salt();
+    let rounds: u32 = std::env::var("TEQUILA_COMPILE_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let without = |source: String| {
+        let at = "(*st).aov_albedo = openpbr_albedo(bsdf, wo);";
+        assert!(source.contains(at), "the guides' albedo is where this test looks for it");
+        source.replace(at, "(*st).aov_albedo = vec3<f32>(0.0);")
+    };
+    let mut times = [Vec::new(), Vec::new()];
+    for round in 0..rounds {
+        let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+        for k in order {
+            let s = salt.wrapping_add((round * 2 + k as u32) * 7919);
+            let t = if k == 0 {
+                cold_split_compile_time_edited_of(&renderer, s, &|source| source, KernelFeatures::ALL)
+            } else {
+                cold_split_compile_time_edited_of(&renderer, s, &without, KernelFeatures::ALL)
+            }
+            .as_secs_f64();
+            eprintln!("round {round}, {}: {t:.2} s", ["with the guides", "without their albedo"][k]);
+            times[k].push(t);
+        }
+    }
+    for (name, mut t) in ["with the guides", "without their albedo"].into_iter().zip(times) {
+        t.sort_by(f64::total_cmp);
+        eprintln!("the whole kernel split, {name}: median {:.2} s of {:?}", t[t.len() / 2], t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>());
     }
 }
