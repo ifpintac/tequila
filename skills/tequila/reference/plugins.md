@@ -4,7 +4,7 @@ A plugin adds to Tequila itself: menu commands, small panels of fields that Tequ
 
 **Write a plugin when** the user wants something to stay: a button they will press again, an automation on every import, a batch job with settings. For a one-off change, just do it with the tools.
 
-This page is enough for most plugins. `tequila_plugin_guide` is the long version (about 17,000 characters): this build's exact field types and events, and a template. Ask it before your first plugin in a conversation, or when a manifest is refused.
+This page is enough for most plugins. `tequila_plugin_guide` is the long version (about 20,000 characters): this build's exact field types and events, and a template. Ask it before your first plugin in a conversation, or when a manifest is refused.
 
 ## The loop
 
@@ -25,7 +25,7 @@ Needs Python 3.9+ on the user's computer (`tequila_plugin_list` → `python`). U
   "version": "1.0.0",
   "author": "The user's name",
   "description": "Renames the selected parts with a prefix and a number.",
-  "tequila": 1,
+  "tequila": 2,
   "main": "main.py",
   "commands": [
     {"id": "open", "title": "Batch rename…", "panel": "main", "description": "Tooltip in the menu"}
@@ -46,19 +46,29 @@ Needs Python 3.9+ on the user's computer (`tequila_plugin_list` → `python`). U
 - `commands`: menu entries. With `panel` the entry opens that panel; without, it runs the command in the code (values `{}`).
 - `main` is required when there are code commands, buttons or events. `materials` (a folder of library presets) makes it a material pack too.
 
-### Panel fields
+### Panels
+
+Tequila draws a panel from its description, so it can be one button or a whole tool. Panel keys: `id`, `title`, `fields`, `dock` (`float` default, `left`, `right`, `bottom`: docked beside the view), `width`, `height`, `resizable`. Every element: `type`, `id` (to read or change it), `label`, `tooltip`, `enabled`, `visible`, `width`.
 
 | `type` | Keys | The command gets |
 |---|---|---|
-| `number` | `min`, `max`, `step`, `default` | a number |
-| `text` | `default`, `lines` (over 1: a box that tall) | a string |
+| `number`, `slider` | `min`, `max`, `step`, `default`, `suffix`, `decimals`, `slider`, `logarithmic` | a number |
+| `text` | `default`, `lines`, `hint` | a string |
 | `toggle` | `default` | true / false |
-| `choice` | `options` (list), `default` | the chosen string |
+| `choice` | `options`, `default`, `style` (`dropdown`, `radio`, `buttons`) | the chosen string |
 | `colour` | `default` `[r, g, b]` sRGB 0-1 | `[r, g, b]` sRGB 0-1 (use `tequila.srgb()` before setting a material) |
-| `file` | `extensions` (`["csv"]`), `save` (true: a file to write), `default` | the path |
-| `folder` | `default` | the path |
-| `label` | `text` | - (the code changes it with `set_panel`) |
-| `button` | `command` | runs that command with **every field's value** |
+| `file`, `folder` | `extensions` (`["csv"]`), `save`, `default` | the path |
+| `table` | `columns`, `rows`, `select` (`none`, `single`, `multi`), `height` | the chosen row number(s) |
+| `label`, `heading` | `text`, `style` (`hint`, `body`, `strong`, `mono`, `success`, `warning`, `error`), `color`, `size` | - |
+| `button` | `command`, `style` (`normal`, `primary`, `danger`, `small`, `link`), `icon` (the guide's `icons`) | runs that command with **every value** |
+| `progress` | `value` (0-1, or null: working), `text` | - |
+| `image` | `path` (PNG/JPEG; in plugin.json inside the plugin's folder), `width`, `height` | - |
+| `canvas` | `width`, `height`, `view` `[x0, y0, x1, y1]`, `shapes` (`line`, `rect`, `circle`, `polygon`, `text`, `image`) | - |
+| `separator`, `space` | `size` | - |
+
+Containers hold `children`: `row` (side by side), `column`, `columns` (one column per child), `group` (a card, `title`), `section` (folds, `title`, `open`), `tabs` (`tabs: [{"title", "children"}]`), `grid` (`columns`), `scroll` (`height`). Colours: `[r, g, b]`, `"#rrggbb"` or a theme name (`accent`, `text`, `dim`, `success`, `warning`, `danger`...).
+
+An element's `on_change` (`on_select` for a table, `on_click` for an image or canvas, `on_drag` for a canvas) runs a command with the panel's values plus `values['_event']`: `from`, `kind` (`change`, `click`, `select`, `activate`, `press`, `drag`, `release`), and `row`, `x`, `y`, `button` where they apply. `"live": true` sends while dragging, a few times a second. The bundled **Panel Gallery** shows every element; **Shot Board** is a docked tool.
 
 ### Events
 
@@ -104,7 +114,9 @@ def selection(fs, data):
 | `@command(id)` | Runs on command `id` with `(fs, values)`. |
 | `@on(event)` | Runs on an event the manifest lists, with `(fs, data)`. |
 | `status(text)` | A notice in Tequila's window. |
-| `set_panel(panel, **values)` | Changes fields of an open panel. |
+| `set_panel(panel, **values)` | Changes values of an open panel: text, numbers, a table's row, a progress `value`, an image's file, a canvas's shapes. |
+| `update(panel, element, **props)` | Changes any key of one element: `options`, `rows`, `children`, `enabled`, `visible`... |
+| `show_panel(panel, title, fields, dock='right')` | Shows a panel laid out in code. `open_panel(id)`, `close_panel(id)`. |
 | `log(text)`, `print()` | Lines in the plugin's log (what `tequila_plugin_run` returns). |
 | `load_settings(defaults)`, `save_settings(dict)` | Settings kept between runs, in its own data folder. |
 | `data_folder()` | That folder (a `Path`), for anything else it keeps. |
@@ -132,7 +144,7 @@ def selection(fs, data):
 - **A batch of renders:** `fs.queue(...)` returns at once, so queue them all in one command; `render_finished` tells you as each lands. The bundled **Render Every Camera** example.
 - **Colourways / variants:** make materials with `fs.library.apply(..., unlink=True)` or recipes, then `fs.apply('material.set_multi_materials', ...)` (page `variants`).
 - **Read a spreadsheet:** a `file` field with `"extensions": ["csv"]`, then `csv.reader`.
-- **Long work:** commands run one at a time; a slow one holds the next. Keep each command quick; report progress with `set_panel` as it goes.
+- **Long work:** commands run one at a time; a slow one holds the next. Keep each command quick; show a `progress` element and move it with `set_panel(panel, bar=0.5)` as it goes.
 
 ## Pitfalls
 
