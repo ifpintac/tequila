@@ -70,6 +70,10 @@ pub enum BumpSource {
         texture: tequila_materials::graph::TextureId,
         mapping: Box<tequila_texture::projection::Mapping>,
         at: Option<Register>,
+        /// Where the material sits on its part (`CompiledGraph::placement`):
+        /// a projected map is read where it puts the point, and the normal
+        /// it gives, in the material's frame, turned back onto the part.
+        placement: Option<tequila_materials::placement::Placement>,
     },
     /// A height in scene units, which `program` — the material's program cut
     /// down to what the bump needs — computes into `register`.
@@ -105,7 +109,7 @@ impl BumpSource {
         if let Instruction::Sample { texture, mapping, at, .. } = writer {
             match textures.get(*texture) {
                 Some(loaded) if loaded.role == MapRole::Normal => {
-                    return Some(BumpSource::NormalMap { register, texture: *texture, mapping: mapping.clone(), at: *at });
+                    return Some(BumpSource::NormalMap { register, texture: *texture, mapping: mapping.clone(), at: *at, placement: program.placement });
                 }
                 Some(_) => {}
                 // Not loaded: its fallback is a number, not a normal, and
@@ -146,14 +150,19 @@ pub fn bumped_normal(
         // Laid down by a projection of its own (a texture pack's tri-planar,
         // a planar decal): decoded in that projection's frames, not the
         // mesh's UVs, which it does not follow.
-        BumpSource::NormalMap { texture, mapping, .. }
+        BumpSource::NormalMap { texture, mapping, placement, .. }
             if mapping.projection != tequila_texture::projection::Projection::Uv =>
         {
             let Some(loaded) = scene.textures.get(*texture) else {
                 return n;
             };
-            let Some(local) = loaded.sample_normal_with(mapping, point) else {
+            let placed = placement.map(|p| p.place(point));
+            let Some(local) = loaded.sample_normal_with(mapping, placed.as_ref().unwrap_or(point)) else {
                 return n;
+            };
+            let local = match placement {
+                Some(p) => p.direction_to_part(local),
+                None => local,
             };
             scene.instance(hit.instance).transform.normal(local).try_normalize().unwrap_or(n)
         }

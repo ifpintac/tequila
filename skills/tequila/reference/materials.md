@@ -109,6 +109,14 @@ For one colour inside a pattern rather than the whole material (only the stitchi
 
 A parameter a type does not show is refused by name. `tequila_command {"command": "material.set_parameter"}` shows the command; the full list of keys with ranges is in `tequila_query {"what": "api"}` under `material_parameters`, which is long: ask it only for a parameter this table does not name.
 
+**Where the pattern sits** ("move the wood grain", "turn the carbon weave 45 degrees", "make the knurl finer") - place the whole material, every pattern and projected picture at once:
+
+```json
+{"command": "material.set_placement", "material": 3, "offset": [0.01, 0, 0], "turn": [0, 0, 45], "scale": 1.5}
+```
+
+`offset` is metres along the part's own axes, `turn` degrees about its X, Y, Z, `scale` the size (2 twice as big, so finer is below 1). The whole placement is sent each time: the current one is `graph.placement` in `tequila_read` of the material, and a command with only `material` puts it back. Every part wearing the material moves; unlink first for one part. Pictures laid on by the part's UVs keep to their layout: move those with `material.set_mapping` (page `textures`).
+
 ## 5. Put an existing material on more parts, rename it
 
 ```json

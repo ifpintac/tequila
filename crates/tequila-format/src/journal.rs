@@ -394,6 +394,12 @@ pub fn encode(command: &Command) -> String {
                 .set("real_world_units", mapping.real_world_units)
                 .set("rigid", mapping.rigid);
         }
+        Command::SetMaterialPlacement { material, placement } => {
+            out.set("material", material.0)
+                .set("offset", vec![placement.offset.x, placement.offset.y, placement.offset.z])
+                .set("turn", vec![placement.turn.x, placement.turn.y, placement.turn.z])
+                .set("scale", placement.scale);
+        }
         Command::SetSky { sky } => {
             // `null` rather than an absent key: the difference between "no
             // sky" and "a build that did not know about skies" has to survive
@@ -931,6 +937,12 @@ pub fn decode(line: &str) -> Result<Command, FormatError> {
                 mapping: Box::new(mapping),
             }
         }
+        // What is left out is where the material was made to sit: just the
+        // material puts it back.
+        "material.set_placement" => Command::SetMaterialPlacement {
+            material: material("material")?,
+            placement: crate::graph::placement_from_json(Some(&value)),
+        },
         "material.rename" => Command::RenameMaterial {
             material: material("material")?,
             name: text("name")?,

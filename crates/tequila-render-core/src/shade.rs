@@ -237,6 +237,18 @@ pub fn shade<'a>(
         return &program.constants;
     }
 
+    // The material reads the point where its placement puts it - every
+    // pattern, projection and picture in the graph moved, turned and sized
+    // as one (`tequila_materials::placement`); the labels, below, read the
+    // part as it is.
+    let placed;
+    let here = match &program.placement {
+        Some(placement) => {
+            placed = placement.place(point);
+            &placed
+        }
+        None => point,
+    };
     registers.prepare(program.registers);
     for instruction in &program.instructions {
         let value = match instruction {
@@ -246,7 +258,7 @@ pub fn shade<'a>(
                 // vector so the footprint travels with them: `z` holds the
                 // footprint, which the sample instruction needs to pick a MIP
                 // level and which would otherwise have to be recomputed.
-                let contributions = mapping.project(point);
+                let contributions = mapping.project(here);
                 match contributions.first() {
                     Some(first) => Value::Vector(tequila_core::math::vec3(
                         first.coords.u,
@@ -269,7 +281,7 @@ pub fn shade<'a>(
                 // position.
                 let mapped = mapping
                     .as_ref()
-                    .and_then(|mapping| mapping.project(point).first().map(|first| first.coords));
+                    .and_then(|mapping| mapping.project(here).first().map(|first| first.coords));
                 Value::Float(match mapped {
                     // A flat pattern lies on the mapping's (u, v); a solid one
                     // is sampled on that plane of its space.
@@ -277,9 +289,9 @@ pub fn shade<'a>(
                     // A wear pattern reads more of the point than its place:
                     // which way it faces, how wide a pixel is there, how
                     // sharply the surface bends.
-                    None if procedural.is_wear() => procedural.evaluate_at(&wear_point(point), *seed),
+                    None if procedural.is_wear() => procedural.evaluate_at(&wear_point(here), *seed),
                     // In object space, measured in scene units.
-                    None => procedural.evaluate(point.position * point.scale, *seed),
+                    None => procedural.evaluate(here.position * here.scale, *seed),
                 })
             }
             Instruction::Curvature {
@@ -287,15 +299,15 @@ pub fn shade<'a>(
                 radius,
                 contrast,
                 ..
-            } => Value::Float(mode.mask(point.curvature, *radius, *contrast)),
-            Instruction::VertexColor { .. } => Value::Color(point.vertex_color),
+            } => Value::Float(mode.mask(here.curvature, *radius, *contrast)),
+            Instruction::VertexColor { .. } => Value::Color(here.vertex_color),
             Instruction::VolumeMap { .. } => Value::Float(1.0),
             Instruction::Occlusion { contrast, .. } => {
-                Value::Float(tequila_materials::graph::occlusion_shape(point.occlusion, *contrast))
+                Value::Float(tequila_materials::graph::occlusion_shape(here.occlusion, *contrast))
             }
             // The distance as a share of the reach: what is left of the
             // closeness the snapshot measured.
-            Instruction::Distance { .. } => Value::Float((1.0 - point.world.closeness).clamp(0.0, 1.0)),
+            Instruction::Distance { .. } => Value::Float((1.0 - here.world.closeness).clamp(0.0, 1.0)),
             Instruction::Sample {
                 texture,
                 mapping,
@@ -311,7 +323,7 @@ pub fn shade<'a>(
                 // The graph's mapping, not the texture's own. Projecting
                 // through the texture's would discard what the graph asked for
                 // and read from somewhere else entirely.
-                Some(loaded) => Value::Color(colour_of(loaded, loaded.sample_with(mapping, point))),
+                Some(loaded) => Value::Color(colour_of(loaded, loaded.sample_with(mapping, here))),
                 // A texture that has not loaded yet, or that failed to: the
                 // material keeps the value it had rather than turning black
                 // (§5.1's placeholder rule).
@@ -328,7 +340,7 @@ pub fn shade<'a>(
                     let place = at.and_then(|r| registers.slots.get(r.0 as usize)).map(|v| v.as_vector()).unwrap_or_default();
                     Value::Float(loaded.alpha_at(place.x, place.y))
                 }
-                Some(loaded) => Value::Float(loaded.sample_alpha(mapping, point)),
+                Some(loaded) => Value::Float(loaded.sample_alpha(mapping, here)),
                 None => *fallback,
             },
             Instruction::Apply { kind, args, output, .. } => {
@@ -341,7 +353,7 @@ pub fn shade<'a>(
                 }
                 kind.evaluate_output(&inputs[..count], *output)
             }
-            Instruction::Input { input, .. } => point_input(*input, point),
+            Instruction::Input { input, .. } => point_input(*input, here),
         };
         let destination = instruction.destination().0 as usize;
         if destination < registers.slots.len() {
