@@ -1,0 +1,165 @@
+{
+  "id": "tequila.panel-gallery",
+  "name": "Panel Gallery",
+  "version": "1.0.0",
+  "author": "Tequila",
+  "description": "Everything a plugin's panel can hold, working: rows, columns, tabs, sections and grids; sliders, segmented choices, colours and files; pictures, progress bars, tables and a canvas to draw on; a panel built and changed by the plugin's code, docked to the window's edge. Open it to see what your own plugin could look like, and read its plugin.json and main.py to copy from.",
+  "tequila": 2,
+  "main": "main.py",
+  "commands": [
+    { "id": "open", "title": "Panel Gallery…", "panel": "gallery", "description": "Every kind of element a plugin's panel can hold" },
+    { "id": "dock", "title": "A docked panel built in code", "description": "A panel laid out by the plugin's code, along the window's right edge" }
+  ],
+  "panels": [
+    {
+      "id": "gallery",
+      "title": "Panel Gallery",
+      "width": 440,
+      "height": 660,
+      "fields": [
+        { "type": "heading", "text": "What a plugin's panel can hold" },
+        { "type": "label", "text": "Each page shows one family of elements, live. All of it is declared in plugin.json or sent by the plugin's code, and drawn by Tequila." },
+        { "type": "space", "size": 4 },
+        { "type": "tabs", "id": "page", "tabs": [
+          { "title": "Layout", "children": [
+            { "type": "label", "text": "Buttons in a row", "style": "strong" },
+            { "type": "row", "wrap": true, "children": [
+              { "type": "button", "id": "b_primary", "label": "Primary", "command": "clicked_primary", "style": "primary", "icon": "render", "tooltip": "The one thing a panel is for: filled in the accent" },
+              { "type": "button", "id": "b_normal", "label": "Normal", "command": "clicked_normal" },
+              { "type": "button", "id": "b_icon", "label": "With an icon", "command": "clicked_icon", "icon": "camera" },
+              { "type": "button", "id": "b_danger", "label": "Danger", "command": "clicked_danger", "style": "danger" },
+              { "type": "button", "id": "b_small", "label": "Small", "command": "clicked_small", "style": "small" },
+              { "type": "button", "id": "b_link", "label": "A link", "command": "clicked_link", "style": "link" }
+            ] },
+            { "type": "space", "size": 6 },
+            { "type": "label", "text": "Columns, each a card", "style": "strong" },
+            { "type": "columns", "children": [
+              { "type": "group", "title": "Left", "children": [
+                { "type": "label", "text": "A group is a card around what it holds.", "style": "body" },
+                { "type": "toggle", "id": "left_toggle", "label": "Soft shadows", "default": true }
+              ] },
+              { "type": "group", "title": "Right", "children": [
+                { "type": "label", "text": "Columns share the width equally.", "style": "body" },
+                { "type": "choice", "id": "right_choice", "label": "", "options": ["S", "M", "L"], "style": "buttons", "default": "M" }
+              ] }
+            ] },
+            { "type": "space", "size": 6 },
+            { "type": "label", "text": "A grid", "style": "strong" },
+            { "type": "grid", "columns": 3, "striped": true, "children": [
+              { "type": "label", "text": "Part", "style": "strong" }, { "type": "label", "text": "Finish", "style": "strong" }, { "type": "label", "text": "State", "style": "strong" },
+              { "type": "label", "text": "Housing", "style": "body" }, { "type": "label", "text": "Anodised", "style": "body" }, { "type": "label", "text": "Ready", "style": "success" },
+              { "type": "label", "text": "Knob", "style": "body" }, { "type": "label", "text": "Knurled steel", "style": "body" }, { "type": "label", "text": "Check", "style": "warning" },
+              { "type": "label", "text": "Lens", "style": "body" }, { "type": "label", "text": "Clear glass", "style": "body" }, { "type": "label", "text": "Missing", "style": "error" }
+            ] },
+            { "type": "space", "size": 6 },
+            { "type": "section", "id": "folded", "title": "A section that folds", "open": false, "children": [
+              { "type": "label", "text": "Sections keep long panels short: open what you need.", "style": "body" },
+              { "type": "label", "text": "Text can be mono, too: fs.query('selection')", "style": "mono" },
+              { "type": "label", "text": "…or any colour and size.", "color": "#E0663D", "size": 15 }
+            ] },
+            { "type": "space", "size": 6 },
+            { "type": "label", "text": "A scrolling area", "style": "strong" },
+            { "type": "scroll", "height": 70, "children": [
+              { "type": "label", "text": "1. A long list can scroll inside a fixed height,", "style": "body" },
+              { "type": "label", "text": "2. so the rest of the panel stays where it is.", "style": "body" },
+              { "type": "label", "text": "3. Tables scroll on their own, too.", "style": "body" },
+              { "type": "label", "text": "4. Scroll me.", "style": "body" },
+              { "type": "label", "text": "5. That's all.", "style": "body" }
+            ] },
+            { "type": "separator" },
+            { "type": "label", "text": "Rest the pointer here for a tooltip.", "tooltip": "Every element can have one." }
+          ] },
+          { "title": "Inputs", "children": [
+            { "type": "slider", "id": "size", "label": "Size", "min": 0, "max": 50, "default": 12, "decimals": 1, "suffix": " mm", "on_change": "size_changed", "live": true,
+              "tooltip": "Sends its value while you drag it (live), a few times a second" },
+            { "type": "label", "id": "size_said", "text": "Drag the slider: the plugin hears it as it moves.", "style": "body" },
+            { "type": "slider", "id": "angle", "label": "Angle", "min": 0, "max": 360, "step": 1, "decimals": 0, "default": 45, "suffix": "°" },
+            { "type": "slider", "id": "strength", "label": "Strength", "min": 0.01, "max": 100, "default": 1, "logarithmic": true },
+            { "type": "number", "id": "count", "label": "Copies (the old kind)", "min": 1, "max": 99, "step": 1, "default": 4 },
+            { "type": "text", "id": "name", "label": "Name", "hint": "Type a name…" },
+            { "type": "text", "id": "notes", "label": "Notes", "lines": 3, "hint": "Several lines" },
+            { "type": "toggle", "id": "shadows", "label": "Cast shadows", "default": true },
+            { "type": "choice", "id": "material", "label": "Material", "options": ["Aluminium", "ABS plastic", "Walnut", "Glass"] },
+            { "type": "choice", "id": "finish", "label": "Finish", "options": ["Matte", "Satin", "Gloss"], "style": "radio", "default": "Satin" },
+            { "type": "choice", "id": "size_class", "label": "Size class", "options": ["S", "M", "L", "XL"], "style": "buttons", "default": "L" },
+            { "type": "row", "children": [
+              { "type": "colour", "id": "tint", "label": "Tint", "default": [0.86, 0.36, 0.22], "on_change": "tint_changed" },
+              { "type": "canvas", "id": "tint_swatch", "width": 160, "height": 26, "shapes": [ { "shape": "rect", "rect": [0, 0, 160, 26], "fill": [0.86, 0.36, 0.22], "radius": 6 } ] }
+            ] },
+            { "type": "file", "id": "csv", "label": "A spreadsheet", "extensions": ["csv"] },
+            { "type": "folder", "id": "out", "label": "Save into" },
+            { "type": "button", "id": "show_values", "label": "Show what the plugin is sent", "command": "show_values", "style": "primary" },
+            { "type": "label", "id": "values_said", "text": "", "style": "mono" }
+          ] },
+          { "title": "Show", "children": [
+            { "type": "label", "text": "Progress", "style": "strong" },
+            { "type": "progress", "id": "job", "value": 0, "text": "Not started" },
+            { "type": "progress", "id": "spin", "visible": false },
+            { "type": "row", "children": [
+              { "type": "button", "id": "job_go", "label": "Run a pretend job", "command": "job", "icon": "play" },
+              { "type": "button", "id": "job_reset", "label": "Reset", "command": "job_reset", "style": "small" }
+            ] },
+            { "type": "separator" },
+            { "type": "label", "text": "Pictures", "style": "strong" },
+            { "type": "row", "children": [
+              { "type": "image", "id": "swatch", "path": "swatch.png", "width": 150, "height": 94, "rounding": 8, "on_click": "picture_clicked", "tooltip": "A picture in the plugin's folder; click it" },
+              { "type": "image", "id": "made", "path": "", "width": 150, "height": 94, "rounding": 8, "tooltip": "A picture the plugin's code made just now" }
+            ] },
+            { "type": "label", "text": "Left: from the plugin's folder (click it). Right: made by its code when the panel opened - a render or a screenshot works the same way.", "style": "hint" },
+            { "type": "separator" },
+            { "type": "label", "text": "A table", "style": "strong" },
+            { "type": "table", "id": "rows", "columns": ["Part", "Material", "Size"], "select": "single", "on_select": "row_chosen", "height": 150, "rows": [
+              ["Housing", "Aluminium, anodised", "120 mm"], ["Lid", "Aluminium, anodised", "118 mm"], ["Knob", "Knurled steel", "18 mm"],
+              ["Footswitch", "Chrome", "12 mm"], ["Jack, input", "Nickel", "9 mm"], ["Jack, output", "Nickel", "9 mm"], ["LED lens", "Red glass", "5 mm"],
+              ["Screw M3 ×4", "Black oxide", "6 mm"], ["Rubber foot ×4", "Rubber", "10 mm"], ["Label", "Printed vinyl", "60 mm"], ["Battery door", "ABS plastic", "40 mm"]
+            ] },
+            { "type": "label", "id": "row_said", "text": "Click a row; double-click one to open it.", "style": "hint" }
+          ] },
+          { "title": "Draw", "children": [
+            { "type": "label", "text": "A canvas: the plugin draws shapes and hears clicks and drags in its own coordinates. Drag to draw; right-click to clear.", "style": "hint" },
+            { "type": "canvas", "id": "pad", "height": 220, "width": 400, "on_click": "pad_click", "on_drag": "pad_drag", "shapes": [
+              { "shape": "text", "text": "Draw here", "at": [200, 110], "align": "centre", "size": 16, "color": "faint" }
+            ] },
+            { "type": "row", "children": [
+              { "type": "choice", "id": "ink", "label": "Ink", "options": ["Accent", "Coral", "Mint", "Ink"], "style": "buttons" },
+              { "type": "button", "id": "clear", "label": "Clear", "command": "pad_clear", "style": "small", "icon": "trash" }
+            ] },
+            { "type": "space", "size": 6 },
+            { "type": "label", "text": "A dial, drawn by the plugin: click or drag it", "style": "strong" },
+            { "type": "row", "children": [
+              { "type": "canvas", "id": "dial", "width": 150, "height": 150, "view": [-1.1, -1.1, 1.1, 1.1], "on_click": "dial", "on_drag": "dial", "shapes": [
+                { "shape": "circle", "centre": [0, 0], "radius": 1, "fill": "card", "stroke": "line", "width": 1.5 },
+                { "shape": "line", "points": [[0, 0], [0.8, 0]], "width": 3, "color": "accent" },
+                { "shape": "circle", "centre": [0, 0], "radius": 0.08, "fill": "accent" }
+              ] },
+              { "type": "column", "children": [
+                { "type": "label", "id": "dial_said", "text": "0°", "style": "heading" },
+                { "type": "label", "text": "A light's direction, a turntable's start, a colour wheel: a canvas is for what no ready-made control does.", "style": "hint" }
+              ] }
+            ] }
+          ] },
+          { "title": "Live", "children": [
+            { "type": "label", "text": "A plugin's code can lay out a whole panel, dock it to the window's edge, and change any part of a panel while it works.", "style": "body" },
+            { "type": "button", "id": "dock", "label": "Open a docked panel built in code", "command": "dock", "style": "primary", "icon": "plus" },
+            { "type": "separator" },
+            { "type": "label", "text": "A list the code fills", "style": "strong" },
+            { "type": "row", "children": [
+              { "type": "button", "id": "add_row", "label": "Add a part", "command": "add_row", "icon": "plus" },
+              { "type": "button", "id": "clear_rows", "label": "Clear", "command": "clear_rows", "style": "small" }
+            ] },
+            { "type": "column", "id": "list", "children": [ { "type": "label", "text": "Nothing yet.", "style": "hint" } ] },
+            { "type": "separator" },
+            { "type": "label", "text": "Greyed out, hidden, or given new options", "style": "strong" },
+            { "type": "toggle", "id": "allow", "label": "Let the button below work", "on_change": "allow_changed" },
+            { "type": "button", "id": "go", "label": "Go", "command": "go", "enabled": false, "tooltip": "Tick the box above first" },
+            { "type": "row", "children": [
+              { "type": "choice", "id": "grows", "label": "Options", "options": ["One", "Two"] },
+              { "type": "button", "id": "more", "label": "Give it more", "command": "more_options", "style": "small" }
+            ] }
+          ] }
+        ] }
+      ]
+    }
+  ],
+  "events": ["panel_opened"]
+}
