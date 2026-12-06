@@ -102,7 +102,12 @@ pub fn install(build: &str) -> Vec<Report> {
             default(info);
         }));
         #[cfg(windows)]
-        native::install();
+        {
+            native::install();
+            if let Some(session) = SESSION.get() {
+                native::keep_error_stream(&session.folder.join(format!("{}.stderr", session.id)));
+            }
+        }
     }
     earlier
 }
@@ -147,7 +152,7 @@ pub fn finish() {
     if let Ok(mut marker) = session.marker.lock() {
         marker.take();
     }
-    for suffix in ["running", "activity", "native", "panic"] {
+    for suffix in ["running", "activity", "native", "panic", "stderr"] {
         let _ = std::fs::remove_file(session.folder.join(format!("{}.{suffix}", session.id)));
     }
 }
@@ -234,11 +239,15 @@ fn gather(folder: &Path) -> Vec<Report> {
         let panic = read("panic");
         let native = read("native");
         let mac = mac_report(started);
+        let stderr = last_words(&folder.join(format!("{id}.stderr")));
+        let stopped = stderr.as_deref().and_then(stopped_itself);
         let activity = read("activity").unwrap_or_default();
         let title = if let Some(panic) = &panic {
             panic.lines().find_map(|l| l.strip_prefix("What happened: ")).unwrap_or("Tequila stopped on an error").to_string()
         } else if let Some(native) = native.as_deref().or(mac.as_deref()) {
             native.lines().find_map(|l| l.strip_prefix("What happened: ")).unwrap_or("Tequila crashed").to_string()
+        } else if let Some((title, _)) = &stopped {
+            title.clone()
         } else {
             "Tequila closed without a chance to say why".to_string()
         };
@@ -253,6 +262,14 @@ fn gather(folder: &Path) -> Vec<Report> {
             text.push_str(&format!("\n{}\n", strip_title(mac)));
         }
         if panic.is_none() && native.is_none() && mac.is_none() {
+            if let Some((_, message)) = &stopped {
+                text.push_str(&format!("\nMessage: {message}\n"));
+            }
+        }
+        if let Some(words) = &stderr {
+            text.push_str(&format!("\nThe last it wrote:\n{words}\n"));
+        }
+        if panic.is_none() && native.is_none() && mac.is_none() && stopped.is_none() {
             text.push_str(
                 "\nNothing was written as it ended: the window was ended from outside, the computer slept or lost power, \
                  or a graphics driver stopped it before Tequila could say.\n",
@@ -269,7 +286,7 @@ fn gather(folder: &Path) -> Vec<Report> {
             path = folder.join(name.replace(".txt", &format!("-{n}.txt")));
         }
         if std::fs::write(&path, &text).is_ok() {
-            for suffix in ["running", "activity", "native", "panic"] {
+            for suffix in ["running", "activity", "native", "panic", "stderr"] {
                 let _ = std::fs::remove_file(folder.join(format!("{id}.{suffix}")));
             }
         }
@@ -277,6 +294,44 @@ fn gather(folder: &Path) -> Vec<Report> {
     }
     prune(folder);
     reports
+}
+
+/// The end of what a session wrote to its error stream, if it wrote
+/// anything: its last few lines, read from the file's tail so a chatty
+/// session's log costs nothing.
+fn last_words(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 16 * 1024;
+    const LINES: usize = 20;
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL))).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let words = lines[lines.len().saturating_sub(LINES)..].join("\n");
+    (!words.trim().is_empty()).then_some(words)
+}
+
+/// When Rust stops the process itself - out of memory, out of stack, an
+/// error where none may be - it says so on the error stream and ends at
+/// once, past every handler. What it said, as a title and the line itself.
+fn stopped_itself(words: &str) -> Option<(String, String)> {
+    let kinds: [(&str, &str); 5] = [
+        ("memory allocation of", "Tequila ran out of memory"),
+        ("has overflowed its stack", "a thread in Tequila ran out of stack"),
+        ("cannot unwind", "an error where Tequila could not stop safely"),
+        ("non-unwinding panic", "an error where Tequila could not stop safely"),
+        ("fatal runtime error", "Tequila's runtime stopped it"),
+    ];
+    let lines: Vec<&str> = words.lines().collect();
+    for (needle, title) in kinds {
+        if let Some(line) = lines.iter().rev().find(|l| l.contains(needle)) {
+            return Some((title.to_string(), line.trim().to_string()));
+        }
+    }
+    None
 }
 
 fn strip_title(text: &str) -> String {
@@ -702,6 +757,8 @@ mod native {
         fn CloseHandle(handle: isize) -> i32;
         fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut *mut c_void) -> i32;
         fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, size: u32) -> u32;
+        fn GetStdHandle(which: u32) -> isize;
+        fn SetStdHandle(which: u32, handle: isize) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -711,6 +768,32 @@ mod native {
 
     const FROM_ADDRESS: u32 = 0x4;
     const UNCHANGED_REFCOUNT: u32 = 0x2;
+
+    /// A window with no console has no error stream, so what Rust says as
+    /// it stops the process itself - out of memory, out of stack - went
+    /// nowhere, and the report could only say Tequila closed without a
+    /// word. The stream goes to a file in the crash folder instead, which
+    /// the next launch reads. A Tequila run from a terminal keeps its own.
+    pub fn keep_error_stream(path: &std::path::Path) {
+        use std::os::windows::io::IntoRawHandle;
+        // STD_ERROR_HANDLE is -12.
+        let which = -12i32 as u32;
+        // SAFETY: GetStdHandle takes a constant and returns a handle, null
+        // or INVALID_HANDLE_VALUE, and keeps nothing.
+        let current = unsafe { GetStdHandle(which) };
+        if current != 0 && current != -1 {
+            return;
+        }
+        let Ok(file) = std::fs::File::create(path) else { return };
+        // The handle is the process's from now on, never closed: Rust's
+        // error stream asks for it on every write. It is not inherited by
+        // what Tequila starts.
+        let handle = file.into_raw_handle() as isize;
+        // SAFETY: an open file handle this process owns and keeps open.
+        unsafe {
+            SetStdHandle(which, handle);
+        }
+    }
 
     pub fn install() {
         let Some(session) = super::SESSION.get() else { return };
@@ -927,6 +1010,41 @@ What was happening, oldest first:
         assert!(gather(&folder).is_empty());
         drop(held);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_session_that_stopped_itself_says_why() {
+        let folder = std::env::temp_dir().join(format!("tequila-crash-stderr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("9-1.running"), "Tequila: test\nSystem: Windows 11\n").unwrap();
+        std::fs::write(folder.join("9-1.activity"), "10:49:32 Applied White Seamless\n").unwrap();
+        let log = "loaded a studio\n".repeat(3000) + "memory allocation of 2147483648 bytes failed\n";
+        std::fs::write(folder.join("9-1.stderr"), log).unwrap();
+        let reports = gather(&folder);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].title, "Tequila ran out of memory");
+        assert!(reports[0].text.contains("Message: memory allocation of 2147483648 bytes failed"), "{}", reports[0].text);
+        assert!(!reports[0].text.contains("Nothing was written"));
+        assert!(!folder.join("9-1.stderr").exists());
+        let short = reports[0].for_discord();
+        assert!(short.contains("ran out of memory") && short.contains("2147483648") && short.contains("White Seamless"), "{short}");
+
+        // Only a log, no last words: the report keeps its tail but still
+        // says nothing was written as it ended.
+        std::fs::write(folder.join("9-2.running"), "Tequila: test\n").unwrap();
+        std::fs::write(folder.join("9-2.stderr"), "loaded a studio\n").unwrap();
+        let reports = gather(&folder);
+        assert_eq!(reports[0].title, "Tequila closed without a chance to say why");
+        assert!(reports[0].text.contains("The last it wrote:\nloaded a studio"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn stopping_itself_is_told_apart() {
+        let overflow = "\nthread 'main' has overflowed its stack\nfatal runtime error: stack overflow";
+        assert_eq!(stopped_itself(overflow).unwrap().0, "a thread in Tequila ran out of stack");
+        assert!(stopped_itself("just a log line").is_none());
     }
 
     #[test]
