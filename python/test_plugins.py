@@ -501,3 +501,57 @@ class StudioLightingTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@unittest.skipIf(MISSING, MISSING)
+class PanelTests(unittest.TestCase):
+    """The examples that show what a panel can hold: what their code sends
+    to lay out and change their panels."""
+
+    def test_the_shot_board_lists_filters_and_picks_the_scenes_parts(self):
+        with tequila.open(MODEL) as fs:
+            names = sorted(p.name for p in fs.parts())
+            running = Running(EXAMPLES / 'shot-board', fs)
+            try:
+                running.send({'type': 'event', 'event': 'panel_opened', 'data': {'panel': 'board'}})
+                heard = running.expect(lambda m: m['type'] == 'done')
+                table = next(m for m in heard if m['type'] == 'update' and m['element'] == 'parts')
+                self.assertEqual(sorted(row[0] for row in table['props']['rows']), names)
+                shots = next(m for m in heard if m['type'] == 'update' and m['element'] == 'shots')
+                self.assertIn('No shots yet', shots['props']['children'][0]['text'])
+                # Typing narrows the table as it goes.
+                running.send({'type': 'command', 'command': 'filter', 'values': {'filter': 'pin', '_event': {'from': 'filter', 'kind': 'change'}}})
+                heard = running.expect(lambda m: m['type'] == 'done')
+                table = next(m for m in heard if m['type'] == 'update' and m['element'] == 'parts')
+                self.assertEqual([row[0] for row in table['props']['rows']], ['Pin'])
+                # A row clicked selects its part in the scene.
+                running.send({'type': 'command', 'command': 'pick', 'values': {'filter': 'pin', '_event': {'from': 'parts', 'kind': 'select', 'row': 0}}})
+                running.expect(lambda m: m['type'] == 'done')
+                pin = next(p for p in fs.parts() if p.name == 'Pin')
+                self.assertEqual(fs.query('selection')['nodes'], [pin.id])
+            finally:
+                running.close()
+
+    def test_the_panel_gallery_draws_lays_out_and_docks(self):
+        with tequila.open(MODEL) as fs:
+            running = Running(EXAMPLES / 'panel-gallery', fs)
+            try:
+                # A drag on the canvas comes back as a line through its points.
+                for kind, x in (('press', 10), ('drag', 50), ('release', 90)):
+                    running.send({'type': 'command', 'command': 'pad_drag', 'values': {'ink': 'Coral', '_event': {'from': 'pad', 'kind': kind, 'x': x, 'y': 20, 'button': 'left'}}})
+                heard = running.expect(lambda m: m['type'] == 'panel' and any(s.get('shape') == 'line' and len(s['points']) == 3 for s in m['values'].get('pad', [])))
+                line = next(s for s in heard[-1]['values']['pad'] if s['shape'] == 'line')
+                self.assertEqual(line['color'], '#F2735A')
+                # A list the code fills, and a docked panel it lays out with
+                # the scene's parts in a table.
+                running.send({'type': 'command', 'command': 'add_row', 'values': {}})
+                heard = running.expect(lambda m: m['type'] == 'update' and m['element'] == 'list')
+                self.assertEqual(heard[-1]['props']['children'][0]['type'], 'toggle')
+                running.send({'type': 'command', 'command': 'dock', 'values': {}})
+                heard = running.expect(lambda m: m['type'] == 'show_panel')
+                panel = heard[-1]['panel']
+                self.assertEqual(panel['dock'], 'right')
+                table = next(f for f in panel['fields'] if f['type'] == 'table')
+                self.assertEqual(sorted(r[0] for r in table['rows']), sorted(p.name for p in fs.parts()))
+            finally:
+                running.close()

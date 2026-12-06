@@ -2107,7 +2107,9 @@ fn plugin(app: &mut TequilaApp, request: &tequila_scripting::protocol::PluginReq
         }
         "run" => {
             let command = request.command.clone().unwrap_or_default();
-            let known = app.plugins.get(&id).is_some_and(|p| p.manifest.commands.iter().any(|c| c.id == command) || p.manifest.panels.iter().any(|panel| panel.fields.iter().any(|f| matches!(&f.kind, crate::plugins::FieldKind::Button { command: c, .. } if *c == command))));
+            let known = app.plugins.get(&id).is_some_and(|p| p.manifest.commands.iter().any(|c| c.id == command) || p.manifest.panels.iter().any(|panel| panel.commands().contains(&command.as_str())))
+                // Or one of a panel its code laid out while it runs.
+                || app.plugins.panels.iter().any(|open| open.plugin == id && open.spec.commands().contains(&command.as_str()));
             if !known {
                 return Reply::Failed(format!("`{id}` has no command `{command}`"));
             }

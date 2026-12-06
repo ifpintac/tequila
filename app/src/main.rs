@@ -44,6 +44,8 @@ mod image_tab;
 mod image_size;
 mod library_actions;
 mod plugins;
+mod plugin_panels;
+mod plugin_draw;
 mod previews;
 mod plugins_ui;
 mod library_dialogs;
@@ -1873,6 +1875,11 @@ impl eframe::App for TequilaApp {
                 .response
                 .rect;
             library_tab::keep_dragged_width(ctx, &mut self.library.width, drawn, shown);
+        }
+
+        // Plugins' panels docked to an edge, next to the view.
+        if !self.full_viewport {
+            self.plugin_docks(ctx);
         }
 
         // Under the viewport and between the side panels, as a terminal sits

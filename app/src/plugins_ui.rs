@@ -5,7 +5,7 @@
 //! window of fields a plugin declared, drawn here so every plugin's look
 //! and behaviour is Tequila's own.
 
-use crate::plugins::{FieldKind, Origin, Plugins};
+use crate::plugins::{Origin, Plugins};
 use eframe::egui;
 use tequila_format::json::Value;
 
@@ -289,141 +289,7 @@ pub fn menu(ui: &mut egui::Ui, plugins: &Plugins, window: &mut PluginsWindow) ->
     action
 }
 
-/// Draw the open panels of the enabled plugins. A button gives its command
-/// with the panel's values; closing a panel takes it away.
-pub fn panels(ctx: &egui::Context, plugins: &mut Plugins) -> Vec<PluginsAction> {
-    let mut actions = Vec::new();
-    let mut closed = Vec::new();
-    for (index, open) in plugins.panels.iter_mut().enumerate() {
-        let Some(spec) = plugins
-            .plugins
-            .iter()
-            .find(|p| p.manifest.id == open.plugin)
-            .and_then(|p| p.manifest.panels.iter().find(|s| s.id == open.panel))
-            .cloned()
-        else {
-            closed.push(index);
-            continue;
-        };
-        let mut shown = true;
-        egui::Window::new(&spec.title)
-            .id(egui::Id::new(("plugin-panel", &open.plugin, &open.panel)))
-            .open(&mut shown)
-            .collapsible(true)
-            .resizable(false)
-            .default_width(300.0)
-            .show(ctx, |ui| {
-                for field in &spec.fields {
-                    let slot = open.values.iter_mut().find(|(k, _)| *k == field.id);
-                    match (&field.kind, slot) {
-                        (FieldKind::Number { min, max, step, .. }, Some((_, value))) => {
-                            let mut number = value.as_f32().map(f64::from).unwrap_or(*min);
-                            ui.horizontal(|ui| {
-                                ui.label(&field.label);
-                                let mut drag = egui::DragValue::new(&mut number).range(*min..=*max);
-                                if *step > 0.0 {
-                                    drag = drag.speed(*step).fixed_decimals(if step.fract() == 0.0 { 0 } else { 2 });
-                                } else {
-                                    drag = drag.speed((max - min) / 200.0);
-                                }
-                                if ui.add(drag).changed() {
-                                    *value = Value::Number(number);
-                                }
-                            });
-                        }
-                        (FieldKind::Text { lines: 1, .. }, Some((_, value))) => {
-                            let mut text = value.as_str().unwrap_or_default().to_string();
-                            ui.horizontal(|ui| {
-                                ui.label(&field.label);
-                                if ui.add(egui::TextEdit::singleline(&mut text).desired_width(180.0)).changed() {
-                                    *value = Value::String(text);
-                                }
-                            });
-                        }
-                        (FieldKind::Text { lines, .. }, Some((_, value))) => {
-                            let mut text = value.as_str().unwrap_or_default().to_string();
-                            ui.label(&field.label);
-                            if ui.add(egui::TextEdit::multiline(&mut text).desired_rows(*lines).desired_width(f32::INFINITY)).changed() {
-                                *value = Value::String(text);
-                            }
-                        }
-                        (FieldKind::Toggle { .. }, Some((_, value))) => {
-                            let mut on = value.as_bool().unwrap_or(false);
-                            if ui.add(crate::field::Checkbox::new(&mut on, &field.label)).changed() {
-                                *value = Value::Bool(on);
-                            }
-                        }
-                        (FieldKind::Choice { options, .. }, Some((_, value))) => {
-                            let mut chosen = value.as_str().unwrap_or_default().to_string();
-                            ui.horizontal(|ui| {
-                                ui.label(&field.label);
-                                egui::ComboBox::from_id_salt(("plugin-choice", &open.plugin, &field.id)).selected_text(&chosen).show_ui(ui, |ui| {
-                                    for option in options {
-                                        ui.selectable_value(&mut chosen, option.clone(), option);
-                                    }
-                                });
-                            });
-                            if value.as_str() != Some(chosen.as_str()) {
-                                *value = Value::String(chosen);
-                            }
-                        }
-                        (FieldKind::Colour { .. }, Some((_, value))) => {
-                            let channels: Vec<f32> = value.as_array().iter().filter_map(|c| c.as_f32()).collect();
-                            let mut rgb = if channels.len() == 3 { [channels[0], channels[1], channels[2]] } else { [0.8, 0.8, 0.8] };
-                            ui.horizontal(|ui| {
-                                ui.label(&field.label);
-                                let mut srgb = rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
-                                if ui.color_edit_button_srgb(&mut srgb).changed() {
-                                    rgb = srgb.map(|c| c as f32 / 255.0);
-                                    *value = Value::Array(rgb.iter().map(|c| Value::Number(*c as f64)).collect());
-                                }
-                            });
-                        }
-                        (FieldKind::Label { .. }, Some((_, value))) => {
-                            hint(ui, value.as_str().unwrap_or_default());
-                        }
-                        (FieldKind::Path { folder, save, extensions, .. }, Some((_, value))) => {
-                            let mut path = value.as_str().unwrap_or_default().to_string();
-                            ui.label(&field.label);
-                            ui.horizontal(|ui| {
-                                let edited = ui.add(egui::TextEdit::singleline(&mut path).desired_width(200.0).hint_text(if *folder { "a folder" } else { "a file" })).changed();
-                                let picked = ui.button("Browse…").clicked().then(|| {
-                                    let mut dialog = rfd::FileDialog::new().set_title(&field.label);
-                                    if !extensions.is_empty() {
-                                        dialog = dialog.add_filter(&field.label, extensions);
-                                    }
-                                    match (*folder, *save) {
-                                        (true, _) => dialog.pick_folder(),
-                                        (false, true) => dialog.save_file(),
-                                        (false, false) => dialog.pick_file(),
-                                    }
-                                });
-                                if let Some(Some(chosen)) = &picked {
-                                    path = chosen.display().to_string();
-                                }
-                                if edited || picked.is_some() {
-                                    *value = Value::String(path);
-                                }
-                            });
-                        }
-                        (FieldKind::Button { command }, _) => {
-                            if ui.button(&field.label).clicked() {
-                                actions.push(PluginsAction::Run { plugin: open.plugin.clone(), command: command.clone(), values: open.values.clone() });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            });
-        if !shown {
-            closed.push(index);
-        }
-    }
-    for index in closed.into_iter().rev() {
-        plugins.panels.remove(index);
-    }
-    actions
-}
+pub use crate::plugin_draw::{docked_panels, panels};
 
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).small().color(crate::theme::dim()));
@@ -514,6 +380,14 @@ impl crate::TequilaApp {
         let mut actions = self.plugins_window.show(ctx, &self.plugins);
         actions.extend(panels(ctx, &mut self.plugins));
         for action in actions {
+            self.plugin_action(action);
+        }
+    }
+
+    /// The plugins' panels docked along the window's edges, drawn among
+    /// the window's own panels.
+    pub(crate) fn plugin_docks(&mut self, ctx: &egui::Context) {
+        for action in docked_panels(ctx, &mut self.plugins) {
             self.plugin_action(action);
         }
     }
