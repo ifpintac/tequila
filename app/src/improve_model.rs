@@ -31,6 +31,9 @@ pub struct ImproveModel {
     name: String,
     /// The quality its CAD surfaces were divided at, when they are kept.
     cad: Option<Tessellation>,
+    /// The quality the Smoother curves controls are set to, not yet used.
+    pending: Tessellation,
+    custom: (f64, f64),
     levels: u32,
     crease: f32,
 }
@@ -47,7 +50,14 @@ impl ImproveModel {
         let cad = top
             .and_then(|n| n.metadata.get(tequila_import::step::TESSELLATION))
             .and_then(|label| Tessellation::from_label(label));
-        Some(ImproveModel { node, roots, name, cad, levels: 1, crease: 30.0 })
+        // The controls start one step finer than it is: what a person opening
+        // this most often wants.
+        let pending = cad.map_or(Tessellation::High, |now| match now {
+            Tessellation::Draft => Tessellation::Medium,
+            Tessellation::Medium => Tessellation::High,
+            _ => Tessellation::Ultra,
+        });
+        Some(ImproveModel { node, roots, name, cad, pending, custom: (pending.chord(), pending.angle()), levels: 1, crease: 30.0 })
     }
 
     /// The window. Returns what to do, if anything, and whether it is still
@@ -73,24 +83,20 @@ impl ImproveModel {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Smoother curves").strong());
                     note(ui, "Divides the exact CAD surfaces again, finer: the best fix for a STEP that came in faceted.");
-                    ui.horizontal(|ui| {
-                        for quality in Tessellation::ALL {
-                            let chosen = quality == current;
-                            if ui
-                                .add_enabled(!chosen, egui::SelectableLabel::new(chosen, quality.label()))
-                                .on_hover_text(match quality {
-                                    Tessellation::Draft => "Fewest triangles: a big assembly seen whole",
-                                    Tessellation::Medium => "How a STEP comes in",
-                                    Tessellation::High => "Smooth at a close look",
-                                    Tessellation::Ultra => "Smooth in extreme close-ups; many triangles",
-                                    Tessellation::Custom { .. } => "Tolerances of your own",
-                                })
-                                .clicked()
-                            {
-                                action = Some(Improve::Retessellate(self.node, quality));
-                            }
-                        }
-                    });
+                    crate::tessellation_ui::editor(ui, &mut self.pending, &mut self.custom);
+                    let after = current.estimate(triangles, self.pending);
+                    ui.label(format!("Now {}: {} triangles. At {}: roughly {}.", current.label(), thousands(triangles), self.pending.label(), thousands(crate::tessellation_ui::rough(after))));
+                    if after > refine::MOST_TRIANGLES {
+                        crate::theme::warning(ui, "That may be more than the view can turn smoothly.");
+                    }
+                    let same = self.pending.name() == current.name();
+                    if ui
+                        .add_enabled(!same, egui::Button::new("Divide again"))
+                        .on_disabled_hover_text("It is divided at this quality already")
+                        .clicked()
+                    {
+                        action = Some(Improve::Retessellate(self.node, self.pending));
+                    }
                 }
 
                 ui.add_space(8.0);

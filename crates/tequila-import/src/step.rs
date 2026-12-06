@@ -106,6 +106,42 @@ impl Tessellation {
         }
     }
 
+    /// The Detail scale, 0 to 100: one number for both tolerances, as a
+    /// slider gives it. The chord falls evenly in orders of magnitude, from
+    /// the largest custom one at 0 to the smallest at 100, so each step
+    /// adds about as many triangles as the last; the angle follows the
+    /// presets' own, which sit on the scale at about 10, 33, 43 and 67.
+    pub fn at_detail(detail: f64) -> Tessellation {
+        let detail = if detail.is_finite() { detail.clamp(0.0, 100.0) } else { 33.3 };
+        // Close to a preset's place is that preset, so a slider can land on
+        // one and the model records it by its name.
+        for preset in Tessellation::ALL {
+            if (preset.detail() - detail).abs() < 0.75 {
+                return preset;
+            }
+        }
+        let chord = 10f64.powf(-2.0 - 3.0 * detail / 100.0);
+        Tessellation::custom(chord, detail_angle(detail))
+    }
+
+    /// Where this sits on the Detail scale, by its chord.
+    pub fn detail(self) -> f64 {
+        ((-self.chord().log10() - 2.0) / 3.0 * 100.0).clamp(0.0, 100.0)
+    }
+
+    /// Roughly how many triangles `triangles`, divided at `self`, come to
+    /// at `to`: a guess to show before dividing, not a promise. A curved
+    /// surface's triangles grow about as one over the chord's square root
+    /// and one over the angle, each way across; flat faces and small
+    /// features do not grow at all, so the whole grows more slowly, here as
+    /// that ratio to the power 0.7. Measured on a 39-part STEP assembly
+    /// (Draft 136k, Medium 258k, High 490k, Detail 55 679k, Ultra 1.16M),
+    /// it comes within about a fifth from Medium either way.
+    pub fn estimate(self, triangles: usize, to: Tessellation) -> usize {
+        let curved = (self.chord() / to.chord()).sqrt() * (self.angle() / to.angle());
+        (triangles as f64 * curved.powf(0.7)).round() as usize
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Tessellation::Draft => "Draft",
@@ -126,21 +162,43 @@ impl Tessellation {
         }
     }
 
-    /// A preset by its label, or a custom tessellation by its
-    /// [`name`](Tessellation::name).
+    /// A preset by its label, a custom tessellation by its
+    /// [`name`](Tessellation::name), or a place on the Detail scale,
+    /// "Detail 55".
     pub fn from_label(label: &str) -> Option<Tessellation> {
         let label = label.trim();
         if let Some(preset) = Tessellation::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(label)) {
             return Some(preset);
         }
         let mut words = label.split_whitespace();
-        if !words.next()?.eq_ignore_ascii_case("custom") {
+        let first = words.next()?;
+        if first.eq_ignore_ascii_case("detail") {
+            let detail: f64 = words.next()?.parse().ok()?;
+            return (words.next().is_none() && (0.0..=100.0).contains(&detail)).then(|| Tessellation::at_detail(detail));
+        }
+        if !first.eq_ignore_ascii_case("custom") {
             return None;
         }
         let chord: f64 = words.next()?.parse().ok()?;
         let degrees: f64 = words.next()?.trim_end_matches('°').parse().ok()?;
         words.next().is_none().then(|| Tessellation::custom(chord, degrees.to_radians()))
     }
+}
+
+/// The angle at a place on the Detail scale: straight lines between the
+/// presets' own, out to the custom range's ends.
+fn detail_angle(detail: f64) -> f64 {
+    let mut points = vec![(0.0, *Tessellation::ANGLES.end())];
+    points.extend(Tessellation::ALL.iter().map(|p| (p.detail(), p.angle())));
+    points.push((100.0, *Tessellation::ANGLES.start()));
+    for pair in points.windows(2) {
+        let ((d0, a0), (d1, a1)) = (pair[0], pair[1]);
+        if detail <= d1 {
+            let t = if d1 > d0 { (detail - d0) / (d1 - d0) } else { 0.0 };
+            return a0 + (a1 - a0) * t.clamp(0.0, 1.0);
+        }
+    }
+    *Tessellation::ANGLES.start()
 }
 
 /// Degrees to a hundredth, as a name says them.
