@@ -55,6 +55,7 @@ mod material_tab;
 mod measure_tool;
 mod navigation;
 mod improve_model;
+mod tessellation_ui;
 mod import_dialog;
 mod import_settings;
 mod lighting_offer;

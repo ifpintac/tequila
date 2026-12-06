@@ -557,66 +557,19 @@ impl ImportDialog {
         let divides = self.divides();
         let mesh_reason = format!("{} files are triangles already: there are no exact surfaces to divide.", format_name(&self.extension));
         ui.add_enabled_ui(divides, |ui| {
-            let mut index = match self.choices.tessellation {
-                Tessellation::Draft => 0,
-                Tessellation::Medium => 1,
-                Tessellation::High => 2,
-                Tessellation::Ultra => 3,
-                Tessellation::Custom { .. } => 4,
-            };
-            let response = ui.scope(|ui| theme::segmented(ui, &mut index, &[(0, "Draft"), (1, "Medium"), (2, "High"), (3, "Ultra"), (4, "Custom")])).response;
-            response.on_disabled_hover_text(mesh_reason.as_str());
-            let picked = match index {
-                0 => Tessellation::Draft,
-                1 => Tessellation::Medium,
-                2 => Tessellation::High,
-                3 => Tessellation::Ultra,
-                _ => Tessellation::custom(self.custom.0, self.custom.1),
-            };
-            if picked != self.choices.tessellation {
-                // Custom starts from the preset it was on.
-                if matches!(picked, Tessellation::Custom { .. }) && !matches!(self.choices.tessellation, Tessellation::Custom { .. }) {
-                    self.custom = custom_of(self.choices.tessellation);
+            crate::tessellation_ui::editor(ui, &mut self.choices.tessellation, &mut self.custom);
+            // Read ahead at one quality, imported at another: roughly what
+            // the other comes to.
+            let read_at = self.model.as_ref().map(|(_, quality)| *quality);
+            if let (Some(read_at), Some(preview)) = (read_at, self.preview.as_ref().filter(|p| p.divided)) {
+                if read_at.name() != self.choices.tessellation.name() {
+                    let after = read_at.estimate(preview.triangles, self.choices.tessellation);
+                    theme::note(ui, format!("Roughly {} triangles at this detail, against {} at {}.", grouped(crate::tessellation_ui::rough(after)), grouped(preview.triangles), read_at.label()));
                 }
-                self.choices.tessellation = match picked {
-                    Tessellation::Custom { .. } => Tessellation::custom(self.custom.0, self.custom.1),
-                    preset => preset,
-                };
             }
-            if let Tessellation::Custom { .. } = self.choices.tessellation {
-                ui.horizontal(|ui| {
-                    let mut percent = self.custom.0 * 100.0;
-                    ui.label("Deviation");
-                    ui.add(
-                        egui::DragValue::new(&mut percent)
-                            .range(Tessellation::CHORDS.start() * 100.0..=Tessellation::CHORDS.end() * 100.0)
-                            .speed(0.001)
-                            .fixed_decimals(3)
-                            .suffix(" %"),
-                    )
-                    .on_hover_text("How far a triangle may stray from the true surface, as a share of each part's size. Smaller is smoother, and more triangles.");
-                    ui.add_space(12.0);
-                    let mut degrees = self.custom.1.to_degrees();
-                    ui.label("Angle");
-                    ui.add(egui::DragValue::new(&mut degrees).range(3.0..=60.0).speed(0.2).fixed_decimals(1).suffix("°"))
-                        .on_hover_text("How far a curve may turn from one triangle's edge to the next: smaller keeps small fillets round.");
-                    self.custom = (percent / 100.0, degrees.to_radians());
-                    self.choices.tessellation = Tessellation::custom(self.custom.0, self.custom.1);
-                });
-            }
-        });
-        if divides {
-            theme::note(
-                ui,
-                match self.choices.tessellation {
-                    Tessellation::Draft => "Fewest triangles: a big assembly seen whole.",
-                    Tessellation::Medium => "Smooth at a normal distance: how a CAD file comes in.",
-                    Tessellation::High => "For close-ups of curved edges.",
-                    Tessellation::Ultra => "For extreme close-ups; many triangles.",
-                    Tessellation::Custom { .. } => "Your own tolerances, as OpenCASCADE takes them.",
-                },
-            );
-        }
+        })
+        .response
+        .on_disabled_hover_text(mesh_reason.as_str());
         let (keepable, why_not) = self.keepable();
         let mut keep = self.choices.keep_cad && keepable;
         let response = ui.add_enabled(keepable, egui::Checkbox::new(&mut keep, "Keep the CAD data with the project"));

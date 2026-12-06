@@ -1756,7 +1756,7 @@ fn reimport(app: &mut TequilaApp, node: Option<u64>, path: Option<&str>, tessell
     let quality = match tessellation.map(|t| (t, tequila_import::step::Tessellation::from_label(t))) {
         None => None,
         Some((_, Some(quality))) => Some(quality),
-        Some((name, None)) => return Reply::Failed(format!("`{name}` is not a tessellation: draft, medium, high or ultra")),
+        Some((name, None)) => return Reply::Failed(format!("`{name}` is not a tessellation: draft, medium, high, ultra, \"detail 0-100\" or \"custom <deviation> <angle>°\"")),
     };
     // Divided again from the CAD source kept with the project, when there
     // is one and no other file was named.

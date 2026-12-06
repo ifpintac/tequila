@@ -531,7 +531,7 @@ impl Session {
         let quality = match tessellation.map(|t| (t, tequila_import::step::Tessellation::from_label(t))) {
             None => None,
             Some((_, Some(quality))) => Some(quality),
-            Some((name, None)) => return Reply::Failed(format!("`{name}` is not a tessellation: draft, medium, high or ultra")),
+            Some((name, None)) => return Reply::Failed(format!("`{name}` is not a tessellation: draft, medium, high, ultra, \"detail 0-100\" or \"custom <deviation> <angle>°\"")),
         };
         let kept = roots
             .first()
