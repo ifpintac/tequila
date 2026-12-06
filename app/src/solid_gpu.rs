@@ -3066,6 +3066,35 @@ unsafe fn upload_volume(gl: &glow::Context, grid: &Arc<tequila_texture::volume::
 mod tests {
     use super::*;
 
+    /// The Solid view places a material as the renderers do: the matrix it
+    /// hands the shader, read column by column as GLSL reads a mat3, takes a
+    /// point of the part where `Placement::to_material` takes it, and a
+    /// material's placement reaches what the Solid view draws it with.
+    #[test]
+    fn the_solid_view_places_a_material_as_the_renderers_do() {
+        use tequila_core::math::vec3;
+        use tequila_materials::placement::Placement;
+        let placement = Placement { offset: vec3(0.01, -0.02, 0.005), turn: vec3(15.0, -40.0, 70.0), scale: 2.5 };
+        let c = place_columns(&placement);
+        for q in [vec3(0.1, 0.2, 0.3), vec3(-0.05, 0.0, 0.4)] {
+            let d = q - placement.offset;
+            let glsl = vec3(c[0], c[1], c[2]) * d.x + vec3(c[3], c[4], c[5]) * d.y + vec3(c[6], c[7], c[8]) * d.z;
+            assert!((glsl - placement.to_material(q)).length() < 1e-6, "{glsl:?} != {:?}", placement.to_material(q));
+        }
+
+        let mut graph = tequila_materials::graph::MaterialGraph::from_material(tequila_materials::material_type::MaterialType::Plastic.defaults());
+        graph.placement = placement;
+        let program = graph.compile().expect("compiles");
+        let scene = SceneSnapshot::new(
+            Vec::new(),
+            Vec::new(),
+            vec![graph.material().clone()],
+            Arc::new(tequila_render_core::environment::Environment::uniform(Spectrum::splat(0.5))),
+        )
+        .with_programs(vec![Some(Arc::new(program))], Arc::new(tequila_render_core::shade::TextureTable::new()));
+        assert_eq!(SolidMaterial::of(&scene, 0).placement, Some(placement));
+    }
+
     /// Material Preview's environment: a uniform sky gives a uniform map,
     /// and irradiance pi times its radiance from every direction, as a
     /// Lambertian surface under it receives.

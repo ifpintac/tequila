@@ -515,6 +515,54 @@ mod tests {
         }
     }
 
+    /// A placed material is the same material read at the placed point: a
+    /// noise moved, turned and sized shades at p what the unplaced one shades
+    /// where the placement takes p, in scene units. And the UV coordinate
+    /// does not move with it, as the placement says it does not.
+    #[test]
+    fn a_placed_material_shades_where_its_placement_puts_it() {
+        use tequila_materials::graph::Value;
+        use tequila_materials::material_type::Param;
+        use tequila_materials::nodes::ShaderNode;
+        use tequila_materials::placement::Placement;
+        let mut graph = MaterialGraph::from_material(MaterialType::Plastic.defaults());
+        let noise = graph.add_node(Node::new(NodeKind::Node(ShaderNode::noise())).with_literal(Socket::Input(2), Value::Float(3.0)));
+        let output = graph.output();
+        graph.connect_output(noise, 1, output, Socket::Param(Param::BaseColor));
+        let plain = graph.compile().expect("compiles");
+        assert!(plain.placement.is_none(), "an unplaced material carries nothing");
+        let placement = Placement { offset: vec3(0.02, -0.01, 0.03), turn: vec3(10.0, -25.0, 40.0), scale: 1.7 };
+        graph.placement = placement;
+        let placed = graph.compile().expect("compiles");
+        assert_eq!(placed.placement, Some(placement));
+        let textures = TextureTable::new();
+        let (mut registers, mut scratch) = (Registers::new(), Material::default());
+        for p in [vec3(0.1, 0.2, 0.3), vec3(-0.4, 0.05, 0.7), vec3(0.0, -0.3, 0.2)] {
+            let point = point_at(p);
+            let moved = shade(&placed, &textures, &point, &mut registers, &mut scratch).base_color;
+            // The unplaced material at the point the placement reads; the
+            // point's scale is 2, so scene units are its position times 2.
+            let there = point_at(placement.to_material(p * 2.0) / 2.0);
+            let expected = shade(&plain, &textures, &there, &mut registers, &mut scratch).base_color;
+            assert!((moved.r - expected.r).abs() < 1e-5 && (moved.g - expected.g).abs() < 1e-5, "{moved:?} != {expected:?}");
+            let unmoved = shade(&plain, &textures, &point, &mut registers, &mut scratch).base_color;
+            assert!((moved.r - unmoved.r).abs() + (moved.g - unmoved.g).abs() > 1e-4, "the placement moved nothing at {p:?}");
+        }
+
+        // The UV coordinate stays with the UVs.
+        let mut graph = MaterialGraph::from_material(MaterialType::Plastic.defaults());
+        let uv = graph.add_node(Node::new(NodeKind::Node(ShaderNode::TextureCoordinate)));
+        let output = graph.output();
+        graph.connect_output(uv, 2, output, Socket::Param(Param::BaseColor));
+        let plain = graph.compile().expect("compiles");
+        graph.placement = placement;
+        let placed = graph.compile().expect("compiles");
+        let point = point_at(vec3(0.1, 0.2, 0.3));
+        let a = shade(&plain, &textures, &point, &mut registers, &mut scratch).base_color;
+        let b = shade(&placed, &textures, &point, &mut registers, &mut scratch).base_color;
+        assert_eq!(a, b, "a UV coordinate moved with the placement");
+    }
+
     /// What the point says to the nodes that read it, as Cycles defines
     /// each: Blender's v up, the reflection about the shading normal.
     #[test]
