@@ -37,6 +37,7 @@ mod focus_pick;
 mod gizmo_ui;
 mod label_gizmo;
 mod mapping_gizmo;
+mod material_gizmo;
 mod graph_editor;
 mod view_mode;
 mod grid;
@@ -551,6 +552,7 @@ struct TequilaApp {
     gizmo: gizmo_ui::GizmoUi,
     label_gizmo: label_gizmo::LabelGizmo,
     mapping_gizmo: mapping_gizmo::MappingGizmo,
+    material_gizmo: material_gizmo::MaterialGizmo,
     pin_gizmo: pin_gizmo::PinGizmo,
     measure: measure_tool::MeasureTool,
     /// The Camera tab's Pick focus, armed: a click on the model focuses there.
@@ -1196,6 +1198,7 @@ impl TequilaApp {
             gizmo: gizmo_ui::GizmoUi::default(),
             label_gizmo: label_gizmo::LabelGizmo::default(),
             mapping_gizmo: mapping_gizmo::MappingGizmo::default(),
+            material_gizmo: material_gizmo::MaterialGizmo::default(),
             pin_gizmo: pin_gizmo::PinGizmo::default(),
             measure: measure_tool::MeasureTool::default(),
             focus_pick: focus_pick::FocusPick::default(),
@@ -2172,9 +2175,12 @@ impl TequilaApp {
         let mut mapping_gizmo = std::mem::take(&mut self.mapping_gizmo);
         let placing_mapping = mapping_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
         self.mapping_gizmo = mapping_gizmo;
+        let mut material_gizmo = std::mem::take(&mut self.material_gizmo);
+        let placing_material = material_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
+        self.material_gizmo = material_gizmo;
 
         let mut gizmo = std::mem::take(&mut self.gizmo);
-        let taken = placing_label || placing_mapping || aiming_pin || measuring || focused;
+        let taken = placing_label || placing_mapping || placing_material || aiming_pin || measuring || focused;
         // Hidden (Shift+G), the gizmo takes no drag either: a click where
         // a handle would be selects or turns the view, as anywhere else. A
         // drag under way as it was hidden is let finish.
@@ -2260,7 +2266,7 @@ impl TequilaApp {
 
         // A trackpad's swipes and pinches (`orbit::Gestures`): a MacBook's
         // only way to pan and zoom.
-        let mut gestures = if !dropping && response.hovered() && !self.label_gizmo.takes_scroll(modifiers) && !self.mapping_gizmo.takes_scroll(modifiers) {
+        let mut gestures = if !dropping && response.hovered() && !self.label_gizmo.takes_scroll(modifiers) && !self.mapping_gizmo.takes_scroll(modifiers) && !self.material_gizmo.takes_scroll(modifiers) {
             ui.input(|i| orbit::Gestures::read(&i.events))
         } else {
             orbit::Gestures::default()
@@ -2287,7 +2293,7 @@ impl TequilaApp {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             // A label being placed takes Ctrl and Shift + scroll for its
             // size and turn.
-            if scroll != 0.0 && !self.label_gizmo.takes_scroll(modifiers) && !self.mapping_gizmo.takes_scroll(modifiers) {
+            if scroll != 0.0 && !self.label_gizmo.takes_scroll(modifiers) && !self.mapping_gizmo.takes_scroll(modifiers) && !self.material_gizmo.takes_scroll(modifiers) {
                 // Alt + scroll changes focal length rather than distance —
                 // the binding from §1.7.
                 if modifiers.alt {
@@ -2455,11 +2461,14 @@ impl TequilaApp {
             cutaway_panel::draw_outlines(ui, rect, &self.camera.camera, &self.project);
             self.draw_light_outlines(ui, rect);
             self.measure.draw(ui, rect, &self.camera.camera, &self.project);
-            if self.show_gizmo || self.gizmo.is_dragging() {
+            // Not over the material's handles while they are out: the part's
+            // own take no drag then, and two sets in one place read as one.
+            if (self.show_gizmo || self.gizmo.is_dragging()) && self.material_gizmo.armed().is_none() {
                 self.gizmo.draw(ui, rect, &self.camera.camera);
             }
             self.label_gizmo.draw(ui, rect, &self.camera.camera, &self.project);
             self.mapping_gizmo.draw(ui, rect, &self.camera.camera, &self.project);
+            self.material_gizmo.draw(ui, rect, &self.camera.camera, &self.project);
             self.pin_gizmo.draw(ui, rect, &self.project);
             self.focus_pick.draw(ui, rect, &self.camera.camera);
             // What the UV editor points at, lit on the part; what the part
@@ -4335,7 +4344,7 @@ impl TequilaApp {
         // ---- Transform tools: down the left -----------------------------
         let strip = egui::Rect::from_min_size(
             egui::pos2(rect.left() + OVERLAY_INSET, chip.bottom() + 10.0),
-            egui::vec2(ISLAND, pad * 2.0 + TOOL * 6.0 + gap),
+            egui::vec2(ISLAND, pad * 2.0 + TOOL * 7.0 + gap * 2.0),
         );
         icons::island(&painter, strip);
         let _ = ui.interact(strip, ui.id().with("tool-strip"), sense);
@@ -4409,6 +4418,38 @@ impl TequilaApp {
                 self.snapping_controls(ui);
             },
         );
+
+        // The material's own placement, under the part's: the same strip,
+        // since it is the other thing a person moves on a part.
+        icons::divider(&painter, egui::pos2(strip.left() + 9.0, y + gap * 0.5), egui::pos2(strip.right() - 9.0, y + gap * 0.5));
+        y += gap;
+        let active = self.project.selection.active();
+        let wears = active.is_some_and(|node| part_material::material_of(self.project.document(), node).is_some());
+        let placing = self.material_gizmo.armed().is_some();
+        let response = button(ui, next(&mut y), "move-material", Icon::PlaceMaterial, placing, wears || placing);
+        if icons::tip(
+            response,
+            "Move material",
+            if placing {
+                "Drag on the part to slide its material, the square sizes it, the circle turns it. Click to finish."
+            } else if wears {
+                "Slide, size and turn the selected part's material: every pattern and picture in it together"
+            } else {
+                "Select a part with a material first"
+            },
+            &self.key(shortcuts::Action::PlaceMaterial),
+        )
+        .clicked()
+        {
+            match (placing, active) {
+                (true, _) => {
+                    self.material_gizmo.disarm();
+                    self.project.status = "Material placement finished".into();
+                }
+                (false, Some(node)) if wears => self.toggle_material_gizmo(node),
+                _ => {}
+            }
+        }
     }
 
     /// Grid, angle and vertex snapping for the transform gizmo.
@@ -4918,6 +4959,10 @@ impl TequilaApp {
             Key::GizmoMove => self.gizmo.mode = GizmoMode::Move,
             Key::GizmoRotate => self.gizmo.mode = GizmoMode::Rotate,
             Key::GizmoScale => self.gizmo.mode = GizmoMode::Scale,
+            Key::PlaceMaterial => match self.project.selection.active() {
+                Some(node) => self.toggle_material_gizmo(node),
+                None => self.toasts.info("Select a part first: its material is what moves"),
+            },
             Key::FrameSelection => self.frame(false),
             Key::FrameAll => self.frame(true),
             Key::ViewFront | Key::ViewBack | Key::ViewLeft | Key::ViewRight | Key::ViewTop | Key::ViewBottom | Key::ViewIsometric => {
@@ -6464,6 +6509,7 @@ impl TequilaApp {
                         .armed()
                         .map(|target| (target.material, target.index));
                     tab.placing_mapping = self.mapping_gizmo.armed().map(|t| (t.material, t.param));
+                    tab.placing_material = self.material_gizmo.armed();
                     tab.substance = std::mem::take(&mut self.substance);
                     tab.show(ui, &mut self.project, &mut templates);
                     self.substance = std::mem::take(&mut tab.substance);
@@ -6476,12 +6522,17 @@ impl TequilaApp {
                     }
                     if let Some((material, index)) = tab.place_label_request.take() {
                         self.mapping_gizmo.disarm();
+                        self.material_gizmo.disarm();
                         self.label_gizmo
                             .toggle(label_gizmo::Target { material, index });
                     }
                     if let Some((material, param)) = tab.place_mapping_request.take() {
                         self.label_gizmo.disarm();
+                        self.material_gizmo.disarm();
                         self.mapping_gizmo.toggle(mapping_gizmo::Target { material, param });
+                    }
+                    if let Some(node) = tab.place_material_request.take() {
+                        self.toggle_material_gizmo(node);
                     }
                     if let Some(message) = tab.take_saved() {
                         // The browser re-reads so the new entry is on the

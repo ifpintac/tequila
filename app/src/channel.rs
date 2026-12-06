@@ -912,10 +912,27 @@ fn ui(app: &mut TequilaApp, change: &tequila_scripting::protocol::UiChange) -> R
             let target = crate::mapping_gizmo::Target { material: tequila_scene::tree::MaterialKey(*material), param };
             if app.mapping_gizmo.armed() != Some(target) {
                 app.label_gizmo.disarm();
+                app.material_gizmo.disarm();
                 app.mapping_gizmo.toggle(target);
             }
         }
         Some(None) => app.mapping_gizmo.disarm(),
+        None => {}
+    }
+    match change.place_material {
+        Some(Some(node)) => {
+            let node = NodeId(node);
+            if app.material_gizmo.armed() != Some(node) {
+                if app.project.document().tree.get(node).is_none() {
+                    return Reply::Failed(format!("no node {}", node.0));
+                }
+                app.toggle_material_gizmo(node);
+                if app.material_gizmo.armed().is_none() {
+                    return Reply::Failed("that part has no material to move".into());
+                }
+            }
+        }
+        Some(None) => app.material_gizmo.disarm(),
         None => {}
     }
     match change.studio_drag {

@@ -569,6 +569,10 @@ pub struct UiChange {
     /// does: the material's number and the parameter (`base_color`, ...).
     /// `Some(None)` (from `false`) ends it.
     pub place_texture: Option<Option<(u64, String)>>,
+    /// A part's whole material moved in the viewport, as its right-click
+    /// menu's Move material does: the part's node number. `Some(None)`
+    /// (from `false`) ends it.
+    pub place_material: Option<Option<u64>>,
     /// The Preferences window, open.
     pub preferences: Option<bool>,
     /// The Preferences window's page, by name (`general`, `interface`,
@@ -1759,6 +1763,14 @@ fn parse_operation_at(value: &Value, depth: usize) -> Result<Operation, Protocol
                 Some(v) => match (v.get("material").and_then(|m| m.as_index()), v.get("param").and_then(|p| p.as_str())) {
                     (Some(material), Some(param)) => Some(Some((material as u64, param.to_string()))),
                     _ => return Err(ProtocolError("`place_texture` is {\"material\": n, \"param\": \"base_color\"}, or false".into())),
+                },
+            },
+            place_material: match value.get("place_material") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(false)) => Some(None),
+                Some(v) => match v.get("node").and_then(|n| n.as_index()) {
+                    Some(node) => Some(Some(node as u64)),
+                    None => return Err(ProtocolError("`place_material` is {\"node\": n}, or false".into())),
                 },
             },
             studio_drag: match value.get("studio_drag") {
