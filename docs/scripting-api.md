@@ -115,7 +115,7 @@ different places; there is no seam attribute to set.
 
 ## Commands
 
-78 commands, each applied as `{"op":"apply","command":{"command":<name>, ...}}`, or from Python as
+79 commands, each applied as `{"op":"apply","command":{"command":<name>, ...}}`, or from Python as
 `fs.commands.<group>.<verb>(field=...)`. Ids and keys in the examples are
 placeholders: read the real ones from the scene first.
 
@@ -264,6 +264,21 @@ scale, the rotation and the rest of §5.3's shared controls.
 
 ```json
 { "axis": "z", "blend_sharpness": 6, "command": "material.set_mapping", "flip_u": true, "flip_v": false, "material": 1, "offset": [0, 0], "param": "base_color", "pivot": [0, 0], "projection": "uv", "real_world_units": false, "rigid": false, "rotation": 0.5, "scale": [1, 1, 1], "uv_set": 1, "wrap_u": "repeat", "wrap_v": "repeat" }
+```
+
+#### `material.set_placement`
+
+Where the whole material sits on its parts: an offset in scene units along
+the part's own axes, a turn in degrees about its X, Y and Z, and a size (2
+is twice as big). Every pattern and every projected picture in the
+material's graph follows it at once - wood grain, carbon weave, brushed
+lines, a box-mapped picture - on every part that wears the material; a
+picture laid on by the UVs keeps to its UV layout.
+
+`fs.commands.material.set_placement(material=..., offset=..., scale=..., turn=...)`
+
+```json
+{ "command": "material.set_placement", "material": 1, "offset": [0.01, 0, -0.005], "scale": 1.5, "turn": [0, 0, 30] }
 ```
 
 #### `material.set_substance`

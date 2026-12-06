@@ -81,6 +81,9 @@ pub(crate) enum Action {
     /// Onto the node right-clicked, or onto the selection it is in.
     Paste { at: NodeId, linked: bool },
     Unlink(NodeId),
+    /// Move, size and turn its whole material in the viewport
+    /// (`material_gizmo`).
+    Place(NodeId),
 }
 
 /// The parts a paste goes on.
@@ -380,6 +383,17 @@ pub(crate) fn menu_items(ui: &mut egui::Ui, document: &SceneDocument, selection:
     if paste_entry(document, offer, &targets, true).show(ui, "").clicked() {
         chosen = Some(Action::Paste { at, linked: true });
     }
+    if let Some(key) = material_of(document, at) {
+        let users = document.tree.users_of_material(key).len();
+        let tip = if users > 1 {
+            format!("Slide, size and turn the material's patterns and pictures on the part, all together. It is on {users} parts: they all move with it.")
+        } else {
+            "Slide, size and turn the material's patterns and pictures on the part, all together.".to_string()
+        };
+        if ui.button("Move material…").on_hover_text(tip).clicked() {
+            chosen = Some(Action::Place(at));
+        }
+    }
     if let Some(material) = document.tree.get(at).and_then(|n| n.material).and_then(|k| document.materials.get(k)) {
         if ui.button("Unlink material").on_hover_text(format!("Give `{}` a copy of `{}` of its own, to change it alone", name(document, at), material.name)).clicked() {
             chosen = Some(Action::Unlink(at));
@@ -411,6 +425,26 @@ impl crate::TequilaApp {
                 Ok(()) => self.toasts.info("Material unlinked"),
                 Err(error) => self.toasts.warn(error.to_string()),
             },
+            Action::Place(node) => self.toggle_material_gizmo(node),
+        }
+    }
+
+    /// Arm the material placement gizmo for `node`'s material, or end it if
+    /// it was armed for it. The label and texture gizmos end, as one tool
+    /// owns the primary button at a time; the part is selected, so the
+    /// Material tab shows the placement being changed.
+    pub(crate) fn toggle_material_gizmo(&mut self, node: NodeId) {
+        match self.material_gizmo.toggle(self.project.document(), node) {
+            Ok(true) => {
+                self.label_gizmo.disarm();
+                self.mapping_gizmo.disarm();
+                if let Some(part) = self.material_gizmo.armed() {
+                    self.project.selection.select_many([part], SelectionMode::Replace);
+                }
+                self.project.status = "Moving the material: drag on the part, the square sizes it, the circle turns it, Esc ends".into();
+            }
+            Ok(false) => self.project.status = "Material placement finished".into(),
+            Err(why) => self.toasts.info(why),
         }
     }
 
@@ -490,6 +524,17 @@ impl crate::TequilaApp {
         }
         if paste.show(ui, &offer.paste_keys).clicked() {
             self.paste_material(targets, false);
+            ui.close_menu();
+        }
+        let place = match active {
+            Some(node) if material_of(self.project.document(), node).is_some() => Entry::on("Move material…", "Slide, size and turn the selected part's material in the viewport"),
+            Some(_) => Entry::off("Move material…", "This part has no material to move"),
+            None => Entry::off("Move material…", "Select a part first, to move its material"),
+        };
+        if place.show(ui, &self.key_text(crate::shortcuts::Action::PlaceMaterial)).clicked() {
+            if let Some(node) = active {
+                self.toggle_material_gizmo(node);
+            }
             ui.close_menu();
         }
     }

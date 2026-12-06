@@ -596,6 +596,7 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
         light_groups: view.light_groups,
         shadow_glass: view.shadow_glass,
         manifold_caustics: view.manifold_caustics,
+        placement: None,
     };
 
     // One Cycles shader per Tequila material.
@@ -1330,6 +1331,7 @@ pub fn update_materials(
         light_groups: false,
         shadow_glass,
         manifold_caustics: false,
+        placement: None,
     };
     for &index in changed {
         builder.material(index, Some(shaders[index]))?;
@@ -1401,6 +1403,7 @@ pub fn set_camera(session: &mut Session, scene: &SceneSnapshot, view: &View) -> 
         light_groups: false,
         shadow_glass: view.shadow_glass,
         manifold_caustics: view.manifold_caustics,
+        placement: None,
     };
     builder.camera(view)?;
     Ok(out)
@@ -1435,6 +1438,11 @@ struct Builder<'a> {
     /// [`View::manifold_caustics`]: read only while a whole scene is built,
     /// where its objects and lights are made.
     manifold_caustics: bool,
+    /// Where the material whose program is being translated sits on its
+    /// part (`CompiledGraph::placement`): every read of the part's own
+    /// space goes through it while it is set ([`Builder::object_point`],
+    /// [`Builder::object_normal`]). Labels are read with it unset.
+    placement: Option<tequila_materials::placement::Placement>,
 }
 
 /// What the camera sees of a floor whose bounce the rest of the scene sees.
@@ -1948,6 +1956,9 @@ impl Builder<'_> {
     /// (`Mapping::in_frame_units`). The scale is the object's, carried in its
     /// colour (see `build_with`), since one shader serves parts of any size.
     fn position(&mut self, shader: Shader, mapping: &Mapping) -> Result<(Node, &'static str), String> {
+        if self.placement.is_some() {
+            return self.object_point(shader, mapping.real_world_units);
+        }
         let coords = self.session.node(shader, "texture_coordinate")?;
         if !mapping.real_world_units {
             return Ok((coords, "Object"));
@@ -1958,6 +1969,63 @@ impl Builder<'_> {
         self.session.connect(shader, coords, "Object", scaled, "Vector1")?;
         self.session.connect(shader, scale.0, scale.1, scaled, "Vector2")?;
         Ok((scaled, "Vector"))
+    }
+
+    /// The point in the part's own space, as the material reads it: Cycles'
+    /// Object coordinates, in scene units (`scene_units`, the part's scale
+    /// applied) or the mesh's own, taken through the material's placement
+    /// where it has one - `Placement::place`'s sum, the offset taken off in
+    /// scene units and the rows applied (`Placement::inverse_rows`).
+    fn object_point(&mut self, shader: Shader, scene_units: bool) -> Result<(Node, &'static str), String> {
+        let coords = self.session.node(shader, "texture_coordinate")?;
+        let Some(placement) = self.placement else {
+            if !scene_units {
+                return Ok((coords, "Object"));
+            }
+            let scale = self.object_scale(shader)?;
+            return self.vector_op(shader, "multiply", (coords, "Object"), Some(scale), None);
+        };
+        let scale = self.object_scale(shader)?;
+        let scaled = self.vector_op(shader, "multiply", (coords, "Object"), Some(scale), None)?;
+        let placed = self.through_rows(shader, scaled, Some(placement.offset), placement.inverse_rows())?;
+        if scene_units {
+            return Ok(placed);
+        }
+        self.vector_op(shader, "divide", placed, Some(scale), None)
+    }
+
+    /// The shading normal in the part's own space, as the material reads
+    /// it: turned by its placement's turn where it has one.
+    fn object_normal(&mut self, shader: Shader) -> Result<(Node, &'static str), String> {
+        let coords = self.session.node(shader, "texture_coordinate")?;
+        let Some(placement) = self.placement else { return Ok((coords, "Normal")) };
+        let turned = self.through_rows(shader, (coords, "Normal"), None, placement.inverse_turn())?;
+        self.vector_op(shader, "normalize", turned, None, None)
+    }
+
+    /// `rows` times `vector`, less `offset` first where there is one: three
+    /// dot products into a Combine XYZ, which is any matrix whatever the
+    /// Mapping node's Euler order.
+    fn through_rows(&mut self, shader: Shader, vector: (Node, &'static str), offset: Option<Vec3>, rows: [Vec3; 3]) -> Result<(Node, &'static str), String> {
+        let from = match offset {
+            Some(offset) => {
+                let node = self.session.node(shader, "vector_math")?;
+                self.session.set_string(node, "math_type", "subtract")?;
+                self.session.connect(shader, vector.0, vector.1, node, "Vector1")?;
+                self.session.set_float3(node, "Vector2", [offset.x, offset.y, offset.z])?;
+                (node, "Vector")
+            }
+            None => vector,
+        };
+        let combined = self.session.node(shader, "combine_xyz")?;
+        for (row, axis) in rows.iter().zip(["X", "Y", "Z"]) {
+            let dot = self.session.node(shader, "vector_math")?;
+            self.session.set_string(dot, "math_type", "dot_product")?;
+            self.session.connect(shader, from.0, from.1, dot, "Vector1")?;
+            self.session.set_float3(dot, "Vector2", [row.x, row.y, row.z])?;
+            self.session.connect(shader, dot, "Value", combined, axis)?;
+        }
+        Ok((combined, "Vector"))
     }
 
     /// Where a planar label keeps to one side: one on faces whose object-space
@@ -1989,9 +2057,9 @@ impl Builder<'_> {
     /// share of the normal, raised to the blend sharpness, the three made to
     /// sum to one (`Mapping::tri_planar`).
     fn tri_planar_weights(&mut self, shader: Shader, mapping: &Mapping) -> Result<[Slot; 3], String> {
-        let coords = self.session.node(shader, "texture_coordinate")?;
+        let facing = self.object_normal(shader)?;
         let normal = self.session.node(shader, "separate_xyz")?;
-        self.session.connect(shader, coords, "Normal", normal, "Vector")?;
+        self.session.connect(shader, facing.0, facing.1, normal, "Vector")?;
         let sharpness = Slot::Value(Value::Float(mapping.blend_sharpness.max(1.0)));
         let mut raw = Vec::new();
         for axis in ["X", "Y", "Z"] {
@@ -2171,8 +2239,7 @@ impl Builder<'_> {
         let Some(image) = self.image(texture, false)? else {
             return Ok(None);
         };
-        let coords = self.session.node(shader, "texture_coordinate")?;
-        let normal = (coords, "Normal");
+        let normal = self.object_normal(shader)?;
         let (position, socket) = self.position(shader, mapping)?;
         let split = self.session.node(shader, "separate_xyz")?;
         self.session.connect(shader, position, socket, split, "Vector")?;
@@ -2204,7 +2271,19 @@ impl Builder<'_> {
                 Some(sum) => self.vector_op(shader, "add", sum, Some(share), None)?,
             });
         }
-        let total = self.vector_op(shader, "normalize", total.expect("a plane"), None, None)?;
+        let mut total = self.vector_op(shader, "normalize", total.expect("a plane"), None, None)?;
+        // Decoded in the material's frame where it is placed: turned back
+        // onto the part (`Placement::direction_to_part`). The turn's rows
+        // are its inverse's columns.
+        if let Some(placement) = self.placement {
+            let back = placement.inverse_turn();
+            let rows = [
+                Vec3 { x: back[0].x, y: back[1].x, z: back[2].x },
+                Vec3 { x: back[0].y, y: back[1].y, z: back[2].y },
+                Vec3 { x: back[0].z, y: back[1].z, z: back[2].z },
+            ];
+            total = self.through_rows(shader, total, None, rows)?;
+        }
         let world = self.session.node(shader, "vector_transform")?;
         self.session.set_string(world, "transform_type", "normal")?;
         self.session.set_string(world, "convert_from", "object")?;
@@ -2568,6 +2647,15 @@ impl Builder<'_> {
     /// Run a material program symbolically: every register becomes a literal
     /// or a Cycles node output.
     fn program(&mut self, shader: Shader, program: &CompiledGraph) -> Result<HashMap<u16, Slot>, String> {
+        // Read through the material's placement while its program is, and
+        // only then: the labels after it read the part as it is.
+        let outside = std::mem::replace(&mut self.placement, program.placement);
+        let ran = self.program_placed(shader, program);
+        self.placement = outside;
+        ran
+    }
+
+    fn program_placed(&mut self, shader: Shader, program: &CompiledGraph) -> Result<HashMap<u16, Slot>, String> {
         let mut registers: HashMap<u16, Slot> = HashMap::new();
         self.nodes.clear();
         self.points.clear();
@@ -2881,10 +2969,8 @@ impl Builder<'_> {
         };
         let slot = match input {
             PointInput::Object => {
-                let (coords, _) = read(self, "texture_coordinate", "Object")?;
-                let scale = self.object_scale(shader)?;
-                let scaled = self.vector_op(shader, "multiply", (coords, "Object"), Some(scale), None)?;
-                Slot::Link(scaled.0, scaled.1)
+                let (node, socket) = self.object_point(shader, true)?;
+                Slot::Link(node, socket)
             }
             PointInput::Generated => {
                 let (n, o) = read(self, "texture_coordinate", "Generated")?;
@@ -2895,7 +2981,7 @@ impl Builder<'_> {
                 Slot::Link(n, o)
             }
             PointInput::ObjectNormal => {
-                let (n, o) = read(self, "texture_coordinate", "Normal")?;
+                let (n, o) = self.object_normal(shader)?;
                 Slot::Link(n, o)
             }
             PointInput::Reflection => {
@@ -3776,9 +3862,7 @@ impl Builder<'_> {
             Some(_) => self.out.warn("a procedural through a tri-planar mapping is read in object space"),
             None => {}
         }
-        let coords = self.session.node(shader, "texture_coordinate")?;
-        let scale = self.object_scale(shader)?;
-        self.vector_op(shader, "multiply", (coords, "Object"), Some(scale), None)
+        self.object_point(shader, true)
     }
 
     /// `position` scaled per axis and moved by the seed: the space a
@@ -4290,8 +4374,11 @@ impl Builder<'_> {
         match bump {
             // Laid down by a projection of its own - a texture pack's
             // tri-planar - and decoded in that projection's frames.
-            Some(BumpSource::NormalMap { texture, mapping, .. }) if mapping.projection != TextureProjection::Uv => {
-                if let Some((node, socket)) = self.projected_normal(shader, *texture, mapping)? {
+            Some(BumpSource::NormalMap { texture, mapping, placement, .. }) if mapping.projection != TextureProjection::Uv => {
+                let outside = std::mem::replace(&mut self.placement, *placement);
+                let decoded = self.projected_normal(shader, *texture, mapping);
+                self.placement = outside;
+                if let Some((node, socket)) = decoded? {
                     self.session.connect(shader, node, socket, bsdf, "Normal")?;
                     normal = Some((node, socket));
                 }

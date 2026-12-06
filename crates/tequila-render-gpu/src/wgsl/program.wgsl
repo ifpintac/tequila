@@ -27,7 +27,9 @@ struct GpuProgram {
     bump_height: u32,
     tangent: u32,
     flags: u32,
-    _pad: u32,
+    // The first of the material's placement's four constants (program.rs's
+    // CardProgram::placement), PROGRAM_NONE where it is not placed.
+    placement: u32,
 };
 
 const PROGRAM_RUNS: u32 = 1u;
@@ -582,6 +584,12 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
             start = p.bump_start;
             end = p.bump_end;
         }
+        // Where the material's placement puts the point, the step along
+        // the surface taken first (shade.rs's `here`, surface_bump.rs's
+        // `moved` read through it).
+        if (p.placement != PROGRAM_NONE) {
+            at = prog_placed(at, p.placement);
+        }
         prog_run(start, end, at);
         if (run == 0u) {
             shaded.material = prog_write_back(p, base);
@@ -607,9 +615,19 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
         if ((p.flags & PROGRAM_NORMAL_UV) != 0u) {
             bumped = tex_uv_normal(v.xyz, n, s.has_derivatives, s.dpdu, s.dpdv, s.mesh_tangent);
         } else if (v.w != 0.0) {
+            // Decoded in the material's frame where it is placed: turned
+            // back onto the part, by the rows' transpose (the turn, its
+            // size divided out by the normalizing below).
+            var local = v.xyz;
+            if (p.placement != PROGRAM_NONE) {
+                let r0 = program_constants[p.placement].xyz;
+                let r1 = program_constants[p.placement + 1u].xyz;
+                let r2 = program_constants[p.placement + 2u].xyz;
+                local = r0 * local.x + r1 * local.y + r2 * local.z;
+            }
             // Transform::normal: through the inverse's transpose.
             let w = s.world_to_object;
-            let world = cy_exact3(cy_exact3(w[0].xyz * v.x) + cy_exact3(w[1].xyz * v.y)) + cy_exact3(w[2].xyz * v.z);
+            let world = cy_exact3(cy_exact3(w[0].xyz * local.x) + cy_exact3(w[1].xyz * local.y)) + cy_exact3(w[2].xyz * local.z);
             let unit = tex_normalized(world);
             bumped = select(n, unit.xyz, unit.w != 0.0);
         }
@@ -628,6 +646,27 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
         shaded.normal = bumped;
     }
     return shaded;
+}
+
+// The point as a placed material reads it (tequila_materials::placement's
+// Placement::place, each product and quotient rounded as the processor
+// rounds it): the place taken into scene units, the offset (each row's
+// fourth lane) taken off, the rows applied and the mesh's units put back;
+// the normal through the same rows, made a unit again; the footprint
+// divided by the size (the fourth constant).
+fn prog_placed(pt: ProgPoint, at: u32) -> ProgPoint {
+    let r0 = program_constants[at];
+    let r1 = program_constants[at + 1u];
+    let r2 = program_constants[at + 2u];
+    let size = program_constants[at + 3u].x;
+    var out = pt;
+    let units = select(1.0, pt.scale, pt.scale > 0.0 && pt.scale <= 3.4e38);
+    let q = cy_exact3(pt.object * units) - vec3<f32>(r0.w, r1.w, r2.w);
+    out.object = prog_over(vec3<f32>(cy_dot3x(r0.xyz, q), cy_dot3x(r1.xyz, q), cy_dot3x(r2.xyz, q)), units);
+    let n = pt.object_normal;
+    out.object_normal = prog_unit(vec3<f32>(cy_dot3x(r0.xyz, n), cy_dot3x(r1.xyz, n), cy_dot3x(r2.xyz, n)), n);
+    out.footprint = cy_quot(pt.footprint, size);
+    return out;
 }
 
 // Row-major 3 x 4 times a vector (scene.wgsl's rows_vector).
