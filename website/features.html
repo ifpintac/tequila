@@ -71,6 +71,8 @@
           <li><strong>3D:</strong> glTF and GLB, FBX, OBJ (with ZBrush polypaint), STL, 3MF, PLY, USD (<code>.usda</code>, <code>.usdc</code>, <code>.usdz</code>) and IFC building models.</li>
           <li><strong>Rhino:</strong> <code>.3dm</code> files from Rhino 5 to 8, with their layers as the scene tree, materials and textures, polysurfaces, SubD and blocks.</li>
           <li><strong>Blender:</strong> <code>.blend</code> files, read by the Blender on your computer: modifiers applied, collections as the scene tree, instances, cameras, and materials node for node, procedural textures and packed images included. Light it with Blender's own lights and world, at Blender's brightness, or keep Tequila's studio: Tequila asks.</li>
+          <li><strong>An Import window</strong> for every model: where it goes, which way is up, the unit, and how much surface detail.</li>
+          <li><strong>A Detail slider for CAD surfaces</strong>, from 0 to 100 between and past Draft, Medium, High and Ultra, with a rough triangle count before you apply it.</li>
           <li><strong>Very large models.</strong> Re-tessellate a CAD part finer or coarser, and re-import a changed model without losing your materials, labels or names.</li>
           <li><strong>Live from other apps:</strong> send models from Blender (live), SolidWorks and ZBrush.</li>
           <li><strong>KeyShot scenes:</strong> open <code>.ksp</code> and <code>.bip</code> files with their parts, materials, labels, environments, cameras and model sets.</li>
@@ -88,6 +90,8 @@
           <li><strong>Suedes and footwear:</strong> roughout and fine suedes, Faux Fur Camel, jersey lining, nylon taffeta, outsole rubber, laces, bonded thread and webbing.</li>
           <li><strong>Adobe Substance materials</strong> (<code>.sbsar</code>, <code>.sbs</code>) with their settings; with Adobe's Substance tools installed, the textures render again as you change them.</li>
           <li><strong>A node editor</strong> for your own materials, with procedural patterns, and recipes that an AI app can write for you.</li>
+          <li><strong>Wear:</strong> scratches (no UVs needed), dust, fingerprints, scuffs and edge wear, on any material.</li>
+          <li><strong>Move a material in the view:</strong> press T and drag on the part to slide it, size it or turn it, wood grain and patterns included.</li>
           <li><strong>Labels and decals</strong>, placed and sized in millimetres.</li>
           <li><strong>Texture packs</strong> turned into materials in one go, and KeyShot material packages (<code>.kmp</code>).</li>
           <li><strong>Colourways and variants</strong>, and multi-materials to switch between.</li>
@@ -104,7 +108,7 @@
           <li><strong>Light like a photographer:</strong> click where you want a highlight and the light moves to put it there; add a softbox, strip, card or flag in one click. Softboxes fall off toward their edges, in both renderers.</li>
           <li><strong>Seven studios</strong> ready in the Library, among them Photo Studio (softboxes close to the product in a dark room) and Catalogue Studio (cut out on white).</li>
           <li><strong>Snapshots:</strong> lighting, camera and look saved by name, and a set of views to render in one go.</li>
-          <li><strong>Floors:</strong> shadow catchers, contact shadows, and mirror reflections of the product alone.</li>
+          <li><strong>Floors:</strong> shadow catchers, contact shadows that take light from the product (a white part casts a lighter shadow, frosted glass lets light through), and mirror reflections of the product alone.</li>
           <li><strong>Caustics</strong> off, by photons, or by working out each lamp's path through smooth glass.</li>
         </ul>
         <figure><img src="assets/img/soft-studio.jpg" alt="The headphones in the Soft Studio preset, on a grey seamless floor" loading="lazy" data-zoom><figcaption>Soft Studio, the studio preset that comes with Tequila: three softboxes and a seamless floor, put on any product in one step.</figcaption></figure>
@@ -113,7 +117,8 @@
         <h2 id="rendering">Rendering</h2>
         <figure><img src="assets/img/palma-dark.jpg" alt="The palma P8 handheld in clear lime plastic, glowing against a dark set" loading="lazy" data-zoom><figcaption>Rendered with Cycles on the graphics card: light carried round the clear shell, the boards inside it, and the screen's own glow.</figcaption></figure>
         <ul>
-          <li><strong>Two renderers.</strong> Cycles, Blender's production path tracer, on NVIDIA and AMD graphics cards (every card at once) or the processor. And Tequila's own path tracer, which renders on any computer.</li>
+          <li><strong>Two renderers.</strong> Cycles, Blender's production path tracer, on NVIDIA and AMD graphics cards (every card at once) or the processor. And Tequila's own path tracer, which renders on any computer, and on the graphics card too (experimental).</li>
+          <li><strong>Choose what renders:</strong> the processor and each graphics card, separately for the live view and for final renders.</li>
           <li><strong>The viewport renders the final picture live</strong>, denoised as it goes, with Wireframe, Solid and Material Preview views beside it.</li>
           <li><strong>Spectral rendering</strong> in Tequila's own renderer, for the fire in gems and dispersive glass.</li>
           <li><strong>A render queue</strong>, region renders, render layers and passes, Cryptomatte, and EXR, PNG and JPEG output.</li>
@@ -163,7 +168,7 @@
         <ul>
           <li><strong>Connect an AI app</strong> in one click: Claude, Cursor, VS Code (GitHub Copilot), Codex, Gemini CLI, Windsurf, LM Studio, or any other app that speaks MCP. It can set up materials, lighting and renders, make materials from a description, and write plugins.</li>
           <li><strong>A built-in Assistant:</strong> a chat, with a list of chats and the model picker in the message box. Claude, ChatGPT and Gemini answer it through their own apps, or an API key or a local model does. Every one is held to the same rules: Tequila and the project’s folder, never a shell; it asks before anything leaves the scene.</li>
-          <li><strong>Python scripting and plugins</strong>, a command-line renderer, and a Blender live link.</li>
+          <li><strong>Python scripting and plugins</strong>, a command-line renderer, and a Blender live link. A plugin can be a whole tool, with its own panels, tabs, tables, pictures and drawing areas.</li>
           <li><strong>A 3Dconnexion SpaceMouse</strong> to turn, pan and zoom the view, on a Mac through 3Dconnexion’s own driver.</li>
           <li><strong>Preferences</strong> in one window, every key of the main window yours to change, and navigation like Blender, Maya or a CAD package.</li>
           <li>Every edit is an undoable command with a name, so scripts and AI apps can do anything the buttons do. See <a href="docs.html#scripting">Scripting</a>.</li>
