@@ -120,7 +120,7 @@ pre code { background: none; border: 0; padding: 0; font-size: inherit; }
 
 .hero { position: relative; overflow: hidden; border-bottom: 1px solid var(--line); background: #000; }
 .hero-art { position: absolute; inset: 0; }
-.hero-art img { width: 100%; height: 100%; object-fit: cover; object-position: 88% 50%; }
+.hero-art img { width: 100%; height: 100%; object-fit: cover; object-position: 55% 50%; }
 .hero-art::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, #000 0%, rgba(0, 0, 0, 0.82) 34%, rgba(0, 0, 0, 0.15) 64%, rgba(0, 0, 0, 0) 100%), linear-gradient(0deg, var(--bg) 0%, rgba(11, 12, 13, 0) 30%); }
 .hero .wrap { position: relative; padding-top: clamp(64px, 9vw, 128px); padding-bottom: clamp(60px, 8vw, 116px); }
 .hero-copy { max-width: 620px; }
