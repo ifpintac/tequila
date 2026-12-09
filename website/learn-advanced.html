@@ -144,6 +144,8 @@
         </ul>
         <figure><img src="assets/img/app-lighting.jpg" alt="The Lighting tab with its quality presets" loading="lazy" data-zoom><figcaption>The Lighting tab. The bars show how fast each preset renders.</figcaption></figure>
         <p><strong>Which renderer:</strong> new projects render with <strong>Cycles (graphics card)</strong>. Tequila's own renderer also does spectral rendering, so gems and dispersive glass split light into colours; the Render window's <strong>Spectral</strong> setting decides when.</p>
+        <p><strong>Tequila on the graphics card:</strong> pick <strong>Tequila (graphics card) · experimental</strong> as the Render window's engine, and final renders use your graphics card, with the same picture Tequila makes on the processor and much sooner. Anything the card can't make yet is rendered on the processor, and the job says why. The Rendered view still draws on the processor for now, and the first render on a computer takes a little longer while the card gets ready.</p>
+        <p><strong>Which devices:</strong> <strong>Edit › Preferences… › Rendering</strong> picks the processor and each graphics card, separately for the Rendered view and for final renders.</p>
 
         <h2 id="visibility">7. Ray visibility and cutaways</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe065;</i>Scene tab › Visible to · Add › Cutaway</span></p>
@@ -156,7 +158,7 @@
         <h2 id="assemblies">8. Big CAD assemblies</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe065;</i>Scene tab</span></p>
         <ul>
-          <li><strong>Tessellation:</strong> right-click a CAD model › <strong>Tessellation</strong>: Draft, Medium, High or Ultra, for how finely curved surfaces are divided.</li>
+          <li><strong>Tessellation:</strong> right-click a CAD model › <strong>Tessellation</strong>: Draft, Medium, High or Ultra, for how finely curved surfaces are divided. <strong>Detail and exact numbers…</strong> opens a <strong>Detail</strong> slider from 0 to 100 that runs between the presets and past them, with a rough triangle count before you apply it. The Import window has the same slider, so you can choose before a big file is read.</li>
           <li><strong>Improve model…</strong> re-divides CAD surfaces, subdivides meshes, and re-shades them smooth with an angle above which edges stay sharp.</li>
           <li><strong>A new version from CAD:</strong> <strong>File › Reload model from file</strong>, or right-click › <strong>Update from another file…</strong>. Materials, labels and names are kept, parts are matched by name, new parts are added, and parts no longer there are hidden. The <strong>Model updated</strong> window lists both and can delete the hidden ones.</li>
           <li><strong>Metadata:</strong> the <strong>Metadata</strong> section shows each part's fields from the CAD file. Click a field's magnifier to select every part with that value, add your own fields, or <strong>Export CSV</strong> for a parts list.</li>
@@ -204,7 +206,9 @@ tequila-cli -i product.tequila --export-web site --photos</code></pre>
           <li><strong>Plugins › Manage plugins…</strong> opens the Plugins window: <strong>Install from a ZIP…</strong>, <strong>Open the folder</strong>, and the switch on each plugin to turn it on. A plugin with code asks before it runs.</li>
           <li>Plugins with code need Python 3; material packs need nothing.</li>
           <li>To write one, type a name and press <strong>Make it from the template</strong>, then edit the files it makes. Plugins can react when the selection changes, a project is saved, opened or imported, or a render finishes.</li>
+          <li>A plugin can be a whole tool: panels with rows, tabs, tables, pictures, progress bars and drawing areas, floating or docked beside the view. The <strong>Panel Gallery</strong> example shows everything a panel can hold.</li>
         </ul>
+        <figure><img src="assets/img/learn-plugin-panels.jpg" alt="The Panel Gallery plugin floating over the view, with a progress bar, pictures and a table, beside a panel docked to the right that lists the drone's parts" loading="lazy" data-zoom><figcaption>Plugin panels: the Panel Gallery floating, and a panel built in code docked beside the view.</figcaption></figure>
         <p>The <a href="https://github.com/ifpintac/tequila/blob/main/docs/plugins.md">plugins guide</a> explains the rest, and the repository's <code>plugins/examples</code> folder has working ones to start from.</p>
 
         <div class="next-lesson">
