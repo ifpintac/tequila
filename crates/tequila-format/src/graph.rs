@@ -34,7 +34,7 @@ use tequila_texture::projection::{Mapping, Projection};
 
 /// The graph's non-surface nodes and its links, or `None` when there are none.
 pub(crate) fn graph_to_json(graph: &MaterialGraph) -> Option<Value> {
-    if graph.len() <= 1 && graph.links().is_empty() && graph.decals.is_empty() && graph.frames.is_empty() {
+    if graph.len() <= 1 && graph.links().is_empty() && graph.decals.is_empty() && graph.frames.is_empty() && graph.placement.is_identity() {
         return None;
     }
 
@@ -68,6 +68,11 @@ pub(crate) fn graph_to_json(graph: &MaterialGraph) -> Option<Value> {
         .set("nodes", Value::Array(nodes))
         .set("links", Value::Array(links));
     object.set("decals", decals_to_json(&graph.decals));
+    // Where the whole material sits on its part, when it has been moved:
+    // left out otherwise, so a file without one reads as it always did.
+    if !graph.placement.is_identity() {
+        object.set("placement", placement_to_json(&graph.placement));
+    }
     if !graph.frames.is_empty() {
         object.set(
             "frames",
@@ -88,6 +93,37 @@ pub(crate) fn graph_to_json(graph: &MaterialGraph) -> Option<Value> {
         );
     }
     Some(object.build())
+}
+
+/// A material's placement (`tequila_materials::placement`): the offset in
+/// scene units, the turn in degrees about X, Y and Z, the size.
+pub(crate) fn placement_to_json(placement: &tequila_materials::placement::Placement) -> Value {
+    let mut o = Object::new();
+    o.set("offset", Value::from(vec![placement.offset.x, placement.offset.y, placement.offset.z]))
+        .set("turn", Value::from(vec![placement.turn.x, placement.turn.y, placement.turn.z]))
+        .set("scale", placement.scale);
+    o.build()
+}
+
+/// The placement written by [`placement_to_json`]; what is missing is
+/// where the material was made to sit.
+pub(crate) fn placement_from_json(value: Option<&Value>) -> tequila_materials::placement::Placement {
+    use tequila_materials::placement::Placement;
+    let Some(value) = value else { return Placement::IDENTITY };
+    let vector = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_f32_array())
+            .filter(|v| v.len() >= 3)
+            .map(|v| tequila_core::math::vec3(v[0], v[1], v[2]))
+            .unwrap_or(tequila_core::math::Vec3::ZERO)
+    };
+    Placement {
+        offset: vector("offset"),
+        turn: vector("turn"),
+        scale: value.get("scale").and_then(|v| v.as_f32()).unwrap_or(1.0),
+    }
+    .sanitized()
 }
 
 pub(crate) fn decals_to_json(decals: &[tequila_materials::decal::Decal]) -> Value {
@@ -337,6 +373,7 @@ pub(crate) fn read_graph(
     }
 
     graph.decals = decals_from_json(value.get("decals"))?;
+    graph.placement = placement_from_json(value.get("placement"));
     graph.frames = value
         .get("frames")
         .map(|frames| {
@@ -1561,6 +1598,20 @@ mod tests {
             max: vec2(100.0, 100.0),
         });
         assert_eq!(round_trip(&only_a_group).frames.len(), 1);
+    }
+
+    /// A material's placement is kept with its graph, even on a graph of
+    /// nothing else, and a graph never placed writes none.
+    #[test]
+    fn a_placement_round_trips() {
+        use tequila_materials::placement::Placement;
+        let mut graph = textured();
+        assert!(!crate::json_write::to_string(&graph_to_json(&graph).unwrap()).contains("placement"));
+        graph.placement = Placement { offset: tequila_core::math::vec3(0.01, -0.02, 0.5), turn: tequila_core::math::vec3(10.0, 0.0, -45.0), scale: 2.5 };
+        assert_eq!(round_trip(&graph).placement, graph.placement);
+        let mut plain = MaterialGraph::from_material(Material::default());
+        plain.placement = graph.placement;
+        assert_eq!(round_trip(&plain).placement, graph.placement);
     }
 
     fn round_trip(graph: &MaterialGraph) -> MaterialGraph {

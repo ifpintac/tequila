@@ -55,6 +55,12 @@ pub struct MaterialTab {
     pub place_mapping_request: Option<(MaterialKey, Param)>,
     /// The texture being placed in the viewport, so its button shows held.
     pub placing_mapping: Option<(MaterialKey, Param)>,
+    /// The Placement section's Move in view pressed, for the part shown:
+    /// drained by the app, which arms `material_gizmo`.
+    pub place_material_request: Option<NodeId>,
+    /// The part whose material is being placed in the viewport, so the
+    /// button shows held.
+    pub placing_material: Option<NodeId>,
     /// The material whose graph the person asked to open. Drained by the
     /// app, which owns the editor window.
     pub open_graph: Option<MaterialKey>,
@@ -804,6 +810,22 @@ impl MaterialTab {
 
                     });
                 }),
+                "placement" => {
+                    let placement = definition_graph.placement;
+                    let title = if placement.is_identity() { "Placement".to_string() } else { "Placement · moved".to_string() };
+                    page.section(ui, section, &title, |ui| {
+                        let placing = self.placing_material == Some(node);
+                        let middle = crate::material_gizmo::middle_of(project.document(), node);
+                        let asked = placement_section(ui, &definition_graph, users, placing, middle);
+                        if asked.toggle {
+                            self.place_material_request = Some(node);
+                        }
+                        if let Some(next) = asked.placement {
+                            command = Some(Command::SetMaterialPlacement { material: key, placement: next });
+                        }
+                        commit |= asked.commit;
+                    });
+                }
                 "labels" => {
                     let title = if label_count == 0 { "Labels".to_string() } else { format!("Labels · {label_count}") };
                     page.section(ui, section, &title, |ui| {
@@ -947,6 +969,122 @@ impl MaterialTab {
             });
         });
     }
+}
+
+/// What the Placement section asked for.
+#[derive(Default)]
+struct PlacementAsk {
+    /// A new placement, from a field or Reset.
+    placement: Option<tequila_materials::placement::Placement>,
+    /// The change is finished: a field let go or left, or Reset.
+    commit: bool,
+    /// Move in view pressed.
+    toggle: bool,
+}
+
+/// Where the whole material sits on its parts (`material.set_placement`):
+/// moved, turned and sized, every pattern and projected picture together.
+/// The offset in centimetres along the part's own axes, the turn in
+/// degrees about them, and the size as a factor; Move in view for the
+/// viewport's handles, and Reset.
+///
+/// A turn or a size typed in goes about `middle`, the part's middle, as the
+/// viewport's handles do (`material_gizmo::kept_in_place`).
+fn placement_section(ui: &mut egui::Ui, graph: &tequila_materials::graph::MaterialGraph, users: usize, placing: bool, middle: Option<tequila_core::math::Vec3>) -> PlacementAsk {
+    use tequila_materials::placement::{Placement, MAX_SCALE, MIN_SCALE};
+    let start = graph.placement;
+    let mut next = start;
+    let mut ask = PlacementAsk::default();
+    let mut ended = false;
+    crate::field::Fold::new("Placement").id_salt("material-placement").default_open(true).show(ui, |ui| {
+        let finished = |response: &egui::Response| response.drag_stopped() || response.lost_focus();
+        // Three to a row across the whole of it, under a line naming them:
+        // three beside a row's name, each with its axis, were wider than
+        // the panel at its narrowest and pushed it. A field is never
+        // narrower than the style's interact width, so the row lowers that
+        // to its thirds.
+        let third = |ui: &mut egui::Ui| {
+            // A few points spare: a field's width comes out rounded up.
+            let width = ((ui.available_width() - ui.spacing().item_spacing.x * 2.0) / 3.0 - 3.0).max(24.0);
+            ui.spacing_mut().interact_size.x = ui.spacing().interact_size.x.min(width);
+            width
+        };
+        crate::theme::note(ui, "Offset, in centimetres along the part's own axes");
+        ui.horizontal(|ui| {
+            let width = third(ui);
+            for (axis, value) in ["X", "Y", "Z"].into_iter().zip([&mut next.offset.x, &mut next.offset.y, &mut next.offset.z]) {
+                let mut centimetres = *value * 100.0;
+                let response = ui
+                    .add_sized([width, ui.spacing().interact_size.y], egui::DragValue::new(&mut centimetres).speed(0.05).max_decimals(2).prefix(format!("{axis} ")))
+                    .on_hover_text("How far the material is slid along the part's own axis, in centimetres.");
+                if response.changed() {
+                    *value = centimetres / 100.0;
+                }
+                ended |= finished(&response);
+            }
+        });
+        crate::theme::note(ui, "Turn, in degrees about them");
+        ui.horizontal(|ui| {
+            let width = third(ui);
+            for (axis, value) in ["X", "Y", "Z"].into_iter().zip([&mut next.turn.x, &mut next.turn.y, &mut next.turn.z]) {
+                let response = ui
+                    .add_sized([width, ui.spacing().interact_size.y], egui::DragValue::new(value).speed(0.5).range(-180.0..=180.0).max_decimals(1).prefix(format!("{axis} ")))
+                    .on_hover_text("How far the material is turned about the part's own axis. X first, then Y, then Z, as a Mapping node turns.");
+                ended |= finished(&response);
+            }
+        });
+        crate::field::row(ui, "Size", |ui| {
+            let response = ui
+                .add(egui::DragValue::new(&mut next.scale).speed(0.01).range(MIN_SCALE..=MAX_SCALE).max_decimals(3).suffix("×"))
+                .on_hover_text("How big the material's patterns and pictures are: 2 is twice as big, 0.5 half, and finer.");
+            ended |= finished(&response);
+        });
+        ui.horizontal(|ui| {
+            let button = ui
+                .add(egui::Button::new(if placing { "Moving in view" } else { "Move in view" }).selected(placing))
+                .on_hover_text("Drag the material on the part in the viewport: slide it, size it with the square, turn it with the circle");
+            ask.toggle = button.clicked();
+            let reset = ui.add_enabled(!start.is_identity(), egui::Button::new("Reset")).on_hover_text("Put the material back where its patterns put it");
+            if reset.clicked() {
+                next = Placement::IDENTITY;
+                ended = true;
+            }
+        });
+        match users {
+            0 | 1 => {}
+            2 => {
+                crate::theme::note(ui, "Moves it on both parts that share it, each along its own axes. Unlink a part to move it there alone.");
+            }
+            n => {
+                crate::theme::note(ui, format!("Moves it on all {n} parts that share it, each along its own axes. Unlink a part to move it there alone."));
+            }
+        }
+        if uv_pictures(graph) {
+            crate::theme::note(ui, "Pictures laid on by the part's UVs stay where the UVs put them: move those with each picture's Mapping.");
+        }
+    });
+    if next != start {
+        let about_middle = next.turn != start.turn || next.scale != start.scale;
+        if let (true, Some(middle)) = (about_middle && next != Placement::IDENTITY, middle) {
+            next = crate::material_gizmo::kept_in_place(&start, next.sanitized(), middle);
+        }
+        ask.placement = Some(next.sanitized());
+    }
+    ask.commit = ended;
+    ask
+}
+
+/// Whether any picture in the material is laid on by the part's UVs, which
+/// a placement does not move.
+fn uv_pictures(graph: &tequila_materials::graph::MaterialGraph) -> bool {
+    Param::ALL.iter().any(|&param| {
+        texture_behind(graph, match graph.driver_of(param) {
+            Some(driver) => driver,
+            None => return false,
+        })
+        .is_some()
+            && tequila_scene::command::mapping_of(graph, param).is_some_and(|m| m.projection == tequila_texture::projection::Projection::Uv)
+    })
 }
 
 /// The page with nothing selected, or a part with no material: only the

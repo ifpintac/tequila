@@ -215,13 +215,15 @@ pub enum Icon {
     Stop,
     /// The Camera tab's Pick focus: a point clicked in the view.
     Crosshair,
+    /// The material placement gizmo: a material ball with the move arrows.
+    PlaceMaterial,
 }
 
 impl Icon {
     /// Its glyph in the Lucide font, or `None` for the ones drawn here.
     fn glyph(self) -> Option<char> {
         let code = match self {
-            Icon::Aperture | Icon::Wireframe | Icon::Solid | Icon::MaterialPreview | Icon::Rendered => return None,
+            Icon::Aperture | Icon::Wireframe | Icon::Solid | Icon::MaterialPreview | Icon::Rendered | Icon::PlaceMaterial => return None,
             Icon::Transform => 0xe2fd,
             Icon::Move => 0xe124,
             Icon::Rotate => 0xe2e9,
@@ -1182,6 +1184,19 @@ fn drawn(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             line((1.5, 8.0), (4.5, 8.0));
             line((11.5, 8.0), (14.5, 8.0));
         }
+        Icon::PlaceMaterial => {
+            // The Material icon, smaller and up to the left, and the move
+            // arrows below and to the right of it.
+            fill(&arc_points(6.2, 6.2, 4.6, 4.6, -0.25 * PI, 0.75 * PI), soft);
+            circle(6.2, 6.2, 4.6);
+            line((2.95, 9.45), (9.45, 2.95));
+            line((11.6, 8.6), (11.6, 14.6));
+            line((8.6, 11.6), (14.6, 11.6));
+            head((11.6, 8.6), (0.0, -1.0), 1.6);
+            head((11.6, 14.6), (0.0, 1.0), 1.6);
+            head((8.6, 11.6), (-1.0, 0.0), 1.6);
+            head((14.6, 11.6), (1.0, 0.0), 1.6);
+        }
     }
 }
 
@@ -1756,6 +1771,7 @@ mod tests {
             Icon::StraightLine, Icon::QuadGrid, Icon::Rectangle, Icon::ProjectFaces,
             Icon::Relax, Icon::Circle, Icon::Grow, Icon::Shrink, Icon::Weld, Icon::MatchSeams, Icon::CutAngle,
             Icon::Symmetrize, Icon::OneSide, Icon::MirrorPick, Icon::ZoomIn, Icon::ZoomOut, Icon::Stop, Icon::Crosshair,
+            Icon::PlaceMaterial,
         ]
     }
 

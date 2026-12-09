@@ -28,7 +28,7 @@ use crate::theme;
 /// Every page with sections, and its sections in their default order.
 pub const PAGES: &[(&str, &[&str])] = &[
     ("scene", &["shape", "pattern", "position", "visible", "values", "details", "layers", "units", "measure"]),
-    ("material", &["substance", "surface", "labels", "templates"]),
+    ("material", &["substance", "surface", "placement", "labels", "templates"]),
     ("light", &["shape", "brightness", "colour", "visibility", "light_linking", "shadow_linking", "templates"]),
     ("cutaway", &["templates"]),
     ("environment", &["turn", "background", "ground", "sky", "pins"]),

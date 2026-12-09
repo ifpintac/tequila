@@ -66,7 +66,7 @@ fn kernel_body() -> String {
     let row = |k: usize| format!("vec4<f32>(inf({k}u), inf({}u), inf({}u), inf({}u))", k + 1, k + 2, k + 3);
     format!(
         "
-    let p = GpuProgram(inp(0u), inp(1u), inp(2u), inp(3u), inp(4u), inp(5u), inp(6u), inp(7u), inp(8u), inp(9u), inp(10u), 0u);
+    let p = GpuProgram(inp(0u), inp(1u), inp(2u), inp(3u), inp(4u), inp(5u), inp(6u), inp(7u), inp(8u), inp(9u), inp(10u), 0xFFFFFFFFu);
     var pt: ProgPoint;
     pt.object = {};
     pt.scale = inf(14u);
@@ -444,6 +444,7 @@ fn program_of(instructions: Vec<Instruction>, registers: usize, value: Option<Re
         requirements: Requirements::default(),
         topology: 0,
         layer: None,
+        placement: None,
     }
 }
 
@@ -945,7 +946,7 @@ fn single_node(node: tequila_materials::nodes::ShaderNode, inputs: &[tequila_mat
         driven.push((param, dst));
     }
     driven.sort_by_key(|(p, _)| p.key());
-    CompiledGraph { decals: Vec::new(), instructions, registers: n + outputs.len(), constants: Material::default(), driven, requirements: Requirements::default(), topology: 0, layer: None }
+    CompiledGraph { decals: Vec::new(), instructions, registers: n + outputs.len(), constants: Material::default(), driven, requirements: Requirements::default(), topology: 0, layer: None, placement: None }
 }
 
 /// The Wave Texture by every kind, direction and profile, at random inputs
