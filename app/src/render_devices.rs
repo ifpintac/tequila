@@ -307,7 +307,7 @@ fn notes(ui: &mut egui::Ui, catalogue: &Catalogue, uses: &[(Use, &Choice, &str)]
     }
     crate::theme::note(
         ui,
-        "Cycles on the processor renders on the processor alone, and so does Tequila's own engine: its graphics-card renderer is not in the app yet.",
+        "Cycles on the processor and Tequila on the processor render on the processor alone. Tequila (graphics card) · experimental makes final renders on one card, the first chosen for them or the best where Tequila chooses, and draws the Rendered view on the processor.",
     );
 }
 
