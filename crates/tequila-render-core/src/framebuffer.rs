@@ -488,7 +488,10 @@ impl Framebuffer {
     /// which §4.4 requires to prevent premature halting at edges — an edge
     /// pixel can look converged for a while simply because it has not yet
     /// sampled the high-contrast side.
-    pub fn update_adaptive_retirement(&mut self, threshold: f32, warmup_samples: u32) {
+    ///
+    /// Returns the pixels it woke: retired before, live now, each with the
+    /// samples it had when it was retired.
+    pub fn update_adaptive_retirement(&mut self, threshold: f32, warmup_samples: u32) -> Vec<usize> {
         let mut retire = vec![false; self.pixels.len()];
         for (i, p) in self.pixels.iter().enumerate() {
             retire[i] = p.samples >= warmup_samples && p.relative_error() < threshold;
@@ -516,9 +519,14 @@ impl Framebuffer {
                 }
             }
         }
-        for (p, r) in self.pixels.iter_mut().zip(retire) {
+        let mut woken = Vec::new();
+        for (i, (p, r)) in self.pixels.iter_mut().zip(retire).enumerate() {
+            if p.retired && !r {
+                woken.push(i);
+            }
             p.retired = r;
         }
+        woken
     }
 
     /// Read an AOV as RGB.
@@ -1067,6 +1075,30 @@ mod tests {
             "the noisy pixel must keep sampling"
         );
         assert!((fb.converged_fraction() - 1.0 / 3.0).abs() < 1e-6);
+    }
+
+    /// The pixels a retirement wakes are said, for the renderer to catch
+    /// them up with the rest: woken at the count they retired with, they
+    /// held the view's sample count there (`tequila_render_cpu::render_pass`).
+    #[test]
+    fn retirement_says_which_pixels_it_woke() {
+        let mut fb = Framebuffer::new(3, 1);
+        for _ in 0..16 {
+            for x in 0..3 {
+                fb.pixel_mut(x, 0).accumulate(&sample(1.0), false);
+            }
+        }
+        assert!(fb.update_adaptive_retirement(0.01, 16).is_empty(), "nothing was retired to wake");
+        assert_eq!(fb.converged_fraction(), 1.0);
+        // The last pixel turns noisy: it and its neighbour wake, and the
+        // first, beside a quiet one, stays as it was.
+        let mut rng = tequila_core::rng::Pcg32::new(3, 3);
+        for _ in 0..16 {
+            fb.pixel_mut(2, 0).accumulate(&sample(rng.next_f32() * 100.0), false);
+        }
+        assert_eq!(fb.update_adaptive_retirement(0.01, 16), vec![1, 2]);
+        assert!(fb.pixel(0, 0).retired);
+        assert!(fb.update_adaptive_retirement(0.01, 16).is_empty(), "woken already, so not woken again");
     }
 
     /// A path that took a wavelength is coloured by it, and a green one is
