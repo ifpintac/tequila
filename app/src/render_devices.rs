@@ -108,9 +108,9 @@ pub fn session_label(catalogue: &Catalogue, devices: &[(String, String, String)]
 /// traced on GeForce RTX 2060", "Path traced on the processor".
 pub fn path_traced(engine: RenderEngine, on: &str) -> String {
     match (engine, on) {
-        // Tequila's renderer on the card draws final renders there; the view
-        // is still drawn on the processor (`docs/07` R4.3).
-        (RenderEngine::Tequila | RenderEngine::TequilaGpu, _) | (_, "processor") => "Path traced on the processor".to_string(),
+        // Tequila's renderer on the card names the card while it draws the
+        // view (`docs/07` R4.3), else the processor draws it.
+        (RenderEngine::Tequila, _) | (RenderEngine::TequilaGpu, "") | (_, "processor") => "Path traced on the processor".to_string(),
         (_, "") => "Path traced".to_string(),
         (_, on) => format!("Path traced on {on}"),
     }

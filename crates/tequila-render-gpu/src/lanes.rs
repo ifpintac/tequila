@@ -73,6 +73,9 @@ const OPTIONAL: &[(&str, &str, &str, &str)] = &[
     ("PathState", "receiver_position", "v.receiver", ""),
     ("PathState", "receiver_normal", "v.receiver", ""),
     ("PathState", "receiver_two_sided", "v.receiver", ""),
+    // The denoiser's guides, once the path has them.
+    ("PathState", "aov_albedo", "v.aov_set", "v.aov_albedo = vec3<f32>(0.0);"),
+    ("PathState", "aov_normal", "v.aov_set", "v.aov_normal = vec3<f32>(0.0);"),
     // A lane carries a light sample only of a collision in a medium (a
     // surface's is set up and taken at its vertex, in the shade): its lobes
     // and frame are a surface's.
@@ -91,6 +94,7 @@ const KEPT: &[(Scope, &str, &str, u32)] = &[
     (Scope::Path, "st", "PathState", 0),
     (Scope::Path, "background", "vec3<f32>", 0),
     (Scope::Path, "coverage", "f32", 0),
+    (Scope::Path, "object", "u32", 0),
     (Scope::Path, "on_floor", "bool", 0),
     (Scope::Path, "mirror", "bool", 0),
     (Scope::Path, "product", "bool", 0),

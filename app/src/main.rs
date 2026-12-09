@@ -746,7 +746,12 @@ fn importable() -> Vec<&'static str> {
 
 /// The notice when the viewport could not use Cycles: what happened, what
 /// it does instead, and what usually fixes it, with Cycles' own words last.
-fn fallback_notice(why: &str) -> String {
+fn fallback_notice(engine: tequila_scene::render::RenderEngine, why: &str) -> String {
+    if engine == tequila_scene::render::RenderEngine::TequilaGpu {
+        // Tequila's renderer on the card hands the view to the processor:
+        // the same picture, drawn more slowly.
+        return format!("The Rendered view is drawn on the processor: {why}.");
+    }
     format!(
         "The graphics card could not render with Cycles, so the viewport uses Tequila's own renderer on the \
          processor. Updating the graphics driver usually fixes this; NVIDIA cards older than the GTX 16 and RTX 20 \
@@ -1734,10 +1739,10 @@ impl eframe::App for TequilaApp {
         // (§9.1).
         let upload_started = std::time::Instant::now();
         self.engine_note = self.orchestrator.engine_note();
-        if let Some(orchestrator::EngineNote::FellBack { why, .. }) = &self.engine_note {
+        if let Some(orchestrator::EngineNote::FellBack { engine, why }) = &self.engine_note {
             if self.told_fallback.as_deref() != Some(why.as_str()) {
                 self.told_fallback = Some(why.clone());
-                self.toasts.warn(fallback_notice(why));
+                self.toasts.warn(fallback_notice(*engine, why));
             }
         }
         if let Some(image) = self.orchestrator.take_image(&mut self.seen_generation) {
@@ -3415,7 +3420,7 @@ impl TequilaApp {
             // (`render_devices`), or the processor by its name.
             let on = self.orchestrator.view_devices();
             let device = match engine {
-                RenderEngine::CyclesGpu if !on.is_empty() && on != "processor" => on,
+                RenderEngine::CyclesGpu | RenderEngine::TequilaGpu if !on.is_empty() && on != "processor" => on,
                 RenderEngine::CyclesGpu if on.is_empty() && cfg!(target_os = "macos") => "graphics card (Metal)".to_string(),
                 RenderEngine::CyclesGpu if on.is_empty() => "graphics card".to_string(),
                 _ => self.readout.processor().to_string(),
@@ -4120,7 +4125,7 @@ impl TequilaApp {
                     "paused".to_string()
                 } else if let Some(orchestrator::EngineNote::Preparing(doing)) = &self.engine_note {
                     preparing_label(doing)
-                } else if let Some(orchestrator::EngineNote::FellBack { .. }) = &self.engine_note {
+                } else if matches!(&self.engine_note, Some(orchestrator::EngineNote::FellBack { engine, .. }) if engine.is_cycles()) {
                     format!("{} spp · standing in for Cycles, which could not render", image.samples)
                 } else if image.converged_fraction >= 0.01 {
                     format!("{} spp · {:.0}% settled", image.samples, image.converged_fraction * 100.0)
@@ -4141,11 +4146,13 @@ impl TequilaApp {
         let fell_back = matches!(self.engine_note, Some(orchestrator::EngineNote::FellBack { .. }));
         let detail = if rendered {
             let on = match engine {
+                // Tequila's renderer on the card: the picture showing is the
+                // card's, or the processor's while the card is got ready for
+                // the scene or draws it otherwise (`docs/07` R4.3, R4.4).
+                tequila_scene::render::RenderEngine::TequilaGpu if image.engine == tequila_scene::render::RenderEngine::TequilaGpu => "Tequila · graphics card",
+                tequila_scene::render::RenderEngine::TequilaGpu => "Tequila · processor",
                 _ if fell_back => "Tequila",
                 tequila_scene::render::RenderEngine::Tequila => "Tequila",
-                // Final renders on the card; the view, on the processor until
-                // it is drawn there too (`docs/07` R4.3).
-                tequila_scene::render::RenderEngine::TequilaGpu => "Tequila · processor",
                 tequila_scene::render::RenderEngine::CyclesCpu => "Cycles · processor",
                 tequila_scene::render::RenderEngine::CyclesGpu => "Cycles · graphics card",
             };

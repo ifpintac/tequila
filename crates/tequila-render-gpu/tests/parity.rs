@@ -60,7 +60,11 @@ fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Frame
         renderer.set_split(false);
     }
     let bits = |p: &tequila_render_core::framebuffer::Pixel| {
-        [p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(), p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples]
+        [
+            p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(),
+            p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples, p.albedo_sum.r.to_bits(), p.albedo_sum.g.to_bits(), p.albedo_sum.b.to_bits(),
+            p.normal_sum.x.to_bits(), p.normal_sum.y.to_bits(), p.normal_sum.z.to_bits(), p.first_instance,
+        ]
     };
     let differing = card.pixels().iter().zip(whole.pixels()).filter(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).count();
     let (mut sum, mut worst, mut mean_variant, mut mean_whole) = (0.0f64, 0.0f32, 0.0f64, 0.0f64);
@@ -119,7 +123,11 @@ fn same_split(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settin
     renderer.render_pass(&mut split, settings, samples);
     renderer.set_split(false);
     let bits = |p: &tequila_render_core::framebuffer::Pixel| {
-        [p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(), p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples]
+        [
+            p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(),
+            p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples, p.albedo_sum.r.to_bits(), p.albedo_sum.g.to_bits(), p.albedo_sum.b.to_bits(),
+            p.normal_sum.x.to_bits(), p.normal_sum.y.to_bits(), p.normal_sum.z.to_bits(), p.first_instance,
+        ]
     };
     let differing = one.pixels().iter().zip(split.pixels()).filter(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).count();
     eprintln!("{name}: split into its pipelines, {differing} pixels apart from its picture as one over its first {samples} samples");
@@ -831,6 +839,7 @@ fn same_shot(mut scene: Shot) {
         alpha_sum += d as f64;
         alpha_worst = alpha_worst.max(d);
     }
+    let guides = guides_apart(&card, &processor);
     for (i, (a, b)) in card.pixels().iter().zip(processor.pixels()).enumerate() {
         let (a, b) = (a.mean(), b.mean());
         let d = [(a.r - b.r).abs(), (a.g - b.g).abs(), (a.b - b.b).abs()];
@@ -900,7 +909,7 @@ fn same_shot(mut scene: Shot) {
     eprintln!(
         "{} {}x{} at {} samples: card {:.2} s, processor {:.2} s; mean {:.5} against {:.5}; \
          mean |difference| {mean:.6}; {far} pixels ({:.3}%) more than 0.02 apart; worst {:.4} at pixel {}; \
-         alpha mean |difference| {alpha_mean:.6}, worst {alpha_worst:.4}",
+         alpha mean |difference| {alpha_mean:.6}, worst {alpha_worst:.4}; {guides}",
         scene.name,
         scene.width,
         scene.height,
@@ -938,8 +947,63 @@ fn same_shot(mut scene: Shot) {
     // drawing the shadow from another bounce's dimensions, statistically
     // the same shadow, is 0.0015 here and passes the colour's bar.
     assert!(alpha_mean < 1e-4, "{name}: the alpha's mean absolute difference is {alpha_mean:.6}, not under 0.0001");
+    guides.assert_within(name);
     assert_eq!(apart, 0, "{name}: the scene's variant of the kernel is not the whole kernel's picture at {apart} pixels");
     assert_eq!(split_apart, 0, "{name}: the scene's variant split into its pipelines is not its picture at {split_apart} pixels");
+}
+
+/// How far apart two renders' denoiser guides are, as the denoiser is given
+/// them (`Framebuffer::to_denoiser_buffers`): each pixel's albedo, its mean
+/// clamped to the unit, and its normal, its sum's direction, by their
+/// largest channel; and the part each pixel's first sample met, for the
+/// selection's outline.
+struct GuidesApart {
+    albedo_mean: f64,
+    albedo_far: usize,
+    normal_mean: f64,
+    normal_far: usize,
+    parts: usize,
+    pixels: usize,
+}
+
+fn guides_apart(card: &Framebuffer, processor: &Framebuffer) -> GuidesApart {
+    let mut apart = GuidesApart { albedo_mean: 0.0, albedo_far: 0, normal_mean: 0.0, normal_far: 0, parts: 0, pixels: card.pixels().len() };
+    for (a, b) in card.pixels().iter().zip(processor.pixels()) {
+        let (x, y) = (a.mean_albedo().clamp(0.0, 1.0), b.mean_albedo().clamp(0.0, 1.0));
+        let d = (x.r - y.r).abs().max((x.g - y.g).abs()).max((x.b - y.b).abs());
+        apart.albedo_mean += d as f64;
+        apart.albedo_far += usize::from(d > 0.02);
+        let (x, y) = (a.mean_normal(), b.mean_normal());
+        let d = (x.x - y.x).abs().max((x.y - y.y).abs()).max((x.z - y.z).abs());
+        apart.normal_mean += d as f64;
+        apart.normal_far += usize::from(d > 0.02);
+        apart.parts += usize::from(a.first_instance != b.first_instance);
+    }
+    apart.albedo_mean /= apart.pixels.max(1) as f64;
+    apart.normal_mean /= apart.pixels.max(1) as f64;
+    apart
+}
+
+impl GuidesApart {
+    /// The picture's own bar (mean under 0.002, at most 0.1% of pixels
+    /// more than 0.02 apart) for each guide, and at most 0.1% of pixels
+    /// meeting another part first.
+    fn assert_within(&self, name: &str) {
+        let most = self.pixels / 1000;
+        assert!(self.albedo_mean < 0.002 && self.albedo_far <= most, "{name}: the albedo guide is apart: {self}");
+        assert!(self.normal_mean < 0.002 && self.normal_far <= most, "{name}: the normal guide is apart: {self}");
+        assert!(self.parts <= most, "{name}: the first part met is another at {} pixels: {self}", self.parts);
+    }
+}
+
+impl std::fmt::Display for GuidesApart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "guides: albedo mean |difference| {:.6}, {} pixels more than 0.02 apart; normal {:.6}, {}; first part met another at {}",
+            self.albedo_mean, self.albedo_far, self.normal_mean, self.normal_far, self.parts
+        )
+    }
 }
 
 /// The card adding its samples up, firefly rejection and all, gives the
@@ -982,6 +1046,70 @@ fn adding_up_on_the_card_is_adding_up_on_the_processor() {
     let mean = sum / on_card.pixels().len() as f64;
     eprintln!("on the card against on the processor: mean |difference| {mean:.2e}, worst {worst:.2e}");
     assert!(mean < 1e-5 && worst < 0.01, "adding up on the card differs: mean {mean:.2e}, worst {worst:.2e}");
+    // The guides and the part met are added up and kept as the processor
+    // adds and keeps them: the same additions in the same order.
+    let guides = on_card
+        .pixels()
+        .iter()
+        .zip(on_processor.pixels())
+        .filter(|(a, b)| a.albedo_sum != b.albedo_sum || a.normal_sum != b.normal_sum || a.first_instance != b.first_instance)
+        .count();
+    let parts = on_card.pixels().iter().filter(|p| p.first_instance != u32::MAX).count();
+    eprintln!("the guides: {guides} pixels apart; {parts} of {} met a part", on_card.pixels().len());
+    assert_eq!(guides, 0, "the guides added up on the card are not the processor's at {guides} pixels");
+    assert!(parts > 0, "no pixel met a part");
+}
+
+/// The sums kept on the card from one pass to the next (`docs/07` R4.6,
+/// the Rendered view's) are the picture passes that take them there and
+/// back give: the same samples added in the same order, whether brought back
+/// after each pass or once at the end, and started again from the
+/// framebuffer after `forget`.
+#[test]
+fn keeping_the_sums_on_the_card_is_one_picture() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let scene = parity::scene("grey_product").expect("the parity set has it");
+    let document = scene.document();
+    let mut environments = tequila_scene::environment::EnvironmentCache::new();
+    let environment = environments.environment(&document.environment);
+    let (snapshot, _) = snapshot(&document, environment, &mut MeshCache::new());
+    let settings = FrameSettings {
+        camera: scene.camera(&document),
+        config: document.lighting.config(),
+        scene_seed: scene.seed,
+        reject_fireflies: true,
+        clamp_direct: None,
+        clamp_indirect: None,
+    };
+    let renderer = renderer(gpu, &snapshot);
+    let mut each_time = Framebuffer::new(scene.width, scene.height);
+    for samples in [1, 3, 4, 8] {
+        renderer.render_pass(&mut each_time, &settings, samples);
+    }
+    let mut kept = tequila_render_gpu::transport::KeptPixels::new();
+    let mut once = Framebuffer::new(scene.width, scene.height);
+    for (samples, read) in [(1, true), (3, false), (4, false), (8, true)] {
+        renderer.render_pass_kept(&mut kept, &mut once, &settings, samples, read);
+    }
+    assert_eq!(kept.samples(), Some(16));
+    // Forgotten, the next pass takes the framebuffer's sums again: here
+    // cleared, so its picture is a fresh render's.
+    let mut again = Framebuffer::new(scene.width, scene.height);
+    kept.forget();
+    renderer.render_pass_kept(&mut kept, &mut again, &settings, 16, true);
+    let mut fresh = Framebuffer::new(scene.width, scene.height);
+    renderer.render_pass(&mut fresh, &settings, 16);
+    let bits = |p: &tequila_render_core::framebuffer::Pixel| {
+        [
+            p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.coverage_sum.to_bits(), p.samples,
+            p.albedo_sum.r.to_bits(), p.normal_sum.x.to_bits(), p.first_instance,
+        ]
+    };
+    let apart = |a: &Framebuffer, b: &Framebuffer| a.pixels().iter().zip(b.pixels()).filter(|(x, y)| bits(x) != bits(y) || x.sum_squared_luminance.to_bits() != y.sum_squared_luminance.to_bits()).count();
+    let (kept_apart, forgotten_apart) = (apart(&each_time, &once), apart(&fresh, &again));
+    eprintln!("kept on the card: {kept_apart} pixels apart from passes there and back; forgotten and started again: {forgotten_apart}");
+    assert_eq!(kept_apart, 0);
+    assert_eq!(forgotten_apart, 0);
 }
 
 /// The Headphones sample (`assets/samples/Headphones.tequila`): its five

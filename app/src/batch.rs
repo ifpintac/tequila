@@ -593,11 +593,6 @@ fn run(
         }
         _ => (None, None),
     };
-    // The denoiser's guides - each pixel's albedo and normal - which the
-    // card does not make yet: the processor's, from a few samples of its
-    // own made beside the card's (`GUIDE_SAMPLES`).
-    let guide_samples = settings.max_samples.min(GUIDE_SAMPLES);
-
     // The rendering's own time, which the time limit is measured on.
     let started = Clock::start(hold);
     // In batches rather than one sample at a time, so the progress report and
@@ -609,86 +604,72 @@ fn run(
     let shown = std::cell::Cell::new(None);
     let stopping = || cancel.load(Ordering::Acquire);
     let _ = events.send(BatchEvent::Stage { id: job.id, label: "Rendering" });
-    let (halt, guides) = std::thread::scope(|scope| {
-        let guides = (card.is_some() && settings.denoise).then(|| {
-            let (intersector, context, schedule) = (&intersector, &context, &schedule);
-            scope.spawn(move || guide_pass(intersector, context, schedule, (settings.width, settings.height), guide_samples, cancel, hold))
-        });
-        let halt = loop {
-            let (samples, converged) = region_progress(&framebuffer, context.region);
-            let elapsed = started.elapsed();
-            if let Some(reason) = settings.stop_after(samples, elapsed, converged) {
-                break reason;
-            }
-            if cancel.load(Ordering::Acquire) {
-                // A cancelled render is not a failed one — it stops for the same
-                // reason a time limit stops it, and it still writes what it has.
-                break Halt::Time;
-            }
-            // Paused: held here, between passes, with every sample kept, and
-            // then everything above looked at again. Its picture is made again
-            // meanwhile if the Render window wants it at another size - zoomed
-            // in to look at its pixels.
-            let paused = begun.pause_point(job.id, events, "Rendering", &|| {
-                let wanted = preview_size(settings.width, settings.height, previews.fit());
-                if let Some(size) = wanted.filter(|size| shown.get() != Some(*size)) {
-                    previews.show(live_preview(&job, &framebuffer, size));
-                    shown.set(Some(size));
-                }
-                stopping()
-            });
-            if paused {
-                continue;
-            }
-
-            let failed = match card.as_mut() {
-                // As many samples as the card makes in about a second.
-                Some(pass) => pass.render(&mut framebuffer, settings.max_samples.saturating_sub(samples).max(1)).err(),
-                None => {
-                    let remaining = settings.max_samples.saturating_sub(samples).min(BATCH).max(1);
-                    render_pass_with_aovs(
-                        &intersector,
-                        &mut framebuffer,
-                        aovs.as_mut().map(|buffers| (buffers, &set)),
-                        &context,
-                        &schedule,
-                        remaining,
-                    );
-                    None
-                }
-            };
-            // A card that failed partway: the processor goes on from its
-            // samples, which are the ones it would have made itself.
-            if let Some(why) = failed {
-                eprintln!("Tequila: {why}, so the processor renders the rest");
-                let _ = events.send(BatchEvent::Stage { id: job.id, label: "The graphics card failed: rendering on the processor" });
-                note = Some(format!("on the processor from {samples} samples: {why}"));
-                card = None;
-                continue;
-            }
-            let _ = events.send(BatchEvent::Progress {
-                id: job.id,
-                samples: region_progress(&framebuffer, context.region).0,
-                seconds: begun.elapsed().as_secs_f64(),
-            });
-            if let Some(size) = (samples == 0 || last_preview.elapsed().as_secs_f32() >= 1.0)
-                .then(|| preview_size(settings.width, settings.height, previews.fit()))
-                .flatten()
-            {
+    let halt = loop {
+        let (samples, converged) = region_progress(&framebuffer, context.region);
+        let elapsed = started.elapsed();
+        if let Some(reason) = settings.stop_after(samples, elapsed, converged) {
+            break reason;
+        }
+        if cancel.load(Ordering::Acquire) {
+            // A cancelled render is not a failed one — it stops for the same
+            // reason a time limit stops it, and it still writes what it has.
+            break Halt::Time;
+        }
+        // Paused: held here, between passes, with every sample kept, and
+        // then everything above looked at again. Its picture is made again
+        // meanwhile if the Render window wants it at another size - zoomed
+        // in to look at its pixels.
+        let paused = begun.pause_point(job.id, events, "Rendering", &|| {
+            let wanted = preview_size(settings.width, settings.height, previews.fit());
+            if let Some(size) = wanted.filter(|size| shown.get() != Some(*size)) {
                 previews.show(live_preview(&job, &framebuffer, size));
                 shown.set(Some(size));
-                last_preview = Instant::now();
+            }
+            stopping()
+        });
+        if paused {
+            continue;
+        }
+
+        let failed = match card.as_mut() {
+            // As many samples as the card makes in about a second.
+            Some(pass) => pass.render(&mut framebuffer, settings.max_samples.saturating_sub(samples).max(1)).err(),
+            None => {
+                let remaining = settings.max_samples.saturating_sub(samples).min(BATCH).max(1);
+                render_pass_with_aovs(
+                    &intersector,
+                    &mut framebuffer,
+                    aovs.as_mut().map(|buffers| (buffers, &set)),
+                    &context,
+                    &schedule,
+                    remaining,
+                );
+                None
             }
         };
-        // The card's picture done before the guides: said while they finish.
-        let guides = guides.and_then(|guides| {
-            if !guides.is_finished() {
-                let _ = events.send(BatchEvent::Stage { id: job.id, label: "Making the denoiser's guides" });
-            }
-            guides.join().ok().flatten()
+        // A card that failed partway: the processor goes on from its
+        // samples, which are the ones it would have made itself.
+        if let Some(why) = failed {
+            eprintln!("Tequila: {why}, so the processor renders the rest");
+            let _ = events.send(BatchEvent::Stage { id: job.id, label: "The graphics card failed: rendering on the processor" });
+            note = Some(format!("on the processor from {samples} samples: {why}"));
+            card = None;
+            continue;
+        }
+        let _ = events.send(BatchEvent::Progress {
+            id: job.id,
+            samples: region_progress(&framebuffer, context.region).0,
+            seconds: begun.elapsed().as_secs_f64(),
         });
-        (halt, guides)
-    });
+        if let Some(size) = (samples == 0 || last_preview.elapsed().as_secs_f32() >= 1.0)
+            .then(|| preview_size(settings.width, settings.height, previews.fit()))
+            .flatten()
+        {
+            previews.show(live_preview(&job, &framebuffer, size));
+            shown.set(Some(size));
+            last_preview = Instant::now();
+        }
+    };
 
     let samples = region_progress(&framebuffer, context.region).0;
     if let Some(pass) = &card {
@@ -696,15 +677,6 @@ fn run(
     }
     let stopped = cancel.load(Ordering::Acquire);
     if stopped && samples == 0 { return Err("Cancelled before any samples were rendered".into()); }
-    // The guides in the card's pixels, as means over its samples: the
-    // denoiser reads them as the processor's own.
-    let guided = guides.map(|guides| {
-        for (pixel, guide) in framebuffer.pixels_mut().iter_mut().zip(guides.pixels()) {
-            pixel.albedo_sum = guide.mean_albedo() * pixel.samples as f32;
-            pixel.normal_sum = guide.normal_sum;
-        }
-        guides.min_samples()
-    });
     let _ = events.send(BatchEvent::Stage { id: job.id, label: if settings.denoise { "Denoising" } else { "Saving image" } });
     if let Some(buffers) = &mut aovs {
         buffers.finish(samples);
@@ -713,7 +685,7 @@ fn run(
     // ---- The file ------------------------------------------------------
     let (path, format) = output_file(&job, samples)?;
 
-    let (color, alpha) = develop(&framebuffer, settings, settings.alpha_mode.transparent_background(), guided.unwrap_or(framebuffer.min_samples()));
+    let (color, alpha) = develop(&framebuffer, settings, settings.alpha_mode.transparent_background());
     let (color, alpha) = if settings.alpha_mode == AlphaMode::Silhouette {
         let _ = events.send(BatchEvent::Stage { id: job.id, label: "Cutting out" });
         tequila_render_cpu::Silhouette::trace(&intersector, &context.camera, settings.width, settings.height, SILHOUETTE_SAMPLES, context.scene_seed)
@@ -788,7 +760,7 @@ fn run(
             render_pass_with_aovs(&intersector, &mut layer, None, &context, &schedule, remaining);
         }
         // A layer always carries alpha, so its colour is its foreground.
-        let (color, alpha) = develop(&layer, settings, true, layer.min_samples());
+        let (color, alpha) = develop(&layer, settings, true);
         let output = RenderOutput {
             width: settings.width,
             height: settings.height,
@@ -2067,52 +2039,14 @@ pub(crate) fn output_alpha(settings: &RenderSettings) -> OutputAlphaMode {
     }
 }
 
-/// How many samples of its own the processor makes the denoiser's guides
-/// from when the graphics card renders the picture, made while the card
-/// renders ([`tequila_render_gpu::GUIDE_SAMPLES`]).
-const GUIDE_SAMPLES: u32 = tequila_render_gpu::GUIDE_SAMPLES;
-
-/// The processor's guides for a `width` by `height` render from `context`:
-/// `samples` of its own in every pixel, held while the job is paused, none
-/// once it is cancelled.
-fn guide_pass(
-    intersector: &EmbreeIntersector,
-    context: &RenderContext,
-    schedule: &ProgressiveSchedule,
-    (width, height): (usize, usize),
-    samples: u32,
-    cancel: &AtomicBool,
-    hold: &Hold,
-) -> Option<Framebuffer> {
-    // Every pixel to the same count, as the card fills them.
-    let mut context = context.clone();
-    context.config.adaptive_sampling_threshold = 0.0;
-    let mut guides = Framebuffer::new(width, height);
-    let stopping = || cancel.load(Ordering::Acquire);
-    let begun = Instant::now();
-    while guides.min_samples() < samples {
-        hold.wait(&stopping);
-        if stopping() {
-            return None;
-        }
-        let next = (samples - guides.min_samples()).min(2);
-        render_pass_with_aovs(intersector, &mut guides, None, &context, schedule, next);
-    }
-    eprintln!("Tequila: the denoiser's guides from {samples} samples on the processor in {:.2} s", begun.elapsed().as_secs_f64());
-    Some(guides)
-}
-
 /// The colour and coverage a file gets from an accumulation buffer:
 /// denoised when asked for, and never into the buffer itself. With
 /// `foreground`, for a file with alpha, the colour leaves the background out
 /// ([`tequila_render_core::framebuffer::Pixel::mean_foreground`]).
-/// `guided` is the samples its guides, albedo and normal, are means of: its
-/// own, or the processor's few beside the card's ([`GUIDE_SAMPLES`]).
 fn develop(
     framebuffer: &Framebuffer,
     settings: &RenderSettings,
     foreground: bool,
-    guided: u32,
 ) -> (Vec<tequila_core::spectrum::Spectrum>, Vec<f32>) {
     // Denoised for the file, never into the accumulation buffer. §13: "applied
     // for display and for output, never into the accumulation buffer" —
@@ -2136,7 +2070,7 @@ fn develop(
                         // once, against a render that took minutes.
                         quality: tequila_denoise::Quality::High,
                         strength: settings.denoise_strength,
-                        prefilter_guides: tequila_denoise::prefilter_guides(settings.prefilter_guides, guided),
+                        prefilter_guides: tequila_denoise::prefilter_guides(settings.prefilter_guides, framebuffer.min_samples()),
                     },
                 )
                 .ok()
@@ -9736,10 +9670,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A denoised render on the card, its guides the processor's from
-    /// `GUIDE_SAMPLES` samples, against the processor's own denoised render
-    /// of the same samples, its guides from all of them: the demo scene at
-    /// 64 samples, within the parity set's bar (`docs/07` R4.2 has the
+    /// A denoised render on the card, its guides the card's own, against the
+    /// processor's own denoised render of the same samples: the demo scene
+    /// at 64 samples, within the parity set's bar (`docs/07` R4.2 has the
     /// Headphones sample's measurements).
     #[test]
     fn a_denoised_render_on_the_card_is_the_processors_picture() {
@@ -9764,7 +9697,7 @@ mod tests {
         let (processor, _, _) = finished(&renderer);
         let note = note.unwrap_or_default();
         assert!(note.starts_with("on ") && !note.starts_with("on the processor"), "{note}");
-        within_parity(apart(&card, &processor), &format!("denoised, the card's render with the processor's guides of {GUIDE_SAMPLES} samples"));
+        within_parity(apart(&card, &processor), &format!("denoised, the card's render {note}"));
         let _ = std::fs::remove_dir_all(&directory);
     }
 

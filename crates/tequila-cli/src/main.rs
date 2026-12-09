@@ -1552,24 +1552,6 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
     }
     println!();
     let render_time = render_start.elapsed();
-    // The card makes no albedo or normal yet, which the denoiser's guides
-    // are: the processor's, each pixel's mean over a few samples of its own
-    // (`tequila_render_gpu::GUIDE_SAMPLES`), as the application makes them.
-    let guided = (denoise && card.is_some()).then(|| {
-        let guide_start = Instant::now();
-        let count = samples.min(tequila_render_gpu::GUIDE_SAMPLES);
-        let mut guide_context = context.clone();
-        guide_context.config.adaptive_sampling_threshold = 0.0;
-        let mut guides = Framebuffer::new(width, height);
-        render_pass(&intersector, &mut guides, &guide_context, &schedule, count);
-        for (pixel, guide) in framebuffer.pixels_mut().iter_mut().zip(guides.pixels()) {
-            pixel.albedo_sum = guide.mean_albedo() * pixel.samples as f32;
-            pixel.normal_sum = guide.normal_sum;
-        }
-        println!("  the denoiser's guides from {count} samples on the processor in {:.2} s", guide_start.elapsed().as_secs_f32());
-        count
-    });
-
     let denoised = if denoise {
         let denoise_start = Instant::now();
         let result = Denoiser::shared().ok().and_then(|denoiser| {
@@ -1588,7 +1570,7 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
                         // A project's own choice; otherwise, at a final
                         // render's sample count the guides are already
                         // clean, and prefiltering them is wasted effort.
-                        prefilter_guides: tequila_denoise::prefilter_guides(if project { settings.prefilter_guides } else { guided.unwrap_or(samples) < 64 }, guided.unwrap_or(samples)),
+                        prefilter_guides: tequila_denoise::prefilter_guides(if project { settings.prefilter_guides } else { samples < 64 }, samples),
                     },
                 )
                 .ok()
