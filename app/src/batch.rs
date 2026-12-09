@@ -6362,7 +6362,11 @@ mod tests {
             if r < 0.9 {
                 wrong.push(format!("the checker's squares: hue across the ball correlates {r:.3}"));
             }
-            if spread_a.min(spread_b) < 3.0 * plain_spread.max(1.0) {
+            // A ball without its checker spreads as the plain one does. With
+            // it, 17.2 in Tequila and 18.0 in Cycles here, against the plain
+            // felt's 5.7: Tequila's 19.1 before 2026-11-29 was of about 250
+            // samples, where it was asked for 64 (`docs/01` §4.4).
+            if spread_a.min(spread_b) < 2.5 * plain_spread.max(1.0) {
                 wrong.push(format!("no checker in the fibres: hue spreads {spread_a:.1} and {spread_b:.1} across the ball, plain {plain_spread:.1}"));
             }
         } else {

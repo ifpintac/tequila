@@ -462,6 +462,22 @@ pub enum Command {
         param: Param,
         mapping: Box<tequila_texture::projection::Mapping>,
     },
+    /// `material.set_placement`
+    ///
+    /// Where the whole material sits on its parts: an offset in scene units
+    /// along the part's own axes, a turn in degrees about its X, Y and Z, and
+    /// a size (2 is twice as big). Every pattern and every projected picture
+    /// in the material's graph follows it at once - wood grain, carbon weave,
+    /// brushed lines, a box-mapped picture - on every part that wears the
+    /// material; a picture laid on by the UVs keeps to its UV layout.
+    ///
+    /// A value of its own rather than a node: it is not something the graph
+    /// computes but where all of it is, so a preset placed on one part is
+    /// still the preset (`tequila_materials::placement`).
+    SetMaterialPlacement {
+        material: MaterialKey,
+        placement: tequila_materials::placement::Placement,
+    },
     /// `lighting.set_preset` — the lighting preset: performance, basic,
     /// product, interior or jewelry.
     SetLightingPreset {
@@ -1229,6 +1245,7 @@ impl Command {
             Command::SetParameterProcedural { .. } => "material.set_procedural",
             Command::SetParameterGradient { .. } => "material.set_gradient",
             Command::SetTextureMapping { .. } => "material.set_mapping",
+            Command::SetMaterialPlacement { .. } => "material.set_placement",
             Command::RenameMaterial { .. } => "material.rename",
             Command::SetGraph { .. } => "material.set_graph",
             Command::SetSubstance { .. } => "material.set_substance",
@@ -1265,7 +1282,7 @@ impl Command {
 
     /// Every command name. `docs/05` §3.8 asserts each is reachable from both
     /// the UI and the scripting API.
-    pub const CATALOG: [&'static str; 78] = [
+    pub const CATALOG: [&'static str; 79] = [
         "material.add_decal",
         "material.set_decals",
         "scene.import",
@@ -1315,6 +1332,7 @@ impl Command {
         "material.set_procedural",
         "material.set_gradient",
         "material.set_mapping",
+        "material.set_placement",
         "material.set_substance",
         "lighting.set_preset",
         "lighting.set_custom",
@@ -1394,6 +1412,9 @@ impl Command {
             Command::SetParameterProcedural { .. } => SceneChange::MaterialAssignment,
             Command::SetParameterGradient { .. } => SceneChange::MaterialAssignment,
             Command::SetTextureMapping { .. } => SceneChange::MaterialAssignment,
+            // A value every coordinate is read through: the program keeps
+            // its instructions and no texture is new.
+            Command::SetMaterialPlacement { .. } => SceneChange::MaterialParameter,
             // The program recompiles and textures may be new.
             Command::SetGraph { .. } => SceneChange::MaterialAssignment,
             Command::SetLightingPreset { .. } | Command::SetLightingConfig { .. } => {
@@ -1503,6 +1524,9 @@ impl Command {
                 Command::SetTextureMapping { material: a, param: pa, .. },
                 Command::SetTextureMapping { material: b, param: pb, .. },
             ) => a == b && pa == pb,
+            // A whole material dragged across its part, or a placement field
+            // dragged, one per frame: one step to undo.
+            (Command::SetMaterialPlacement { material: a, .. }, Command::SetMaterialPlacement { material: b, .. }) => a == b,
             // A dimension dragged, one per frame: the undo record holds the
             // mesh from before the first.
             (Command::SetShape { node: a, .. }, Command::SetShape { node: b, .. }) => a == b,
@@ -3230,6 +3254,16 @@ fn execute(
             Ok(Undo::MaterialType(*material, Box::new(previous)))
         }
 
+        Command::SetMaterialPlacement { material, placement } => {
+            let definition = document
+                .materials
+                .get_mut(*material)
+                .ok_or(CommandError::NoSuchMaterial(*material))?;
+            let previous = definition.clone();
+            definition.graph.placement = placement.sanitized();
+            Ok(Undo::MaterialType(*material, Box::new(previous)))
+        }
+
         Command::SetGraph { material, graph } => {
             // Checked before anything changes: a graph the compiler refuses
             // would leave the material rendering as nothing at all.
@@ -4699,6 +4733,30 @@ mod mapping_tests {
 
         let graph = &document.materials.get(key).unwrap().graph;
         assert_eq!(mapping_of(graph, Param::BaseColor), Some(wanted));
+    }
+
+    /// A whole material placed: kept on the graph, carried into the program
+    /// every engine runs, a drag of many steps one to undo, and nonsense
+    /// put back.
+    #[test]
+    fn a_placement_is_the_materials_and_a_drag_is_one_step() {
+        use tequila_materials::placement::Placement;
+        let (mut document, mut bus, key) = material_with_a_texture();
+        let before = bus.history_names().len();
+        for step in 1..=5 {
+            let placement = Placement { offset: tequila_core::math::vec3(0.001 * step as f32, 0.0, 0.0), turn: tequila_core::math::vec3(0.0, 0.0, 3.0 * step as f32), scale: 1.0 + 0.1 * step as f32 };
+            bus.apply(&mut document, Command::SetMaterialPlacement { material: key, placement }).expect("placed");
+        }
+        bus.end_interaction();
+        assert_eq!(bus.history_names().len(), before + 1, "the drag is one step");
+        let graph = &document.materials.get(key).unwrap().graph;
+        assert!((graph.placement.scale - 1.5).abs() < 1e-6 && (graph.placement.turn.z - 15.0).abs() < 1e-5);
+        assert_eq!(graph.compile().expect("compiles").placement, Some(graph.placement), "the program carries it");
+        bus.undo(&mut document).expect("undo");
+        assert!(document.materials.get(key).unwrap().graph.placement.is_identity(), "one undo puts it all back");
+        bus.apply(&mut document, Command::SetMaterialPlacement { material: key, placement: Placement { scale: f32::NAN, ..Placement::IDENTITY } }).expect("applies");
+        assert_eq!(document.materials.get(key).unwrap().graph.placement.scale, 1.0, "a size that is not a number is put back");
+        assert_eq!(document.materials.get(key).unwrap().graph.compile().unwrap().placement, None, "where it was made, nothing to read through");
     }
 
     /// Undo puts it back, so a projection tried and rejected costs one Ctrl+Z.

@@ -912,10 +912,27 @@ fn ui(app: &mut TequilaApp, change: &tequila_scripting::protocol::UiChange) -> R
             let target = crate::mapping_gizmo::Target { material: tequila_scene::tree::MaterialKey(*material), param };
             if app.mapping_gizmo.armed() != Some(target) {
                 app.label_gizmo.disarm();
+                app.material_gizmo.disarm();
                 app.mapping_gizmo.toggle(target);
             }
         }
         Some(None) => app.mapping_gizmo.disarm(),
+        None => {}
+    }
+    match change.place_material {
+        Some(Some(node)) => {
+            let node = NodeId(node);
+            if app.material_gizmo.armed() != Some(node) {
+                if app.project.document().tree.get(node).is_none() {
+                    return Reply::Failed(format!("no node {}", node.0));
+                }
+                app.toggle_material_gizmo(node);
+                if app.material_gizmo.armed().is_none() {
+                    return Reply::Failed("that part has no material to move".into());
+                }
+            }
+        }
+        Some(None) => app.material_gizmo.disarm(),
         None => {}
     }
     match change.studio_drag {
@@ -1756,7 +1773,7 @@ fn reimport(app: &mut TequilaApp, node: Option<u64>, path: Option<&str>, tessell
     let quality = match tessellation.map(|t| (t, tequila_import::step::Tessellation::from_label(t))) {
         None => None,
         Some((_, Some(quality))) => Some(quality),
-        Some((name, None)) => return Reply::Failed(format!("`{name}` is not a tessellation: draft, medium, high or ultra")),
+        Some((name, None)) => return Reply::Failed(format!("`{name}` is not a tessellation: draft, medium, high, ultra, \"detail 0-100\" or \"custom <deviation> <angle>°\"")),
     };
     // Divided again from the CAD source kept with the project, when there
     // is one and no other file was named.
@@ -2107,7 +2124,9 @@ fn plugin(app: &mut TequilaApp, request: &tequila_scripting::protocol::PluginReq
         }
         "run" => {
             let command = request.command.clone().unwrap_or_default();
-            let known = app.plugins.get(&id).is_some_and(|p| p.manifest.commands.iter().any(|c| c.id == command) || p.manifest.panels.iter().any(|panel| panel.fields.iter().any(|f| matches!(&f.kind, crate::plugins::FieldKind::Button { command: c, .. } if *c == command))));
+            let known = app.plugins.get(&id).is_some_and(|p| p.manifest.commands.iter().any(|c| c.id == command) || p.manifest.panels.iter().any(|panel| panel.commands().contains(&command.as_str())))
+                // Or one of a panel its code laid out while it runs.
+                || app.plugins.panels.iter().any(|open| open.plugin == id && open.spec.commands().contains(&command.as_str()));
             if !known {
                 return Reply::Failed(format!("`{id}` has no command `{command}`"));
             }

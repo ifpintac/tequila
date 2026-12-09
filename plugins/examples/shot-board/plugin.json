@@ -1,0 +1,52 @@
+{
+  "id": "tequila.shot-board",
+  "name": "Shot Board",
+  "version": "1.0.0",
+  "author": "Tequila",
+  "description": "A board beside the view for the shots you are trying out: snapshot the view in one click, or a whole turntable, and see them as thumbnails - click one to go back to that camera. A second page lists the scene's parts, filtered as you type: click one to select it, double-click to frame it.",
+  "tequila": 2,
+  "main": "main.py",
+  "commands": [
+    { "id": "open", "title": "Shot Board", "panel": "board", "description": "A board of snapshots and the scene's parts, docked beside the view" },
+    { "id": "snap", "title": "Snapshot the view", "description": "Add the view as it is to the Shot Board" }
+  ],
+  "panels": [
+    {
+      "id": "board",
+      "title": "Shot Board",
+      "dock": "right",
+      "width": 330,
+      "fields": [
+        { "type": "tabs", "id": "page", "tabs": [
+          { "title": "Shots", "children": [
+            { "type": "row", "children": [
+              { "type": "button", "id": "snap", "label": "Snapshot", "command": "snap", "icon": "screenshot", "style": "primary", "tooltip": "Add the view as it is now" },
+              { "type": "button", "id": "turntable", "label": "Turntable", "command": "turntable", "icon": "turn", "tooltip": "Walk the camera once round the product, a snapshot at each step, then put it back" }
+            ] },
+            { "type": "choice", "id": "frames", "label": "Steps", "options": ["4", "8", "12", "16"], "style": "buttons", "default": "8" },
+            { "type": "progress", "id": "progress", "visible": false },
+            { "type": "space", "size": 4 },
+            { "type": "grid", "id": "shots", "columns": 2, "children": [
+              { "type": "label", "text": "No shots yet: take a snapshot.", "style": "hint" }
+            ] },
+            { "type": "space", "size": 4 },
+            { "type": "row", "children": [
+              { "type": "label", "id": "count", "text": "", "style": "hint" },
+              { "type": "button", "id": "clear", "label": "Clear the board", "command": "clear", "style": "small", "icon": "trash", "enabled": false }
+            ] }
+          ] },
+          { "title": "Parts", "children": [
+            { "type": "text", "id": "filter", "label": "", "hint": "Filter by part or material…", "width": 290, "on_change": "filter", "live": true },
+            { "type": "table", "id": "parts", "columns": ["Part", "Material", "Size"], "select": "single", "on_select": "pick", "height": 340 },
+            { "type": "row", "children": [
+              { "type": "button", "id": "refresh", "label": "Read again", "command": "refresh", "icon": "refresh", "style": "small" },
+              { "type": "label", "id": "parts_said", "text": "", "style": "hint" }
+            ] },
+            { "type": "label", "text": "Click a part to select it; double-click to frame it.", "style": "hint" }
+          ] }
+        ] }
+      ]
+    }
+  ],
+  "events": ["panel_opened", "selection", "imported", "opened"]
+}

@@ -517,6 +517,11 @@ pub struct CardProgram {
     /// [`PROGRAM_NORMAL_UV`] or [`PROGRAM_NORMAL_PROJECTED`] for a normal
     /// map, its operand `bump_here`; 0 for none.
     pub normal_map: u32,
+    /// Where the material is placed on its part
+    /// (`CompiledGraph::placement`): the first of four constants, three
+    /// rows of `Placement::inverse_rows` with the offset's component in each
+    /// one's fourth lane, then the size. `None` where it is not placed.
+    pub placement: Option<u32>,
 }
 
 impl CardProgram {
@@ -546,7 +551,10 @@ pub struct GpuProgram {
     pub tangent: u32,
     /// [`PROGRAM_RUNS`], [`PROGRAM_BUMPS`] and the rest.
     pub flags: u32,
-    pub _pad: u32,
+    /// The first of the placement's four constants in the constant buffer
+    /// ([`CardProgram::placement`]), `NONE` for a material where it was
+    /// made.
+    pub placement: u32,
 }
 
 pub const PROGRAM_RUNS: u32 = 1;
@@ -594,7 +602,7 @@ impl GpuProgram {
         bump_height: NONE,
         tangent: NONE,
         flags: 0,
-        _pad: 0,
+        placement: NONE,
     };
 }
 
@@ -637,7 +645,7 @@ impl ProgramTable {
                 bump_height: p.bump_height,
                 tangent: p.tangent,
                 flags: PROGRAM_RUNS | if p.has_bump() { PROGRAM_BUMPS } else { 0 } | p.normal_map | hit_flags(&p.writes),
-                _pad: 0,
+                placement: p.placement.map_or(NONE, |at| constants + at),
             });
         }
         // A buffer may not be empty.
@@ -1516,6 +1524,17 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
     let main = program.restricted_to(&all);
 
     let mut constants = Vec::new();
+    // The placement's four first, together where `prog_placed` reads
+    // them, outside the pool so nothing else shares them.
+    let placement = program.placement.map(|placement| {
+        let at = constants.len() as u32;
+        let rows = placement.inverse_rows();
+        for (row, offset) in rows.iter().zip([placement.offset.x, placement.offset.y, placement.offset.z]) {
+            constants.push([row.x, row.y, row.z, offset]);
+        }
+        constants.push([placement.scale.max(tequila_materials::placement::MIN_SCALE), 0.0, 0.0, 0.0]);
+        at
+    });
     let mut pooled = HashMap::new();
     let mut builder = Builder { constants: &mut constants, pooled: &mut pooled, pictures, held: HashMap::new(), ops: Vec::new(), virtuals: 0 };
     builder.lower(&main.instructions)?;
@@ -1569,6 +1588,7 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
             Bump::NormalProjected { .. } => PROGRAM_NORMAL_PROJECTED,
             _ => 0,
         },
+        placement,
         ..CardProgram::default()
     };
 

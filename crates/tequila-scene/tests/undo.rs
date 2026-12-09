@@ -641,6 +641,7 @@ fn every_variant_must_be_sampled(command: &Command) {
         | Command::SetParameterProcedural { .. }
         | Command::SetParameterGradient { .. }
         | Command::SetTextureMapping { .. }
+        | Command::SetMaterialPlacement { .. }
         | Command::RenameMaterial { .. }
         | Command::SetGraph { .. }
         | Command::SetSubstance { .. }
@@ -816,6 +817,10 @@ fn the_catalog_lists_every_command_exactly_once() {
             material: MaterialKey(1),
             param: Param::BaseColor,
             mapping: Box::default(),
+        },
+        Command::SetMaterialPlacement {
+            material: MaterialKey(1),
+            placement: tequila_materials::placement::Placement::default(),
         },
         Command::SetEnvironmentPins { pins: Vec::new() },
         Command::SetSky { sky: Box::new(None) },
