@@ -1088,7 +1088,7 @@ fn gabor_is_the_processors() {
     use tequila_materials::graph::Value;
     use tequila_materials::nodes::ShaderNode;
     use tequila_texture::cycles::textures::GaborKind;
-    let Some(h) = harness() else { return };
+    let Some(h) = Harness::for_card_maths() else { return };
     let mut rng = Pcg32::new(27, 1);
     let mut cases = Vec::new();
     for kind in [GaborKind::Plane, GaborKind::Space] {
