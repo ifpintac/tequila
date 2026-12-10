@@ -35,7 +35,7 @@ fn point(position: Vec3, scale: f32) -> SurfacePoint {
 
 #[test]
 fn the_flake_field_is_the_processors() {
-    let Some(h) = Harness::for_test() else { return };
+    let Some(h) = Harness::for_card_maths() else { return };
     let mut rng = Pcg32::new(41, 1);
     let (mut inputs, mut want, mut cases) = (Vec::new(), Vec::new(), Vec::new());
     let mut on = 0;

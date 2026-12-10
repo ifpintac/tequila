@@ -145,6 +145,11 @@ impl GpuDevice {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
+    /// Whether this is a software driver (Mesa's lavapipe in CI), not a card.
+    pub fn is_software(&self) -> bool {
+        self.info.device_type == wgpu::DeviceType::Cpu
+    }
+
     /// Whether the device has been lost (see [`GpuDevice::lost`]'s field).
     pub fn is_lost(&self) -> bool {
         self.lost.load(std::sync::atomic::Ordering::SeqCst)
@@ -189,6 +194,13 @@ fn refusal(adapter: &wgpu::Adapter, needs: Needs) -> Option<String> {
     if !downlevel.flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
         return Some("no compute shaders".to_string());
     }
+    // A software driver (Mesa's lavapipe, which has ray queries since Mesa
+    // 24) renders a picture in minutes, far slower than Tequila on the
+    // processor: it is never the card a render runs on. The differential
+    // tests, compute alone, still run on it in CI.
+    if needs == Needs::RayQueries && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        return Some("a software driver, not a graphics card".to_string());
+    }
     if needs == Needs::RayQueries && !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
         return Some("no ray queries (its driver may be too old)".to_string());
     }
@@ -198,9 +210,9 @@ fn refusal(adapter: &wgpu::Adapter, needs: Needs) -> Option<String> {
 /// Whether a test that needs a card skips when none is found or fails:
 /// `TEQUILA_REQUIRE_GPU_TESTS=1` (set in CI, where Mesa's software Vulkan is
 /// installed) makes a missing compute adapter a failure, not a skip
-/// (`docs/07` R2.4). The software driver has no ray queries, so a test
-/// that needs them fails for want of them only under
-/// `TEQUILA_REQUIRE_RAY_QUERIES=1`, for a machine with a card.
+/// (`docs/07` R2.4). A software driver is never chosen for ray queries
+/// (see `refusal`), so a test that needs them fails for want of them only
+/// under `TEQUILA_REQUIRE_RAY_QUERIES=1`, for a machine with a card.
 pub fn for_test(needs: Needs) -> Option<GpuDevice> {
     let required = match needs {
         Needs::Compute => "TEQUILA_REQUIRE_GPU_TESTS",
