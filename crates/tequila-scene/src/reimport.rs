@@ -218,6 +218,14 @@ pub fn import_roots(document: &SceneDocument, node: NodeId) -> Vec<NodeId> {
         .collect()
 }
 
+/// Which of `roots` [`plan`] can match, and so give new geometry. One file
+/// imported twice side by side gives both copies the same path keys, and
+/// only one copy is matched.
+pub fn matchable_roots(document: &SceneDocument, roots: &[NodeId]) -> Vec<NodeId> {
+    let old: BTreeSet<NodeId> = existing(&document.tree, roots).into_values().collect();
+    roots.iter().copied().filter(|root| old.contains(root)).collect()
+}
+
 /// The file an import came from, if it recorded one.
 pub fn source_file(document: &SceneDocument, roots: &[NodeId]) -> Option<String> {
     roots

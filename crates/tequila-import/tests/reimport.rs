@@ -141,38 +141,105 @@ fn a_reload_divides_a_cad_model_as_it_was() {
 }
 
 /// A model saved before the tessellation was recorded reloads at Medium.
-/// Of several top nodes - here one file imported twice - the finest shown
-/// decides.
 #[test]
-fn a_reload_without_one_saved_tessellation() {
-    let directory = std::env::temp_dir().join(format!("tequila-reload-unsaved-{}", std::process::id()));
+fn a_reload_of_a_model_that_records_no_tessellation_takes_medium() {
+    let mut model = tequila_import::read_cad(include_bytes!("data/two_bodies.step"), "Fixture", None, Tessellation::Draft).unwrap();
+    model.scene.tessellation = None;
+    let mut document = SceneDocument::new();
+    let mut bus = CommandBus::new();
+    let (command, _) = build_read(&document, None, model, &ImportOptions::default()).unwrap();
+    bus.apply(&mut document, command).unwrap();
+    let root = document.tree.roots()[0];
+    assert!(!document.tree.get(root).unwrap().metadata.contains_key(TESSELLATION));
+    assert_eq!(reload_quality(&document, &[root], None), Tessellation::Medium);
+}
+
+/// One file imported twice side by side: the copies share their path keys, so
+/// an update gives only the later one new triangles, whichever was clicked.
+/// It is read at that copy's tessellation - not a finer one beside it, and
+/// the same while that copy is hidden.
+#[test]
+fn a_reload_of_two_copies_reads_at_the_updated_ones_tessellation() {
+    let directory = std::env::temp_dir().join(format!("tequila-reload-copies-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let file = directory.join("fixture.step");
     std::fs::write(&file, include_bytes!("data/two_bodies.step")).unwrap();
+    let options = ImportOptions { place_on_ground: false, ..ImportOptions::default() };
+    let (draft, ultra) = (Tessellation::Draft, Tessellation::Ultra);
+
+    for (earlier, later, hidden) in [(ultra, draft, false), (draft, ultra, false), (ultra, draft, true), (draft, ultra, true)] {
+        let mut document = SceneDocument::new();
+        let mut bus = CommandBus::new();
+        let copies = [earlier, later].map(|quality| {
+            let (command, _) = build_read(&document, None, read_file_with(&file, quality).unwrap(), &options).unwrap();
+            bus.apply(&mut document, command).unwrap();
+            *document.tree.roots().last().unwrap()
+        });
+        if hidden {
+            bus.apply(&mut document, Command::SetVisibility { states: vec![(copies[1], false)] }).unwrap();
+        }
+        let pins = copies.map(|root| {
+            document.tree.descendants_and_self(root).into_iter().find(|&n| document.tree.get(n).unwrap().name == "Pin").expect("a pin")
+        });
+        let mesh = |document: &SceneDocument, pin| document.tree.get(pin).unwrap().mesh().unwrap();
+        let triangles = |document: &SceneDocument, pin| document.geometry.get(mesh(document, pin)).unwrap().indices.len();
+        let before = pins.map(|pin| (mesh(&document, pin), triangles(&document, pin)));
+
+        let roots = import_roots(&document, pins[0]);
+        assert_eq!(roots, copies);
+        assert_eq!(roots, import_roots(&document, pins[1]));
+        let quality = reload_quality(&document, &roots, None);
+        assert_eq!(quality, later, "{earlier:?} then {later:?}, hidden {hidden}");
+
+        let (Command::Import { payload }, _) = build_read(&document, None, read_file_with(&file, quality).unwrap(), &options).unwrap() else {
+            panic!("an import");
+        };
+        let (update, _) = plan(&document, &roots, *payload);
+        bus.apply(&mut document, update).unwrap();
+        assert_eq!(mesh(&document, pins[0]), before[0].0, "the earlier copy was divided again");
+        assert_ne!(mesh(&document, pins[1]), before[1].0, "the later copy was not");
+        assert_eq!(triangles(&document, pins[1]), before[1].1);
+        assert_eq!(document.tree.get(copies[1]).unwrap().metadata.get(TESSELLATION), Some(&later.name()));
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// A file with several top nodes, one of which a revision drops: the hidden
+/// node still records what it was divided at before, and does not decide.
+#[test]
+fn a_dropped_top_nodes_tessellation_does_not_decide_a_reload() {
+    let options = ImportOptions { place_on_ground: false, ..ImportOptions::default() };
+    // The fixture's two bodies as top nodes of their own, the second under
+    // `name`.
+    let read = |name: &str, quality| {
+        let path = std::path::PathBuf::from("two_tops.step");
+        let mut model = tequila_import::read_cad(include_bytes!("data/two_bodies.step"), "Fixture", Some(path), quality).unwrap();
+        let group = model.scene.roots[0];
+        let tops: Vec<usize> = (0..model.scene.nodes.len()).filter(|&i| model.scene.nodes[i].parent == Some(group)).collect();
+        for &top in &tops {
+            model.scene.nodes[top].parent = None;
+        }
+        model.scene.nodes.iter_mut().find(|n| n.name == "Pin").expect("a pin").name = name.to_string();
+        model.scene.roots = tops;
+        model
+    };
     let mut document = SceneDocument::new();
     let mut bus = CommandBus::new();
-    let mut add = |document: &mut SceneDocument, quality: Option<Tessellation>| {
-        let mut model = read_file_with(&file, quality.unwrap_or(Tessellation::Draft)).unwrap();
-        if quality.is_none() {
-            model.scene.tessellation = None;
-        }
-        let (command, _) = build_read(document, None, model, &ImportOptions::default()).unwrap();
-        bus.apply(document, command).unwrap();
-        *document.tree.roots().last().unwrap()
+    let (command, _) = build_read(&document, None, read("Dropped", Tessellation::Ultra), &options).unwrap();
+    bus.apply(&mut document, command).unwrap();
+    let first = document.tree.iter().find(|n| n.name == "Box").expect("a box").id;
+    let roots = import_roots(&document, first);
+    assert_eq!(roots.len(), 2, "two top nodes of one file");
+
+    let (Command::Import { payload }, _) = build_read(&document, None, read("Gained", Tessellation::Draft), &options).unwrap() else {
+        panic!("an import");
     };
-
-    let old = add(&mut document, None);
-    assert!(!document.tree.get(old).unwrap().metadata.contains_key(TESSELLATION));
-    assert_eq!(reload_quality(&document, &[old], None), Tessellation::Medium);
-
-    let draft = add(&mut document, Some(Tessellation::Draft));
-    let ultra = add(&mut document, Some(Tessellation::Ultra));
-    let roots = import_roots(&document, draft);
-    assert_eq!(roots, vec![old, draft, ultra]);
-    assert_eq!(reload_quality(&document, &roots, None), Tessellation::Ultra);
-    bus.apply(&mut document, Command::SetVisibility { states: vec![(ultra, false)] }).unwrap();
+    let (update, report) = plan(&document, &roots, *payload);
+    assert_eq!(report.removed.len(), 1, "{report:?}");
+    bus.apply(&mut document, update).unwrap();
+    let roots = import_roots(&document, first);
+    assert_eq!(roots.len(), 3);
     assert_eq!(reload_quality(&document, &roots, None), Tessellation::Draft);
-    let _ = std::fs::remove_dir_all(&directory);
 }
 
 /// A real revision series, for looking at: TEQUILA_REIMPORT_EVAL is

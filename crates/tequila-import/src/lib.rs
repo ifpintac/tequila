@@ -531,14 +531,16 @@ pub fn read_cad(bytes: &[u8], name: &str, path: Option<std::path::PathBuf>, qual
 }
 
 /// The tessellation to read a file at when updating the model under `roots`
-/// from it: the one `asked` for, else the one the model records
-/// ([`step::TESSELLATION`]), so that a reload keeps its detail. A model that
-/// records none, or none that reads, takes the default.
+/// from it: the one `asked` for, else the one recorded
+/// ([`step::TESSELLATION`]) on the top node the update gives new geometry
+/// ([`tequila_scene::reimport::matchable_roots`]), so that a reload keeps its
+/// detail. A model that records none, or none that reads, takes the default.
 pub fn reload_quality(document: &SceneDocument, roots: &[NodeId], asked: Option<step::Tessellation>) -> step::Tessellation {
-    // Of several top nodes, the finest of those shown: one the file has
-    // dropped is hidden and still records what it was divided at before.
+    // Of a file's several top nodes, the finest of those shown: one the file
+    // has dropped is hidden and still records what it was divided at before.
+    let matched = tequila_scene::reimport::matchable_roots(document, roots);
     let finest = |hidden_too: bool| {
-        roots
+        matched
             .iter()
             .filter_map(|&root| document.tree.get(root))
             .filter(|node| node.visible || hidden_too)
