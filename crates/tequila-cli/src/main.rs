@@ -1076,14 +1076,16 @@ fn frame_range(text: &str) -> Result<(u32, u32), String> {
 }
 
 /// Render frames `first` to `last` of the project's animation, the product
-/// turned to each, to `template` with `{frame}` in it (added when it names
-/// none), or to the project's own output folder and name. A frame whose file
-/// is already there is skipped, so a turntable stopped halfway is finished
-/// by running the same command again.
+/// turned and its parts as far apart as each frame says, to `template` with
+/// `{frame}` in it (added when it names none), or to the project's own
+/// output folder and name. Each frame is posed from the project as it was
+/// opened, so it comes out the same whichever frames are rendered with it.
+/// A frame whose file is already there is skipped, so a turntable stopped
+/// halfway is finished by running the same command again.
 pub(crate) fn each_frame(options: &Options, document: &tequila_scene::SceneDocument, template: Option<&str>, first: u32, last: u32) -> Result<Vec<String>, String> {
     use tequila_format::output::{expand_template, output_path, ImageFormat, NameFields};
     let Some(animation) = &document.animation else {
-        return Err("the project has no turntable to render; make one in the Snapshots tab first".into());
+        return Err("the project has no animation to render; make a turntable or an exploded view in the Snapshots tab first".into());
     };
     let (date, time) = (tequila_core::clock::date(), tequila_core::clock::time_for_filename());
     let frames = animation.range(first, last);
@@ -1091,10 +1093,10 @@ pub(crate) fn each_frame(options: &Options, document: &tequila_scene::SceneDocum
     let mut written = Vec::new();
     for frame in frames {
         let mut copy = document.clone();
-        let yaw = animation.yaw_at(frame).unwrap_or(0.0);
-        tequila_scene::CommandBus::new()
-            .apply(&mut copy, tequila_scene::Command::TurnProduct { yaw })
-            .map_err(|e| format!("frame {frame}: {e}"))?;
+        let mut bus = tequila_scene::CommandBus::new();
+        for command in animation.pose(frame) {
+            bus.apply(&mut copy, command).map_err(|e| format!("frame {frame}: {e}"))?;
+        }
         let settings = &copy.render;
         let fields = NameFields {
             project: if copy.meta.name.is_empty() { "Tequila".into() } else { copy.meta.name.clone() },

@@ -484,6 +484,9 @@ pub fn encode(command: &Command) -> String {
         Command::SetAnimation { animation } => {
             out.set("animation", animation.as_deref().map_or(Value::Null, crate::animation_to_json));
         }
+        Command::ExplodeProduct { amount } => {
+            out.set("amount", *amount);
+        }
         Command::ApplyStudioPreset { preset, options } => {
             out.set("preset", crate::studio_preset::to_inline(preset));
             let mut o = Object::new();
@@ -1205,6 +1208,12 @@ pub fn decode(line: &str) -> Result<Command, FormatError> {
                 .get("yaw")
                 .and_then(|v| v.as_f32())
                 .ok_or_else(|| FormatError::Invalid("studio.turn_product names no yaw".into()))?,
+        },
+        "animation.explode" => Command::ExplodeProduct {
+            amount: value
+                .get("amount")
+                .and_then(|v| v.as_f32())
+                .ok_or_else(|| FormatError::Invalid("animation.explode names no amount".into()))?,
         },
         "animation.set" => Command::SetAnimation {
             animation: match value.get("animation") {

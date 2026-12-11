@@ -35,7 +35,7 @@ pub const PAGES: &[(&str, &[&str])] = &[
     ("lighting", &["studio", "settings"]),
     ("camera", &["lens", "focus", "exposure", "guides", "match"]),
     ("image", &["adjust", "tones", "white_balance", "lens_effects", "output", "denoise"]),
-    ("snapshots", &["turntable", "model_sets", "variants", "configurator"]),
+    ("snapshots", &["turntable", "exploded", "model_sets", "variants", "configurator"]),
 ];
 
 /// The Environment page's map, in what is kept in view.

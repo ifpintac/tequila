@@ -6986,14 +6986,14 @@ impl TequilaApp {
     }
 
     /// The animation's frames `first` to `last`, one job each: the product
-    /// turned to each frame's angle and captured, then turned back, so the
-    /// queue holds the frames and the document is as it was. The file name
-    /// takes `{frame}` when its template names none, and a frame whose file
-    /// is already there is left out, so a turntable stopped halfway is
-    /// finished by queueing it again.
+    /// turned to each frame's angle and its parts as far apart as the frame
+    /// says, captured, then put back, so the queue holds the frames and the
+    /// document is as it was. The file name takes `{frame}` when its
+    /// template names none, and a frame whose file is already there is left
+    /// out, so a turntable stopped halfway is finished by queueing it again.
     pub(crate) fn queue_frames(&mut self, first: u32, last: u32, settings: Option<tequila_scene::render::RenderSettings>) -> Vec<u64> {
         let Some(animation) = self.project.document().animation.clone() else {
-            self.project.status = "There is no animation to render: make a turntable in the Snapshots tab first".into();
+            self.project.status = "There is no animation to render: make a turntable or an exploded view in the Snapshots tab first".into();
             return Vec::new();
         };
         let mut settings = settings.unwrap_or_else(|| self.project.render_settings().clone());
@@ -7007,8 +7007,8 @@ impl TequilaApp {
                 done += 1;
                 continue;
             }
-            let Some(yaw) = animation.yaw_at(frame) else { continue };
-            if self.project.apply(tequila_scene::Command::TurnProduct { yaw }).is_err() {
+            let pose = animation.pose(frame);
+            if pose.is_empty() || pose.into_iter().any(|command| self.project.apply(command).is_err()) {
                 continue;
             }
             queued.push(self.project.enqueue_frame(format!("Frame {frame}"), settings.clone(), frame));
@@ -7743,6 +7743,32 @@ mod frame_tests {
         std::fs::write(directory.join(format!("turn_0001.{extension}")), b"rendered").unwrap();
         assert!(app.project.frame_rendered(&settings, 1));
         assert_eq!(app.queue_frames(0, 2, None).len(), 2, "the rendered frame was queued again");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// An exploded view's frames queue one job each, and the document is
+    /// left as it was - shown part-way apart, it stays exactly that far
+    /// apart, every part where it stood.
+    #[test]
+    fn an_exploded_views_frames_queue_and_leave_the_parts_where_they_were() {
+        use tequila_scene::animation::{parts_to_explode, plan_moves, Animation, Direction};
+        let project = Project::with_document(tequila_scene::demo::small_assembly(), Arc::new(tequila_scene::demo::studio_environment()));
+        let mut app = TequilaApp::assemble(project, Vec::new());
+        let directory = std::env::temp_dir().join(format!("tequila-queue-exploded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut settings = app.project.render_settings().clone();
+        settings.output_directory = directory.display().to_string();
+        app.project.apply(tequila_scene::Command::SetRenderSettings { settings: Box::new(settings) }).unwrap();
+        let document = app.project.document();
+        let moves = plan_moves(document, &parts_to_explode(document, &[]), Direction::Y, 0.5);
+        app.project.apply(tequila_scene::Command::SetAnimation { animation: Some(Box::new(Animation::exploded(5, 24.0, moves, true))) }).unwrap();
+        app.project.apply(tequila_scene::Command::ExplodeProduct { amount: 0.3 }).unwrap();
+        let before = app.project.document().clone();
+        assert_eq!(app.queue_frames(0, 99, None).len(), 5, "a job a frame");
+        let after = app.project.document();
+        assert_eq!(after.exploded, before.exploded, "queueing changed how far apart it is shown");
+        let transforms = |d: &tequila_scene::SceneDocument| d.tree.iter().map(|n| (n.id, n.transform)).collect::<Vec<_>>();
+        assert_eq!(transforms(after), transforms(&before), "queueing left a part moved");
         let _ = std::fs::remove_dir_all(&directory);
     }
 }
