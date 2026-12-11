@@ -57,6 +57,7 @@ pub enum Operation {
     ///
     /// With `tessellation` (`draft`, `medium`, `high`, `ultra`) and no path,
     /// a CAD model is divided again from the source kept with the project.
+    /// Without `tessellation`, a CAD model keeps the one it records.
     Reimport { node: Option<u64>, path: Option<String>, tessellation: Option<String> },
     /// Write the project to disk.
     ///

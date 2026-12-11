@@ -33,6 +33,7 @@ tequila_request {"request": {"op": "reimport", "node": 3, "tessellation": "high"
 ```
 
 - `node` is any node of the model. Without `path` it reads the file the model came from again; with it, a newer version saved under another name.
+- A CAD model keeps the tessellation it has through an update; give `tessellation` to change it.
 - `tessellation` (`draft`, `medium`, `high`, `ultra`, or `detail 55` for any place 0-100 on the Detail slider between and past them), with no `path`, divides a CAD model's curves again, finer or coarser, from the CAD data kept in the project: the file is not needed.
 - The answer says how many parts `matched` and lists the ones `added` and `removed`. New parts arrive with the file's own colours and need dressing; removed parts are hidden rather than deleted, so nothing is lost if the new file was wrong.
 - One undo step.

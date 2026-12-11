@@ -1798,7 +1798,7 @@ fn reimport(app: &mut TequilaApp, node: Option<u64>, path: Option<&str>, tessell
             None => return Reply::Failed("this model records no file; give a path".into()),
         },
     };
-    let read = read.unwrap_or_else(|| tequila_import::read_file_with(&file, quality.unwrap_or_default()));
+    let read = read.unwrap_or_else(|| tequila_import::read_file_with(&file, tequila_import::reload_quality(app.project.document(), &roots, quality)));
     let model = match read {
         Ok(model) => model,
         Err(error) => return Reply::Failed(error.to_string()),
@@ -3450,6 +3450,38 @@ mod handler_tests {
         assert_eq!(part.name, "Case", "the rename was lost");
 
         assert!(failure(&mut app, r#"{"op":"reimport","node":99999}"#).contains("no node"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A plain scripted reload of a CAD model divides it as finely as it
+    /// was, not at the default; a tessellation asked for wins.
+    #[test]
+    fn a_scripted_reload_keeps_the_models_tessellation() {
+        let directory = std::env::temp_dir().join(format!("tequila-channel-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("fixture.step");
+        std::fs::write(&file, include_bytes!("../../crates/tequila-import/tests/data/two_bodies.step")).unwrap();
+        let mut app = TequilaApp::for_tests();
+        value(&mut app, &format!(r#"{{"op":"import","path":"{}"}}"#, file.display().to_string().replace('\\', "/")));
+        let pin = app.project.document().tree.iter().find(|n| n.name == "Pin").expect("a pin").id;
+        let divided = |app: &TequilaApp| {
+            let document = app.project.document();
+            let root = tequila_scene::reimport::import_roots(document, pin)[0];
+            let quality = document.tree.get(root).unwrap().metadata.get(tequila_import::step::TESSELLATION).cloned();
+            let mesh = document.tree.get(pin).unwrap().mesh().expect("a mesh");
+            (quality.unwrap_or_default(), document.geometry.get(mesh).unwrap().indices.len() / 3)
+        };
+        let reload = format!(r#"{{"op":"reimport","node":{}}}"#, pin.0);
+        let at = |t: &str| format!(r#"{{"op":"reimport","node":{},"tessellation":"{t}"}}"#, pin.0);
+
+        let medium = divided(&app);
+        value(&mut app, &at("ultra"));
+        let ultra = divided(&app);
+        assert!(ultra.1 > medium.1, "{ultra:?} from {medium:?}");
+        value(&mut app, &reload);
+        assert_eq!(divided(&app), ultra, "a plain reload changed the tessellation");
+        value(&mut app, &at("draft"));
+        assert_eq!(divided(&app).0, "Draft", "the tessellation asked for lost to the one saved");
         let _ = std::fs::remove_dir_all(&directory);
     }
 
