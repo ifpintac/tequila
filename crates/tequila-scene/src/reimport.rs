@@ -464,6 +464,88 @@ mod tests {
         assert!(pieces.iter().all(|p| p.parent == Some(housing)));
     }
 
+    /// An update while the assembly is apart. The parts the file places -
+    /// the housing, the screw it moves, the cap and the knob inside it -
+    /// land where the file says, together, and Together leaves them exactly
+    /// there; the washer the file dropped is hidden, still apart, and goes
+    /// back exactly where it stood; the model's top node stays put. Apart
+    /// again moves the placed parts out from their new places. Undo puts
+    /// the apart assembly back, moves and all, and redo the update.
+    #[test]
+    fn an_update_while_apart_goes_back_together_where_the_file_put_it() {
+        use crate::animation::{parts_to_explode, plan_moves, Animation, Direction};
+        let mut document = SceneDocument::new();
+        let mut bus = CommandBus::new();
+        let first = import(
+            &document,
+            &[("Bracket", None, None), ("Housing", Some(0), Some(1.0)), ("Screw", Some(0), Some(0.1)), ("Cap", Some(0), None), ("Knob", Some(3), Some(0.2)), ("Washer", Some(0), Some(0.05))],
+            None,
+        );
+        bus.apply(&mut document, Command::Import { payload: Box::new(first) }).unwrap();
+        let root = find(&document, "Bracket");
+        let transforms = |d: &SceneDocument| d.tree.iter().map(|n| (n.id, n.transform)).collect::<BTreeMap<_, _>>();
+        let together = transforms(&document);
+        let moves = plan_moves(&document, &parts_to_explode(&document, &[]), Direction::Outward, 0.5);
+        let moved: Vec<&str> = moves.iter().map(|m| document.tree.get(m.node).unwrap().name.as_str()).collect();
+        assert_eq!(moved, ["Screw", "Cap", "Washer"], "the housing is the largest and stays");
+        bus.apply(&mut document, Command::SetAnimation { animation: Some(Box::new(Animation::exploded(10, 24.0, moves, false))) }).unwrap();
+        bus.apply(&mut document, Command::ExplodeProduct { amount: 1.0 }).unwrap();
+        bus.end_interaction();
+        let apart = transforms(&document);
+        let shown = document.exploded.clone();
+
+        // The next revision: the housing bigger, the screw put elsewhere
+        // (it comes after the cap now), the washer gone.
+        let second = import(
+            &document,
+            &[("Bracket", None, None), ("Housing", Some(0), Some(2.0)), ("Cap", Some(0), None), ("Knob", Some(2), Some(0.2)), ("Screw", Some(0), Some(0.1))],
+            None,
+        );
+        let file: BTreeMap<String, Transform> = second.nodes.iter().map(|n| (n.name.clone(), n.transform)).collect();
+        let (command, report) = plan(&document, &[root], second);
+        assert_eq!((report.matched, report.removed.len()), (5, 1));
+        bus.apply(&mut document, command).unwrap();
+        bus.end_interaction();
+        for name in ["Housing", "Screw", "Cap", "Knob"] {
+            assert_eq!(document.tree.get(find(&document, name)).unwrap().transform, file[name], "{name} is not where the file put it");
+        }
+        let washer = find(&document, "Washer");
+        assert!(!document.tree.get(washer).unwrap().visible);
+        assert_eq!(document.tree.get(washer).unwrap().transform, apart[&washer], "the hidden washer moved");
+        let left: Vec<NodeId> = document.exploded.moves.iter().map(|m| m.node).collect();
+        assert_eq!(left, [washer], "the placed parts' moves are still counted as applied");
+        let updated = transforms(&document);
+
+        bus.apply(&mut document, Command::ExplodeProduct { amount: 0.0 }).unwrap();
+        bus.end_interaction();
+        for name in ["Housing", "Screw", "Cap", "Knob"] {
+            assert_eq!(document.tree.get(find(&document, name)).unwrap().transform, file[name], "Together moved {name} off the file's place");
+        }
+        let back = document.tree.get(washer).unwrap().transform.matrix;
+        assert!((0..4).all(|r| (0..4).all(|c| (back.m[r][c] - together[&washer].matrix.m[r][c]).abs() < 1e-7)), "the washer did not go back");
+        assert_eq!(document.tree.get(root).unwrap().transform, together[&root], "the model moved");
+        assert!(document.exploded.is_together());
+
+        // Apart again: the screw out from where the file put it.
+        bus.apply(&mut document, Command::ExplodeProduct { amount: 1.0 }).unwrap();
+        bus.end_interaction();
+        let screw = find(&document, "Screw");
+        let offset = document.animation.as_ref().unwrap().explode.as_ref().unwrap().moves.iter().find(|m| m.node == screw).unwrap().offset;
+        let expected = (file["Screw"].matrix * tequila_core::math::Mat4::translation(offset)).transform_point(vec3(0.0, 0.0, 0.0));
+        assert!((document.tree.get(screw).unwrap().transform.matrix.transform_point(vec3(0.0, 0.0, 0.0)) - expected).length() < 1e-6);
+
+        bus.undo(&mut document).unwrap();
+        bus.undo(&mut document).unwrap();
+        assert_eq!(transforms(&document), updated);
+        bus.undo(&mut document).unwrap();
+        assert_eq!(transforms(&document), apart, "undoing the update did not put the apart assembly back");
+        assert_eq!(document.exploded, shown, "undoing the update lost how far apart it was");
+        assert!(document.tree.get(washer).unwrap().visible);
+        bus.redo(&mut document).unwrap();
+        assert_eq!(transforms(&document), updated, "redoing the update came out otherwise");
+        assert_eq!(document.exploded.moves.iter().map(|m| m.node).collect::<Vec<_>>(), [washer]);
+    }
+
     /// The work done on a model survives its update: a part renamed, given
     /// its own material and hidden keeps all three and takes the new shape;
     /// the model stays where it was put; a part the file dropped is hidden

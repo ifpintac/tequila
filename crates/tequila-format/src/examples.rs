@@ -325,6 +325,17 @@ pub fn commands() -> Vec<Command> {
         Command::ApplyStudio { index: 0 },
         Command::TurnProduct { yaw: 0.5 },
         Command::SetAnimation { animation: Some(Box::new(tequila_scene::animation::Animation::turntable(36, 24.0, 360.0))) },
+        // An exploded view: the bracket out from the housing, apart at the
+        // middle frame and back together at the last.
+        Command::SetAnimation {
+            animation: Some(Box::new(tequila_scene::animation::Animation::exploded(
+                48,
+                24.0,
+                vec![tequila_scene::animation::PartMove { node: ids[2], offset: vec3(0.0, 0.05, 0.0) }],
+                true,
+            ))),
+        },
+        Command::ExplodeProduct { amount: 1.0 },
         Command::ApplyStudioPreset {
             preset: Box::new({
                 let mut preset = tequila_scene::preset::capture(&tequila_scene::SceneDocument::new(), "sample-studio", "Sample Studio", "Samples", "Small");

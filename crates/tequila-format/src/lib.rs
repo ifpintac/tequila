@@ -494,6 +494,10 @@ fn write_scene(document: &SceneDocument, preserved: &Preserved) -> String {
     if let Some(animation) = &document.animation {
         scene.set("animation", animation_to_json(animation));
     }
+    // Only while the product is shown apart.
+    if !document.exploded.is_together() {
+        scene.set("exploded", exploded_to_json(&document.exploded));
+    }
     if document.configurator != tequila_scene::configurator::Configurator::default() {
         scene.set("configurator", configurator_to_json(&document.configurator));
     }
@@ -1760,7 +1764,67 @@ pub(crate) fn animation_to_json(animation: &tequila_scene::animation::Animation)
         .set("fps", animation.fps)
         .set("keys", Value::Array(keys))
         .set("interpolation", animation.interpolation.key());
+    if let Some(explode) = &animation.explode {
+        let keys: Vec<Value> = explode
+            .keys
+            .iter()
+            .map(|k| {
+                let mut key = Object::new();
+                key.set("frame", k.frame as f64).set("amount", k.amount);
+                key.build()
+            })
+            .collect();
+        let mut object = Object::new();
+        object
+            .set("moves", Value::Array(explode.moves.iter().map(part_move_to_json).collect()))
+            .set("keys", Value::Array(keys))
+            .set("interpolation", explode.interpolation.key());
+        out.set("explode", object.build());
+    }
     out.build()
+}
+
+/// One part's move in an exploded view: `{node, offset}`.
+fn part_move_to_json(m: &tequila_scene::animation::PartMove) -> Value {
+    let mut object = Object::new();
+    object.set("node", m.node.0).set("offset", Value::from(vec![m.offset.x, m.offset.y, m.offset.z]));
+    object.build()
+}
+
+/// The moves in `value`, leaving out any that is not a node and three
+/// numbers.
+fn read_part_moves(value: Option<&Value>) -> Vec<tequila_scene::animation::PartMove> {
+    value
+        .map(|moves| {
+            moves
+                .as_array()
+                .iter()
+                .filter_map(|m| {
+                    let offset = m.get("offset")?.as_f32_array().filter(|o| o.len() == 3 && o.iter().all(|v| v.is_finite()))?;
+                    Some(tequila_scene::animation::PartMove {
+                        node: tequila_scene::tree::NodeId(m.get("node")?.as_index()? as u64),
+                        offset: tequila_core::math::vec3(offset[0], offset[1], offset[2]),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// How far apart the product is shown, as written to a project file:
+/// `{amount, moves}`.
+fn exploded_to_json(exploded: &tequila_scene::animation::Exploded) -> Value {
+    let mut object = Object::new();
+    object.set("amount", exploded.amount).set("moves", Value::Array(exploded.moves.iter().map(part_move_to_json).collect()));
+    object.build()
+}
+
+fn read_exploded(value: &Value) -> tequila_scene::animation::Exploded {
+    let exploded = tequila_scene::animation::Exploded {
+        amount: value.get("amount").and_then(|v| v.as_f32()).filter(|a| a.is_finite()).unwrap_or(0.0),
+        moves: read_part_moves(value.get("moves")),
+    };
+    if exploded.is_together() { Default::default() } else { exploded }
 }
 
 pub(crate) fn read_animation(value: &Value) -> tequila_scene::animation::Animation {
@@ -1783,6 +1847,24 @@ pub(crate) fn read_animation(value: &Value) -> tequila_scene::animation::Animati
             })
             .unwrap_or_default(),
         interpolation: value.get("interpolation").and_then(|v| v.as_str()).and_then(Interpolation::from_key).unwrap_or_default(),
+        explode: value.get("explode").map(|explode| tequila_scene::animation::Explode {
+            moves: read_part_moves(explode.get("moves")),
+            keys: explode
+                .get("keys")
+                .map(|keys| {
+                    keys.as_array()
+                        .iter()
+                        .filter_map(|k| {
+                            Some(tequila_scene::animation::ExplodeKey {
+                                frame: k.get("frame")?.as_index()?.min(u32::MAX as usize) as u32,
+                                amount: k.get("amount")?.as_f32().filter(|v| v.is_finite())?,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            interpolation: explode.get("interpolation").and_then(|v| v.as_str()).and_then(Interpolation::from_key).unwrap_or(Interpolation::Ease),
+        }),
     }
 }
 
@@ -3027,6 +3109,7 @@ pub fn read_into(bytes: &[u8], cache: &Path) -> Result<Loaded, FormatError> {
         };
     }
     document.animation = root.get("animation").map(read_animation);
+    document.exploded = root.get("exploded").map(read_exploded).unwrap_or_default();
     document.configurator = root.get("configurator").map(read_configurator).unwrap_or_default();
     document.measurements = root
         .get("measurements")
@@ -3089,7 +3172,7 @@ pub fn read_into(bytes: &[u8], cache: &Path) -> Result<Loaded, FormatError> {
     }
 
     // Unknown top-level scene fields.
-    const KNOWN_SCENE_FIELDS: [&str; 24] = [
+    const KNOWN_SCENE_FIELDS: [&str; 26] = [
         "format_version",
         "name",
         "units",
@@ -3109,6 +3192,8 @@ pub fn read_into(bytes: &[u8], cache: &Path) -> Result<Loaded, FormatError> {
         "model_sets",
         "studios",
         "product_turn",
+        "animation",
+        "exploded",
         "configurator",
         "material_templates",
         "tree",

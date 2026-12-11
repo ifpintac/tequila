@@ -1509,7 +1509,7 @@ fn queue(app: &mut TequilaApp, job: &tequila_scripting::protocol::QueueRender) -
     }
     if job.frames == Some(true) {
         let Some(animation) = app.project.document().animation.clone() else {
-            return Reply::Failed("there is no animation to render; set a turntable up first with animation.set".into());
+            return Reply::Failed("there is no animation to render; set a turntable or an exploded view up first with animation.set".into());
         };
         if job.camera.is_some() {
             return Reply::Failed("a turntable is rendered from the active camera; select the camera first (camera.select)".into());
@@ -1534,7 +1534,7 @@ fn queue(app: &mut TequilaApp, job: &tequila_scripting::protocol::QueueRender) -
             .set("height", height as f64)
             .set("samples", samples as f64)
             .set("folder", folder.display().to_string())
-            .set("note", "one job a frame, the product turned to each frame's angle and captured now, the scene left as it was; a frame whose file is already in the folder is left out. query jobs for progress; stop with all ends the turntable early");
+            .set("note", "one job a frame, the product turned and its parts as far apart as each frame says and captured now, the scene left as it was; a frame whose file is already in the folder is left out. query jobs for progress; stop with all ends the turntable early");
         return Reply::Value(out.build());
     }
     if job.configurations == Some(true) {
@@ -3700,7 +3700,7 @@ mod handler_tests {
 
         let state = value(&mut app, r#"{"op":"ui","sections":{"environment":["pins"],"studios":["configurator"]}}"#);
         assert_eq!(order(&state, "environment"), ["pins", "turn", "background", "ground", "sky"]);
-        assert_eq!(order(&state, "snapshots"), ["configurator", "turntable", "model_sets", "variants"], "`studios` names the Snapshots page");
+        assert_eq!(order(&state, "snapshots"), ["configurator", "turntable", "exploded", "model_sets", "variants"], "`studios` names the Snapshots page");
 
         let message = failure(&mut app, r#"{"op":"ui","sections":{"camera":["match"],"environment":["lens"]}}"#);
         assert!(message.contains("no section `lens`") && message.contains("pins"), "the refusal lists the page's sections: {message}");

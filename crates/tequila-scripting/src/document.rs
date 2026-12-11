@@ -407,7 +407,7 @@ pub const SECTIONS: &[(&str, &str)] = &[
     ("model_sets", "which parts are shown together (scene.set_model_sets)"),
     ("studios", "Snapshots: saved set-ups of environment, camera and variants (studio.set, studio.apply)"),
     ("configurator", "the configurator's options, choices and rules (configurator.set)"),
-    ("animation", "the turntable, when there is one (animation.set)"),
+    ("animation", "the turntable or the exploded view, when there is one (animation.set, animation.explode)"),
     ("product_turn", "how far a Snapshot or the turntable has turned the product"),
     ("material_templates", "rules that put materials on parts by name (material.set_templates)"),
     ("measurements", "the dimension lines (scene.set_measurements)"),

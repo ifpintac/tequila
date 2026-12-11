@@ -28,6 +28,49 @@ pub struct StudioTab {
     /// Render the turntable's frames, first to last, asked for this frame.
     pub render_frames: Option<(u32, u32)>,
     turntable: Turntable,
+    exploded: Exploded,
+}
+
+/// An exploded view as the Exploded view section sets one up, before it is
+/// made.
+struct Exploded {
+    direction: tequila_scene::animation::Direction,
+    /// How far the part farthest out goes, as a share of the assembly's size.
+    spread: f32,
+    frames: u32,
+    fps: f32,
+    /// Apart at the middle frame and together again at the last.
+    back: bool,
+    /// The frame to show.
+    frame: u32,
+    /// Where each control was drawn, for the tests to press it.
+    #[cfg(test)]
+    drawn: std::collections::BTreeMap<&'static str, egui::Rect>,
+}
+
+impl Default for Exploded {
+    fn default() -> Self {
+        Exploded {
+            direction: Default::default(),
+            spread: 0.5,
+            frames: 48,
+            fps: 24.0,
+            back: true,
+            frame: 0,
+            #[cfg(test)]
+            drawn: Default::default(),
+        }
+    }
+}
+
+impl Exploded {
+    #[cfg(test)]
+    fn drawn(&mut self, name: &'static str, response: &egui::Response) {
+        self.drawn.insert(name, response.rect);
+    }
+
+    #[cfg(not(test))]
+    fn drawn(&mut self, _: &'static str, _: &egui::Response) {}
 }
 
 /// A turntable as the Turntable section sets one up, before it is made.
@@ -67,7 +110,8 @@ impl StudioTab {
         // page was mostly reading.
         ui.add_space(8.0);
         let document = project.document();
-        let (turning, sets, variants_in_use) = (document.animation.is_some(), document.model_sets.sets.len(), document.multi_materials.len());
+        let (turning, sets, variants_in_use) = (document.animation.as_ref().is_some_and(|a| !a.keys.is_empty()), document.model_sets.sets.len(), document.multi_materials.len());
+        let exploding = document.animation.as_ref().is_some_and(|a| a.explode.is_some()) || !document.exploded.is_together();
         let reveal = std::mem::take(&mut self.reveal);
         let configured = !project.document().configurator.options.is_empty();
         let before = project.document().configurator.current.clone();
@@ -79,6 +123,12 @@ impl StudioTab {
                     crate::field::Fold::new("Turntable").id_salt("snapshots-turntable").default_open(turning).show(ui, |ui| {
                         camera_moved |= self.turntable(ui, project);
                     });
+                }),
+                "exploded" => page.section(ui, key, "Exploded view", |ui| {
+                    let fold = crate::field::Fold::new("Exploded view").id_salt("snapshots-exploded").default_open(exploding).show(ui, |ui| {
+                        self.exploded_view(ui, project);
+                    });
+                    self.exploded.drawn("fold", &fold.header_response);
                 }),
                 "model_sets" => page.section(ui, key, "Model sets", |ui| {
                     crate::field::Fold::new("Model sets")
@@ -164,34 +214,169 @@ impl StudioTab {
                 if draft.ease {
                     animation.interpolation = Interpolation::Ease;
                 }
-                let _ = project.apply(Command::SetAnimation { animation: Some(Box::new(animation)) });
+                set_animation(project, Some(animation));
             }
             if existing.is_some() && ui.button("Remove").clicked() {
-                let _ = project.apply(Command::SetAnimation { animation: None });
+                set_animation(project, None);
             }
         });
         let Some(animation) = existing else {
             return false;
         };
-        let last = animation.frames.saturating_sub(1);
-        let mut moved = false;
+        frames(ui, project, &animation, &mut draft.frame, &mut self.render_frames)
+    }
+
+    /// The parts of the product coming apart and going back together: made
+    /// from the selection, or the whole product, a direction and a spread;
+    /// shown any amount apart; and its frames rendered.
+    fn exploded_view(&mut self, ui: &mut egui::Ui, project: &mut Project) {
+        use tequila_scene::animation::{self, Animation, Direction};
+        let draft = &mut self.exploded;
+        crate::theme::note(
+            ui,
+            "The product's parts moving apart and back together, rendered as one numbered image a frame. Made from the selection, or the whole product when nothing is selected; the largest part stays, and each part keeps its place in the tree and comes back exactly where it was.",
+        );
+        let options = [(Direction::Outward, "Outward"), (Direction::X, "X"), (Direction::Y, "Y"), (Direction::Z, "Z")];
+        crate::field::choice(ui, "Direction", &mut draft.direction, &options);
+        ui.add(crate::field::Slider::new(&mut draft.spread, 0.1..=2.0).text("Spread").fixed_decimals(2).clamping(egui::SliderClamping::Never))
+            .on_hover_text("How far the part farthest out goes, as a share of the assembly's size; the others go in proportion, so none passes another.");
+        draft.spread = draft.spread.clamp(0.01, 10.0);
+        ui.add(crate::field::Slider::new(&mut draft.frames, 1..=360).text("Frames").logarithmic(true).clamping(egui::SliderClamping::Never))
+            .on_hover_text("How many images it is made of. 48 at 24 a second is two seconds.");
+        draft.frames = draft.frames.clamp(1, 3600);
+        ui.add(crate::field::Slider::new(&mut draft.fps, 1.0..=60.0).text("Frames a second").fixed_decimals(0).clamping(egui::SliderClamping::Never))
+            .on_hover_text("How fast it plays as a video.");
+        draft.fps = draft.fps.clamp(1.0, 120.0);
+        ui.add(crate::field::Checkbox::new(&mut draft.back, "Come back together"))
+            .on_hover_text("Apart at the middle frame and together again at the last, rather than apart at the last.");
+
+        let document = project.document();
+        let existing = document.animation.as_ref().filter(|a| a.explode.is_some()).cloned();
+        let turntable = document.animation.as_ref().is_some_and(|a| a.explode.is_none());
         ui.horizontal(|ui| {
-            ui.add(egui::DragValue::new(&mut draft.frame).range(0..=last).prefix("Frame "));
-            if ui.button("Show").on_hover_text("Turn the product to this frame. Undo turns it back.").clicked() {
-                if let Some(yaw) = animation.yaw_at(draft.frame.min(last)) {
-                    moved = project.apply(Command::TurnProduct { yaw }).is_ok();
+            let label = if existing.is_some() { "Replace exploded view" } else { "Make exploded view" };
+            let hover = if turntable {
+                "Work out each part's way out of the product, and key it over the frames. It takes the turntable's place. One undo takes it back."
+            } else {
+                "Work out each part's way out of the product, and key it over the frames. One undo takes it back."
+            };
+            let make = ui.button(label).on_hover_text(hover);
+            draft.drawn("make", &make);
+            if make.clicked() {
+                let selected: Vec<NodeId> = project.selection.nodes().collect();
+                // Worked out from the parts where they stand together.
+                project.begin_group();
+                if !project.document().exploded.is_together() {
+                    let _ = project.apply(Command::ExplodeProduct { amount: 0.0 });
+                }
+                let parts = animation::parts_to_explode(project.document(), &selected);
+                let moves = animation::plan_moves(project.document(), &parts, draft.direction, draft.spread);
+                if moves.is_empty() {
+                    project.abandon_group();
+                    project.status = "Nothing to take apart: select an assembly, or two or more of its parts".into();
+                } else {
+                    let count = moves.len();
+                    let made = project.apply(Command::SetAnimation { animation: Some(Box::new(Animation::exploded(draft.frames, draft.fps, moves, draft.back))) });
+                    project.end_group();
+                    project.end_interaction();
+                    report(project, made);
+                    if project.document().animation.as_ref().is_some_and(|a| a.explode.is_some()) {
+                        project.status = format!("An exploded view of {count} parts");
+                    }
                 }
             }
+            if existing.is_some() && ui.button("Remove").on_hover_text("Put the parts back together and take the exploded view away.").clicked() {
+                set_animation(project, None);
+            }
         });
-        if ui
-            .button(format!("Render {} frames", animation.frames))
-            .on_hover_text("Queue every frame, one image each, numbered by {frame} in the file name; the Render window renders a range. A frame already rendered is left out.")
-            .clicked()
-        {
-            self.render_frames = Some((0, last));
+
+        let shown = project.document().exploded.amount;
+        if existing.is_some() || shown != 0.0 {
+            let mut amount = shown;
+            ui.horizontal(|ui| {
+                if existing.is_some() {
+                    let slider = ui
+                        .add(crate::field::Slider::new(&mut amount, 0.0..=1.0).text("Apart").fixed_decimals(2))
+                        .on_hover_text("How far apart the parts are shown: 0 together, 1 each as far as it goes. A drag is one undo step.");
+                    draft.drawn("apart", &slider);
+                    if slider.changed() {
+                        let result = project.apply(Command::ExplodeProduct { amount });
+                        report(project, result);
+                    }
+                    if slider.drag_stopped() || slider.lost_focus() {
+                        project.end_interaction();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                let apart = existing.is_some().then(|| ui.button("Apart").on_hover_text("Each part as far as it goes. Undo puts them back."));
+                if let Some(apart) = &apart {
+                    draft.drawn("apart button", apart);
+                }
+                if apart.is_some_and(|b| b.clicked()) {
+                    let result = project.apply(Command::ExplodeProduct { amount: 1.0 });
+                    report(project, result);
+                    project.end_interaction();
+                }
+                let together = ui.add_enabled(shown != 0.0, egui::Button::new("Together")).on_hover_text("Every part back where it stood.");
+                draft.drawn("together", &together);
+                if together.clicked() {
+                    let result = project.apply(Command::ExplodeProduct { amount: 0.0 });
+                    report(project, result);
+                    project.end_interaction();
+                }
+            });
         }
-        moved
+        if let Some(animation) = existing {
+            frames(ui, project, &animation, &mut draft.frame, &mut self.render_frames);
+        }
     }
+}
+
+/// Put the animation in place of the one there is, or take it away, as one
+/// undo step - the parts put back together first, if they are apart, so a
+/// view replaced or taken away never leaves them where it put them.
+fn set_animation(project: &mut Project, animation: Option<tequila_scene::animation::Animation>) {
+    project.begin_group();
+    if !project.document().exploded.is_together() {
+        let _ = project.apply(Command::ExplodeProduct { amount: 0.0 });
+    }
+    let result = project.apply(Command::SetAnimation { animation: animation.map(Box::new) });
+    project.end_group();
+    project.end_interaction();
+    report(project, result);
+}
+
+/// A frame to show, and every frame to render. Returns whether showing a
+/// frame moved the product.
+fn frames(
+    ui: &mut egui::Ui,
+    project: &mut Project,
+    animation: &tequila_scene::animation::Animation,
+    frame: &mut u32,
+    render: &mut Option<(u32, u32)>,
+) -> bool {
+    let last = animation.frames.saturating_sub(1);
+    let mut moved = false;
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(frame).range(0..=last).prefix("Frame "));
+        if ui.button("Show").on_hover_text("Turn the product, and move its parts, as they are at this frame. Undo puts them back.").clicked() {
+            project.begin_group();
+            for command in animation.pose((*frame).min(last)) {
+                moved |= project.apply(command).is_ok();
+            }
+            project.end_group();
+            project.end_interaction();
+        }
+    });
+    if ui
+        .button(format!("Render {} frames", animation.frames))
+        .on_hover_text("Queue every frame, one image each, numbered by {frame} in the file name; the Render window renders a range. A frame already rendered is left out.")
+        .clicked()
+    {
+        *render = Some((0, last));
+    }
+    moved
 }
 
 /// The parts among the selection and everything under it.
@@ -1113,6 +1298,72 @@ mod tests {
                 self.frame(vec![egui::Event::PointerMoved(from + (to - from) * (step as f32 / 10.0))]);
             }
         }
+    }
+
+    /// The Exploded view section as a person uses it, on a small assembly:
+    /// opened, made with nothing selected - the assembly's own parts, the
+    /// light left out - taken apart and put together again by its buttons,
+    /// each one undo step, the tree never changed; and a project saved
+    /// apart opens apart and still goes back together.
+    #[test]
+    fn an_exploded_view_is_made_and_shown_from_the_snapshots_tab() {
+        let project = Project::with_document(tequila_scene::demo::small_assembly(), std::sync::Arc::new(tequila_scene::demo::studio_environment()));
+        let mut h = Harness { ctx: egui::Context::default(), tab: StudioTab::default(), project, time: 0.0 };
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let transforms = |project: &Project| project.document().tree.iter().map(|n| (n.id, n.parent, n.children.clone(), n.transform)).collect::<Vec<_>>();
+        let together = transforms(&h.project);
+        let click = |h: &mut Harness, name: &str| {
+            let at = h.tab.exploded.drawn.get(name).unwrap_or_else(|| panic!("no {name} was drawn")).center();
+            h.press(at, true);
+            h.press(at, false);
+            h.frame(Vec::new());
+        };
+
+        click(&mut h, "fold");
+        // Until it has finished opening.
+        for _ in 0..30 {
+            h.frame(Vec::new());
+        }
+        click(&mut h, "make");
+        let explode = h.project.document().animation.as_ref().and_then(|a| a.explode.clone()).unwrap_or_else(|| panic!("no exploded view was made: {}", h.project.status));
+        let names: Vec<String> = explode.moves.iter().map(|m| h.project.document().tree.get(m.node).unwrap().name.clone()).collect();
+        assert_eq!(names, ["Lid", "Left", "Knob"], "the base stays and the light is no part");
+        assert_eq!(transforms(&h.project), together, "making it moved something");
+
+        click(&mut h, "apart button");
+        assert_eq!(h.project.document().exploded.amount, 1.0);
+        let apart = transforms(&h.project);
+        assert_ne!(apart, together);
+        let tree = |t: &[(NodeId, Option<NodeId>, Vec<NodeId>, tequila_core::math::Transform)]| t.iter().map(|(i, p, c, _)| (*i, *p, c.clone())).collect::<Vec<_>>();
+        assert_eq!(tree(&apart), tree(&together), "taking it apart changed the tree");
+
+        // Saved apart and opened again: apart, and it goes back together.
+        let directory = std::env::temp_dir().join(format!("tequila-exploded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("assembly.tequila");
+        h.project.save(&path).unwrap();
+        let mut reopened = Project::with_document(tequila_scene::SceneDocument::new(), std::sync::Arc::new(tequila_scene::demo::studio_environment()));
+        reopened.open(&path).unwrap();
+        assert_eq!(reopened.document().exploded, h.project.document().exploded);
+        reopened.apply(Command::ExplodeProduct { amount: 0.0 }).unwrap();
+        let close = |a: &[(NodeId, Option<NodeId>, Vec<NodeId>, tequila_core::math::Transform)], b: &[(NodeId, Option<NodeId>, Vec<NodeId>, tequila_core::math::Transform)]| {
+            a.iter().zip(b).all(|(x, y)| (x.3.matrix.transform_point(tequila_core::math::Vec3::ZERO) - y.3.matrix.transform_point(tequila_core::math::Vec3::ZERO)).length() < 1e-6)
+        };
+        assert!(close(&transforms(&reopened), &together), "opened again, it did not go back together");
+        let _ = std::fs::remove_dir_all(&directory);
+
+        click(&mut h, "together");
+        assert!(close(&transforms(&h.project), &together), "Together did not put the parts back");
+        assert!(h.project.document().exploded.is_together());
+
+        h.project.undo();
+        assert_eq!(transforms(&h.project), apart, "Together and Apart were one undo step");
+        h.project.undo();
+        assert_eq!(transforms(&h.project), together);
+        h.project.undo();
+        assert!(h.project.document().animation.is_none(), "making it was not one undo step");
     }
 
     /// A Studio dragged by its picture below the last lands there, as one
