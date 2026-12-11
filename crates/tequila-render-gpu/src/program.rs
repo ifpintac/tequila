@@ -108,6 +108,15 @@ pub const OP_ATTRIBUTE: u32 = 27;
 /// The Gabor Texture (`procedural.wgsl`'s `cy_gabor`): bit 0 of the
 /// settings word for space rather than a plane.
 pub const OP_GABOR: u32 = 28;
+/// A power correctly rounded (`textures.wgsl`'s `tex_powf`, the call the
+/// Math node's powers share), of operand 0 to operand 1: for the walk's
+/// albedo of a driven subsurface colour (`walk_albedo_of`).
+pub const OP_POWER: u32 = 29;
+
+/// The write-back's slots past the floats a parameter is written to: the
+/// subsurface colour, and the walk's albedo made from it.
+pub const WRITE_SUBSURFACE_COLOUR: u32 = 0x200;
+pub const WRITE_SUBSURFACE_ALBEDO: u32 = 0x400;
 
 /// Every opcode by its WGSL name, for the test that holds the two sides to
 /// one numbering.
@@ -140,6 +149,7 @@ pub const OPCODES: &[(&str, u32)] = &[
     ("OP_WAVE", OP_WAVE),
     ("OP_ATTRIBUTE", OP_ATTRIBUTE),
     ("OP_GABOR", OP_GABOR),
+    ("OP_POWER", OP_POWER),
 ];
 
 /// The Gabor Texture's normalization, six of its deviations, worked out as
@@ -964,6 +974,63 @@ impl Builder<'_> {
         self.push(OP_TEXTURE, settings::texture(mode, mapping, at, colour_managed, pyramid), operands, false)
     }
 
+    /// The walk's single-scattering albedo of the colour `colour`, channel
+    /// by channel, as `openpbr::walk_albedo` makes it: the fourth root as two
+    /// square roots, the arctangents and powers correctly rounded, each step
+    /// a Math instruction (`OP_POWER` for the powers).
+    fn walk_albedo_of(&mut self, colour: Operand, fit: &tequila_materials::openpbr::WalkFit) -> Result<Operand, Refusal> {
+        let math = |b: &mut Self, op: MathOp, x: Operand, y: Operand| -> Result<Operand, Refusal> {
+            let z = b.constant([0.0; 4]);
+            let (d, _) = b.push(OP_MATH, settings::math(op, false), vec![x, y, z], false)?;
+            Ok(Operand { source: Source::Virtual(d), mode: MODE_AS_IS })
+        };
+        let power = |b: &mut Self, x: Operand, k: f32| -> Result<Operand, Refusal> {
+            let k = b.constant([k; 4]);
+            let (d, _) = b.push(OP_POWER, 0, vec![x, k], false)?;
+            Ok(Operand { source: Source::Virtual(d), mode: MODE_AS_IS })
+        };
+        let num = |b: &mut Self, x: f32| b.constant([x; 4]);
+        let mut channels = Vec::new();
+        for k in 0..3 {
+            let x = match colour.mode {
+                MODE_AS_IS => Operand { mode: MODE_LANE0 + k, ..colour },
+                _ => colour,
+            };
+            // clamp(0, 1), as subsurface_medium clamps the colour.
+            let (zero, one) = (num(self, 0.0), num(self, 1.0));
+            let x = math(self, MathOp::Maximum, x, zero)?;
+            let x = math(self, MathOp::Minimum, x, one)?;
+            let root = math(self, MathOp::Sqrt, x, zero)?;
+            let blend = math(self, MathOp::Sqrt, root, zero)?;
+            let near = {
+                let b = num(self, fit.b);
+                let bx = math(self, MathOp::Multiply, b, x)?;
+                let angle = math(self, MathOp::Arctangent, bx, zero)?;
+                power(self, angle, fit.c)?
+            };
+            let far = {
+                let e = num(self, fit.e);
+                let ex = math(self, MathOp::Multiply, e, x)?;
+                let angle = math(self, MathOp::Arctangent, ex, zero)?;
+                power(self, angle, fit.f)?
+            };
+            // (1 - blend) a near + blend d far, in that order.
+            let rest = math(self, MathOp::Subtract, one, blend)?;
+            let a = num(self, fit.a);
+            let first = math(self, MathOp::Multiply, rest, a)?;
+            let first = math(self, MathOp::Multiply, first, near)?;
+            let d = num(self, fit.d);
+            let second = math(self, MathOp::Multiply, blend, d)?;
+            let second = math(self, MathOp::Multiply, second, far)?;
+            let alpha = math(self, MathOp::Add, first, second)?;
+            let top = num(self, 0.999_999);
+            let alpha = math(self, MathOp::Maximum, alpha, zero)?;
+            channels.push(math(self, MathOp::Minimum, alpha, top)?);
+        }
+        let (d, _) = self.push(OP_COMBINE_XYZ, 0, channels, false)?;
+        Ok(Operand { source: Source::Virtual(d), mode: MODE_AS_IS })
+    }
+
     /// A seed as a constant: its two sixteen-bit halves, each exact as a
     /// number.
     fn seed(&mut self, seed: u32) -> Operand {
@@ -1515,7 +1582,9 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
             || *param == Param::Bump
             // A displacement with detail moved the geometry when the scene
             // was built, and shades no further.
-            || (*param == Param::Displacement && program.constants.displacement_detail > 0.0);
+            || (*param == Param::Displacement && program.constants.displacement_detail > 0.0)
+            // The subsurface colour, and the walk's albedo made from it.
+            || *param == Param::SubsurfaceColor;
         if !read {
             return Err(Refusal::Param(*param));
         }
@@ -1557,6 +1626,14 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
         } else if *param == Param::Tangent {
             tangent = Some(held.operand);
             ends.push(held.operand);
+        } else if *param == Param::SubsurfaceColor {
+            let colour = held.read_as(Ty::Color);
+            let g = program.constants.subsurface_scatter_anisotropy.clamp(-0.95, 0.95);
+            let albedo = builder.walk_albedo_of(colour, &tequila_materials::openpbr::WalkFit::of(g))?;
+            writes.push((WRITE_SUBSURFACE_COLOUR, colour));
+            writes.push((WRITE_SUBSURFACE_ALBEDO, albedo));
+            ends.push(colour);
+            ends.push(albedo);
         } else if let Some((offset, colour)) = material_slot(*param) {
             let operand = held.read_as(if colour { Ty::Color } else { Ty::Float });
             writes.push((offset | (colour as u32) << 8, operand));

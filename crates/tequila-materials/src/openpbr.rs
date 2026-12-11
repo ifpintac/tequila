@@ -873,32 +873,64 @@ pub fn volume_coefficients(colour: f32, scatter: f32, depth: f32) -> (f32, f32) 
 /// linear, and making it per channel and then upsampling the result gives a
 /// different colour from the one asked for.
 pub fn walk_coefficients(albedo: f32, radius: f32, g: f32) -> (f32, f32) {
-    let (g2, g3, g4, g5, g6, g7) = (g * g, g * g * g, g.powi(4), g.powi(5), g.powi(6), g.powi(7));
-    let a = 1.8260523782 - 1.28451056436 * g - 1.79904629312 * g2 + 9.19393289202 * g3 - 22.8215585862 * g4
-        + 32.0234874259 * g5 - 23.6264803333 * g6 + 7.21067002658 * g7;
-    let b = 4.98511194385
-        + 0.127355959438
-            * (31.1491581433 * g - 201.847017512 * g2 + 841.576016723 * g3 - 2018.09288505 * g4 + 2731.71560286 * g5
-                - 1935.41424244 * g6
-                + 559.009054474 * g7)
-                .exp();
-    let c = 1.09686102424 - 0.394704063468 * g + 1.05258115941 * g2 - 8.83963712726 * g3 + 28.8643230661 * g4
-        - 46.8802913581 * g5 + 38.5402837518 * g6 - 12.7181042538 * g7;
-    let d = 0.496310210422 + 0.360146581622 * g - 2.15139309747 * g2 + 17.8896899217 * g3 - 55.2984010333 * g4
-        + 82.065982243 * g5 - 58.5106008578 * g6 + 15.8478295021 * g7;
-    let e = 4.23190299701
-        + 0.00310603949088
-            * (76.7316253952 * g - 594.356773233 * g2 + 2448.8834203 * g3 - 5576.68528998 * g4 + 7116.60171912 * g5
-                - 4763.54467887 * g6
-                + 1303.5318055 * g7)
-                .exp();
-    let f = 2.40602999408 - 2.51814844609 * g + 9.18494908356 * g2 - 79.2191708682 * g3 + 259.082868209 * g4
-        - 403.613804597 * g5 + 302.85712436 * g6 - 87.4370473567 * g7;
-    let blend = albedo.powf(0.25);
-    let alpha = (1.0 - blend) * a * (b * albedo).atan().powf(c) + blend * d * (e * albedo).atan().powf(f);
     let mean_free_path = radius * 0.25 * std::f32::consts::FRAC_1_PI;
     let extinction = 1.0 / mean_free_path.max(1e-16) / (1.0 - g);
-    (extinction, alpha.clamp(0.0, 0.999_999))
+    (extinction, walk_albedo(albedo, &WalkFit::of(g)))
+}
+
+/// The fit's six numbers for an anisotropy `g`: what [`walk_albedo`] makes
+/// a surface albedo a single-scattering albedo by. They follow from `g`
+/// alone, so a material whose colour a graph drives keeps them, and the
+/// graphics card reads them as constants.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WalkFit {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub e: f32,
+    pub f: f32,
+}
+
+impl WalkFit {
+    pub fn of(g: f32) -> WalkFit {
+        let (g2, g3, g4, g5, g6, g7) = (g * g, g * g * g, g.powi(4), g.powi(5), g.powi(6), g.powi(7));
+        let a = 1.8260523782 - 1.28451056436 * g - 1.79904629312 * g2 + 9.19393289202 * g3 - 22.8215585862 * g4
+            + 32.0234874259 * g5 - 23.6264803333 * g6 + 7.21067002658 * g7;
+        let b = 4.98511194385
+            + 0.127355959438
+                * (31.1491581433 * g - 201.847017512 * g2 + 841.576016723 * g3 - 2018.09288505 * g4 + 2731.71560286 * g5
+                    - 1935.41424244 * g6
+                    + 559.009054474 * g7)
+                    .exp();
+        let c = 1.09686102424 - 0.394704063468 * g + 1.05258115941 * g2 - 8.83963712726 * g3 + 28.8643230661 * g4
+            - 46.8802913581 * g5 + 38.5402837518 * g6 - 12.7181042538 * g7;
+        let d = 0.496310210422 + 0.360146581622 * g - 2.15139309747 * g2 + 17.8896899217 * g3 - 55.2984010333 * g4
+            + 82.065982243 * g5 - 58.5106008578 * g6 + 15.8478295021 * g7;
+        let e = 4.23190299701
+            + 0.00310603949088
+                * (76.7316253952 * g - 594.356773233 * g2 + 2448.8834203 * g3 - 5576.68528998 * g4 + 7116.60171912 * g5
+                    - 4763.54467887 * g6
+                    + 1303.5318055 * g7)
+                    .exp();
+        let f = 2.40602999408 - 2.51814844609 * g + 9.18494908356 * g2 - 79.2191708682 * g3 + 259.082868209 * g4
+            - 403.613804597 * g5 + 302.85712436 * g6 - 87.4370473567 * g7;
+        WalkFit { a, b, c, d, e, f }
+    }
+}
+
+/// A walk's single-scattering albedo for a surface albedo `albedo` (0 to
+/// 1), by `fit`. The fourth root as two square roots, and the arctangents
+/// and powers correctly rounded (`tequila_core::exact`), so that the
+/// graphics card, which drives the colour point by point, gives the same
+/// number (`docs/07` §2.6, item 4).
+pub fn walk_albedo(albedo: f32, fit: &WalkFit) -> f32 {
+    use tequila_core::exact;
+    let blend = albedo.sqrt().sqrt();
+    let near = exact::powf(exact::atan2(fit.b * albedo, 1.0), fit.c);
+    let far = exact::powf(exact::atan2(fit.e * albedo, 1.0), fit.f);
+    let alpha = (1.0 - blend) * fit.a * near + blend * fit.d * far;
+    alpha.clamp(0.0, 0.999_999)
 }
 
 #[cfg(test)]

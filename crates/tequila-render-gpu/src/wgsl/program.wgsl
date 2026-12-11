@@ -73,6 +73,7 @@ const OP_PROCEDURAL: u32 = 25u;
 const OP_WAVE: u32 = 26u;
 const OP_ATTRIBUTE: u32 = 27u;
 const OP_GABOR: u32 = 28u;
+const OP_POWER: u32 = 29u;
 
 // RayKind, as the Light Path node reads it.
 const RAY_CAMERA: u32 = 0u;
@@ -389,6 +390,11 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
                 }
             } }
             case 28u: { if (prog_holds(28u)) { out = cy_gabor(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].xyz, a[6].x); } }
+            // A power, correctly rounded, through the one call below.
+            case 29u: { if (prog_holds(29u)) {
+                power = vec2<f32>(a[0].x, a[1].x);
+                wants_power = true;
+            } }
             default: {}
         }
         if (wants_power) {
@@ -451,11 +457,19 @@ fn prog_material_from(f: array<f32, 48>, base: GpuMaterial) -> GpuMaterial {
 // number as a number (a colour's luminance), over `base`.
 fn prog_write_back(p: GpuProgram, base: GpuMaterial) -> GpuMaterial {
     var f = prog_material_floats(base);
+    // program.rs's WRITE_SUBSURFACE_COLOUR and WRITE_SUBSURFACE_ALBEDO: past
+    // the floats, kept aside and set below.
+    var subsurface = base.subsurface_color;
+    var albedo = base.subsurface_albedo;
     for (var k = 0u; k < p.writes_count; k++) {
         let slot = program_words[p.writes_start + 2u * k];
         let v = prog_value(program_words[p.writes_start + 2u * k + 1u]);
         let at = slot & 0xFFu;
-        if ((slot & 0x100u) != 0u) {
+        if ((slot & 0x200u) != 0u) {
+            subsurface = vec4<f32>(v.xyz, subsurface.w);
+        } else if ((slot & 0x400u) != 0u) {
+            albedo = vec4<f32>(v.xyz, albedo.w);
+        } else if ((slot & 0x100u) != 0u) {
             f[at] = v.x;
             f[at + 1u] = v.y;
             f[at + 2u] = v.z;
@@ -463,7 +477,10 @@ fn prog_write_back(p: GpuProgram, base: GpuMaterial) -> GpuMaterial {
             f[at] = v.x;
         }
     }
-    return prog_material_from(f, base);
+    var m = prog_material_from(f, base);
+    m.subsurface_color = subsurface;
+    m.subsurface_albedo = albedo;
+    return m;
 }
 
 // Vec3 / f32 as tequila-core has it: times the reciprocal, correctly
