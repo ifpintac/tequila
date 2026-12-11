@@ -97,6 +97,8 @@ This is the single highest-value quality-of-life feature for the target user, wh
 
 *As built* (`tequila-scene/src/reimport.rs`): a model with one top node keys that node as `(model)` rather than by its name, because CAD packages name it after the document and the document is renamed on every save-as. A node the key does not match is matched by name when the name is unique among the unmatched on both sides, first as written and then without a trailing copy number (`Bottom v3 (1)`). The model's top nodes keep their placement; every other matched node takes the file's. The file is recorded on the top nodes as the `Source file` attribute.
 
+*As built, December 11:* an update from a file (Reload from file, Update from another file…, and the `reimport` request in the application and in `tequila --serve`) divides a CAD file's surfaces at the `Tessellation` the model records on its top nodes, so a model set to High, or to tolerances of its own, stays so (`tequila_import::reload_quality`). A `tessellation` in the request wins. A model that records none reads at Medium. The setting read is that of the top node the update gives new geometry: one file imported twice side by side has the same path keys twice, so only the later copy is updated, whichever was clicked, and it is read at its own setting, shown or hidden. Where a file has several top nodes that disagree, the finest of those shown is taken.
+
 ### 2.4 Pivots
 
 ```rust

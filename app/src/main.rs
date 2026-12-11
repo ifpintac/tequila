@@ -5976,8 +5976,9 @@ impl TequilaApp {
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         let reading = path.clone();
+        let quality = tequila_import::reload_quality(self.project.document(), &roots, None);
         std::thread::spawn(move || {
-            let _ = sender.send(tequila_import::read_file(&reading).map(Arrived::Read));
+            let _ = sender.send(tequila_import::read_file_with(&reading, quality).map(Arrived::Read));
         });
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.project.status = format!("Updating from {name}\u{2026}");
@@ -8177,6 +8178,44 @@ mod undo_tests {
             plan: None,
         });
         app.poll_imports();
+    }
+
+    /// The menu's Reload from file divides a CAD model as finely as it was,
+    /// not at the default.
+    #[test]
+    fn reload_from_file_keeps_the_models_tessellation() {
+        let directory = std::env::temp_dir().join(format!("tequila-menu-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("fixture.step");
+        std::fs::write(&file, include_bytes!("../../crates/tequila-import/tests/data/two_bodies.step")).unwrap();
+        let mut app = TequilaApp::for_tests();
+        import_through_the_menu(&mut app, file);
+        let pin = app.project.document().tree.iter().find(|n| n.name == "Pin").expect("a pin").id;
+        let divided = |app: &TequilaApp| {
+            let document = app.project.document();
+            let root = tequila_scene::reimport::import_roots(document, pin)[0];
+            let quality = document.tree.get(root).unwrap().metadata.get(tequila_import::step::TESSELLATION).cloned();
+            let mesh = document.tree.get(pin).unwrap().mesh().expect("a mesh");
+            (quality.unwrap_or_default(), document.geometry.get(mesh).unwrap().indices.len() / 3)
+        };
+        let finish = |app: &mut TequilaApp| {
+            let started = std::time::Instant::now();
+            while !app.imports.is_empty() {
+                assert!(started.elapsed().as_secs() < 60, "the update never arrived");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.poll_imports();
+            }
+        };
+
+        let medium = divided(&app);
+        app.retessellate(pin, tequila_import::step::Tessellation::Ultra);
+        finish(&mut app);
+        let ultra = divided(&app);
+        assert!(ultra.1 > medium.1, "{ultra:?} from {medium:?}");
+        app.update_model(pin, false);
+        finish(&mut app);
+        assert_eq!(divided(&app), ultra, "Reload from file changed the tessellation");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     fn names(app: &TequilaApp) -> Vec<String> {
