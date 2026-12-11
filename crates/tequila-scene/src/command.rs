@@ -1572,6 +1572,8 @@ enum Undo {
         added: Box<Undo>,
         previous: Vec<(NodeId, NodeKind, Transform, Option<MaterialKey>, std::collections::BTreeMap<String, String>, Option<String>, Vec<String>)>,
         hidden: Vec<NodeId>,
+        /// How far apart the product was shown, and with which moves.
+        exploded: crate::animation::Exploded,
     },
     /// A part that became a group of parts. The node keeps its identity, so
     /// undoing is a matter of putting its mesh back and taking the children
@@ -2551,7 +2553,13 @@ fn execute(
             for &node in &payload.hidden {
                 document.tree.get_mut(node)?.visible = false;
             }
-            Ok(Undo::Reimported { added: Box::new(added), previous, hidden: payload.hidden.clone() })
+            // A part the file places is where the file says, together: its
+            // move is no longer applied, so putting the product back
+            // together must not take it off again. The rest stay apart.
+            let exploded = document.exploded.clone();
+            let placed: std::collections::BTreeSet<NodeId> = payload.updates.iter().filter(|u| u.transform.is_some()).map(|u| u.node).collect();
+            crate::animation::forget_moves(document, &placed);
+            Ok(Undo::Reimported { added: Box::new(added), previous, hidden: payload.hidden.clone(), exploded })
         }
 
         Command::AddGroup { parent, name } => {
@@ -3679,7 +3687,8 @@ fn revert(document: &mut SceneDocument, undo: &Undo) -> Result<(), CommandError>
             Ok(())
         }
 
-        Undo::Reimported { added, previous, hidden } => {
+        Undo::Reimported { added, previous, hidden, exploded } => {
+            document.exploded = exploded.clone();
             for &node in hidden {
                 document.tree.get_mut(node)?.visible = true;
             }

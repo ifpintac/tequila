@@ -365,6 +365,20 @@ pub(crate) fn explode_product(document: &mut SceneDocument, amount: f32, moves: 
     before
 }
 
+/// Forget the moves of `nodes`, which something has put back where they
+/// stand together - an update of the model placing them where the file
+/// says - so that showing another amount moves them from there, and
+/// putting the product together leaves them there.
+pub(crate) fn forget_moves(document: &mut SceneDocument, nodes: &std::collections::BTreeSet<NodeId>) {
+    if document.exploded.is_together() || nodes.is_empty() {
+        return;
+    }
+    document.exploded.moves.retain(|m| !nodes.contains(&m.node));
+    if document.exploded.is_together() {
+        document.exploded = Exploded::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
