@@ -81,9 +81,23 @@ impl Card {
         self.best_cycles_kind().is_some()
     }
 
-    /// The best of the kinds Cycles reaches it through.
+    /// The best of the kinds Cycles reaches it through: those it
+    /// [`offers`](Card::offers), in [`CYCLES_CARD_KINDS`]' order.
     pub fn best_cycles_kind(&self) -> Option<&'static str> {
-        CYCLES_CARD_KINDS.into_iter().find(|kind| self.cycles_device(kind).is_some())
+        CYCLES_CARD_KINDS.into_iter().find(|kind| self.offers(kind))
+    }
+
+    /// Whether Cycles should render on it through `kind` when Tequila
+    /// chooses. OptiX only on a card with ray-tracing cores
+    /// ([`has_ray_tracing_cores`]): on one without (a GeForce GTX, a T550,
+    /// a Quadro P2000) OptiX traces rays in software, slower than CUDA, and
+    /// first spends minutes building its programs for the card - nothing
+    /// shows while it does, and the driver's compile takes the processor
+    /// too. CUDA's programs come built. OptiX still where it is the only
+    /// kind the card has.
+    pub fn offers(&self, kind: &str) -> bool {
+        self.cycles_device(kind).is_some()
+            && (kind != "OPTIX" || has_ray_tracing_cores(&self.name) || self.cycles_device("CUDA").is_none())
     }
 
     /// Its name without its maker's, which is in the list's other words:
@@ -108,6 +122,20 @@ pub struct Catalogue {
     /// Those Cycles renders on first, the most memory first among them;
     /// the rest as the system listed them.
     pub cards: Vec<Card>,
+}
+
+/// Whether an NVIDIA card has ray-tracing cores, by its name: every one
+/// with them is an RTX ("GeForce RTX 3060", "Quadro RTX 4000", "RTX A2000",
+/// "TITAN RTX"), but for the data-centre cards with them, which are named
+/// by a letter and a number (T4, A10, A40, L4, L40S...). Cards without them
+/// - GeForce GTX and MX, the T-series laptop cards (T550, T1200), Quadro P
+/// and older, A100 and H100 - are named otherwise. A card that has them and
+/// is not known here renders through CUDA: more slowly, never wrongly.
+pub fn has_ray_tracing_cores(name: &str) -> bool {
+    const DATA_CENTRE: [&str; 11] = ["T4", "A2", "A10", "A10G", "A10M", "A16", "A40", "L4", "L20", "L40", "L40S"];
+    let upper = name.to_ascii_uppercase();
+    let words: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| *w == "RTX" || DATA_CENTRE.contains(w))
 }
 
 /// A card's name without the maker's: "NVIDIA GeForce RTX 3060" is
@@ -239,7 +267,8 @@ impl Catalogue {
 
     /// What is chosen when the person has chosen nothing.
     ///
-    /// The graphics cards of the best kind Cycles reaches - as rendering on
+    /// The graphics cards of the best kind Cycles reaches (OptiX only where
+    /// a card has ray-tracing cores, [`Card::offers`]) - as rendering on
     /// "the graphics card" always took every one of them - but only those
     /// of the biggest one's class: a card with less than half the memory of
     /// the biggest is left out. Cycles renders a scene on several cards
@@ -254,7 +283,7 @@ impl Catalogue {
     /// card waits for its slower samples. The processor alone where there
     /// is no card Cycles can use.
     pub fn default_keys(&self) -> Vec<String> {
-        let Some(kind) = CYCLES_CARD_KINDS.into_iter().find(|kind| self.cards.iter().any(|c| c.cycles_device(kind).is_some())) else {
+        let Some(kind) = CYCLES_CARD_KINDS.into_iter().find(|kind| self.cards.iter().any(|c| c.offers(kind))) else {
             return vec![PROCESSOR.to_string()];
         };
         let candidates: Vec<&Card> = self.cards.iter().filter(|c| c.cycles_device(kind).is_some()).collect();
@@ -464,6 +493,54 @@ mod tests {
         assert_eq!(list.cards[1].cycles.len(), 2, "\" (Display)\" is not part of the name");
         assert!(!list.cards[2].cycles_renders(), "Cycles does not render on Intel's graphics here");
         assert_eq!(list.keys(), ["cpu", "gpu:NVIDIA GeForce RTX 3060", "gpu:NVIDIA GeForce GTX 1650", "gpu:Intel(R) UHD Graphics 770"]);
+    }
+
+    /// OptiX on cards with ray-tracing cores; CUDA on those without, where
+    /// OptiX would trace in software after minutes building its programs.
+    #[test]
+    fn optix_only_on_cards_with_ray_tracing_cores() {
+        for name in [
+            "NVIDIA GeForce RTX 3060",
+            "NVIDIA GeForce RTX 4090 Laptop GPU",
+            "Quadro RTX 4000",
+            "NVIDIA RTX A2000 12GB",
+            "NVIDIA RTX 2000 Ada Generation",
+            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            "NVIDIA TITAN RTX",
+            "Tesla T4",
+            "NVIDIA A10G",
+            "NVIDIA L40S",
+        ] {
+            assert!(has_ray_tracing_cores(name), "{name}");
+        }
+        for name in [
+            "NVIDIA T550 Laptop GPU",
+            "NVIDIA T1200 Laptop GPU",
+            "NVIDIA GeForce GTX 1650",
+            "NVIDIA GeForce GTX 1080 Ti",
+            "NVIDIA GeForce MX450",
+            "Quadro P2000",
+            "NVIDIA T400 4GB",
+            "NVIDIA A100-SXM4-40GB",
+            "NVIDIA H100 PCIe",
+            "TITAN V",
+        ] {
+            assert!(!has_ray_tracing_cores(name), "{name}");
+        }
+        // The Discord's laptop: a T550 beside Intel's graphics.
+        let laptop = Catalogue::assemble(
+            cpu(),
+            vec![system("Intel(R) Iris(R) Xe Graphics", 0), system("NVIDIA T550 Laptop GPU", 4)],
+            &nvidia(&[("NVIDIA T550 Laptop GPU", 1)]),
+        );
+        let t550 = &laptop.cards[0];
+        assert!(t550.cycles_device("OPTIX").is_some(), "Cycles lists OptiX on it");
+        assert!(!t550.offers("OPTIX") && t550.offers("CUDA"));
+        assert_eq!(t550.best_cycles_kind(), Some("CUDA"));
+        assert_eq!(laptop.default_keys(), ["gpu:NVIDIA T550 Laptop GPU"]);
+        // A card with only OptiX listed still renders through it.
+        let only = Catalogue::assemble(cpu(), Vec::new(), &[("OPTIX".into(), "NVIDIA GeForce GTX 1650".into(), "CUDA_NVIDIA GeForce GTX 1650_0000:01:00_OptiX".into())]);
+        assert_eq!(only.cards[0].best_cycles_kind(), Some("OPTIX"));
     }
 
     #[test]
