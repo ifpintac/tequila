@@ -1710,7 +1710,7 @@ fn engine_choice(
     let wanted = settings.engine.cycles_device();
     // "GPU" is the best card there is, as a session would choose it.
     let card = if wanted == "GPU" {
-        tequila_render_cycles::best_of(found.iter().map(|(k, _, _)| k.as_str()))
+        tequila_render_cycles::best_of(found.iter().map(|(k, name, _)| (k.as_str(), name.as_str())))
     } else {
         found.iter().any(|(k, _, _)| k == wanted).then_some(wanted)
     };

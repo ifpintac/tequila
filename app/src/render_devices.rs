@@ -491,7 +491,8 @@ mod tests {
         assert_eq!(cpu.device, "CPU");
         assert_eq!(plan_label(&list, &cpu), "the processor");
         let gone = plan_in(&list, &Choice::Chosen(vec!["gpu:NVIDIA GeForce RTX 4090".into(), "gpu:NVIDIA GeForce GTX 1650".into()]), Use::Final, true);
-        assert_eq!(gone.device, "CUDA_NVIDIA GeForce GTX 1650_0000:01:00_OptiX");
+        // A GTX has no ray-tracing cores: CUDA.
+        assert_eq!(gone.device, "CUDA_NVIDIA GeForce GTX 1650_0000:01:00");
         assert!(gone.notes[0].contains("RTX 4090"), "{:?}", gone.notes);
         let both = plan_in(&list, &Choice::Chosen(vec!["cpu".into(), "gpu:NVIDIA GeForce RTX 3060".into(), "gpu:NVIDIA GeForce GTX 1650".into()]), Use::Final, true);
         assert_eq!(both.device, "CPU\nCUDA_NVIDIA GeForce RTX 3060_0000:02:00_OptiX\nCUDA_NVIDIA GeForce GTX 1650_0000:01:00_OptiX");

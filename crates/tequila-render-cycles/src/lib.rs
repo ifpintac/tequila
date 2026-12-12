@@ -91,13 +91,21 @@ pub fn best_gpu() -> Option<&'static str> {
     static BEST: OnceLock<Option<&'static str>> = OnceLock::new();
     *BEST.get_or_init(|| {
         let found = devices().ok()?;
-        best_of(found.iter().map(|(kind, _, _)| kind.as_str()))
+        best_of(found.iter().map(|(kind, name, _)| (kind.as_str(), name.as_str())))
     })
 }
 
-/// The best of the device kinds listed, as [`best_gpu`] chooses.
-pub fn best_of<'a>(kinds: impl Iterator<Item = &'a str> + Clone) -> Option<&'static str> {
-    ["OPTIX", "CUDA", "HIP", "METAL"].into_iter().find(|wanted| kinds.clone().any(|kind| kind == *wanted))
+/// The best of the devices listed, (kind, card name) as `fsc_devices` lists
+/// them, as [`best_gpu`] chooses: OptiX only where a card listed with it has
+/// ray-tracing cores (`tequila_render_core::devices::has_ray_tracing_cores`)
+/// - on one without, OptiX traces in software, slower than CUDA, after
+/// minutes building its programs - or where nothing else is listed.
+pub fn best_of<'a>(devices: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> Option<&'static str> {
+    let has = |wanted: &str| devices.clone().any(|(kind, _)| kind == wanted);
+    let optix_with_cores = devices.clone().any(|(kind, name)| kind == "OPTIX" && tequila_render_core::devices::has_ray_tracing_cores(name));
+    ["OPTIX", "CUDA", "HIP", "METAL"]
+        .into_iter()
+        .find(|wanted| has(wanted) && (*wanted != "OPTIX" || optix_with_cores || !has("CUDA")))
 }
 
 #[cfg(test)]
@@ -106,12 +114,27 @@ mod gpu_tests {
 
     #[test]
     fn the_best_card_is_chosen_whoever_made_it() {
-        assert_eq!(best_of(["CPU", "CUDA", "OPTIX"].into_iter()), Some("OPTIX"));
-        assert_eq!(best_of(["CPU", "CUDA"].into_iter()), Some("CUDA"));
-        assert_eq!(best_of(["HIP", "CPU"].into_iter()), Some("HIP"), "an AMD card");
-        assert_eq!(best_of(["HIP", "CUDA"].into_iter()), Some("CUDA"));
-        assert_eq!(best_of(["METAL", "CPU"].into_iter()), Some("METAL"));
-        assert_eq!(best_of(["CPU"].into_iter()), None, "the processor is not a card");
+        let of = |list: &[(&'static str, &'static str)]| best_of(list.iter().copied());
+        let rtx = "NVIDIA GeForce RTX 3060";
+        assert_eq!(of(&[("CPU", "Processor"), ("CUDA", rtx), ("OPTIX", rtx)]), Some("OPTIX"));
+        assert_eq!(of(&[("CPU", "Processor"), ("CUDA", rtx)]), Some("CUDA"));
+        assert_eq!(of(&[("HIP", "AMD Radeon RX 7900 XTX"), ("CPU", "Processor")]), Some("HIP"), "an AMD card");
+        assert_eq!(of(&[("HIP", "AMD Radeon RX 7900 XTX"), ("CUDA", rtx)]), Some("CUDA"));
+        assert_eq!(of(&[("METAL", "Apple M3 Max (GPU - 40 cores)"), ("CPU", "Apple M3 Max")]), Some("METAL"));
+        assert_eq!(of(&[("CPU", "Processor")]), None, "the processor is not a card");
+    }
+
+    /// A card without ray-tracing cores renders through CUDA, though Cycles
+    /// lists OptiX on it too.
+    #[test]
+    fn optix_only_where_a_card_has_ray_tracing_cores() {
+        let of = |list: &[(&'static str, &'static str)]| best_of(list.iter().copied());
+        let t550 = "NVIDIA T550 Laptop GPU";
+        assert_eq!(of(&[("CPU", "Processor"), ("CUDA", t550), ("OPTIX", t550)]), Some("CUDA"));
+        assert_eq!(of(&[("CUDA", "NVIDIA GeForce GTX 1650 (Display)"), ("OPTIX", "NVIDIA GeForce GTX 1650 (Display)")]), Some("CUDA"));
+        assert_eq!(of(&[("OPTIX", t550)]), Some("OPTIX"), "OptiX where it is all there is");
+        let rtx = "NVIDIA GeForce RTX 3060";
+        assert_eq!(of(&[("CUDA", t550), ("CUDA", rtx), ("OPTIX", t550), ("OPTIX", rtx)]), Some("OPTIX"), "beside an RTX");
     }
 }
 
