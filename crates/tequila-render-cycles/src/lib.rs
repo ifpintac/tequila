@@ -15,6 +15,7 @@
 pub mod devices;
 pub mod ffi;
 pub mod media;
+pub mod prepare;
 pub mod translate;
 
 use std::ffi::{c_int, c_void, CString};
@@ -142,7 +143,7 @@ mod gpu_tests {
 /// `TEQUILA_CYCLES_KERNELS`, else the library's own folder, which is where
 /// a packaged build keeps them - or, in a Mac app bundle, the kernel
 /// sources' folder in its Resources.
-fn kernel_folder(api: &ffi::Api, explicit: Option<&std::path::Path>) -> std::path::PathBuf {
+pub(crate) fn kernel_folder(api: &ffi::Api, explicit: Option<&std::path::Path>) -> std::path::PathBuf {
     explicit
         .map(std::path::Path::to_path_buf)
         .or_else(|| std::env::var_os("TEQUILA_CYCLES_KERNELS").map(Into::into))
@@ -164,7 +165,7 @@ fn bundle_kernels(library_folder: &std::path::Path) -> Option<std::path::PathBuf
     resources.join("source").is_dir().then_some(resources)
 }
 
-fn c(text: &str) -> CString {
+pub(crate) fn c(text: &str) -> CString {
     CString::new(text.replace('\0', " ")).expect("NULs replaced")
 }
 

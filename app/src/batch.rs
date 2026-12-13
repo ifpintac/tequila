@@ -1114,6 +1114,14 @@ fn render_cycles(
     for note in &plan.notes {
         eprintln!("Tequila: {note}");
     }
+    // The card's kernels, if they are being built (`prepare`): waited for,
+    // rather than compiled a second time beside that build.
+    if tequila_render_cycles::prepare::readiness(&plan.device) == tequila_render_cycles::prepare::Readiness::Building {
+        let _ = events.send(BatchEvent::Stage { id: job.id, label: "Getting the graphics card ready (once after an update)" });
+        if tequila_render_cycles::prepare::wait(&plan.device, || cancel.load(Ordering::Acquire)).is_none() {
+            return Err("Stopped while the graphics card was got ready".to_string());
+        }
+    }
     let mut session = Session::watched(&plan.device, 0, None)
         .map_err(|e| format!("Cycles could not start on {}: {e}", engine.label()))?;
     // Passes and light groups, named as Tequila's renderer names them.

@@ -31,6 +31,8 @@
 #include "util/log.h"
 #include "util/md5.h"
 #include "util/path.h"
+#include "util/profiling.h"
+#include "util/stats.h"
 #include "util/string.h"
 #include "util/time.h"
 #include "util/transform.h"
@@ -38,12 +40,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef FSC_WITH_OCIO
@@ -833,6 +837,47 @@ FscSession *fsc_create(const char *device, int threads, const char *kernel_dir)
 FscSession *fsc_create_watched(const char *device, int threads, const char *kernel_dir)
 {
   return create(device, threads, kernel_dir, false, true);
+}
+
+int fsc_prepare_kernels(const char *device, const char *kernel_dir)
+{
+  init_once(kernel_dir);
+  DeviceInfo info;
+  if (!device_from_name(device ? device : "CPU", 0, false, info)) {
+    return 0;
+  }
+  Stats stats;
+  Profiler profiler;
+  unique_ptr<Device> made = Device::create(info, stats, profiler, true);
+  if (!made || made->have_error()) {
+    fail(made ? made->error_message() : string("Cycles could not open ") + (device ? device : "CPU"));
+    return 0;
+  }
+  /* What a scene with a Bevel asks for, and nothing that would make another
+   * program of it: OptiX builds one module for each of these sets (its
+   * shader-raytrace one here), and its pipeline's options follow hair,
+   * point clouds and motion blur, none of which this asks for; Metal leaves
+   * its raytrace kernel out unless asked for it. A scene that asks for more
+   * builds the rest when it renders, as it always did. */
+  const uint features = KERNEL_FEATURE_PATH_TRACING | KERNEL_FEATURE_NODE_RAYTRACE;
+  if (!made->load_kernels(features)) {
+    fail(made->have_error() ? made->error_message() : string("Cycles could not build its kernels"));
+    return 0;
+  }
+  /* Metal compiles in the background after load_kernels returns, as a
+   * session waits for it before its first sample. */
+  string status;
+  while (!made->is_ready(status)) {
+    if (made->have_error()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  if (made->have_error()) {
+    fail(made->error_message());
+    return 0;
+  }
+  return 1;
 }
 
 void fsc_destroy(FscSession *s)

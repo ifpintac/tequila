@@ -1187,6 +1187,8 @@ fn ui_state(app: &TequilaApp) -> Value {
         // Cycles is still preparing the graphics card and has shown nothing.
         .set("viewport_samples", app.image.samples as f64)
         .set("viewport_preparing", matches!(app.engine_note, Some(crate::orchestrator::EngineNote::Preparing(_))))
+        // Cycles' view on a stand-in while the card's kernels are built.
+        .set("viewport_standing_in", matches!(app.engine_note, Some(crate::orchestrator::EngineNote::StandingIn(_))))
         .set("full_viewport", app.full_viewport)
         .set("statistics", app.show_hud)
         .set("present", app.presenting.is_some())

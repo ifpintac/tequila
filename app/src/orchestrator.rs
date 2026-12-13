@@ -288,6 +288,10 @@ pub enum EngineNote {
     /// Cycles on `engine` could not render, so the viewport uses Tequila's
     /// own renderer, on the processor: why, in Cycles' words.
     FellBack { engine: tequila_scene::render::RenderEngine, why: String },
+    /// Cycles renders the view on a stand-in - "CUDA", "the processor" -
+    /// while the graphics card's kernels are built, and moves to the card
+    /// once they are (`tequila_render_cycles::prepare`).
+    StandingIn(String),
 }
 
 struct Shared {
@@ -848,7 +852,16 @@ fn render_loop(shared: Arc<Shared>) {
         // The devices chosen for the view, as Cycles takes them: found the
         // first time, when Cycles is loaded for the view anyway.
         let plan = on_cycles.then(|| crate::render_devices::cycles_plan(engine, &state.request.devices, tequila_render_core::devices::Use::View));
-        let wanted = plan.as_ref().map(|plan| (engine, plan.device.clone()));
+        // While the card's kernels are built - minutes the first time a
+        // version of Cycles meets an RTX card or a Mac, with nothing on
+        // screen - the view renders on a stand-in that needs none, and
+        // moves to the card once they are (`tequila_render_cycles::prepare`).
+        let standing_in = plan.as_ref().filter(|plan| tequila_render_cycles::prepare::standing_in(&plan.device)).map(|plan| {
+            let stand_in = tequila_render_cycles::prepare::stand_in(&plan.device);
+            (stand_in.clone(), if stand_in == "CPU" { "the processor".to_string() } else { "CUDA".to_string() })
+        });
+        let resting = standing_in.as_ref().map(|(_, on)| EngineNote::StandingIn(on.clone()));
+        let wanted = plan.as_ref().map(|plan| (engine, standing_in.as_ref().map_or_else(|| plan.device.clone(), |(device, _)| device.clone())));
         if on_cycles && cycles_failed == wanted {
             say(Some(EngineNote::FellBack { engine, why: cycles_why.clone() }));
         } else if !on_cycles {
@@ -861,7 +874,11 @@ fn render_loop(shared: Arc<Shared>) {
                 // never hold the graphics card at once.
                 cycles = None;
                 cycles_frames = 0;
-                match crate::profile::time("render: start cycles", || crate::cycles_view::CyclesView::on(engine, plan)) {
+                let started = match standing_in {
+                    Some(_) => crate::profile::time("render: start cycles", || crate::cycles_view::CyclesView::standing_in(engine, &plan)),
+                    None => crate::profile::time("render: start cycles", || crate::cycles_view::CyclesView::on(engine, plan)),
+                };
+                match started {
                     Ok(view) => {
                         cycles = Some(view);
                         shared.keeps_cycles.store(true, Ordering::Release);
@@ -949,7 +966,7 @@ fn render_loop(shared: Arc<Shared>) {
             match crate::profile::time("render: cycles frame", || view.take_frame(&mut state.framebuffer)) {
                 Some(frame) => {
                     if cycles_frames == 0 || cycles_noted {
-                        say(None);
+                        say(resting.clone());
                         cycles_noted = false;
                     }
                     cycles_frames += 1;
