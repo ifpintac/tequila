@@ -1064,6 +1064,19 @@ impl TequilaApp {
         app.sections_file = Some(sections_file);
         // The session starts as the person's settings say.
         app.load_preferences(preferences::file());
+        // The graphics card's Cycles kernels, built while the person opens
+        // and sets up a scene rather than when the Rendered view first asks
+        // for them (`tequila_render_cycles::prepare`): seconds where they
+        // are built already, minutes after an update. After the window is
+        // up, and on a thread of its own.
+        let devices = app.prefs.view_devices.clone();
+        let _ = std::thread::Builder::new().name("tequila-cycles-kernels-start".to_string()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            if tequila_render_cycles::available().is_ok() && tequila_render_cycles::prepare::can_prepare() {
+                let plan = render_devices::cycles_plan(tequila_scene::render::RenderEngine::CyclesGpu, &devices, tequila_render_core::devices::Use::View);
+                let _ = tequila_render_cycles::prepare::readiness(&plan.device);
+            }
+        });
         // Renders from earlier sessions, beside the queue and the journal.
         app.render_window.remember_in(&directory);
         // The AI providers the person has connected, beside the other state.
@@ -4125,6 +4138,8 @@ impl TequilaApp {
                     "paused".to_string()
                 } else if let Some(orchestrator::EngineNote::Preparing(doing)) = &self.engine_note {
                     preparing_label(doing)
+                } else if matches!(&self.engine_note, Some(orchestrator::EngineNote::StandingIn(_))) {
+                    format!("{} spp · card getting ready", image.samples)
                 } else if matches!(&self.engine_note, Some(orchestrator::EngineNote::FellBack { engine, .. }) if engine.is_cycles()) {
                     format!("{} spp · standing in for Cycles, which could not render", image.samples)
                 } else if image.converged_fraction >= 0.01 {
@@ -4144,8 +4159,16 @@ impl TequilaApp {
         // once.
         let engine = self.project.render_settings().engine;
         let fell_back = matches!(self.engine_note, Some(orchestrator::EngineNote::FellBack { .. }));
+        // Cycles on a stand-in while the card's kernels are built: what
+        // renders is named, not the card that will.
+        let standing_in = match &self.engine_note {
+            Some(orchestrator::EngineNote::StandingIn(on)) if on == "the processor" => Some("Cycles · processor"),
+            Some(orchestrator::EngineNote::StandingIn(_)) => Some("Cycles · CUDA"),
+            _ => None,
+        };
         let detail = if rendered {
             let on = match engine {
+                _ if standing_in.is_some() => standing_in.unwrap_or_default(),
                 // Tequila's renderer on the card: the picture showing is the
                 // card's, or the processor's while the card is got ready for
                 // the scene or draws it otherwise (`docs/07` R4.3, R4.4).
@@ -4210,7 +4233,12 @@ impl TequilaApp {
             ));
             let response = ui
                 .interact(chip, ui.id().with("viewport-engine"), egui::Sense::click())
-                .on_hover_text("What draws the view, and on what: click to switch between the graphics card and the processor");
+                .on_hover_text(match &self.engine_note {
+                    Some(orchestrator::EngineNote::StandingIn(on)) => format!(
+                        "Cycles renders the view on {on} while the graphics card's programs are built, and moves to the card once they are: once after each update of Tequila, for a few minutes at most. Click to switch between the graphics card and the processor"
+                    ),
+                    _ => "What draws the view, and on what: click to switch between the graphics card and the processor".to_string(),
+                });
             let popup = ui.id().with("viewport-engine-menu");
             if response.clicked() {
                 ui.memory_mut(|m| m.toggle_popup(popup));
