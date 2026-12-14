@@ -2671,7 +2671,8 @@ mod tests {
     }
 
     /// The view's tests on the card one at a time: they set how its set-up
-    /// and its calls behave (`crate::card::VIEW_SETUP_DELAY`, `VIEW_FAILS`).
+    /// and its calls behave (`crate::card::VIEW_SETUP_DELAY`,
+    /// `VIEW_SETUP_HELD`, `VIEW_FAILS`).
     static CARD_VIEW_TESTS: Mutex<()> = Mutex::new(());
 
     /// A view test's turn on the card, which puts how the card behaves back
@@ -2687,6 +2688,7 @@ mod tests {
 
         fn reset(&self) {
             *crate::card::VIEW_SETUP_DELAY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            crate::card::VIEW_SETUP_HELD.store(false, Ordering::Release);
             crate::card::VIEW_FAILS.store(false, Ordering::Release);
         }
     }
@@ -2787,29 +2789,32 @@ mod tests {
     }
 
     /// The card takes the view over from the processor's samples, past its
-    /// adaptive sampling too: with the card a while getting ready, the
-    /// processor's picture has settled in places, its pixels holding
-    /// several counts, and the card's first picture has more samples than
-    /// the processor's last. Started again, the Headphones' view fell from
-    /// 44 samples to 1 as the card took over.
+    /// adaptive sampling too: held back until the processor's picture has
+    /// settled in places, its pixels holding several counts, the card's
+    /// first picture has more samples than the processor's last. Started
+    /// again, the Headphones' view fell from 44 samples to 1 as the card
+    /// took over. Held for as long as that takes rather than for a set
+    /// time: with the other tests busy, two seconds' work settled nowhere.
     #[test]
     fn the_card_goes_on_from_the_processors_samples() {
         if no_card() {
             return;
         }
         let _turn = CardTurn::take();
-        *crate::card::VIEW_SETUP_DELAY.lock().unwrap() = Some(Duration::from_secs(2));
+        crate::card::VIEW_SETUP_HELD.store(true, Ordering::Release);
         let renderer = Orchestrator::new();
         renderer.submit(card_request());
-        let (card, before) = pictures_until(&renderer, 120, |i| i.engine == tequila_scene::render::RenderEngine::TequilaGpu);
-        let (_, last) = before.iter().rev().find(|(_, i)| i.width == 96).expect("the processor drew the view at its size first");
+        let gpu = tequila_scene::render::RenderEngine::TequilaGpu;
+        let (settled, _) = pictures_until(&renderer, 300, |i| i.engine != gpu && i.width == 96 && i.converged_fraction > 0.0);
+        crate::card::VIEW_SETUP_HELD.store(false, Ordering::Release);
+        let (card, before) = pictures_until(&renderer, 120, |i| i.engine == gpu);
+        let last = before.iter().rev().map(|(_, i)| i).find(|i| i.width == 96).unwrap_or(&settled);
         println!(
             "the processor's last picture: {} samples, {:.0}% settled; the card's first: {} samples",
             last.samples,
             last.converged_fraction * 100.0,
             card.samples
         );
-        assert!(last.converged_fraction > 0.0, "the processor's picture settled nowhere, so its pixels held one count: this asks for several");
         assert_eq!(card.width, 96);
         assert!(card.samples > last.samples, "the card started the picture again: {} samples after the processor's {}", card.samples, last.samples);
     }
