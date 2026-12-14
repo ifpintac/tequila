@@ -1837,8 +1837,12 @@ impl GpuRenderer {
 
     /// `samples` more samples into every pixel of `framebuffer`, as the
     /// processor's `render_pass` adds them: each pixel's next sample indices,
-    /// accumulated in order. The framebuffer's pixels must all hold the same
-    /// number of samples (a fresh one, or one only this has filled).
+    /// accumulated in order, where its pixels all hold one count (a fresh
+    /// framebuffer, or one only this has filled; `docs/07` D7). Where they
+    /// hold several - the processor's adaptive sampling stopped the settled
+    /// ones early, or a pass of its was given up - every pixel's samples are
+    /// numbered on from the most any holds, so none draws a sample it holds
+    /// already.
     pub fn render_pass(&self, framebuffer: &mut Framebuffer, settings: &FrameSettings, samples: u32) {
         self.pass(framebuffer, settings, samples, None);
     }
@@ -1881,7 +1885,7 @@ impl GpuRenderer {
         let holds = kept.as_ref().and_then(|(k, _)| k.held.as_ref()).is_some_and(|held| sized(held) && !held.stale);
         let start = match kept.as_ref().and_then(|(k, _)| k.held.as_ref()).filter(|_| holds) {
             Some(held) => held.samples,
-            None => framebuffer.pixels().first().map_or(0, |p| p.samples),
+            None => framebuffer.max_samples(),
         };
         let batch = SAMPLES_PER_DISPATCH.min(samples.max(1));
         let on_card = self.accumulate_on_card;

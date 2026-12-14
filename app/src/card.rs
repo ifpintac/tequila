@@ -297,6 +297,12 @@ impl CardView {
                 if let Some(wait) = *VIEW_SETUP_DELAY.lock().unwrap() {
                     std::thread::sleep(wait);
                 }
+                // For trying the processor drawing first and the card
+                // taking over, where the card's kernels are long built: its
+                // set-up takes this many seconds more.
+                if let Some(seconds) = std::env::var("TEQUILA_CARD_VIEW_SLOW").ok().and_then(|s| s.parse::<f64>().ok()) {
+                    std::thread::sleep(Duration::from_secs_f64(seconds.clamp(0.0, 3600.0)));
+                }
                 let begun = Instant::now();
                 let wanted = card_for(&devices)?;
                 let gpu = device(wanted)?;

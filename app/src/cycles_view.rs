@@ -612,7 +612,6 @@ impl CyclesView {
 
 
     /// The samples Cycles is asked for now.
-    #[cfg(test)]
     pub fn traced_samples(&self) -> u32 {
         self.samples
     }
