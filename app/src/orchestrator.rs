@@ -693,7 +693,7 @@ fn render_loop(shared: Arc<Shared>) {
     // picture is kept up - its samples, the request and the look it
     // answered - until the card's has as many: started again at once, the
     // stand-in's finished picture of the Headphones, 1,008 samples, went
-    // to 3 as the view moved to OptiX.
+    // to 1 as the view moved to OptiX.
     let mut cycles_stood_in = false;
     let mut cycles_shown: Option<(u32, u64)> = None;
     let mut cycles_kept: Option<(u32, u64, u64)> = None;
@@ -1341,8 +1341,8 @@ fn render_loop(shared: Arc<Shared>) {
                 // of the processor's given up or its adaptive sampling too:
                 // each pixel's next are numbered on from the most any holds,
                 // so none draws one twice (`GpuRenderer::render_pass`).
-                // Started again, the Headphones' view fell from 40 samples
-                // to 4 as the card took over, 25 s in.
+                // Started again, the Headphones' view fell from 44 samples
+                // to 1 as the card took over, 29 s in.
                 if !state.card_kept {
                     let most = state.framebuffer.max_samples();
                     state.card_uneven = state.framebuffer.pixels().iter().any(|p| p.samples != most);
@@ -2791,7 +2791,7 @@ mod tests {
     /// processor's picture has settled in places, its pixels holding
     /// several counts, and the card's first picture has more samples than
     /// the processor's last. Started again, the Headphones' view fell from
-    /// 40 samples to 4 as the card took over.
+    /// 44 samples to 1 as the card took over.
     #[test]
     fn the_card_goes_on_from_the_processors_samples() {
         if no_card() {
