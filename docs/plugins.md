@@ -67,7 +67,7 @@ folder down. To share a plugin, zip its folder.
   "version": "1.0.0",
   "author": "You",
   "description": "One render per colour.",
-  "tequila": 1,
+  "tequila": 2,
   "main": "main.py",
   "materials": "materials",
   "commands": [
@@ -93,28 +93,124 @@ folder down. To share a plugin, zip its folder.
 |---|---|
 | `id` | Unique; letters, digits, `.`, `-`, `_`. Also the folder it installs into. |
 | `name`, `version`, `author`, `description` | Shown in the Plugins window. |
-| `tequila` | The plugin API it was written for: `1`. A newer one is refused with a reason. |
+| `tequila` | The plugin API it was written for: `2` (`1` still works). A newer one is refused with a reason. |
 | `main` | Its Python file. Required if it has commands that run, buttons or events. |
 | `materials` | A folder of presets (`.json`) shown in the library while the plugin is on, read-only, findable by the plugin's name. A plugin with only this is a **material pack** and runs no code. |
 | `commands` | Menu entries. With `panel`, the entry opens that panel; without, it runs the command. |
-| `panels` | Small windows of fields, drawn by Tequila. |
+| `panels` | Panels drawn by Tequila: floating, or docked to an edge of the window (below). |
 | `events` | Which events to be told about: `selection`, `saved`, `render_finished`, `imported`, `opened`, `panel_opened`. |
 
 Paths in `main` and `materials` must stay inside the plugin's folder.
 
-### Panel fields
+## Panels
 
-| `type` | Extra keys | Value the command gets |
+A panel is drawn by Tequila from a description - in `plugin.json`, or sent
+by the plugin's code - so a plugin never runs code inside Tequila's window,
+whatever its panel holds. A panel is a list of **elements**; containers hold
+more elements, so a panel can be one button or a whole tool.
+
+```json
+{
+  "id": "board", "title": "Shot Board", "dock": "right", "width": 330,
+  "fields": [
+    { "type": "tabs", "id": "page", "tabs": [
+      { "title": "Shots", "children": [
+        { "type": "row", "children": [
+          { "type": "button", "label": "Snapshot", "command": "snap", "icon": "screenshot", "style": "primary" },
+          { "type": "slider", "id": "size", "label": "Size", "min": 1, "max": 10, "on_change": "resize", "live": true }
+        ] },
+        { "type": "progress", "id": "progress", "visible": false },
+        { "type": "grid", "id": "shots", "columns": 2, "children": [] }
+      ] },
+      { "title": "Parts", "children": [
+        { "type": "table", "id": "parts", "columns": ["Part", "Size"], "rows": [], "select": "single", "on_select": "pick" }
+      ] }
+    ] }
+  ]
+}
+```
+
+| Panel key | |
+|---|---|
+| `id`, `title`, `fields` | Its name, the title shown, its elements. |
+| `dock` | `float` (a window of its own, the default), `left`, `right` or `bottom`: docked to that edge of Tequila's window, beside the view. |
+| `width`, `height` | Its starting size. |
+| `resizable` | Whether the person can drag its edge; on by default once a size is given. |
+
+**Every element** takes `type`, and may take `id` (needed for anything the
+code reads or changes), `label`, `tooltip`, `enabled` (false: greyed out),
+`visible` (false: hidden, still in the panel) and `width`.
+
+### Inputs
+
+Each sends its value with every command the panel runs, under its `id`.
+
+| `type` | Keys | Value |
 |---|---|---|
-| `number` | `min`, `max`, `step`, `default` | a number |
-| `text` | `default`, `lines` (over 1: a box that many lines tall) | a string |
+| `number` | `min`, `max`, `step`, `default`, `suffix` (`" mm"`), `decimals`, `slider` (true: a slider), `logarithmic` | a number |
+| `slider` | as `number`, always a slider | a number |
+| `text` | `default`, `lines` (over 1: a box that many lines tall), `hint` (grey text while empty) | a string |
 | `toggle` | `default` | `true` / `false` |
-| `choice` | `options` (list), `default` | the chosen string |
-| `colour` | `default` (`[r, g, b]`, sRGB 0–1) | `[r, g, b]`, sRGB 0–1 |
-| `file` | `extensions` (`["csv", "png"]`), `save` (`true`: a file to write), `default` | the path, typed or chosen with **Browse…** |
+| `choice` | `options`, `default`, `style`: `dropdown` (the default), `radio` or `buttons` (side by side) | the chosen string |
+| `colour` | `default` (`[r, g, b]` or `"#rrggbb"`, sRGB) | `[r, g, b]`, sRGB 0-1 |
+| `file` | `extensions` (`["csv", "png"]`), `save` (true: a file to write), `default` | the path, typed or chosen with **Browse...** |
 | `folder` | `default` | the folder's path |
-| `label` | `text` | — (the plugin can change it) |
-| `button` | `command` | runs `command` with every field's value |
+| `table` | `columns`, `rows` (lists of text or numbers), `select`: `none`, `single` or `multi`, `height` | the chosen row's number (from 0), or a list of them for `multi` |
+
+### Showing things
+
+| `type` | Keys |
+|---|---|
+| `label` | `text`, `style`: `hint` (the default), `body`, `strong`, `heading`, `mono`, `success`, `warning` or `error`; `color`, `size` |
+| `heading` | `text`: a label in the heading style |
+| `button` | `command`, `style`: `normal`, `primary`, `danger`, `small` or `link`; `icon` (one of the names `tequila_plugin_guide` lists under `icons`) |
+| `progress` | `value` (0 to 1, or `null` for "working"), `text` |
+| `image` | `path` (a PNG or JPEG: in `plugin.json`, inside the plugin's folder; from code, anywhere), `width`, `height`, `rounding`, `on_click`. Tequila loads it in the background and again when the file changes. |
+| `canvas` | `width`, `height`, `view` (`[x0, y0, x1, y1]`: the coordinates its shapes use, y down), `background`, `shapes`, `on_click`, `on_drag` |
+| `separator`, `space` | a line; a gap (`size`, in points) |
+
+A canvas's `shapes` are drawn in order:
+`{"shape": "line", "points": [[x, y], ...], "width": 2, "color": "accent", "closed": false}`,
+`{"shape": "rect", "rect": [x0, y0, x1, y1], "fill": ..., "stroke": ..., "width": 1, "radius": 4}`,
+`{"shape": "circle", "centre": [x, y], "radius": r, "fill": ..., "stroke": ...}`,
+`{"shape": "polygon", "points": [...], "fill": ...}` (convex),
+`{"shape": "text", "text": "...", "at": [x, y], "size": 12, "color": ..., "align": "left|center|right"}` and
+`{"shape": "image", "path": "...", "rect": [x0, y0, x1, y1]}`.
+A colour is `[r, g, b]` or `[r, g, b, a]` (0-1), `"#rrggbb"` or `"#rrggbbaa"`, or one of the
+theme's: `accent`, `text`, `dim`, `faint`, `line`, `field`, `card`,
+`success`, `warning`, `danger` - which follow the person's light or dark theme.
+
+### Layout
+
+| `type` | Keys | Lays out `children`... |
+|---|---|---|
+| `row` | `children`, `wrap` | side by side |
+| `column` | `children` | one under another |
+| `columns` | `children` | in equal columns, one per child (use `column`s to put several in one) |
+| `group` | `title`, `children` | in a card |
+| `section` | `title`, `open`, `children` | under a heading that folds them away |
+| `tabs` | `tabs`: `[{"title": ..., "children": [...]}]`, `default` | one page at a time; the page shown is the element's value, its number from 0 |
+| `grid` | `columns`, `striped`, `children` | in a grid, filled a row at a time |
+| `scroll` | `height`, `children` | in an area that scrolls inside that height |
+
+### Hearing what the person does
+
+A `button` runs its `command`. Any input can name a command in
+`on_change`; a table `on_select`; an image or canvas `on_click`; a canvas
+`on_drag`. Each runs with every value of the panel, plus
+`values['_event']`: `from` (the element's id), `kind` (`change`, `click`,
+`select`, `activate` - a table row double-clicked -, `press`, `drag` or
+`release`), and where it applies `row`, `x`, `y` (in the canvas's `view`)
+and `button` (`left` / `right`). With `"live": true` an input says so while
+it is dragged or typed in - a few times a second, and always its last
+value - rather than once let go.
+
+### Limits
+
+Up to 12 levels of containers, 4,000 elements, 5,000 table rows, 20,000
+shapes and 1,000 options. A panel that breaks a rule is refused with the
+reason - in the Plugins window for `plugin.json`, in the log for one sent by
+code - and the plugin keeps running.
 
 ## The Python side
 
@@ -142,10 +238,13 @@ def selection(fs, data):                               # data: {'nodes': [...]}
 
 | `tequila_plugin` | |
 |---|---|
-| `@command(id)` | Run on the command `id`: from the menu (values `{}`) or a button (the panel's values). |
+| `@command(id)` | Run on the command `id`: from the menu (values `{}`), or from a panel (its values, and `_event` when an element other than a button sent it). |
 | `@on(event)` | Run on an event the manifest lists (below). |
 | `status(text)` | A notice in the window. |
-| `set_panel(panel, **values)` | Change fields of an open panel: a label's text, a number, a choice, a text box. |
+| `set_panel(panel, **values)` | Change values of an open panel's elements: a label's text, a number, a choice, the page `tabs` shows, a table's chosen row, a `progress` bar's value, an `image`'s file, a `canvas`'s shapes. |
+| `update(panel, element, **props)` | Change any key of one element, as `plugin.json` would set it: a choice's `options`, a table's `rows`, a group's `children`, `enabled`, `visible`, `label`... |
+| `show_panel(panel, title, fields, dock=..., width=..., height=...)` | Show a panel laid out in code, or lay an open one out again (values of elements that stay are kept). |
+| `open_panel(panel)` / `close_panel(panel)` | Open one `plugin.json` declares; close one. |
 | `log(text)` | A line in the plugin's log only. `print()` goes there too. |
 | `load_settings(defaults)` / `save_settings(dict)` | Settings kept between runs, in the plugin's data folder. |
 | `data_folder()` | That folder - `plugin-data/<id>` beside your plugins - for anything else it keeps. It is yours: updating or reinstalling the plugin leaves it. |
@@ -209,6 +308,15 @@ computer; the menu says so where it is missing.
   part in each, or keeps each as a library material. Uses a panel, two
   buttons, the selection event, `tequila.srgb`, `fs.queue` and
   `fs.library.save`.
+- **Panel Gallery** - every element a panel can hold, on five pages: a
+  layout page, inputs, pictures and a table, a drawing pad and a dial drawn
+  on a canvas, and a page whose code lists, greys out, re-options and docks
+  panels while it runs. The place to copy an element from.
+- **Shot Board** - docked beside the view: snapshots of the view, or a
+  turntable of them, as a grid of pictures (click one to go back to that
+  view), and a filterable table of the scene's parts (click one to select
+  it, double-click to frame it). Uses `fs.screenshot`, `fs.look`, `update`,
+  `progress` and the `selection` event.
 - **Anodised Extras** — a material pack: four presets and a manifest, no
   code.
 - **Auto Materials** — a library material on every part as a model is

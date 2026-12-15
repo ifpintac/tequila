@@ -235,6 +235,14 @@ pub fn commands() -> Vec<Command> {
                 ..Default::default()
             }),
         },
+        Command::SetMaterialPlacement {
+            material,
+            placement: tequila_materials::placement::Placement {
+                offset: tequila_core::math::vec3(0.01, 0.0, -0.005),
+                turn: tequila_core::math::vec3(0.0, 0.0, 30.0),
+                scale: 1.5,
+            },
+        },
         Command::SetSky {
             sky: Box::new(Some(tequila_render_core::sky::Sky::default())),
         },

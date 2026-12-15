@@ -87,6 +87,7 @@ A light with a place and a size, for light that must fall off with distance or c
 ```
 
 - **Change a light:** `tequila_read {"node": 29}` gives its `light` block; send it back changed with `{"command": "scene.set_light", "node": 29, "light": {...}}`. `"enabled": false` switches it off.
+- **Hide a panel light from the camera** (the app's *Hide in final render*): send its `light` block back with `"visible_to_camera": false`. It still lights the product and its highlights stay; only area and disc lights are seen by the camera at all.
 - **A softbox's look** on an `Area` or `Disc`: `edge_falloff` 0 to 1 (0.5 is a softbox: gloss paint shows a sheen fading at its edges, not a hard white shape); `fade` -1 to 1 dims it from top to bottom as a graduated scrim; `spread_degrees` below 180 puts it behind a grid.
 - **Light linking:** `"links": {"exclude": false, "nodes": [3], "product": false}` lights only those parts (`"exclude": true`: all but those; `"product": true`: the whole product and nothing else). `shadow_links` does the same for its shadow. A big softbox linked to leave out polished metal stops the metal blowing out.
 - `visible_to_camera: false` keeps the lamp itself out of the picture.

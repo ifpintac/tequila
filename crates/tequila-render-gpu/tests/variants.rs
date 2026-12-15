@@ -105,6 +105,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
         ("milk_in_glass", F::GLASS | F::PANES | F::SCATTERING),
         ("scattering_volumes", F::GLASS | F::LAMPS | F::SCATTERING),
         ("product_light", F::FLOOR | F::PRODUCT_LIGHT | F::EMITTERS | F::GLOW),
+        ("cutaways", F::CUTAWAYS | F::FLOOR | F::GLASS),
     ] {
         assert!(of(name).contains(wanted), "{name} keeps {}, not all of {}", of(name).names(), wanted.names());
     }
@@ -115,10 +116,11 @@ fn each_scene_keeps_the_parts_it_reaches() {
         assert_eq!(features.contains(F::SHADOW_LINKS), ["shadow_links", "floor_lamps"].contains(name), "{name}: {}", features.names());
         assert_eq!(features.contains(F::PASSES_PARTS), ["shadow_links", "shadowless_parts", "spectral_options"].contains(name), "{name}: {}", features.names());
         assert_eq!(features.contains(F::IES), ["ies_lamps", "spectral_options"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::CUTAWAYS), *name == "cutaways", "{name}: {}", features.names());
     }
     // And no scene that is not glass keeps glass.
     for (name, features) in &chosen {
-        if !["glass", "liquid", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell"].iter().any(|g| name.contains(g)) {
+        if !["glass", "liquid", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways"].iter().any(|g| name.contains(g)) {
             assert!(!features.contains(F::GLASS), "{name} keeps glass");
         }
     }
@@ -247,10 +249,11 @@ fn parity_shot(name: &str) -> (tequila_render_core::scene::SceneSnapshot, FrameS
 
 /// The kernels a machine has built, kept between runs (`KernelCache`): on
 /// a machine that has built nothing, a scene starts with its own variant
-/// and the whole kernel is built aside; the next scene, whose variant the
-/// machine has not built, starts at once with the whole kernel and takes
-/// its variant up once it is built - mid-render, with the picture the
-/// variant alone gives; and a scene whose variant is kept starts with it.
+/// and the whole kernel is built aside, split (`docs/07` D5); the next
+/// scene, whose variant the machine has not built, starts at once with the
+/// whole kernel, split, and takes its variant up once it is built -
+/// mid-render, with the picture the variant alone gives; and a scene whose
+/// variant is kept starts with it.
 #[test]
 fn a_kept_kernel_starts_the_next_scene_at_once() {
     use tequila_render_gpu::variants::KernelCache;
@@ -263,8 +266,9 @@ fn a_kept_kernel_starts_the_next_scene_at_once() {
     let (grey, _, _, _) = parity_shot("grey_product");
     let first = GpuRenderer::with_cache(gpu, &grey, &cache);
     assert_eq!(first.kernel, KernelFeatures::NONE);
+    assert!(!first.is_split());
     first.wait_for_aside();
-    assert!(cache.knows(KernelFeatures::NONE) && cache.knows(KernelFeatures::ALL));
+    assert!(cache.knows(KernelFeatures::NONE) && cache.knows_split(KernelFeatures::ALL));
     eprintln!("nothing kept: the grey product's variant in {:.2} s", first.kernel_seconds);
     drop(first);
 
@@ -273,6 +277,7 @@ fn a_kept_kernel_starts_the_next_scene_at_once() {
     let gpu = device::for_test(Needs::RayQueries).expect("a card");
     let second = GpuRenderer::with_cache(gpu, &lamps, &cache);
     assert_eq!(second.kernel, KernelFeatures::ALL);
+    assert!(second.is_split());
     let variant = second.features;
     assert_eq!(variant, KernelFeatures::LAMPS | KernelFeatures::GLOW);
     eprintln!("the whole kernel kept: the lamps start with it in {:.2} s", second.kernel_seconds);
@@ -280,6 +285,7 @@ fn a_kept_kernel_starts_the_next_scene_at_once() {
     second.render_pass(&mut switched, &settings, 16);
     second.wait_for_aside();
     assert_eq!(second.kernel_now(), variant);
+    assert!(!second.is_split());
     assert!(cache.knows(variant));
     second.render_pass(&mut switched, &settings, 16);
     let gpu = second.gpu;

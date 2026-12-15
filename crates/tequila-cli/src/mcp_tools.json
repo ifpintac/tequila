@@ -691,10 +691,11 @@
      "type": "string",
      "enum": [
       "tequila",
+      "tequila-gpu",
       "cycles-cpu",
       "cycles-gpu"
      ],
-     "description": "The engine for this render; the document's when left out."
+     "description": "The engine for this render; the document's when left out. tequila-gpu is Tequila's renderer on the graphics card (experimental)."
     },
     "configurations": {
      "type": "boolean",

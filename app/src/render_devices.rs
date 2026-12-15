@@ -108,7 +108,9 @@ pub fn session_label(catalogue: &Catalogue, devices: &[(String, String, String)]
 /// traced on GeForce RTX 2060", "Path traced on the processor".
 pub fn path_traced(engine: RenderEngine, on: &str) -> String {
     match (engine, on) {
-        (RenderEngine::Tequila, _) | (_, "processor") => "Path traced on the processor".to_string(),
+        // Tequila's renderer on the card names the card while it draws the
+        // view (`docs/07` R4.3), else the processor draws it.
+        (RenderEngine::Tequila, _) | (RenderEngine::TequilaGpu, "") | (_, "processor") => "Path traced on the processor".to_string(),
         (_, "") => "Path traced".to_string(),
         (_, on) => format!("Path traced on {on}"),
     }
@@ -149,6 +151,26 @@ pub fn render_window_line(ui: &mut egui::Ui, settings: &tequila_scene::render::R
     let (engine, _) = crate::batch::engine_for(settings, !settings.layers.is_empty());
     let (said, notes) = match engine {
         RenderEngine::Tequila => ("Renders on the processor.".to_string(), Vec::new()),
+        // The card the choice names, else the best there is; where the
+        // scene asks what the card can't make the same yet, the render
+        // says so and the processor makes it.
+        RenderEngine::TequilaGpu => match (choice, crate::card::card_here()) {
+            (Choice::Auto, Ok(card)) => (format!("Renders on {card}."), Vec::new()),
+            _ => match catalogue_now() {
+                Some(catalogue) => {
+                    let resolved = catalogue.resolve(choice);
+                    let card = resolved.keys.iter().find(|k| k.as_str() != tequila_render_core::devices::PROCESSOR).and_then(|k| catalogue.card(k));
+                    match card {
+                        Some(card) => (format!("Renders on {}.", card.name), Vec::new()),
+                        None => ("Renders on the processor: Preferences › Rendering has final renders there.".to_string(), Vec::new()),
+                    }
+                }
+                None => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                    ("Looking for this computer's devices…".to_string(), Vec::new())
+                }
+            },
+        },
         RenderEngine::CyclesCpu => ("Renders on the processor.".to_string(), Vec::new()),
         RenderEngine::CyclesGpu => match catalogue_now() {
             Some(catalogue) => {
@@ -285,7 +307,7 @@ fn notes(ui: &mut egui::Ui, catalogue: &Catalogue, uses: &[(Use, &Choice, &str)]
     }
     crate::theme::note(
         ui,
-        "Cycles on the processor renders on the processor alone, and so does Tequila's own engine: its graphics-card renderer is not in the app yet.",
+        "Cycles on the processor and Tequila on the processor render on the processor alone. Tequila (graphics card) · experimental renders on one card: the first chosen for final renders, or the best where Tequila chooses.",
     );
 }
 
@@ -469,7 +491,8 @@ mod tests {
         assert_eq!(cpu.device, "CPU");
         assert_eq!(plan_label(&list, &cpu), "the processor");
         let gone = plan_in(&list, &Choice::Chosen(vec!["gpu:NVIDIA GeForce RTX 4090".into(), "gpu:NVIDIA GeForce GTX 1650".into()]), Use::Final, true);
-        assert_eq!(gone.device, "CUDA_NVIDIA GeForce GTX 1650_0000:01:00_OptiX");
+        // A GTX has no ray-tracing cores: CUDA.
+        assert_eq!(gone.device, "CUDA_NVIDIA GeForce GTX 1650_0000:01:00");
         assert!(gone.notes[0].contains("RTX 4090"), "{:?}", gone.notes);
         let both = plan_in(&list, &Choice::Chosen(vec!["cpu".into(), "gpu:NVIDIA GeForce RTX 3060".into(), "gpu:NVIDIA GeForce GTX 1650".into()]), Use::Final, true);
         assert_eq!(both.device, "CPU\nCUDA_NVIDIA GeForce RTX 3060_0000:02:00_OptiX\nCUDA_NVIDIA GeForce GTX 1650_0000:01:00_OptiX");

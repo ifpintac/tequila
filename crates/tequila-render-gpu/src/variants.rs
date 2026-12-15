@@ -142,9 +142,11 @@ impl KernelFeatures {
     /// The light the product sends onto a floor that shows it: its open
     /// irradiance and its path towards the product.
     pub const PRODUCT_LIGHT: KernelFeatures = part(32);
+    /// Cutaway volumes: every walk's query past what they cut, their caps.
+    pub const CUTAWAYS: KernelFeatures = part(33);
 
     /// Each part, with its constant's name in `features.wgsl`.
-    pub const NAMED: [(KernelFeatures, &'static str); 33] = [
+    pub const NAMED: [(KernelFeatures, &'static str); 34] = [
         (Self::GLASS, "FEATURE_GLASS"),
         (Self::PANES, "FEATURE_PANES"),
         (Self::CUTOUTS, "FEATURE_CUTOUTS"),
@@ -178,6 +180,7 @@ impl KernelFeatures {
         (Self::SCATTERING, "FEATURE_SCATTERING"),
         (Self::SUBSURFACE, "FEATURE_SUBSURFACE"),
         (Self::PRODUCT_LIGHT, "FEATURE_PRODUCT_LIGHT"),
+        (Self::CUTAWAYS, "FEATURE_CUTAWAYS"),
     ];
 
     /// The instructions' constant in `features.wgsl`.
@@ -324,6 +327,9 @@ impl KernelFeatures {
         // The floor's light from the product (the frame's
         // SCENE_PRODUCT_LIGHT, which a catcher's product_light sets).
         keep(r.glass_flags & SCENE_PRODUCT_LIGHT != 0 && r.instances.iter().any(|i| i.catcher != NO_CATCHER), Self::PRODUCT_LIGHT);
+        // cut_judge at walk_ray's query (the frame's `cutters`, which the
+        // scene's cutters set).
+        keep(r.cutters, Self::CUTAWAYS);
         // A floor under a dome of a size keeps the programs' interpreter
         // too, whether a program runs or not: without it the floor's
         // shadow under the dome came out otherwise (finite_dome: 7,269 of
@@ -407,6 +413,8 @@ pub struct SceneRecords<'a> {
     pub lamps_met_past: bool,
     /// Whether the glowing triangles' tree has leaves.
     pub emitters: bool,
+    /// Whether the card cuts by cutaway volumes (`FrameParams::cutters`).
+    pub cutters: bool,
     /// `FrameParams::glass_flags` as the scene sets them, whatever the
     /// configuration: `SCENE_TRANSMITS`, `SCENE_PANES`, `SCENE_CUTOUTS`,
     /// `SCENE_CUT_PROGRAMS`, `SCENE_BACKGROUND_COLOUR`, `SCENE_BACKPLATE`,
@@ -453,7 +461,8 @@ impl ProgramOps {
 /// is, while the variant is built aside and taken up once it is ready (the
 /// same picture, so at any pass); else, the first time, the variant, the
 /// smallest cold compile there is, with the whole kernel built aside for
-/// the scenes after.
+/// the scenes after. The whole kernel is built split (`docs/07` D5,
+/// `crate::lanes`), a file for each of its pipelines.
 #[derive(Clone, Debug)]
 pub struct KernelCache {
     dir: std::path::PathBuf,
@@ -475,12 +484,21 @@ impl KernelCache {
         hash.write(card.as_bytes());
         let card = hash.0;
         let mut hash = Fnv::default();
-        hash.write(crate::shader::source("transport").as_bytes());
+        hash.write(crate::shader::split_source("transport").as_bytes());
         KernelCache { dir: dir.into(), prefix: format!("transport-{card:016x}-{:016x}", hash.0) }
     }
 
     fn path(&self, kernel: KernelFeatures) -> std::path::PathBuf {
-        self.dir.join(format!("{}-{}.bin", self.prefix, kernel.key()))
+        self.path_of(kernel, 0)
+    }
+
+    /// The file of `kernel` as one pipeline (`stage` 0), or of one of its
+    /// split pipelines (`crate::transport::SPLIT_TRACE` and the others).
+    fn path_of(&self, kernel: KernelFeatures, stage: u32) -> std::path::PathBuf {
+        match stage {
+            0 => self.dir.join(format!("{}-{}.bin", self.prefix, kernel.key())),
+            _ => self.dir.join(format!("{}-{}-split{stage}.bin", self.prefix, kernel.key())),
+        }
     }
 
     /// Whether this machine has built `kernel`.
@@ -488,13 +506,25 @@ impl KernelCache {
         self.path(kernel).is_file()
     }
 
+    /// Whether this machine has built `kernel` split (`docs/07` D5): each of
+    /// its pipelines.
+    pub fn knows_split(&self, kernel: KernelFeatures) -> bool {
+        crate::transport::split_stages(kernel).iter().all(|&stage| self.path_of(kernel, stage).is_file())
+    }
+
     /// The pipeline cache to build `kernel` with on `device`: what was kept
     /// of it, or an empty one; none where the device keeps none.
     pub fn pipeline_cache(&self, device: &wgpu::Device, kernel: KernelFeatures) -> Option<wgpu::PipelineCache> {
+        self.pipeline_cache_of(device, kernel, 0)
+    }
+
+    /// [`KernelCache::pipeline_cache`] of one of `kernel`'s pipelines,
+    /// `stage` (0 for the kernel as one).
+    pub fn pipeline_cache_of(&self, device: &wgpu::Device, kernel: KernelFeatures, stage: u32) -> Option<wgpu::PipelineCache> {
         if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
             return None;
         }
-        let data = std::fs::read(self.path(kernel)).ok().filter(|d| !d.is_empty());
+        let data = std::fs::read(self.path_of(kernel, stage)).ok().filter(|d| !d.is_empty());
         // SAFETY: the data is what `PipelineCache::get_data` gave on this
         // card with this driver for this kernel (the file's name says so),
         // or none. wgpu checks its header, and `fallback` starts an empty
@@ -504,8 +534,13 @@ impl KernelCache {
 
     /// Note that `kernel` has been built, keeping what `cache` holds.
     pub fn keep(&self, kernel: KernelFeatures, cache: Option<&wgpu::PipelineCache>) {
+        self.keep_of(kernel, 0, cache);
+    }
+
+    /// [`KernelCache::keep`] of one of `kernel`'s pipelines, `stage`.
+    pub fn keep_of(&self, kernel: KernelFeatures, stage: u32, cache: Option<&wgpu::PipelineCache>) {
         let data = cache.and_then(wgpu::PipelineCache::get_data).unwrap_or_default();
-        let path = self.path(kernel);
+        let path = self.path_of(kernel, stage);
         if std::fs::create_dir_all(&self.dir).is_err() {
             return;
         }
@@ -561,13 +596,13 @@ mod tests {
     }
 
     fn features(materials: &[GpuMaterial], programs: &ProgramTable, instances: &[GpuInstance], meshes: &[GpuMesh], lamps: u32, emitters: bool, glass_flags: u32) -> KernelFeatures {
-        KernelFeatures::of(&SceneRecords { materials, programs, instances, meshes, lamps, lamp_flags: 0, lamps_met_past: false, emitters, glass_flags })
+        KernelFeatures::of(&SceneRecords { materials, programs, instances, meshes, lamps, lamp_flags: 0, lamps_met_past: false, emitters, cutters: false, glass_flags })
     }
 
     /// A program of one instruction `op` with `operands` operands, writing
     /// `writes` back.
     fn program(op: u32, writes: Vec<u32>) -> CardProgram {
-        CardProgram { main: vec![op | (0xFF << 16) | (1 << 24), 0, 0], bump: Vec::new(), constants: vec![[0.0; 4]], writes, bump_here: u32::MAX, bump_height: u32::MAX, tangent: u32::MAX, registers: 1, normal_map: 0 }
+        CardProgram { main: vec![op | (0xFF << 16) | (1 << 24), 0, 0], bump: Vec::new(), constants: vec![[0.0; 4]], writes, bump_here: u32::MAX, bump_height: u32::MAX, tangent: u32::MAX, registers: 1, normal_map: 0, placement: None }
     }
 
     #[test]

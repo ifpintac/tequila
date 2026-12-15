@@ -95,11 +95,21 @@
         <p>Any setting on the Material tab can be driven by a picture or a pattern instead of one value: a wood grain in the colour, scratches in the roughness, a weave in the bump.</p>
         <ol class="steps">
           <li><strong>Press the picture button</strong> at the right of a setting ("Drive this from an image or a pattern").</li>
-          <li><strong>Choose Image…</strong> for a picture file, or one of the 17 patterns: Noise, Cellular, Scratches, Marble, Wood, Wood (Advanced), Brushed, Noise (Texture), Ridged noise, Granite, Leather, Spots, Camouflage, Contour, Brushed (Radial), Weave, Perforated mesh.</li>
+          <li><strong>Choose Image…</strong> for a picture file, or one of the 17 patterns: Noise, Cellular, Scratches, Marble, Wood, Wood (Advanced), Brushed, Noise (Texture), Ridged noise, Granite, Leather, Spots, Camouflage, Contour, Brushed (Radial), Weave, Perforated mesh. Five more add wear: a second <strong>Scratches</strong> made for wear (with length, bend, wobble, taper, swirls and layers, and no UV layout needed), <strong>Dust</strong>, <strong>Fingerprints</strong>, <strong>Scuffs</strong> and <strong>Edge wear</strong>.</li>
           <li><strong>Adjust it.</strong> The pattern's own controls appear under the setting. On a colour, <strong>Colour ramp</strong> maps it onto colours you pick, with presets Greyscale, Wood, Marble and Rust. On bump, <strong>Depth</strong> says how far its highest point stands above its lowest, in millimetres.</li>
           <li><strong>Fit it to the part</strong> in the <strong>Mapping</strong> fold: the <strong>Projection</strong> (UV, Tri-planar, Planar, Cylindrical, Spherical), <strong>Real-world size</strong>, how many <strong>Repeats</strong>, <strong>Offset</strong>, <strong>Rotation</strong> and <strong>Wrap</strong>.</li>
         </ol>
         <p>The <strong>x</strong> beside the setting's name takes the picture off and goes back to a plain value.</p>
+        <h3>Move a material on the part</h3>
+        <p>When a wood grain, a weave or a texture sits wrong on a part, move it right there in the view:</p>
+        <ol class="steps">
+          <li><strong>Right-click the part and choose Move material…</strong>, or select it and press <kbd>T</kbd>.</li>
+          <li><strong>Drag on the part</strong> to slide the material, <strong>drag the square</strong> to size it, and <strong>drag the circle</strong> to turn it. Everything in the material moves together, patterns and images alike.</li>
+          <li><strong>Press <kbd>Esc</kbd></strong> when it's right.</li>
+        </ol>
+        <p>The Material tab's <strong>Placement</strong> section shows the same move as numbers, to type exact values, and <strong>Reset</strong> puts it back. A material shared by several parts moves on all of them, each along its own axes: <strong>Unlink</strong> a part first to move it there alone.</p>
+        <figure><img src="assets/img/learn-move-material.jpg" alt="Moving the orange material on the drone's frame, with the circle and square handles in the view and the Placement numbers on the Material tab" loading="lazy" data-zoom><figcaption>Move material: the handles in the view, the exact numbers under Placement.</figcaption></figure>
+
         <h3>Texture packs</h3>
         <p>A PBR texture pack (from ambientCG, Poly Haven or Megascans, say) has several maps of one surface. Tequila turns them into one material in one step:</p>
         <ol class="steps">
@@ -165,15 +175,20 @@
           <li><strong>Move it</strong> with the gizmo, like a part.</li>
           <li><strong>Set it up on the Material tab.</strong> With a light selected, that's where its settings are: its size or cone, its strength, and its colour or <strong>Colour temperature</strong>.</li>
         </ol>
+        <p>Each light is drawn in the view as a dashed outline of its shape and size, so you can see where it is and which way it faces while you set it up. <strong>View › Light outlines</strong> hides or shows them; they never appear in screenshots or renders.</p>
+        <p>An area or disc light is a bright panel the camera can see. To keep its light but not the panel, tick <strong>Hide in final render</strong> on its page: it still lights the product and its highlights stay.</p>
+        <figure><img src="assets/img/learn-light-outlines.jpg" alt="A selected area light above the drone, drawn as a dashed outline with its size, and its page on the Material tab with Hide in final render ticked" loading="lazy" data-zoom><figcaption>A light's outline and size in the view, with Hide in final render on its page.</figcaption></figure>
         <div class="tip"><p><strong>Good to know.</strong> A light's strength is a number and a unit: lm, nits, cd or lx. Switching the unit keeps the number you typed rather than converting it.</p></div>
 
         <h2 id="lens">7. Lens, focus and depth of field</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe068;</i>Camera tab</span></p>
         <ul>
-          <li><strong>Depth of field:</strong> tick it, then set the <strong>f-number</strong> (smaller means less in focus) and the <strong>Focus distance</strong>. <strong>Keep focus</strong> keeps the camera's target in focus as you orbit. There's no click-to-focus: set the distance, or let Keep focus follow the target. <strong>Aperture</strong> chooses round or bladed out-of-focus highlights.</li>
+          <li><strong>Depth of field:</strong> under <strong>Focus</strong>, tick <strong>Blur what is out of focus</strong>, then set the <strong>Aperture</strong> (a smaller f-number means less in focus) and the <strong>Focus distance</strong>. <strong>Keep focus</strong> keeps the camera's target in focus as you orbit. <strong>Blur shape</strong> chooses round or bladed out-of-focus highlights.</li>
+          <li><strong>Pick focus:</strong> press the crosshair beside <strong>Focus distance</strong>, then click the point on the model that should be sharp. The distance is set for you, and the blur turns on if it was off. <kbd>Esc</kbd> cancels.</li>
           <li><strong>Lens:</strong> <strong>Perspective</strong> as a camera sees, <strong>Orthographic</strong> with no perspective at all (for technical views), <strong>Shift</strong> to keep verticals straight as on an architectural camera, or <strong>Spherical</strong> for 360° pictures.</li>
           <li><strong>Field of view</strong> and <strong>Sensor width</strong> are the same lens described another way; <strong>Full frame</strong> sets a 36 mm sensor.</li>
         </ul>
+        <figure><img src="assets/img/learn-pick-focus.jpg" alt="The Camera tab's Focus section beside a blurred drone, with the prompt Click the point to focus on" loading="lazy" data-zoom><figcaption>Picking focus: after the crosshair, the next click on the model sets the focus distance.</figcaption></figure>
         <figure><img src="assets/img/dof.jpg" alt="A row of material balls, the nearest sharp and the rest falling out of focus" loading="lazy" data-zoom><figcaption>Depth of field: focus on the front, the rest falls away.</figcaption></figure>
 
         <h2 id="grade">8. Develop the picture</h2>

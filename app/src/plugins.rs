@@ -5,8 +5,10 @@
 //! - **materials**: a folder of presets or `.fsmat` packages, shown in the
 //!   library under the plugin's name, read-only - content alone, no code;
 //! - **commands**: entries in the Plugins menu;
-//! - **panels**: small windows of fields - numbers, text, toggles, choices,
-//!   colours, buttons - declared in the manifest and drawn by Tequila;
+//! - **panels**: windows or docked panels laid out with rows, columns,
+//!   tabs, sections and grids of fields, sliders, pictures, tables,
+//!   progress bars and a canvas - declared in the manifest or shown by its
+//!   code, and drawn by Tequila (`plugin_panels`);
 //! - **events**: the selection changing, the project being saved, a render
 //!   finishing.
 //!
@@ -29,8 +31,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 
 /// The plugin API this build speaks: a manifest asking for a newer one is
-/// refused with a reason rather than half-working.
-pub const API: u32 = 1;
+/// refused with a reason rather than half-working. 2 added the panel tree
+/// (`plugin_panels`) and the code's hold on its panels; everything of 1
+/// works as it did.
+pub const API: u32 = 2;
+
+pub use crate::plugin_panels::{FieldKind, PanelSpec};
 
 /// What a plugin is, from its `plugin.json`.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,39 +70,6 @@ pub struct CommandSpec {
     pub description: String,
     /// Open this panel rather than running anything.
     pub panel: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PanelSpec {
-    pub id: String,
-    pub title: String,
-    pub fields: Vec<Field>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Field {
-    pub id: String,
-    pub label: String,
-    pub kind: FieldKind,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum FieldKind {
-    Number { min: f64, max: f64, step: f64, default: f64 },
-    /// Text, on one line or - with `lines` over 1 - in a box that tall.
-    Text { default: String, lines: usize },
-    Toggle { default: bool },
-    Choice { options: Vec<String>, default: String },
-    /// sRGB, 0 to 1, as a swatch shows it.
-    Colour { default: [f32; 3] },
-    /// Runs `command` with the panel's values.
-    Button { command: String },
-    /// Text the plugin can change as it works.
-    Label { text: String },
-    /// A file or folder on this computer, typed or chosen with a Browse
-    /// button: a file to open (`save` false) or write (`save` true), of
-    /// `extensions` when given, or a `folder`.
-    Path { folder: bool, save: bool, extensions: Vec<String>, default: String },
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -135,55 +108,9 @@ pub fn parse_manifest(source: &str) -> Result<Manifest, String> {
     let main = relative("main")?;
     let materials = relative("materials")?;
 
-    let mut panels = Vec::new();
+    let mut panels: Vec<PanelSpec> = Vec::new();
     for panel in value.get("panels").map(|v| v.as_array().to_vec()).unwrap_or_default() {
-        let id = text(&panel, "id").ok_or("a panel has no `id`")?;
-        let title = text(&panel, "title").unwrap_or_else(|| id.clone());
-        let mut fields = Vec::new();
-        for field in panel.get("fields").map(|v| v.as_array().to_vec()).unwrap_or_default() {
-            let fid = text(&field, "id").ok_or_else(|| format!("a field of panel `{id}` has no `id`"))?;
-            let label = text(&field, "label").unwrap_or_else(|| fid.clone());
-            let kind = match text(&field, "type").as_deref() {
-                Some("number") => {
-                    let number = |key: &str, or: f64| field.get(key).and_then(|v| v.as_f32()).map(f64::from).unwrap_or(or);
-                    let (min, max) = (number("min", 0.0), number("max", 1.0));
-                    FieldKind::Number { min, max, step: number("step", 0.0), default: number("default", min).clamp(min.min(max), max.max(min)) }
-                }
-                Some("text") => FieldKind::Text {
-                    default: text(&field, "default").unwrap_or_default(),
-                    lines: field.get("lines").and_then(|v| v.as_f64()).map_or(1, |n| n.clamp(1.0, 20.0) as usize),
-                },
-                Some("toggle") => FieldKind::Toggle { default: field.get("default").and_then(|v| v.as_bool()).unwrap_or(false) },
-                Some("choice") => {
-                    let options: Vec<String> = field.get("options").map(|v| v.as_array().iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                    if options.is_empty() {
-                        return Err(format!("choice `{fid}` has no options"));
-                    }
-                    let default = text(&field, "default").filter(|d| options.contains(d)).unwrap_or_else(|| options[0].clone());
-                    FieldKind::Choice { options, default }
-                }
-                Some("colour") | Some("color") => {
-                    let rgb: Vec<f32> = field.get("default").map(|v| v.as_array().iter().filter_map(|c| c.as_f32()).collect()).unwrap_or_default();
-                    FieldKind::Colour { default: if rgb.len() == 3 { [rgb[0], rgb[1], rgb[2]] } else { [0.8, 0.8, 0.8] } }
-                }
-                Some("button") => FieldKind::Button { command: text(&field, "command").ok_or_else(|| format!("button `{fid}` runs no `command`"))? },
-                Some("label") => FieldKind::Label { text: text(&field, "text").unwrap_or_default() },
-                Some(kind @ ("file" | "folder")) => FieldKind::Path {
-                    folder: kind == "folder",
-                    save: field.get("save").and_then(|v| v.as_bool()).unwrap_or(false),
-                    extensions: field
-                        .get("extensions")
-                        .map(|v| v.as_array().iter().filter_map(|e| e.as_str().map(|e| e.trim_start_matches('.').to_string())).collect())
-                        .unwrap_or_default(),
-                    default: text(&field, "default").unwrap_or_default(),
-                },
-                other => return Err(format!(
-                    "field `{fid}` has a type this does not know: {other:?}; the types are number, text, toggle, choice, colour, file, folder, label and button"
-                )),
-            };
-            fields.push(Field { id: fid, label, kind });
-        }
-        panels.push(PanelSpec { id, title, fields });
+        panels.push(crate::plugin_panels::parse_panel(&panel, false)?);
     }
 
     let mut commands = Vec::new();
@@ -207,7 +134,7 @@ pub fn parse_manifest(source: &str) -> Result<Manifest, String> {
         return Err(format!("`{unknown}` is not an event; the events are {}", EVENTS.join(", ")));
     }
     let runs_code = commands.iter().any(|c| c.panel.is_none())
-        || panels.iter().any(|p| p.fields.iter().any(|f| matches!(f.kind, FieldKind::Button { .. })))
+        || panels.iter().any(|p| !p.commands().is_empty())
         || !events.is_empty();
     if runs_code && main.is_none() {
         return Err("it has commands, buttons or events but no `main` Python file to run them".into());
@@ -507,7 +434,8 @@ pub fn guide() -> Value {
     out.set("reference", include_str!("../../docs/plugins.md"))
         .set("api", API as f64)
         .set("events", Value::Array(EVENTS.iter().map(|e| Value::String((*e).into())).collect()))
-        .set("field_types", Value::Array(["number", "text", "toggle", "choice", "colour", "file", "folder", "label", "button"].iter().map(|t| Value::String((*t).into())).collect()))
+        .set("field_types", Value::Array(crate::plugin_panels::TYPES.iter().map(|t| Value::String((*t).into())).collect()))
+        .set("icons", Value::Array(crate::plugin_draw::ICONS.iter().map(|t| Value::String((*t).into())).collect()))
         .set("writable_files", Value::Array(WRITABLE.iter().map(|e| Value::String(format!(".{e}"))).collect()))
         .set("template", example.build())
         .set(
@@ -671,6 +599,14 @@ pub enum Said {
     Status(String),
     /// Field values for one of its panels.
     Panel { panel: String, values: Vec<(String, Value)> },
+    /// New properties for one element of an open panel.
+    Update { panel: String, element: String, props: std::collections::BTreeMap<String, Value> },
+    /// A whole panel, laid out by its code: opened, or put in place of the
+    /// open one of that id.
+    ShowPanel(Value),
+    /// Open one of the panels its manifest declares.
+    OpenPanel(String),
+    ClosePanel(String),
     /// A line for its log: print(), a warning.
     Log(String),
     /// A command or an event handler failed: the traceback.
@@ -691,6 +627,17 @@ fn read_said(line: &str) -> Said {
         Some("error") => Said::Error(text(&value, "text").unwrap_or_default()),
         Some("log") => Said::Log(text(&value, "text").unwrap_or_default()),
         Some("done") => Said::Done(text(&value, "command")),
+        Some("update") => Said::Update {
+            panel: text(&value, "panel").unwrap_or_default(),
+            element: text(&value, "element").unwrap_or_default(),
+            props: match value.get("props") {
+                Some(Value::Object(props)) => props.clone(),
+                _ => Default::default(),
+            },
+        },
+        Some("show_panel") => Said::ShowPanel(value.get("panel").cloned().unwrap_or(Value::Null)),
+        Some("open_panel") => Said::OpenPanel(text(&value, "panel").unwrap_or_default()),
+        Some("close_panel") => Said::ClosePanel(text(&value, "panel").unwrap_or_default()),
         Some("panel") => Said::Panel {
             panel: text(&value, "panel").unwrap_or_default(),
             values: match value.get("values") {
@@ -842,11 +789,74 @@ impl Drop for Host {
     }
 }
 
-/// An open panel: which plugin's, and its fields' values as they stand.
+/// An open panel: which plugin's, what it holds - its own copy, which the
+/// plugin's code may change - and its fields' values as they stand.
 pub struct OpenPanel {
     pub plugin: String,
     pub panel: String,
-    pub values: Vec<(String, Value)>,
+    pub spec: PanelSpec,
+    pub values: std::collections::BTreeMap<String, Value>,
+    /// Changes waiting to be sent to the plugin's code, so a slider dragged
+    /// with `live` is sent a few times a second and not every frame: by
+    /// element, when it was last sent and what is still to send.
+    pub live: HashMap<String, (std::time::Instant, Option<(String, Value)>)>,
+}
+
+impl OpenPanel {
+    pub fn new(plugin: &str, spec: PanelSpec) -> OpenPanel {
+        OpenPanel { plugin: plugin.to_string(), panel: spec.id.clone(), values: spec.default_values(), spec, live: HashMap::new() }
+    }
+
+    /// The values a command is sent: every element's that has one, but not
+    /// those of elements that were given no id.
+    pub fn command_values(&self) -> Vec<(String, Value)> {
+        self.values.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Lay `props` over one element. A `value` among them sets its value;
+    /// a label's `text` its text; what the element now holds that has no
+    /// value yet starts at its default.
+    pub fn update(&mut self, element: &str, props: &std::collections::BTreeMap<String, Value>) -> Result<(), String> {
+        self.spec.update(element, props)?;
+        let holds_a_value = self.spec.find(element).is_some_and(|f| f.default_value().is_some());
+        if let (Some(value), true) = (props.get("value"), holds_a_value) {
+            self.values.insert(element.to_string(), value.clone());
+        } else if let (Some(text), Some(FieldKind::Label { .. })) = (props.get("text"), self.spec.find(element).map(|f| &f.kind)) {
+            self.values.insert(element.to_string(), text.clone());
+        }
+        for (key, value) in self.spec.default_values() {
+            self.values.entry(key).or_insert(value);
+        }
+        Ok(())
+    }
+
+    /// Set values the plugin sent with `set_panel`. For a progress bar, a
+    /// picture or a canvas, the value is what it shows: its fraction, its
+    /// file, its shapes.
+    pub fn set_values(&mut self, values: Vec<(String, Value)>) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (key, value) in values {
+            let shown = match self.spec.find(&key).map(|f| &f.kind) {
+                Some(FieldKind::Progress { .. }) => Some("value"),
+                Some(FieldKind::Image { .. }) => Some("path"),
+                Some(FieldKind::Canvas { .. }) => Some("shapes"),
+                _ => None,
+            };
+            match shown {
+                Some(property) => {
+                    let mut props = std::collections::BTreeMap::new();
+                    props.insert(property.to_string(), value);
+                    if let Err(error) = self.spec.update(&key, &props) {
+                        problems.push(error);
+                    }
+                }
+                None => {
+                    self.values.insert(key, value);
+                }
+            }
+        }
+        problems
+    }
 }
 
 /// Every plugin, which are on, the running ones, their logs and open panels.
@@ -980,7 +990,8 @@ impl Plugins {
         host.command(command, values)
     }
 
-    /// Open one of a plugin's panels, its fields at their defaults.
+    /// Open one of the panels a plugin's manifest declares, its fields at
+    /// their defaults.
     pub fn open_panel(&mut self, id: &str, panel: &str) {
         if self.panels.iter().any(|p| p.plugin == id && p.panel == panel) {
             return;
@@ -988,24 +999,7 @@ impl Plugins {
         let Some(spec) = self.get(id).and_then(|p| p.manifest.panels.iter().find(|s| s.id == panel)).cloned() else {
             return;
         };
-        let values = spec
-            .fields
-            .iter()
-            .filter_map(|f| {
-                let value = match &f.kind {
-                    FieldKind::Number { default, .. } => Value::Number(*default),
-                    FieldKind::Text { default, .. } => Value::String(default.clone()),
-                    FieldKind::Toggle { default } => Value::Bool(*default),
-                    FieldKind::Choice { default, .. } => Value::String(default.clone()),
-                    FieldKind::Colour { default } => Value::Array(default.iter().map(|c| Value::Number(*c as f64)).collect()),
-                    FieldKind::Label { text } => Value::String(text.clone()),
-                    FieldKind::Path { default, .. } => Value::String(default.clone()),
-                    FieldKind::Button { .. } => return None,
-                };
-                Some((f.id.clone(), value))
-            })
-            .collect();
-        self.panels.push(OpenPanel { plugin: id.to_string(), panel: panel.to_string(), values });
+        self.panels.push(OpenPanel::new(id, spec));
         // A plugin that asked is told, so it can fill the panel in - with
         // what it remembered, or what the scene holds now.
         let listening = self.get(id).is_some_and(|p| p.manifest.events.iter().any(|e| e == "panel_opened"));
@@ -1016,6 +1010,29 @@ impl Plugins {
                 self.log(id, &error);
             }
         }
+    }
+
+    /// Show a panel a plugin's code laid out, read with the same checks as
+    /// a manifest's; it takes the place of an open one of the same id,
+    /// keeping the values of the elements both have.
+    pub fn show_panel(&mut self, id: &str, source: &Value) -> Result<(), String> {
+        let spec = crate::plugin_panels::parse_panel(source, true)?;
+        let panel = spec.id.clone();
+        match self.panels.iter_mut().find(|p| p.plugin == id && p.panel == panel) {
+            Some(open) => {
+                let kept = std::mem::take(&mut open.values);
+                let mut values = spec.default_values();
+                for (key, value) in kept {
+                    if let Some(slot) = values.get_mut(&key) {
+                        *slot = value;
+                    }
+                }
+                open.values = values;
+                open.spec = spec;
+            }
+            None => self.panels.push(OpenPanel::new(id, spec)),
+        }
+        Ok(())
     }
 
     /// Tell the running plugins that asked about `event`.
@@ -1066,14 +1083,28 @@ impl Plugins {
                     Said::Done(None) => {}
                     Said::Panel { panel, values } => {
                         if let Some(open) = self.panels.iter_mut().find(|p| p.plugin == id && p.panel == panel) {
-                            for (key, value) in values {
-                                match open.values.iter_mut().find(|(k, _)| *k == key) {
-                                    Some(slot) => slot.1 = value,
-                                    None => open.values.push((key, value)),
-                                }
+                            for problem in open.set_values(values) {
+                                self.log(&id, &problem);
                             }
                         }
                     }
+                    Said::Update { panel, element, props } => {
+                        let result = match self.panels.iter_mut().find(|p| p.plugin == id && p.panel == panel) {
+                            Some(open) => open.update(&element, &props),
+                            None => Ok(()),
+                        };
+                        if let Err(error) = result {
+                            self.log(&id, &format!("update of `{element}` not made: {error}"));
+                        }
+                    }
+                    Said::ShowPanel(source) => {
+                        if let Err(error) = self.show_panel(&id, &source) {
+                            self.log(&id, &format!("panel not shown: {error}"));
+                            messages.push((name.clone(), format!("a panel could not be shown: {error}"), true));
+                        }
+                    }
+                    Said::OpenPanel(panel) => self.open_panel(&id, &panel),
+                    Said::ClosePanel(panel) => self.panels.retain(|p| !(p.plugin == id && p.panel == panel)),
                     Said::Exited(code) => {
                         let reason = match code {
                             Some(code) => format!("stopped (exit {code})"),
@@ -1147,7 +1178,7 @@ mod tests {
         let (found, problems) = discover(&[(bundled, Origin::Bundled)]);
         assert!(problems.is_empty(), "{problems:?}");
         let ids: Vec<&str> = found.iter().map(|p| p.manifest.id.as_str()).collect();
-        for id in ["tequila.colourways", "tequila.anodised-extras", "tequila.vibes", "tequila.auto-materials", "tequila.render-every-camera", "tequila.studio-lighting"] {
+        for id in ["tequila.colourways", "tequila.anodised-extras", "tequila.vibes", "tequila.auto-materials", "tequila.render-every-camera", "tequila.studio-lighting", "tequila.panel-gallery", "tequila.shot-board"] {
             assert!(ids.contains(&id), "{id} is missing: {ids:?}");
         }
         let vibes = found.iter().find(|p| p.manifest.id == "tequila.vibes").unwrap();
@@ -1159,6 +1190,22 @@ mod tests {
         for panel in ["studio", "lights", "set"] {
             assert!(studio.manifest.panels.iter().any(|p| p.id == panel), "Studio Lighting has no `{panel}` panel");
         }
+        // The gallery shows every kind of element there is, so a person
+        // reading it sees all they could use.
+        let gallery = found.iter().find(|p| p.manifest.id == "tequila.panel-gallery").unwrap();
+        let shown: BTreeSet<String> = gallery.manifest.panels.iter().flat_map(|p| p.walk()).map(|f| {
+            let kind = format!("{:?}", f.kind);
+            let name = kind.split([' ', '(', '{']).next().unwrap_or_default().to_string();
+            match &f.kind {
+                FieldKind::Number { slider: true, .. } => "Slider".to_string(),
+                _ => name,
+            }
+        }).collect();
+        for kind in ["Number", "Slider", "Text", "Toggle", "Choice", "Colour", "Button", "Label", "Path", "Separator", "Space", "Progress", "Image", "Table", "Canvas", "Row", "Column", "Columns", "Group", "Section", "Tabs", "Grid", "Scroll"] {
+            assert!(shown.contains(kind), "the Panel Gallery shows no {kind}: {shown:?}");
+        }
+        let board = found.iter().find(|p| p.manifest.id == "tequila.shot-board").unwrap();
+        assert_eq!(board.manifest.panels[0].dock, crate::plugin_panels::Dock::Right);
         let pack = found.iter().find(|p| p.manifest.id == "tequila.anodised-extras").unwrap();
         assert!(!pack.runs_code(), "a material pack asks to run code");
         let (presets, problems) = tequila_format::library::read_directory_from(&pack.materials_folder().expect("its materials"), tequila_format::library::Source::Plugin);
@@ -1379,7 +1426,7 @@ mod tests {
         assert!(matches!(kinds[0], FieldKind::Path { folder: false, save: false, extensions, .. } if *extensions == vec!["csv".to_string(), "TXT".to_string()]));
         assert!(matches!(kinds[1], FieldKind::Path { folder: false, save: true, default, .. } if default == "C:/out.png"));
         assert!(matches!(kinds[2], FieldKind::Path { folder: true, .. }));
-        let error = parse_manifest(r#"{"id":"p","name":"P","panels":[{"id":"main","fields":[{"id":"x","type":"slider"}]}]}"#).unwrap_err();
+        let error = parse_manifest(r#"{"id":"p","name":"P","panels":[{"id":"main","fields":[{"id":"x","type":"dial"}]}]}"#).unwrap_err();
         assert!(error.contains("file, folder"), "{error}");
 
         let root = scratch("paths");
@@ -1387,7 +1434,7 @@ mod tests {
         std::fs::write(root.join("p").join("plugin.json"), r#"{"id":"p","name":"P","panels":[{"id":"main","fields":[{"id":"out","type":"file","default":"C:/out.png"}]}]}"#).unwrap();
         let mut plugins = Plugins::load_from(vec![(root.clone(), Origin::User)], root.join("enabled.json"));
         plugins.open_panel("p", "main");
-        assert_eq!(plugins.panels[0].values, vec![("out".to_string(), Value::String("C:/out.png".into()))]);
+        assert_eq!(plugins.panels[0].command_values(), vec![("out".to_string(), Value::String("C:/out.png".into()))]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1403,6 +1450,107 @@ mod tests {
         let manifest = parse_manifest(template.get("plugin.json").and_then(Value::as_str).unwrap()).expect("the template parses");
         assert_eq!(manifest.id, "my.example");
         assert!(template.get("main.py").and_then(Value::as_str).unwrap().contains("@plugin.command"));
+    }
+
+    /// A plugin's code lays out a panel of its own, changes one element of
+    /// it, sets values and closes it - through its own process, as a real
+    /// plugin does - and a panel it shows that would not read is refused
+    /// with the reason in its log. Skipped where there is no Python.
+    #[test]
+    fn a_plugins_code_lays_out_and_changes_its_panels() {
+        if python().is_none() {
+            eprintln!("skipped: no Python 3");
+            return;
+        }
+        let root = scratch("layout");
+        let dir = root.join("live");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"live","name":"Live","tequila":2,"main":"main.py","commands":[{"id":"build"},{"id":"grow"},{"id":"bad"},{"id":"shut"},{"id":"menu","panel":"declared"}],
+               "panels":[{"id":"declared","fields":[{"type":"label","id":"l","text":"from the manifest"}]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.py"),
+            r#"import tequila_plugin as plugin
+
+@plugin.command('build')
+def build(fs, values):
+    plugin.show_panel('made', 'Made in code', [
+        {'type': 'progress', 'id': 'bar', 'value': 0},
+        {'type': 'column', 'id': 'list', 'children': []},
+        {'type': 'choice', 'id': 'pick', 'options': ['a', 'b']},
+    ], dock='right', width=340)
+    plugin.set_panel('made', bar=0.5, pick='b')
+    plugin.open_panel('declared')
+    plugin.status('built')
+
+@plugin.command('grow')
+def grow(fs, values):
+    plugin.update('made', 'list', children=[{'type': 'toggle', 'id': f'part{i}', 'label': f'Part {i}'} for i in range(3)])
+    plugin.update('made', 'pick', options=['x', 'y'], value='y')
+    plugin.status('grown')
+
+@plugin.command('bad')
+def bad(fs, values):
+    plugin.show_panel('broken', 'Broken', [{'type': 'wobble'}])
+    plugin.status('tried')
+
+@plugin.command('shut')
+def shut(fs, values):
+    plugin.close_panel('made')
+    plugin.status('shut')
+"#,
+        )
+        .unwrap();
+        let mut plugins = Plugins::load_from(vec![(root.clone(), Origin::User)], root.join("enabled.json"));
+        assert!(plugins.problems.is_empty(), "{:?}", plugins.problems);
+        plugins.set_enabled("live", true).unwrap();
+        plugins.start_enabled(None);
+        let until = |plugins: &mut Plugins, word: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                if plugins.poll().iter().any(|(_, message, _)| message == word) {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "never heard `{word}`; log {:?}", plugins.logs.get("live"));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        plugins.run("live", "build", &[]).unwrap();
+        until(&mut plugins, "built");
+        let made = plugins.panels.iter().find(|p| p.panel == "made").expect("the code's panel is open");
+        assert_eq!(made.spec.dock, crate::plugin_panels::Dock::Right);
+        assert!(matches!(made.spec.find("bar").unwrap().kind, FieldKind::Progress { value: Some(v), .. } if v == 0.5));
+        assert_eq!(made.values.get("pick"), Some(&Value::String("b".into())));
+        assert!(plugins.panels.iter().any(|p| p.panel == "declared"), "open_panel did not open the manifest's panel");
+
+        plugins.run("live", "grow", &[]).unwrap();
+        until(&mut plugins, "grown");
+        let made = plugins.panels.iter().find(|p| p.panel == "made").unwrap();
+        assert_eq!(made.values.get("part2"), Some(&Value::Bool(false)), "the new children have no values");
+        assert_eq!(made.values.get("pick"), Some(&Value::String("y".into())));
+
+        plugins.run("live", "bad", &[]).unwrap();
+        until(&mut plugins, "tried");
+        assert!(!plugins.panels.iter().any(|p| p.panel == "broken"));
+        assert!(plugins.logs.get("live").unwrap().iter().any(|l| l.contains("panel not shown") && l.contains("wobble")), "{:?}", plugins.logs.get("live"));
+
+        plugins.run("live", "shut", &[]).unwrap();
+        until(&mut plugins, "shut");
+        assert!(!plugins.panels.iter().any(|p| p.panel == "made"));
+        plugins.hosts.clear();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The new messages read from a plugin's line.
+    #[test]
+    fn the_panel_messages_read() {
+        assert!(matches!(read_said(r#"{"type":"update","panel":"p","element":"e","props":{"value":3}}"#), Said::Update { panel, element, props } if panel == "p" && element == "e" && props.get("value") == Some(&Value::Number(3.0))));
+        assert!(matches!(read_said(r#"{"type":"show_panel","panel":{"id":"x"}}"#), Said::ShowPanel(Value::Object(_))));
+        assert_eq!(read_said(r#"{"type":"open_panel","panel":"x"}"#), Said::OpenPanel("x".into()));
+        assert_eq!(read_said(r#"{"type":"close_panel","panel":"x"}"#), Said::ClosePanel("x".into()));
     }
 
     /// A finished command is named, so its log says which one finished.

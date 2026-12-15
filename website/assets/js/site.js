@@ -316,6 +316,10 @@
   // Pictures for the releases the website has them for, by the section
   // heading they go under. Later releases can carry their own in the notes.
   var ART = {
+    'v2026.12.07.0051': {
+      'New': ['assets/img/move-material.jpg', 'Move material… on the headphones sample: drag on the part to slide the wood grain, the square sizes it and the circle turns it.'],
+      'Better pictures': ['assets/img/hero-drone.jpg', 'An FPV drone in Gel Studio: CAD surfaces at Detail 60, scratched standoffs and a dusty battery strap from the new wear materials, and a floor that takes light from the product.']
+    },
     'v2026.11.13.2336': {
       'Open Blender files': ['assets/img/blender-pedal.jpg', 'A guitar pedal in Blender with Cycles and its seven lights (left), and opened in Tequila with Blender’s own lighting (right).'],
       'Lighting and Studios': ['assets/img/studios-seven.jpg', 'One pedal in each of the seven studios: Photo, Dark, Gel, Soft, White Seamless, Flat and Catalogue.'],

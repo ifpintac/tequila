@@ -1896,4 +1896,42 @@ f 4 5 6
         assert_eq!(Tessellation::from_label("Custom sideways"), None);
         assert_eq!(Tessellation::from_label("Coarse"), None);
     }
+
+    #[test]
+    fn the_detail_scale_runs_through_the_presets() {
+        use step::Tessellation;
+        // Each preset sits on the scale and is found there by name.
+        let mut last = -1.0;
+        for preset in Tessellation::ALL {
+            let at = preset.detail();
+            assert!(at > last, "{preset:?} at {at}");
+            last = at;
+            assert_eq!(Tessellation::at_detail(at), preset);
+            assert_eq!(Tessellation::at_detail(at + 0.5), preset);
+        }
+        // Between them, a custom one whose chord and angle sit between.
+        let between = Tessellation::at_detail(55.0);
+        assert_eq!(between.label(), "Custom");
+        assert!(between.chord() < Tessellation::High.chord() && between.chord() > Tessellation::Ultra.chord(), "{between:?}");
+        assert!(between.angle() < Tessellation::High.angle() && between.angle() > Tessellation::Ultra.angle(), "{between:?}");
+        assert!((between.detail() - 55.0).abs() < 1e-9);
+        // The ends are the custom range's.
+        assert_eq!(Tessellation::at_detail(0.0).chord(), *Tessellation::CHORDS.end());
+        assert_eq!(Tessellation::at_detail(100.0).chord(), *Tessellation::CHORDS.start());
+        assert!((Tessellation::at_detail(100.0).angle() - *Tessellation::ANGLES.start()).abs() < 1e-12);
+        assert_eq!(Tessellation::at_detail(f64::NAN), Tessellation::Medium);
+        // Asked for by its place.
+        assert_eq!(Tessellation::from_label("Detail 33.3"), Some(Tessellation::Medium));
+        assert_eq!(Tessellation::from_label("detail 55").map(|t| t.label()), Some("Custom"));
+        assert_eq!(Tessellation::from_label("Detail 120"), None);
+        // Finer means more triangles, coarser fewer, the same the same.
+        // Within about a fifth of what a real 39-part STEP assembly gave.
+        let near = |estimate: usize, real: f64| ((estimate as f64 - real) / real).abs() < 0.25;
+        let medium = 258_086;
+        assert!(near(Tessellation::Medium.estimate(medium, Tessellation::Draft), 136_066.0));
+        assert!(near(Tessellation::Medium.estimate(medium, Tessellation::High), 490_070.0));
+        assert!(near(Tessellation::Medium.estimate(medium, Tessellation::at_detail(55.0)), 679_090.0));
+        assert!(near(Tessellation::Medium.estimate(medium, Tessellation::Ultra), 1_158_106.0));
+        assert_eq!(Tessellation::High.estimate(10_000, Tessellation::High), 10_000);
+    }
 }

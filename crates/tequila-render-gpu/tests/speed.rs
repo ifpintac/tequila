@@ -193,6 +193,45 @@ fn what_the_parts_cost_to_render() {
     }
 }
 
+/// What a call to `render_pass` costs beyond its samples (`docs/07` R4.2,
+/// R4.6): the scene at 1920 x 1080, `TEQUILA_SAMPLES` (64) samples made in
+/// one call, in four and in sixteen, taking turns, `TEQUILA_ROUNDS` (3)
+/// times. Each call brings every pixel's sums to the card and back; the
+/// application's final renders call it about twice a second.
+#[test]
+#[ignore]
+fn what_a_call_costs() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let (scene, settings, label) = shot(2);
+    let (width, height) = (1920, 1080);
+    let rounds = env_or("TEQUILA_ROUNDS", 3usize);
+    let samples = env_or("TEQUILA_SAMPLES", 64u32);
+    let renderer = GpuRenderer::new(gpu, &scene);
+    let mut warm = Framebuffer::new(width, height);
+    renderer.render_pass(&mut warm, &settings, 4);
+    let calls = [1u32, 4, 16];
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); calls.len()];
+    for round in 0..rounds {
+        let mut order: Vec<usize> = (0..calls.len()).collect();
+        order.rotate_left(round % calls.len());
+        for which in order {
+            let mut framebuffer = Framebuffer::new(width, height);
+            let started = std::time::Instant::now();
+            for _ in 0..calls[which] {
+                renderer.render_pass(&mut framebuffer, &settings, samples / calls[which]);
+            }
+            times[which].push(started.elapsed().as_secs_f64());
+        }
+    }
+    let one = median(&times[0]);
+    eprintln!("{label} at {width} x {height}, {samples} samples:");
+    for (i, n) in calls.iter().enumerate() {
+        let t = median(&times[i]);
+        let extra = if *n > 1 { format!(", {:.3} s a call more than one call's share", (t - one) / (*n - 1) as f64) } else { String::new() };
+        eprintln!("  in {n} call(s): {t:.3} s{extra}, {:?}", times[i]);
+    }
+}
+
 fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);

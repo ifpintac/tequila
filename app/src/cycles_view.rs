@@ -185,6 +185,9 @@ pub struct CyclesView {
     /// (`renews_for_new_parts`), and how many times one was.
     pub(crate) renew_on_new_parts: bool,
     renewals: u64,
+    /// The threads Cycles renders on the processor with: 0 for every one,
+    /// fewer for a view standing in for a card (`standing_in`).
+    threads: usize,
 }
 
 /// Whether imported or deleted parts go into a session made afresh: on a
@@ -207,7 +210,22 @@ impl CyclesView {
     /// (`render_devices::cycles_plan`). Slow the first time (the GPU
     /// kernels load), so it is made once and kept.
     pub fn on(engine: RenderEngine, plan: tequila_render_cycles::devices::Plan) -> Result<CyclesView, String> {
-        let session = Session::live(&plan.device, 0, None)?;
+        CyclesView::with_threads(engine, plan, 0)
+    }
+
+    /// A live session on `plan`'s stand-in while its graphics card's
+    /// kernels are built (`tequila_render_cycles::prepare`). On the
+    /// processor it leaves half the threads to that build - a Mac's Metal
+    /// compiling on every core - which the view's rendering on all of them
+    /// slowed, and the view would stand in the longer.
+    pub fn standing_in(engine: RenderEngine, plan: &tequila_render_cycles::devices::Plan) -> Result<CyclesView, String> {
+        let plan = tequila_render_cycles::prepare::stand_in_plan(plan);
+        let threads = if plan.on_card() { 0 } else { std::thread::available_parallelism().map_or(2, |n| n.get()).div_ceil(2) };
+        CyclesView::with_threads(engine, plan, threads)
+    }
+
+    fn with_threads(engine: RenderEngine, plan: tequila_render_cycles::devices::Plan, threads: usize) -> Result<CyclesView, String> {
+        let session = Session::live(&plan.device, threads, None)?;
         let label = match session.devices() {
             Some(devices) => crate::render_devices::catalogue_now().and_then(|catalogue| crate::render_devices::session_label(catalogue, &devices)),
             None => None,
@@ -243,6 +261,7 @@ impl CyclesView {
             translations: 0,
             renew_on_new_parts,
             renewals: 0,
+            threads,
         })
     }
 
@@ -253,7 +272,7 @@ impl CyclesView {
     fn renew(&mut self) -> Result<(), String> {
         let (engine, translations, renew, renewals) = (self.engine, self.translations, self.renew_on_new_parts, self.renewals);
         self.session.close();
-        *self = CyclesView::on(engine, self.plan.clone())?;
+        *self = CyclesView::with_threads(engine, self.plan.clone(), self.threads)?;
         self.translations = translations;
         self.renew_on_new_parts = renew;
         self.renewals = renewals + 1;
@@ -593,7 +612,6 @@ impl CyclesView {
 
 
     /// The samples Cycles is asked for now.
-    #[cfg(test)]
     pub fn traced_samples(&self) -> u32 {
         self.samples
     }

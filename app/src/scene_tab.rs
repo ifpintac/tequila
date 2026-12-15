@@ -844,6 +844,14 @@ impl SceneTab {
                             ui.close_menu();
                         }
                     }
+                    if let tequila_import::step::Tessellation::Custom { .. } = current {
+                        ui.add_enabled(false, egui::SelectableLabel::new(true, current.name()));
+                    }
+                    ui.separator();
+                    if ui.button("Detail and exact numbers\u{2026}").on_hover_text("A slider between and past the presets, with how many triangles it makes").clicked() {
+                        self.improve_request = Some(id);
+                        ui.close_menu();
+                    }
                 });
             }
             ui.separator();

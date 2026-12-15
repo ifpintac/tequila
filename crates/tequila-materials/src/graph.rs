@@ -910,6 +910,11 @@ pub struct MaterialGraph {
     /// Titled boxes around nodes (`docs/04` §7's groups). Layout only, like
     /// a node's position: never compiled, never part of the content hash.
     pub frames: Vec<Frame>,
+    /// Where the whole material sits on its part (`crate::placement`):
+    /// every coordinate the graph reads is read through it. Not a node,
+    /// because it is not one more thing the graph computes but where all
+    /// of it is.
+    pub placement: crate::placement::Placement,
     nodes: BTreeMap<NodeId, Node>,
     links: Vec<Link>,
     output: NodeId,
@@ -926,6 +931,7 @@ impl MaterialGraph {
         MaterialGraph {
             decals: Vec::new(),
             frames: Vec::new(),
+            placement: crate::placement::Placement::IDENTITY,
             nodes,
             links: Vec::new(),
             output,
@@ -1216,6 +1222,11 @@ impl MaterialGraph {
     pub fn content_hash(&self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         format!("{:?}", self.decals).hash(&mut hasher);
+        // Left out where it is the identity, so every graph from before
+        // placements keeps the hash it had.
+        if !self.placement.is_identity() {
+            format!("{:?}", self.placement).hash(&mut hasher);
+        }
         self.topology_hash().hash(&mut hasher);
         for (_, node) in &self.nodes {
             if let NodeKind::Surface(material) = &node.kind {
@@ -1621,6 +1632,10 @@ pub struct CompiledGraph {
     /// Another surface this one is mixed with, when the two are not of a
     /// kind: a Mix or Add Shader's.
     pub layer: Option<Box<CompiledLayer>>,
+    /// Where the material sits on its part, when it has been moved, turned
+    /// or sized (`crate::placement`): every engine reads the shading point
+    /// through it before running the program. Labels are not placed by it.
+    pub placement: Option<crate::placement::Placement>,
 }
 
 impl CompiledGraph {
@@ -1670,6 +1685,7 @@ impl CompiledGraph {
             requirements: self.requirements.clone(),
             topology: self.topology,
             layer: self.layer.clone(),
+            placement: self.placement,
         }
     }
 
@@ -2101,6 +2117,7 @@ impl MaterialGraph {
             requirements,
             topology: self.topology_hash(),
             layer: None,
+            placement: (!self.placement.is_identity()).then_some(self.placement),
         })
     }
 
@@ -2379,6 +2396,7 @@ mod tests {
             requirements: Default::default(),
             topology: 7,
             layer: None,
+            placement: None,
         };
         let solid = full.restricted_to(&[Param::BaseWeight]);
         assert_eq!(solid.instructions.len(), 3, "the multiply and both of its inputs");

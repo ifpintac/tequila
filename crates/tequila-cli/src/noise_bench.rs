@@ -273,7 +273,7 @@ fn cycles_device(asked: Option<&str>) -> Result<String, String> {
         return Ok(asked);
     }
     let found = tequila_render_cycles::devices()?;
-    tequila_render_cycles::best_of(found.iter().map(|(k, _, _)| k.as_str()))
+    tequila_render_cycles::best_of(found.iter().map(|(k, name, _)| (k.as_str(), name.as_str())))
         .map(str::to_string)
         .ok_or_else(|| "Cycles found no graphics card it can use".to_string())
 }

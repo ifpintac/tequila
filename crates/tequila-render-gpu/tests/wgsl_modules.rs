@@ -21,7 +21,20 @@ fn every_module_compiles_for_vulkan_and_metal() {
 fn the_kernels_variants_compile_for_vulkan_and_metal() {
     let source = shader::source("transport");
     for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
-        translate(&format!("transport-{label}"), &source, Some(kernel));
+        translate(&format!("transport-{label}"), &source, Some((kernel, 0, "transport_main")));
+    }
+}
+
+/// The split's pipelines (`docs/07` D5): the trace, the programs and the
+/// shade, each its entry point with its SPLIT_STAGE, with every part and
+/// with none.
+#[test]
+fn the_split_compiles_for_vulkan_and_metal() {
+    let source = shader::split_source("transport");
+    for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
+        for (stage, entry) in [(1, "stage_main"), (2, "program_main"), (3, "stage_main")] {
+            translate(&format!("transport-{label}-split{stage}"), &source, Some((kernel, stage, entry)));
+        }
     }
 }
 
@@ -35,35 +48,43 @@ fn the_kernels_variants_compile_for_vulkan_and_metal() {
 #[test]
 fn the_transport_kernel_fits_metals_buffer_slots() {
     const METAL_USABLE: usize = 31 - 2;
-    let source = shader::source("transport");
-    let module = naga::front::wgsl::parse_str(&source).expect("transport.wgsl parses");
-    let buffers: Vec<String> = module
-        .global_variables
-        .iter()
-        .filter(|(_, g)| g.binding.is_some())
-        .filter(|(_, g)| match g.space {
-            naga::AddressSpace::Storage { .. } | naga::AddressSpace::Uniform => true,
-            naga::AddressSpace::Handle => matches!(module.types[g.ty].inner, naga::TypeInner::AccelerationStructure { .. }),
-            _ => false,
-        })
-        .map(|(_, g)| g.name.clone().unwrap_or_default())
-        .collect();
-    eprintln!("the transport kernel binds {} buffers of Metal's {METAL_USABLE}", buffers.len());
-    assert!(buffers.len() <= METAL_USABLE, "the transport kernel binds {} buffers, more than the {METAL_USABLE} a Mac gives it: {buffers:?}", buffers.len());
+    // The kernel as one pipeline, and split: the split's lanes are a buffer
+    // more (`docs/07` D5).
+    for (label, source) in [("the transport kernel", shader::source("transport")), ("the transport kernel split", shader::split_source("transport"))] {
+        let module = naga::front::wgsl::parse_str(&source).expect("transport.wgsl parses");
+        let buffers: Vec<String> = module
+            .global_variables
+            .iter()
+            .filter(|(_, g)| g.binding.is_some())
+            .filter(|(_, g)| match g.space {
+                naga::AddressSpace::Storage { .. } | naga::AddressSpace::Uniform => true,
+                naga::AddressSpace::Handle => matches!(module.types[g.ty].inner, naga::TypeInner::AccelerationStructure { .. }),
+                _ => false,
+            })
+            .map(|(_, g)| g.name.clone().unwrap_or_default())
+            .collect();
+        eprintln!("{label} binds {} buffers of Metal's {METAL_USABLE}", buffers.len());
+        assert!(buffers.len() <= METAL_USABLE, "{label} binds {} buffers, more than the {METAL_USABLE} a Mac gives it: {buffers:?}", buffers.len());
+        assert_eq!(buffers.len(), shader::bound_buffers(&source), "{label}: shader::bound_buffers counts otherwise");
+    }
 }
 
 /// Parse, validate, apply the pipeline constants (each its default where
-/// `kernel` is none, as a kernel built with no constants has them) and
-/// write `source` out as SPIR-V and Metal.
-fn translate(name: &str, source: &str, kernel: Option<KernelFeatures>) {
+/// `kernel` is none, as a kernel built with no constants has them; with the
+/// split's pipeline and its entry point where it is given) and write
+/// `source` out as SPIR-V and Metal.
+fn translate(name: &str, source: &str, kernel: Option<(KernelFeatures, u32, &str)>) {
     let out = std::env::temp_dir().join("tequila-wgsl");
     std::fs::create_dir_all(&out).expect("a folder for the translations");
     let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}.wgsl does not parse:\n{}", e.emit_to_string(source)));
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}.wgsl does not validate:\n{}", e.emit_to_string(source)));
-    let constants: naga::back::PipelineConstants = kernel.map(|k| k.constants()).unwrap_or_default().into_iter().map(|(n, v)| (n.to_string(), v)).collect();
-    let entry = kernel.map(|_| (naga::ShaderStage::Compute, "transport_main"));
+    let mut constants: naga::back::PipelineConstants = kernel.map(|(k, _, _)| k.constants()).unwrap_or_default().into_iter().map(|(n, v)| (n.to_string(), v)).collect();
+    if let Some((_, stage @ 1.., _)) = kernel {
+        constants.insert("SPLIT_STAGE".to_string(), stage as f64);
+    }
+    let entry = kernel.map(|(_, _, entry)| (naga::ShaderStage::Compute, entry));
     let (module, info) = naga::back::pipeline_constants::process_overrides(&module, &info, entry, &constants)
         .unwrap_or_else(|e| panic!("{name}.wgsl does not take its pipeline constants: {e}"));
     let spirv = naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None).unwrap_or_else(|e| panic!("{name}.wgsl has no SPIR-V: {e}"));

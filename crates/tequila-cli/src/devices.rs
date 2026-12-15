@@ -218,7 +218,8 @@ mod tests {
     fn the_choice_reaches_cycles_and_the_cards_own_renderer() {
         let list = mixed();
         let small = Choice::Chosen(vec!["gpu:NVIDIA GeForce GTX 1650".into()]);
-        assert_eq!(plan(&list, &small, true).device, "CUDA_NVIDIA GeForce GTX 1650_0000:02:00_OptiX");
+        // A GTX has no ray-tracing cores: CUDA.
+        assert_eq!(plan(&list, &small, true).device, "CUDA_NVIDIA GeForce GTX 1650_0000:02:00");
         assert_eq!(plan(&list, &Choice::Auto, false).device, "CUDA_NVIDIA GeForce RTX 3060_0000:01:00_OptiX");
         assert_eq!(card_for(&list, &small), Some(("NVIDIA GeForce GTX 1650".into(), 0)));
         assert_eq!(card_for(&list, &Choice::Chosen(vec!["cpu".into()])), None);

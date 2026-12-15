@@ -117,7 +117,7 @@ const PER_SCENE: usize = 500;
 /// each from random points.
 #[test]
 fn choosing_a_glowing_triangle_is_the_processors() {
-    let Some(h) = Harness::for_test() else { return };
+    let Some(h) = Harness::for_card_maths() else { return };
     let mut rng = Pcg32::new(17, 3);
     let (mut total, mut shares, mut chosen, mut densities) = (0usize, 0usize, 0usize, 0usize);
     let (mut share_off, mut choice_off, mut density_off, mut position_off) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());

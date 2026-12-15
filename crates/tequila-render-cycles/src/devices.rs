@@ -54,7 +54,8 @@ pub fn kind_label(kind: &str) -> &str {
 /// takes several devices when `lists`.
 ///
 /// Cycles renders on several cards of one kind together: the best kind all
-/// the chosen cards have - OptiX where every one has it, else CUDA - or,
+/// the chosen cards have - OptiX where every one has it and one has
+/// ray-tracing cores, else CUDA - or,
 /// where they have none in common, the first card's, the others left out. A
 /// Rendered view leaves the processor out beside a card, as Cycles does for
 /// Blender's viewport. Every card of the kind - the one card, on most
@@ -78,9 +79,12 @@ pub fn plan(catalogue: &Catalogue, chosen: &[String], purpose: Use, lists: bool)
         }
         return Plan { notes, ..Plan::processor() };
     }
+    // OptiX where every card has it and one has the cores it is for
+    // (`Card::offers`): a card without them beside one with them still
+    // renders through OptiX, rather than holding the other back to CUDA.
     let kind = CYCLES_CARD_KINDS
         .into_iter()
-        .find(|kind| cards.iter().all(|c| c.cycles_device(kind).is_some()))
+        .find(|kind| cards.iter().all(|c| c.cycles_device(kind).is_some()) && cards.iter().any(|c| c.offers(kind)))
         .or_else(|| cards[0].best_cycles_kind())
         .expect("a card Cycles renders on has a kind");
     let first = cards[0].short_name();
@@ -206,6 +210,36 @@ mod tests {
                 assert_eq!((auto.device.as_str(), auto.kind.as_deref()), ("OPTIX", Some("OPTIX")));
             }
         }
+    }
+
+    /// A card without ray-tracing cores renders through CUDA, alone or
+    /// chosen; beside one with them, both keep OptiX.
+    #[test]
+    fn a_card_without_ray_tracing_cores_renders_through_cuda() {
+        let laptop = Catalogue::assemble(
+            Processor { name: "12th Gen Intel(R) Core(TM) i7-1280P".into(), threads: 20 },
+            vec![
+                SystemCard { name: "Intel(R) Iris(R) Xe Graphics".into(), memory: None, shared_memory: false },
+                SystemCard { name: "NVIDIA T550 Laptop GPU".into(), memory: Some(4 * GB), shared_memory: false },
+            ],
+            &[
+                ("CUDA".into(), "NVIDIA T550 Laptop GPU".into(), "CUDA_NVIDIA T550 Laptop GPU_0000:01:00".into()),
+                ("OPTIX".into(), "NVIDIA T550 Laptop GPU".into(), "CUDA_NVIDIA T550 Laptop GPU_0000:01:00_OptiX".into()),
+            ],
+        );
+        for purpose in [Use::View, Use::Final] {
+            for lists in [false, true] {
+                let auto = plan(&laptop, &laptop.default_keys(), purpose, lists);
+                assert_eq!((auto.device.as_str(), auto.kind.as_deref()), ("CUDA", Some("CUDA")));
+            }
+        }
+        let with_cpu = plan(&laptop, &keys(&["cpu", "gpu:NVIDIA T550 Laptop GPU"]), Use::Final, true);
+        assert_eq!(with_cpu.device, "CPU\nCUDA_NVIDIA T550 Laptop GPU_0000:01:00");
+        // The small card of the mixed computer, alone: CUDA; with the big
+        // one: OptiX, the big card's.
+        let list = mixed();
+        assert_eq!(plan(&list, &keys(&[SMALL]), Use::Final, true).device, "CUDA_NVIDIA GeForce GTX 1650_0000:02:00");
+        assert_eq!(plan(&list, &keys(&[BIG, SMALL]), Use::Final, false).device, "OPTIX");
     }
 
     #[test]

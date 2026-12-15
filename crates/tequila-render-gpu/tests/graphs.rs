@@ -45,8 +45,9 @@ use tequila_texture::projection::{PointWorld, RayKind, SurfacePoint};
 const OUT: usize = 57;
 /// Words an item takes: the program's header, the point, the surface, the
 /// material it is written over, the point's footprints, the mesh's tangent,
-/// and the glow and transmission it is written over.
-const IN: usize = 139;
+/// the glow and transmission it is written over, and where the header's
+/// placement is.
+const IN: usize = 140;
 
 /// Everything the card needs of a point beyond the program.
 #[derive(Clone, Copy)]
@@ -80,7 +81,7 @@ fn kernel_body() -> String {
     let row = |k: usize| format!("vec4<f32>(inf({k}u), inf({}u), inf({}u), inf({}u))", k + 1, k + 2, k + 3);
     format!(
         "
-    let p = GpuProgram(inp(0u), inp(1u), inp(2u), inp(3u), inp(4u), inp(5u), inp(6u), inp(7u), inp(8u), inp(9u), inp(10u), 0u);
+    let p = GpuProgram(inp(0u), inp(1u), inp(2u), inp(3u), inp(4u), inp(5u), inp(6u), inp(7u), inp(8u), inp(9u), inp(10u), inp(139u));
     var pt: ProgPoint;
     pt.object = {};
     pt.scale = inf(14u);
@@ -267,6 +268,7 @@ fn card(harness: &Harness, cases: &[Case], lowered: &[CardProgram], pictures: &C
         let t = s.tangent.map_or([0.0; 4], |(t, sign)| [t.x, t.y, t.z, sign]);
         inputs.extend(t.iter().map(|v| v.to_bits()));
         inputs.extend(glow(&GpuMaterial::from_material(&case.program.constants)).iter().map(|v| v.to_bits()));
+        inputs.push(h.placement);
     }
     assert_eq!(inputs.len(), cases.len() * IN);
     let words = harness.run_wgsl_with(
@@ -503,6 +505,7 @@ fn single_node(kind: &NodeKind, inputs: &[Value], outputs: &[u8]) -> CompiledGra
         requirements: Requirements::default(),
         topology: 0,
         layer: None,
+        placement: None,
     }
 }
 
@@ -830,6 +833,7 @@ fn the_point_inputs_are_the_processors() {
                     requirements: Requirements::default(),
                     topology: 0,
                     layer: None,
+                    placement: None,
                 };
                 cases.push(Case { label: format!("{input:?}"), program, surface: flat_surface(&point), point, normal: None, heights: None });
             }
@@ -1271,6 +1275,12 @@ fn bumps_from_pictures_are_the_processors() {
         } else {
             graph.connect(image, output, Socket::Param(Param::Bump));
         }
+        // A third of them on a material that has been placed: the map read
+        // where the placement puts the point, a projected normal turned
+        // back onto the part.
+        if k % 3 == 2 {
+            graph.placement = random_placement(&mut rng);
+        }
         let program = graph.compile().expect("compiles");
         let angle = uniform(&mut rng, -3.0, 3.0);
         let axis = unit(&mut rng);
@@ -1315,4 +1325,64 @@ fn bumps_from_pictures_are_the_processors() {
     }
     eprintln!("bumps from pictures: {} points, {outside} outside the bound", cases.len());
     within_budget("bumps from pictures", outside, cases.len());
+}
+
+// ---- Placement ---------------------------------------------------------
+
+/// A material moved, turned and sized as a person would on a product.
+fn random_placement(rng: &mut Pcg32) -> tequila_materials::placement::Placement {
+    tequila_materials::placement::Placement {
+        offset: vec3(uniform(rng, -0.1, 0.1), uniform(rng, -0.1, 0.1), uniform(rng, -0.1, 0.1)),
+        turn: vec3(uniform(rng, -180.0, 180.0), uniform(rng, -90.0, 90.0), uniform(rng, -180.0, 180.0)),
+        scale: uniform(rng, 0.4, 2.5),
+    }
+}
+
+/// Placed materials (`tequila_materials::placement`): every preset the
+/// card runs, and programs reading pictures every way, each moved, turned
+/// and sized, at random points of a part at its own scale - the card reads
+/// the point through the placement where `shade` does.
+#[test]
+fn placed_materials_are_the_processors() {
+    let Some(h) = harness() else { return };
+    let mut rng = Pcg32::new(41, 1);
+    let mut cases = Vec::new();
+    for (name, program) in library() {
+        if !matches!(program::lower(&program), Ok(Some(_))) {
+            continue;
+        }
+        for _ in 0..24 {
+            let mut placed = program.clone();
+            placed.placement = Some(random_placement(&mut rng));
+            let mut point = random_point(&mut rng, 0.15);
+            point.scale = if rng.next_f32() < 0.5 { 1.0 } else { uniform(&mut rng, 0.01, 2.0) };
+            let label = format!("{name} at {:?}", placed.placement.unwrap());
+            cases.push(Case { label, program: placed, surface: flat_surface(&point), point, normal: None, heights: None });
+        }
+    }
+    assert!(cases.len() > 1000, "only {} placed preset points", cases.len());
+    let mut outside = 0;
+    for (i, batch) in cases.chunks(4096).enumerate() {
+        outside += compare(&h, &format!("placed presets, batch {i}"), batch, Bound { absolute: 1e-4, relative: 1e-4 }, None);
+    }
+    let presets = cases.len();
+    let mut pictured = Vec::new();
+    for _ in 0..200 {
+        let (mut program, label) = picture_program(&mut rng);
+        program.placement = Some(random_placement(&mut rng));
+        for _ in 0..10 {
+            let mut point = random_point(&mut rng, 1.0);
+            point.uv = vec2(uniform(&mut rng, -1.0, 2.0), uniform(&mut rng, -1.0, 2.0));
+            point.footprint = uniform(&mut rng, 1e-5, 0.05);
+            pictured.push(Case { program: program.clone(), surface: flat_surface(&point), point, normal: None, heights: None, label: label.clone() });
+        }
+    }
+    let programs: Vec<CompiledGraph> = pictured.iter().map(|c| c.program.clone()).collect();
+    let pictures = Pics::for_programs(&programs);
+    for (i, batch) in pictured.chunks(4096).enumerate() {
+        outside += compare_in(&h, &format!("placed pictures, batch {i}"), batch, ARITHMETIC, None, Some(&pictures));
+    }
+    let total = presets + pictured.len();
+    eprintln!("placed materials: {total} points, {outside} outside the bound");
+    within_budget("placed materials", outside, total);
 }
