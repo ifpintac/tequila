@@ -174,10 +174,15 @@ pub const ATTRIBUTE_VERTEX_COLOR: u32 = 3;
 
 /// Whether `program` reads what the snapshot measured at the mesh's
 /// corners (the curvature, the baked occlusion, the closeness of other
-/// parts, the vertex colours), which the card then uploads.
+/// parts, the vertex colours), which the card then uploads. Edge Wear on
+/// the part itself reads the curvature too (`WearOps::convexity`); through
+/// a mapping it reads a flat face, and nothing.
 pub fn reads_attributes(program: &CompiledGraph) -> bool {
     let reads = |instructions: &[Instruction]| {
-        instructions.iter().any(|i| matches!(i, Instruction::Curvature { .. } | Instruction::Occlusion { .. } | Instruction::Distance { .. } | Instruction::VertexColor { .. }))
+        instructions.iter().any(|i| {
+            matches!(i, Instruction::Curvature { .. } | Instruction::Occlusion { .. } | Instruction::Distance { .. } | Instruction::VertexColor { .. })
+                || matches!(i, Instruction::Evaluate { procedural, mapping: None, .. } if matches!(**procedural, tequila_texture::procedural::Procedural::EdgeWear(_)))
+        })
     };
     reads(&program.instructions) || program.layer.as_ref().is_some_and(|l| reads_attributes(&l.factor) || reads_attributes(&l.shader))
 }

@@ -1408,6 +1408,38 @@ fn a_worn_wall_is_the_processors_picture() {
     same_shot(Shot { name: "worn_wall".to_string(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
 }
 
+/// The presets that wear their edges (Edge Wear on the part itself) on
+/// every part of the Headphones, close enough that the worn edges are
+/// pixels wide, which they are not on `a_worn_wall`: the pattern reads the
+/// curvature the card uploads only for a program that reads it.
+#[test]
+fn worn_edges_are_the_processors_picture() {
+    use tequila_materials::graph::Instruction;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
+    let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
+    let edges: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| {
+            let Ok(program) = entry.graph.compile() else { return false };
+            program.instructions.iter().any(|i| matches!(i, Instruction::Evaluate { procedural, mapping: None, .. } if matches!(**procedural, tequila_texture::procedural::Procedural::EdgeWear(_))))
+        })
+        .collect();
+    assert!(!edges.is_empty(), "no preset wears its edges");
+    let keys: Vec<_> = document.materials.keys().collect();
+    let mut names = Vec::new();
+    for (j, key) in keys.iter().enumerate() {
+        let entry = &edges[j % edges.len()];
+        let mut definition = entry.definition();
+        definition.graph.material_mut().edge_radius = 0.0;
+        names.push(entry.name.clone());
+        document.materials.insert_with_key(*key, definition);
+    }
+    eprintln!("worn edges: {}", names.join(", "));
+    let camera = document.cameras.active().camera;
+    same_shot(Shot { name: "worn_edges".to_string(), document, camera, width: 640, height: 360, samples: 256, seed: 7, cache: MeshCache::new() });
+}
+
 /// How many walls the presets newly on the card are spread over.
 const NEW_WALLS: usize = 3;
 

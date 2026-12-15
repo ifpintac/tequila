@@ -758,6 +758,25 @@ fn the_wear_patterns_are_the_processors() {
     compare_all(&h, "the wear patterns", &cases, NOISE);
 }
 
+/// Edge Wear on the part reads the curvature at the mesh's corners, so the
+/// card uploads it for a program whose only reader it is (the patterns'
+/// comparison above hands every point its curvature, and cannot see that);
+/// through a mapping it reads a flat face, and the other patterns never
+/// read it.
+#[test]
+fn edge_wear_has_the_curvature_uploaded() {
+    let mut rng = Pcg32::new(5, 9);
+    for which in 0..5 {
+        for mapped in [false, true] {
+            let procedural = random_wear(&mut rng, which);
+            let edges = matches!(procedural, Procedural::EdgeWear(_));
+            let mapping = mapped.then(|| Box::new(random_mapping(&mut rng)));
+            let program = program_of(vec![Instruction::Evaluate { dst: Register(0), procedural: Box::new(procedural), seed: 3, mapping }], 1, Some(Register(0)), None);
+            assert_eq!(program::reads_attributes(&program), edges && !mapped, "wear pattern {which}, mapped {mapped}");
+        }
+    }
+}
+
 /// A program driving the subsurface colour gives the processor's colour and
 /// the walk's albedo made from it (`openpbr::walk_albedo`, each step a Math
 /// instruction on the card): over colours a little past 0 to 1 and the
