@@ -23,6 +23,9 @@ tequila-import.workspace = true
 tequila-render-core.workspace = true
 tequila-render-cpu.workspace = true
 tequila-render-cycles.workspace = true
+# Tequila's renderer on the graphics card (`docs/07` R4): its own wgpu,
+# beside the one eframe draws the window with.
+tequila-render-gpu.workspace = true
 tequila-scripting.workspace = true
 tequila-network.workspace = true
 tequila-denoise.workspace = true

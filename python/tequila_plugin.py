@@ -13,6 +13,11 @@ A plugin's `main` file registers what it answers:
     def selection(fs, data):           # data: {'nodes': [...]}
         plugin.set_panel('main', selected=f"{len(data['nodes'])} selected")
 
+A command run by an element's `on_change`, `on_click` or `on_select` - not
+a button - finds what happened in values['_event']: {'from': element id,
+'kind': 'change' | 'click' | 'select' | 'activate' | 'press' | 'drag' |
+'release', and for a table 'row', for a canvas 'x', 'y' and 'button'}.
+
 `fs` is a `tequila.Client` connected to the window that started the
 plugin - the whole scripting API (docs/scripting-api.md). print() goes to
 the plugin's log in the Plugins window.
@@ -70,9 +75,43 @@ def status(text):
 
 
 def set_panel(panel, **values):
-    """Change fields of one of the plugin's open panels: a label's text, a
-    number, a choice."""
+    """Change the values of elements of one of the plugin's open panels: a
+    label's text, a number, a choice, a table's chosen row, the page tabs
+    show - and what a progress bar (0 to 1, or None for "working"), a
+    picture (its file) or a canvas (its shapes) shows."""
     _send({'type': 'panel', 'panel': panel, 'values': values})
+
+
+def update(panel, element, **props):
+    """Change any property of one element of an open panel, as plugin.json
+    would set it: a choice's `options`, a table's `rows`, a canvas's
+    `shapes`, a progress bar's `value`, a picture's `path`, a container's
+    `children`, `enabled`, `visible`, `label`, `tooltip`... `value=` sets
+    its value as well. The element is read again with the same checks; one
+    that would not read is left as it was, and the log says why."""
+    _send({'type': 'update', 'panel': panel, 'element': element, 'props': props})
+
+
+def show_panel(panel, title=None, fields=(), **options):
+    """Show a panel laid out here, in code, rather than in plugin.json - or
+    lay an open one out again, keeping the values of the elements that stay.
+    `fields` are the same dicts a manifest's panel holds; `options` are the
+    panel's own keys: dock ('float', 'left', 'right', 'bottom'), width,
+    height, resizable. Its buttons and on_change commands are this
+    plugin's @command functions."""
+    spec = dict(options)
+    spec.update({'id': panel, 'title': title or panel, 'fields': list(fields)})
+    _send({'type': 'show_panel', 'panel': spec})
+
+
+def open_panel(panel):
+    """Open one of the panels plugin.json declares, as its menu entry does."""
+    _send({'type': 'open_panel', 'panel': panel})
+
+
+def close_panel(panel):
+    """Close one of this plugin's panels."""
+    _send({'type': 'close_panel', 'panel': panel})
 
 
 def log(text):

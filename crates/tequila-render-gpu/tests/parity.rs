@@ -35,17 +35,36 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// reaches, so both draw the same samples in the same order, and the two
 /// should be one picture to the bit. How many pixels are apart, and by how
 /// much; asserted at the end of the shot, once its parity is said.
+///
+/// The whole kernel is the one a scene is started with: split where the
+/// card takes the split's pipelines (`docs/07` D5), as one pipeline where it
+/// does not. On an NVIDIA card the whole kernel as one pipeline compiles in
+/// 104 s and renders about a thousand times slower since main's correctly
+/// rounded square root (`docs/07` R3, the split), and four scenes at once
+/// ran past Windows' two seconds until the card dropped out.
 fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
     // The scene's variant, widened to what the frame's camera reaches.
     let variant = renderer.kernel | renderer.frame_features(settings, card.width, card.height);
+    let split = tequila_render_gpu::transport::split_fits(&renderer.gpu);
     {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        renderer.set_kernel(KernelFeatures::ALL);
+        if split {
+            renderer.set_split_edited(KernelFeatures::ALL, &|source| source);
+        } else {
+            renderer.set_kernel(KernelFeatures::ALL);
+        }
     }
     let mut whole = Framebuffer::new(card.width, card.height);
     renderer.render_pass(&mut whole, settings, samples);
+    if split {
+        renderer.set_split(false);
+    }
     let bits = |p: &tequila_render_core::framebuffer::Pixel| {
-        [p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(), p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples]
+        [
+            p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(),
+            p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples, p.albedo_sum.r.to_bits(), p.albedo_sum.g.to_bits(), p.albedo_sum.b.to_bits(),
+            p.normal_sum.x.to_bits(), p.normal_sum.y.to_bits(), p.normal_sum.z.to_bits(), p.first_instance,
+        ]
     };
     let differing = card.pixels().iter().zip(whole.pixels()).filter(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).count();
     let (mut sum, mut worst, mut mean_variant, mut mean_whole) = (0.0f64, 0.0f32, 0.0f64, 0.0f64);
@@ -59,13 +78,59 @@ fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Frame
     }
     let n = card.pixels().len() as f64;
     eprintln!(
-        "{name}: its kernel keeps {}; {differing} pixels apart from the whole kernel's picture (mean {:.6} against {:.6}, mean |difference| {:.2e}, worst {:.2e})",
+        "{name}: its kernel keeps {}; {differing} pixels apart from the whole kernel's picture{} (mean {:.6} against {:.6}, mean |difference| {:.2e}, worst {:.2e})",
         variant.names(),
+        if split { ", split" } else { "" },
         mean_variant / (3.0 * n),
         mean_whole / (3.0 * n),
         sum / n,
         worst
     );
+    differing
+}
+
+/// The samples of each scene the split is held to the variant over: its
+/// first, every pixel's, a path each through every part the scene reaches.
+/// The split renders walks many times slower (`docs/07` R3, the split), and
+/// all 256 of a subsurface wall's took the set from 35 minutes to hours;
+/// `tests/split.rs` holds six scenes' every sample.
+const SPLIT_SAMPLES: u32 = 16;
+
+/// The picture the scene's variant gives split into its pipelines (`docs/07`
+/// D5, `tequila_render_gpu::lanes`), against the variant's as one pipeline,
+/// over its first [`SPLIT_SAMPLES`] samples: a lane carries every variable
+/// from one pipeline to the next unchanged, so both trace the same paths
+/// with the same draws, and the two should be one picture to the bit. How
+/// many pixels are apart.
+fn same_split(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
+    let samples = samples.min(SPLIT_SAMPLES);
+    if !tequila_render_gpu::transport::split_fits(&renderer.gpu) {
+        eprintln!("{name}: this card does not take the split's pipelines; its whole kernel is one pipeline");
+        return 0;
+    }
+    {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Back to the scene's own variant.
+        renderer.set_kernel(KernelFeatures::NONE);
+    }
+    let mut one = Framebuffer::new(card.width, card.height);
+    renderer.render_pass(&mut one, settings, samples);
+    {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        renderer.set_split(true);
+    }
+    let mut split = Framebuffer::new(card.width, card.height);
+    renderer.render_pass(&mut split, settings, samples);
+    renderer.set_split(false);
+    let bits = |p: &tequila_render_core::framebuffer::Pixel| {
+        [
+            p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.background_sum.g.to_bits(), p.background_sum.b.to_bits(),
+            p.coverage_sum.to_bits(), p.clamped_energy.to_bits(), p.samples, p.albedo_sum.r.to_bits(), p.albedo_sum.g.to_bits(), p.albedo_sum.b.to_bits(),
+            p.normal_sum.x.to_bits(), p.normal_sum.y.to_bits(), p.normal_sum.z.to_bits(), p.first_instance,
+        ]
+    };
+    let differing = one.pixels().iter().zip(split.pixels()).filter(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).count();
+    eprintln!("{name}: split into its pipelines, {differing} pixels apart from its picture as one over its first {samples} samples");
     differing
 }
 
@@ -572,6 +637,14 @@ fn the_light_the_product_sends_onto_the_floor_is_the_processors_picture() {
     same_picture("product_light");
 }
 
+/// Cutaways: a box, a cylinder, a sphere, a plane and a ball of the Cutaway
+/// material cutting a block and the glass ball, every walk past what they
+/// cut, their caps met.
+#[test]
+fn cutaways_are_the_processors_picture() {
+    same_picture("cutaways");
+}
+
 /// The presets of the standard library with subsurface scattering that the
 /// card renders whole (their programs lowered with their pictures none
 /// loaded, as no preset of these has one; their surfaces on the card's
@@ -742,6 +815,7 @@ fn same_shot(mut scene: Shot) {
     renderer.render_pass(&mut card, &settings, scene.samples);
     let card_time = started.elapsed();
     let apart = same_as_the_whole_kernel(name, &mut renderer, &card, &settings, scene.samples);
+    let split_apart = same_split(name, &mut renderer, &card, &settings, scene.samples);
 
     let started = std::time::Instant::now();
     let intersector = EmbreeIntersector::build(&Device::shared().expect("an Embree device"), snapshot).expect("builds");
@@ -765,6 +839,7 @@ fn same_shot(mut scene: Shot) {
         alpha_sum += d as f64;
         alpha_worst = alpha_worst.max(d);
     }
+    let guides = guides_apart(&card, &processor);
     for (i, (a, b)) in card.pixels().iter().zip(processor.pixels()).enumerate() {
         let (a, b) = (a.mean(), b.mean());
         let d = [(a.r - b.r).abs(), (a.g - b.g).abs(), (a.b - b.b).abs()];
@@ -834,7 +909,7 @@ fn same_shot(mut scene: Shot) {
     eprintln!(
         "{} {}x{} at {} samples: card {:.2} s, processor {:.2} s; mean {:.5} against {:.5}; \
          mean |difference| {mean:.6}; {far} pixels ({:.3}%) more than 0.02 apart; worst {:.4} at pixel {}; \
-         alpha mean |difference| {alpha_mean:.6}, worst {alpha_worst:.4}",
+         alpha mean |difference| {alpha_mean:.6}, worst {alpha_worst:.4}; {guides}",
         scene.name,
         scene.width,
         scene.height,
@@ -872,7 +947,63 @@ fn same_shot(mut scene: Shot) {
     // drawing the shadow from another bounce's dimensions, statistically
     // the same shadow, is 0.0015 here and passes the colour's bar.
     assert!(alpha_mean < 1e-4, "{name}: the alpha's mean absolute difference is {alpha_mean:.6}, not under 0.0001");
+    guides.assert_within(name);
     assert_eq!(apart, 0, "{name}: the scene's variant of the kernel is not the whole kernel's picture at {apart} pixels");
+    assert_eq!(split_apart, 0, "{name}: the scene's variant split into its pipelines is not its picture at {split_apart} pixels");
+}
+
+/// How far apart two renders' denoiser guides are, as the denoiser is given
+/// them (`Framebuffer::to_denoiser_buffers`): each pixel's albedo, its mean
+/// clamped to the unit, and its normal, its sum's direction, by their
+/// largest channel; and the part each pixel's first sample met, for the
+/// selection's outline.
+struct GuidesApart {
+    albedo_mean: f64,
+    albedo_far: usize,
+    normal_mean: f64,
+    normal_far: usize,
+    parts: usize,
+    pixels: usize,
+}
+
+fn guides_apart(card: &Framebuffer, processor: &Framebuffer) -> GuidesApart {
+    let mut apart = GuidesApart { albedo_mean: 0.0, albedo_far: 0, normal_mean: 0.0, normal_far: 0, parts: 0, pixels: card.pixels().len() };
+    for (a, b) in card.pixels().iter().zip(processor.pixels()) {
+        let (x, y) = (a.mean_albedo().clamp(0.0, 1.0), b.mean_albedo().clamp(0.0, 1.0));
+        let d = (x.r - y.r).abs().max((x.g - y.g).abs()).max((x.b - y.b).abs());
+        apart.albedo_mean += d as f64;
+        apart.albedo_far += usize::from(d > 0.02);
+        let (x, y) = (a.mean_normal(), b.mean_normal());
+        let d = (x.x - y.x).abs().max((x.y - y.y).abs()).max((x.z - y.z).abs());
+        apart.normal_mean += d as f64;
+        apart.normal_far += usize::from(d > 0.02);
+        apart.parts += usize::from(a.first_instance != b.first_instance);
+    }
+    apart.albedo_mean /= apart.pixels.max(1) as f64;
+    apart.normal_mean /= apart.pixels.max(1) as f64;
+    apart
+}
+
+impl GuidesApart {
+    /// The picture's own bar (mean under 0.002, at most 0.1% of pixels
+    /// more than 0.02 apart) for each guide, and at most 0.1% of pixels
+    /// meeting another part first.
+    fn assert_within(&self, name: &str) {
+        let most = self.pixels / 1000;
+        assert!(self.albedo_mean < 0.002 && self.albedo_far <= most, "{name}: the albedo guide is apart: {self}");
+        assert!(self.normal_mean < 0.002 && self.normal_far <= most, "{name}: the normal guide is apart: {self}");
+        assert!(self.parts <= most, "{name}: the first part met is another at {} pixels: {self}", self.parts);
+    }
+}
+
+impl std::fmt::Display for GuidesApart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "guides: albedo mean |difference| {:.6}, {} pixels more than 0.02 apart; normal {:.6}, {}; first part met another at {}",
+            self.albedo_mean, self.albedo_far, self.normal_mean, self.normal_far, self.parts
+        )
+    }
 }
 
 /// The card adding its samples up, firefly rejection and all, gives the
@@ -915,6 +1046,145 @@ fn adding_up_on_the_card_is_adding_up_on_the_processor() {
     let mean = sum / on_card.pixels().len() as f64;
     eprintln!("on the card against on the processor: mean |difference| {mean:.2e}, worst {worst:.2e}");
     assert!(mean < 1e-5 && worst < 0.01, "adding up on the card differs: mean {mean:.2e}, worst {worst:.2e}");
+    // The guides and the part met are added up and kept as the processor
+    // adds and keeps them: the same additions in the same order.
+    let guides = on_card
+        .pixels()
+        .iter()
+        .zip(on_processor.pixels())
+        .filter(|(a, b)| a.albedo_sum != b.albedo_sum || a.normal_sum != b.normal_sum || a.first_instance != b.first_instance)
+        .count();
+    let parts = on_card.pixels().iter().filter(|p| p.first_instance != u32::MAX).count();
+    eprintln!("the guides: {guides} pixels apart; {parts} of {} met a part", on_card.pixels().len());
+    assert_eq!(guides, 0, "the guides added up on the card are not the processor's at {guides} pixels");
+    assert!(parts > 0, "no pixel met a part");
+}
+
+/// The sums kept on the card from one pass to the next (`docs/07` R4.6,
+/// the Rendered view's) are the picture passes that take them there and
+/// back give: the same samples added in the same order, whether brought back
+/// after each pass or once at the end, and started again from the
+/// framebuffer after `forget`.
+#[test]
+fn keeping_the_sums_on_the_card_is_one_picture() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let scene = parity::scene("grey_product").expect("the parity set has it");
+    let document = scene.document();
+    let mut environments = tequila_scene::environment::EnvironmentCache::new();
+    let environment = environments.environment(&document.environment);
+    let (snapshot, _) = snapshot(&document, environment, &mut MeshCache::new());
+    let settings = FrameSettings {
+        camera: scene.camera(&document),
+        config: document.lighting.config(),
+        scene_seed: scene.seed,
+        reject_fireflies: true,
+        clamp_direct: None,
+        clamp_indirect: None,
+    };
+    let renderer = renderer(gpu, &snapshot);
+    let mut each_time = Framebuffer::new(scene.width, scene.height);
+    for samples in [1, 3, 4, 8] {
+        renderer.render_pass(&mut each_time, &settings, samples);
+    }
+    let mut kept = tequila_render_gpu::transport::KeptPixels::new();
+    let mut once = Framebuffer::new(scene.width, scene.height);
+    for (samples, read) in [(1, true), (3, false), (4, false), (8, true)] {
+        renderer.render_pass_kept(&mut kept, &mut once, &settings, samples, read);
+    }
+    assert_eq!(kept.samples(), Some(16));
+    // Forgotten, the next pass takes the framebuffer's sums again: here
+    // cleared, so its picture is a fresh render's.
+    let mut again = Framebuffer::new(scene.width, scene.height);
+    kept.forget();
+    renderer.render_pass_kept(&mut kept, &mut again, &settings, 16, true);
+    let mut fresh = Framebuffer::new(scene.width, scene.height);
+    renderer.render_pass(&mut fresh, &settings, 16);
+    let bits = |p: &tequila_render_core::framebuffer::Pixel| {
+        [
+            p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.coverage_sum.to_bits(), p.samples,
+            p.albedo_sum.r.to_bits(), p.normal_sum.x.to_bits(), p.first_instance,
+        ]
+    };
+    let apart = |a: &Framebuffer, b: &Framebuffer| a.pixels().iter().zip(b.pixels()).filter(|(x, y)| bits(x) != bits(y) || x.sum_squared_luminance.to_bits() != y.sum_squared_luminance.to_bits()).count();
+    let (kept_apart, forgotten_apart) = (apart(&each_time, &once), apart(&fresh, &again));
+    eprintln!("kept on the card: {kept_apart} pixels apart from passes there and back; forgotten and started again: {forgotten_apart}");
+    assert_eq!(kept_apart, 0);
+    assert_eq!(forgotten_apart, 0);
+}
+
+/// The card goes on from pixels of several counts - the processor's
+/// adaptive sampling stopped the settled ones early, and the Rendered view
+/// hands the card its picture - numbering every pixel's next samples on
+/// from the most any holds (`GpuRenderer::render_pass`). Pixels holding the
+/// most get the processor's own next samples (`docs/07` D7); those stopped
+/// early get the same ones, none they hold already. Kept on the card or
+/// not, one picture. Firefly rejection off, so each pixel's samples add up
+/// alone, whatever it held.
+#[test]
+fn the_card_goes_on_from_pixels_of_several_counts() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let scene = parity::scene("grey_product").expect("the parity set has it");
+    let document = scene.document();
+    let mut environments = tequila_scene::environment::EnvironmentCache::new();
+    let environment = environments.environment(&document.environment);
+    let (snapshot, _) = snapshot(&document, environment, &mut MeshCache::new());
+    let settings = FrameSettings {
+        camera: scene.camera(&document),
+        config: document.lighting.config(),
+        scene_seed: scene.seed,
+        reject_fireflies: false,
+        clamp_direct: None,
+        clamp_indirect: None,
+    };
+    let renderer = renderer(gpu, &snapshot);
+    let width = scene.width;
+    let mut fewer = Framebuffer::new(scene.width, scene.height);
+    renderer.render_pass(&mut fewer, &settings, 8);
+    let mut more = fewer.clone();
+    renderer.render_pass(&mut more, &settings, 8);
+    // Every other pixel stopped at 8 samples, the first among them; the
+    // rest went on to 16.
+    let stopped = |i: usize| (i % width + i / width) % 2 == 0;
+    let mut uneven = more.clone();
+    for (i, (pixel, few)) in uneven.pixels_mut().iter_mut().zip(fewer.pixels()).enumerate() {
+        if stopped(i) {
+            *pixel = *few;
+        }
+    }
+    let mut went_on = uneven.clone();
+    renderer.render_pass(&mut went_on, &settings, 8);
+    let mut kept = tequila_render_gpu::transport::KeptPixels::new();
+    let mut kept_on = uneven.clone();
+    renderer.render_pass_kept(&mut kept, &mut kept_on, &settings, 8, true);
+    assert_eq!(kept.samples(), Some(24), "the card goes on from the most samples any pixel holds");
+    // The picture the pixels holding the most would have gone on to.
+    let mut all_on = more.clone();
+    renderer.render_pass(&mut all_on, &settings, 8);
+    let bits = |p: &tequila_render_core::framebuffer::Pixel| {
+        [
+            p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.coverage_sum.to_bits(), p.samples,
+            p.albedo_sum.r.to_bits(), p.normal_sum.x.to_bits(), p.first_instance,
+        ]
+    };
+    let (mut most_apart, mut kept_apart, mut worst) = (0, 0, 0.0f32);
+    for (i, (((on, kept), all), (before, most))) in went_on.pixels().iter().zip(kept_on.pixels()).zip(all_on.pixels()).zip(uneven.pixels().iter().zip(more.pixels())).enumerate() {
+        assert_eq!(on.samples, before.samples + 8, "pixel {i} holds {} samples, not its {} and the 8 added", on.samples, before.samples);
+        kept_apart += usize::from(bits(on) != bits(kept));
+        if stopped(i) {
+            // What the 8 added brought, against what the same 8 brought a
+            // pixel holding the most.
+            let added = on.sum - before.sum;
+            let same = all.sum - most.sum;
+            let scale = same.r.abs().max(same.g.abs()).max(same.b.abs()).max(1.0);
+            worst = worst.max((added.r - same.r).abs().max((added.g - same.g).abs()).max((added.b - same.b).abs()) / scale);
+        } else {
+            most_apart += usize::from(bits(on) != bits(all));
+        }
+    }
+    eprintln!("from several counts: {most_apart} pixels holding the most apart from going on alone, {kept_apart} kept on the card apart from not; the samples added where fewer were held, {worst:.2e} apart");
+    assert_eq!(most_apart, 0, "pixels holding the most did not get the processor's own next samples");
+    assert_eq!(kept_apart, 0, "kept on the card, the picture is another");
+    assert!(worst < 1e-4, "pixels stopped early did not get the samples numbered on from the most: {worst:.2e} apart");
 }
 
 /// The Headphones sample (`assets/samples/Headphones.tequila`): its five
@@ -1164,6 +1434,7 @@ fn bevel_wall(variant: usize) {
 fn a_bevel_wall_is_the_processors_picture() {
     bevel_wall(0);
 }
+
 
 #[test]
 fn another_bevel_wall_is_the_processors_picture() {

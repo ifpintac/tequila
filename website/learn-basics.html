@@ -91,10 +91,12 @@
         <p>To bring in your own model:</p>
         <ol class="steps">
           <li><strong>Choose File › Import model…</strong> (<kbd>Ctrl</kbd>+<kbd>I</kbd>), press <strong>Import</strong> in the toolbar, or drop the file on the window. Tequila reads STEP, IGES, Rhino <code>.3dm</code>, Blender <code>.blend</code> (read by Blender, so it needs Blender installed), glTF and GLB, FBX, OBJ, STL, 3MF, PLY, USD (<code>.usda</code>, <code>.usdc</code> and <code>.usdz</code>), IFC, and the model from a KeyShot scene.</li>
-          <li><strong>Wait for it to read.</strong> Big CAD files show their progress in the status bar. The model keeps its parts, names and colours, and the view frames it.</li>
-          <li><strong>Check its size.</strong> A file that doesn't say what its units are asks you once: pick the unit its numbers are in, and each choice shows how big that makes it.</li>
-          <li><strong>Stand it up if it's lying down.</strong> CAD models are often drawn with Z up. In the <strong>Scene</strong> tab, right-click the model and choose <strong>Turn › Upright (drawn Z up)</strong>.</li>
+          <li><strong>Check the Import window.</strong> It says how big the model comes in, and lets you choose where it goes (<strong>Add to this scene</strong> or a <strong>New scene</strong>), which way is up, and the unit its numbers are in: each unit shows how big that makes it.</li>
+          <li><strong>Choose the surface detail</strong> for a CAD file. <strong>Draft</strong>, <strong>Medium</strong>, <strong>High</strong> and <strong>Ultra</strong> say how finely curved surfaces are divided, and the <strong>Detail</strong> slider goes between them and past them. The line under it says roughly how many triangles that makes.</li>
+          <li><strong>Press Import.</strong> Big files show a progress bar. The model keeps its parts, names and colours, and the view frames it.</li>
+          <li><strong>Stand it up if it's still lying down.</strong> CAD models are often drawn with Z up. In the <strong>Scene</strong> tab, right-click the model and choose <strong>Turn › Upright (drawn Z up)</strong>.</li>
         </ol>
+        <figure class="tall"><img src="assets/img/learn-import.jpg" alt="The Import model window: where the model goes, the up axis, the unit, and the surfaces with the Detail slider" loading="lazy" data-zoom><figcaption>The Import window for a STEP file, with the Detail slider between High and Ultra.</figcaption></figure>
         <p>A KeyShot scene (<code>.ksp</code> or <code>.bip</code>) opened with <strong>File › Open project…</strong> becomes a whole new project with its materials, lighting, cameras and look. Imported instead, only its model comes in.</p>
         <div class="tip"><p><strong>Tip.</strong> When you drop a file, the window says what it's about to do before you let go: import a model, open a project, add a material to your library, or put a texture pack on the selected parts.</p></div>
 
@@ -141,13 +143,14 @@
         <ul>
           <li>Dropped on a part that's <em>selected</em>, a material dresses the whole selection. Dropped on a group, the whole group.</li>
           <li>Or select the parts first and <strong>double-click</strong> the ball.</li>
+          <li>To dress parts like one you've already done, right-click it and choose <strong>Copy material</strong> (<kbd>Alt</kbd>+<kbd>C</kbd>), then select the others, right-click and choose <strong>Paste material</strong> (<kbd>Alt</kbd>+<kbd>V</kbd>). Its textures and labels come too.</li>
           <li>The shelves above the balls narrow the list: <strong>Mine</strong> (your own), <strong>Favorites</strong> (click a ball's star), <strong>Recent</strong>, and <strong>In project</strong>.</li>
         </ul>
         <div class="tip"><p><strong>Good to know.</strong> Dropping the same material on five parts gives them <em>one</em> shared material, so changing it changes all five. That's usually what you want. When it isn't, see the next lesson.</p></div>
 
         <h2 id="tune">6. Tune a material</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe1dc;</i>Material tab</span></p>
-        <p>Select a part and open the <strong>Material</strong> tab. At the top is a little live render of the material, its name, and its <strong>Type</strong>: plastic, metal, paint, glass, fabric and so on. Below are the controls that type needs, usually a colour and a roughness to begin with.</p>
+        <p>Select a part and open the <strong>Material</strong> tab, or right-click the part and choose <strong>Edit material</strong>. At the top is a little live render of the material, its name, and its <strong>Type</strong>: plastic, metal, paint, glass, fabric and so on. Below are the controls that type needs, usually a colour and a roughness to begin with.</p>
         <figure><img src="assets/img/app-material.jpg" alt="The Material tab for a leather-grain plastic" loading="lazy" data-zoom><figcaption>The Material tab, with the preview ball, the type and its controls.</figcaption></figure>
         <ol class="steps">
           <li><strong>Change the colour.</strong> Click the swatch for a colour picker. What it shows is what renders.</li>
@@ -193,7 +196,8 @@
           <li><strong>Check where it saves.</strong> The line at the bottom says the folder and file name; <strong>File</strong> changes them and the format: PNG, JPEG, TIFF, EXR or PSD.</li>
           <li><strong>Press Render.</strong> The picture appears as it finishes. You can close the window and keep working: renders carry on in the background and wait in a queue.</li>
         </ol>
-        <figure><img src="assets/img/learn-render.jpg" alt="The Render window: image size, quality, denoise, and the Render button" loading="lazy" data-zoom><figcaption>The Render window. Finished renders line up along the bottom.</figcaption></figure>
+        <figure><img src="assets/img/learn-render-window.jpg" alt="The Render window mid-render: image size, quality and denoise on the left, the drone rendering on the right with zoom, fit, 1:1, pause and stop buttons under it" loading="lazy" data-zoom><figcaption>The Render window. Renders line up along the bottom.</figcaption></figure>
+        <p>The buttons under the picture help while it renders: <strong>−</strong> and <strong>+</strong> zoom (so does the wheel, about the pointer), <strong>Fit</strong> (the four corners) shows the whole picture, and <strong>1:1</strong> shows it at 100%, one pixel of the render to one pixel of the screen. <strong>Pause</strong> holds the render and the queue behind it, and nothing is lost. <strong>Stop</strong> ends it and saves the picture as it is.</p>
         <div class="tip"><p><strong>Good to know.</strong> A render never overwrites a file. If the name is taken, it adds <code>_2</code>, and the line at the bottom already shows the name it will use.</p></div>
 
         <h2 id="save">10. Save, and come back later</h2>

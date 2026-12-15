@@ -26,6 +26,23 @@ impl Harness {
         Harness::with(Needs::Compute)
     }
 
+    /// [`Harness::for_test`] for a test whose bound is tighter than the
+    /// software driver's maths: lavapipe's sin, cos, exp, log and square
+    /// roots are as loose as Vulkan allows, where real cards are far closer
+    /// to the processor's. On a software driver it skips, saying so; a real
+    /// card runs it.
+    pub fn for_card_maths() -> Option<Harness> {
+        let harness = Harness::for_test()?;
+        if harness.gpu.is_software() {
+            eprintln!(
+                "skipped: {} is a software driver, whose maths is looser than this test's bound; a graphics card runs it",
+                harness.gpu.info.name
+            );
+            return None;
+        }
+        Some(harness)
+    }
+
     pub fn with(needs: Needs) -> Option<Harness> {
         let gpu = device::for_test(needs)?;
         let tables = Tables::new(&gpu.device);

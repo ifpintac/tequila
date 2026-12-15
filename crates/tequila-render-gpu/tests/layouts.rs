@@ -71,10 +71,10 @@ fn records_have_one_layout_on_both_sides() {
             ground_illumination, light_count, light_hierarchy, lamp_flags, pixel_spread, max_transmission_bounces, shadow_glass,
             glass_flags, row_base, row_stride, background, plate_offset, plate_width, plate_height, camera_flags,
             lens_radius, focus_distance, aperture_blades, aperture_rotation, shift_x, shift_y, filter_width, filter_last,
-            _pad5, dome_radius, dome_height, dome_flatten, spectral_base, filter_table,
+            cutters, dome_radius, dome_height, dome_flatten, spectral_base, filter_table,
         }
     );
-    layout!(&module, PixelSums { sum, background, squares_high, squares_low, samples, _pad });
+    layout!(&module, PixelSums { sum, background, squares_high, squares_low, samples, first_instance, albedo, normal });
     let source = shader::source("openpbr");
     let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
     layout!(
@@ -106,7 +106,7 @@ fn records_have_one_layout_on_both_sides() {
     let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
     layout!(
         &module,
-        GpuProgram { main_start, main_end, bump_start, bump_end, constants, writes_start, writes_count, bump_here, bump_height, tangent, flags, _pad }
+        GpuProgram { main_start, main_end, bump_start, bump_end, constants, writes_start, writes_count, bump_here, bump_height, tangent, flags, placement }
     );
 }
 

@@ -214,6 +214,9 @@ pub struct SolidMaterial {
     /// patterns, and heights through a Bump node, which a shader variant
     /// computes per pixel (`procedural_gpu`).
     pub procedural: Option<Arc<crate::procedural_gpu::Generated>>,
+    /// Where the material sits on its part (`CompiledGraph::placement`),
+    /// which its patterns read the part through.
+    pub placement: Option<tequila_materials::placement::Placement>,
     /// Its labels, bottom to top: the top [`MAX_LABELS`].
     pub labels: Vec<SolidLabel>,
 }
@@ -377,9 +380,17 @@ impl SolidMaterial {
                 _ => Source::Constant,
             },
             procedural: program.and_then(|p| crate::procedural_gpu::generate(p)).map(Arc::new),
+            placement: program.and_then(|p| p.placement),
             labels: program.map(|p| labels_of(p, scene)).unwrap_or_default(),
         }
     }
+}
+
+/// A placement's rows (`Placement::inverse_rows`) as the column-major
+/// `mat3` the shader's `u_place_rows` takes.
+pub(crate) fn place_columns(placement: &tequila_materials::placement::Placement) -> [f32; 9] {
+    let r = placement.inverse_rows();
+    [r[0].x, r[1].x, r[2].x, r[0].y, r[1].y, r[2].y, r[0].z, r[1].z, r[2].z]
 }
 
 // ---- what one frame draws ----------------------------------------------------------
@@ -804,6 +815,12 @@ uniform float u_object_number;
 uniform vec3 u_object_location;
 uniform vec3 u_generated_centre;
 uniform vec3 u_generated_half;
+// Where the material sits on the part (`tequila_materials::placement`):
+// the rows taking a point of the part, in scene units less the offset, to
+// the material's, and the offset. The identity and nought where it was not
+// moved.
+uniform mat3 u_place_rows;
+uniform vec3 u_place_offset;
 
 uniform vec3 u_eye;
 uniform vec3 u_forward;
@@ -1112,10 +1129,12 @@ void main() {
     // The material's own program, written out by `procedural_gpu`.
     vec3 fs_base;
     float fs_metal, fs_rough, fs_height;
-    fs_in_object = v_object * u_object_scale;
+    // The part as its placement has the material read it (`Placement::place`):
+    // labels, drawn above, read it as it is.
+    fs_in_object = u_place_rows * (v_object * u_object_scale - u_place_offset);
     fs_in_generated = (v_object - u_generated_centre) / u_generated_half * 0.5 + 0.5;
     fs_in_uv = v_uv;
-    fs_in_object_normal = normalize(v_object_normal);
+    fs_in_object_normal = normalize(u_place_rows * normalize(v_object_normal));
     fs_in_position = v_world;
     fs_in_normal = normal;
     vec3 fs_true = normalize(cross(dFdx(v_world), dFdy(v_world)));
@@ -2042,6 +2061,9 @@ impl Gpu {
         let size = |h: f32| if h == 0.0 { 1.0 } else { h.max(1e-5) };
         gl.uniform_3_f32(location("u_generated_centre").as_ref(), centre.x, centre.y, centre.z);
         gl.uniform_3_f32(location("u_generated_half").as_ref(), size(half.x), size(half.y), size(half.z));
+        let placement = self.materials.get(instance.material.index()).and_then(|m| m.placement).unwrap_or_default();
+        gl.uniform_matrix_3_f32_slice(location("u_place_rows").as_ref(), false, &place_columns(&placement));
+        gl.uniform_3_f32(location("u_place_offset").as_ref(), placement.offset.x, placement.offset.y, placement.offset.z);
     }
 
     /// A Volume Map's grid for this part, fitted to its bounding box, or
@@ -3043,6 +3065,35 @@ unsafe fn upload_volume(gl: &glow::Context, grid: &Arc<tequila_texture::volume::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Solid view places a material as the renderers do: the matrix it
+    /// hands the shader, read column by column as GLSL reads a mat3, takes a
+    /// point of the part where `Placement::to_material` takes it, and a
+    /// material's placement reaches what the Solid view draws it with.
+    #[test]
+    fn the_solid_view_places_a_material_as_the_renderers_do() {
+        use tequila_core::math::vec3;
+        use tequila_materials::placement::Placement;
+        let placement = Placement { offset: vec3(0.01, -0.02, 0.005), turn: vec3(15.0, -40.0, 70.0), scale: 2.5 };
+        let c = place_columns(&placement);
+        for q in [vec3(0.1, 0.2, 0.3), vec3(-0.05, 0.0, 0.4)] {
+            let d = q - placement.offset;
+            let glsl = vec3(c[0], c[1], c[2]) * d.x + vec3(c[3], c[4], c[5]) * d.y + vec3(c[6], c[7], c[8]) * d.z;
+            assert!((glsl - placement.to_material(q)).length() < 1e-6, "{glsl:?} != {:?}", placement.to_material(q));
+        }
+
+        let mut graph = tequila_materials::graph::MaterialGraph::from_material(tequila_materials::material_type::MaterialType::Plastic.defaults());
+        graph.placement = placement;
+        let program = graph.compile().expect("compiles");
+        let scene = SceneSnapshot::new(
+            Vec::new(),
+            Vec::new(),
+            vec![graph.material().clone()],
+            Arc::new(tequila_render_core::environment::Environment::uniform(Spectrum::splat(0.5))),
+        )
+        .with_programs(vec![Some(Arc::new(program))], Arc::new(tequila_render_core::shade::TextureTable::new()));
+        assert_eq!(SolidMaterial::of(&scene, 0).placement, Some(placement));
+    }
 
     /// Material Preview's environment: a uniform sky gives a uniform map,
     /// and irradiance pi times its radiance from every direction, as a

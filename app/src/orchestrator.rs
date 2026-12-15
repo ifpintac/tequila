@@ -288,6 +288,10 @@ pub enum EngineNote {
     /// Cycles on `engine` could not render, so the viewport uses Tequila's
     /// own renderer, on the processor: why, in Cycles' words.
     FellBack { engine: tequila_scene::render::RenderEngine, why: String },
+    /// Cycles renders the view on a stand-in - "CUDA", "the processor" -
+    /// while the graphics card's kernels are built, and moves to the card
+    /// once they are (`tequila_render_cycles::prepare`).
+    StandingIn(String),
 }
 
 struct Shared {
@@ -343,6 +347,10 @@ struct Shared {
     /// put up (see the render thread's loop).
     #[cfg(test)]
     handed_early: AtomicU64,
+    /// A test's: the card's Cycles kernels are taken to be still being
+    /// built, so the view stands in (`tequila_render_cycles::prepare`).
+    #[cfg(test)]
+    kernels_building: AtomicBool,
 }
 
 /// Owns the render thread.
@@ -382,6 +390,8 @@ impl Orchestrator {
             let_go: AtomicBool::new(false),
             #[cfg(test)]
             handed_early: AtomicU64::new(0),
+            #[cfg(test)]
+            kernels_building: AtomicBool::new(false),
         });
 
         let worker = shared.clone();
@@ -541,6 +551,14 @@ impl Orchestrator {
     pub fn handed_early(&self) -> u64 {
         self.shared.handed_early.load(Ordering::Acquire)
     }
+
+    /// Take the card's Cycles kernels to be still being built, or not: the
+    /// view stands in while they are.
+    #[cfg(test)]
+    pub fn kernels_building(&self, building: bool) {
+        self.shared.kernels_building.store(building, Ordering::Release);
+        self.shared.wake();
+    }
 }
 
 /// Set when the render thread had not stopped as the application quit
@@ -599,6 +617,28 @@ struct Built {
     /// Whether the picture showing is the framebuffer's, denoised: until
     /// the next denoise is due, it is not covered by a noisier one.
     clean: bool,
+    /// Whether the framebuffer's last samples are the graphics card's
+    /// (Tequila's renderer there, `crate::card::CardView`).
+    card: bool,
+    /// Whether the card holds the framebuffer's sums (`docs/07` R4.6):
+    /// nothing else has changed it since the card's last call. And when
+    /// the card last brought them back.
+    card_kept: bool,
+    card_read: Instant,
+    /// Whether the card took the framebuffer over from pixels of several
+    /// counts, numbering its samples on from the most any held
+    /// (`GpuRenderer::render_pass`): the processor, numbering each pixel's
+    /// from its own count, would draw some a second time.
+    card_uneven: bool,
+    /// The card brought its sums back for a picture, which is due.
+    card_due: bool,
+    /// The samples of the card's last picture, how much of it had settled
+    /// (`Framebuffer::converged_fraction`) and when that was worked out:
+    /// over a view's every pixel each costs 10 and 110 ms at 1920 x 1080,
+    /// too much for each of the card's calls.
+    card_shown: u32,
+    card_settled: f32,
+    card_settled_at: Instant,
 }
 
 fn render_loop(shared: Arc<Shared>) {
@@ -647,12 +687,26 @@ fn render_loop(shared: Arc<Shared>) {
     // Whether the view says what Cycles is doing because a change's picture
     // is late (`CyclesView::overdue`), to take it down with the picture.
     let mut cycles_noted = false;
+    // Whether the Cycles view is a stand-in's while the card's kernels are
+    // built, and the samples of its last picture put up, with the request
+    // it answered. Moved to the card with nothing changed since, that
+    // picture is kept up - its samples, the request and the look it
+    // answered - until the card's has as many: started again at once, the
+    // stand-in's finished picture of the Headphones, 1,008 samples, went
+    // to 1 as the view moved to OptiX.
+    let mut cycles_stood_in = false;
+    let mut cycles_shown: Option<(u32, u64)> = None;
+    let mut cycles_kept: Option<(u32, u64, u64)> = None;
     // Tequila's floor reflection under Cycles, refined a sample a frame
     // alongside it, a layer for each view it goes over.
     let mut floors = crate::cycles_view::FloorLayers::default();
     // Since when the viewport has shown something other than the Cycles view
     // it still keeps; let go after `CYCLES_KEPT`.
     let mut cycles_away: Option<Instant> = None;
+    // Tequila's renderer on the graphics card, for a Rendered view on it
+    // (`docs/07` R4.3, R4.4): got ready for each scene beside the processor,
+    // which draws the view meanwhile. Let go as the Cycles view is.
+    let mut card_view = crate::card::CardView::new();
     let say = |note: Option<EngineNote>| {
         let mut current = shared.engine_note.lock().unwrap();
         if *current != note {
@@ -673,7 +727,10 @@ fn render_loop(shared: Arc<Shared>) {
     while shared.running.load(Ordering::Acquire) {
         shared.keeps_cycles.store(cycles.is_some(), Ordering::Release);
         {
-            let label = cycles.as_ref().map(|view| view.devices_label().to_string()).unwrap_or_default();
+            let label = match cycles.as_ref() {
+                Some(view) => view.devices_label().to_string(),
+                None => card_view.card().to_string(),
+            };
             let mut said = shared.view_devices.lock().unwrap();
             if *said != label {
                 *said = label;
@@ -692,7 +749,7 @@ fn render_loop(shared: Arc<Shared>) {
             // this is the `Dirty::Display` row of §9.3, and it is what makes
             // dragging an exposure slider instant regardless of scene size.
             if let Some(built) = built.as_mut() {
-                let engine = made_by(&built.request, cycles.is_some());
+                let engine = made_by(&built.request, cycles.is_some(), built.card);
                 publish(
                     &shared,
                     built,
@@ -728,6 +785,7 @@ fn render_loop(shared: Arc<Shared>) {
             if let Some(gpu) = gpu_denoiser.take() {
                 gpu.release();
             }
+            card_view.let_go();
             warmed = None;
             cycles_away = None;
         }
@@ -772,7 +830,7 @@ fn render_loop(shared: Arc<Shared>) {
                     (Some(gpu), tequila_scene::render::RenderEngine::CyclesGpu) if on_cycles => Some(gpu.as_ref() as &dyn tequila_denoise::Denoise),
                     _ => cpu_denoiser,
                 };
-                publish(&shared, state, style, &display, &selection, view_denoiser, denoise, made_by(&state.request, on_cycles));
+                publish(&shared, state, style, &display, &selection, view_denoiser, denoise, made_by(&state.request, on_cycles, state.card));
                 cycles_clean = denoise && on_cycles;
                 if denoise {
                     cycles_denoised_at = Instant::now();
@@ -792,7 +850,7 @@ fn render_loop(shared: Arc<Shared>) {
             // denoiser, made the first time such a view is asked for, denoises
             // its frames, and lets a still view be traced at the screen's own
             // pixels (`RenderRequest::traced_size`).
-            if request.shading == Shading::Rendered && request.engine == tequila_scene::render::RenderEngine::Tequila && gpu_denoiser.is_none() {
+            if request.shading == Shading::Rendered && request.engine.is_tequila() && gpu_denoiser.is_none() {
                 gpu_denoiser = tequila_denoise::GpuDenoiser::shared().ok();
             }
             let sharp = gpu_denoiser.is_some();
@@ -823,7 +881,20 @@ fn render_loop(shared: Arc<Shared>) {
         // The devices chosen for the view, as Cycles takes them: found the
         // first time, when Cycles is loaded for the view anyway.
         let plan = on_cycles.then(|| crate::render_devices::cycles_plan(engine, &state.request.devices, tequila_render_core::devices::Use::View));
-        let wanted = plan.as_ref().map(|plan| (engine, plan.device.clone()));
+        // While the card's kernels are built - minutes the first time a
+        // version of Cycles meets an RTX card or a Mac, with nothing on
+        // screen - the view renders on a stand-in that needs none, and
+        // moves to the card once they are (`tequila_render_cycles::prepare`).
+        #[cfg(test)]
+        let pretended = |device: &str| shared.kernels_building.load(Ordering::Acquire) && tequila_render_cycles::prepare::builds_kernels(device);
+        #[cfg(not(test))]
+        let pretended = |_: &str| false;
+        let standing_in = plan.as_ref().filter(|plan| tequila_render_cycles::prepare::standing_in(&plan.device) || pretended(&plan.device)).map(|plan| {
+            let stand_in = tequila_render_cycles::prepare::stand_in(&plan.device);
+            (stand_in.clone(), if stand_in == "CPU" { "the processor".to_string() } else { "CUDA".to_string() })
+        });
+        let resting = standing_in.as_ref().map(|(_, on)| EngineNote::StandingIn(on.clone()));
+        let wanted = plan.as_ref().map(|plan| (engine, standing_in.as_ref().map_or_else(|| plan.device.clone(), |(device, _)| device.clone())));
         if on_cycles && cycles_failed == wanted {
             say(Some(EngineNote::FellBack { engine, why: cycles_why.clone() }));
         } else if !on_cycles {
@@ -832,11 +903,22 @@ fn render_loop(shared: Arc<Shared>) {
         if let Some(plan) = plan.filter(|_| cycles_failed != wanted) {
             cycles_away = None;
             if cycles.as_ref().map(|view| (view.engine(), view.device().to_string())) != wanted {
+                // From the stand-in to the card, nothing changed since its
+                // last picture: that picture stays up until the card's has
+                // as many samples (below).
+                let to_card = cycles_stood_in && standing_in.is_none() && cycles.as_ref().is_some_and(|view| view.engine() == engine);
+                cycles_kept = cycles_shown.filter(|&(_, request)| to_card && request == seen_request).map(|(samples, request)| (samples, request, seen_style));
+                cycles_shown = None;
+                cycles_stood_in = standing_in.is_some();
                 // The old session ends before the new one starts: the two
                 // never hold the graphics card at once.
                 cycles = None;
                 cycles_frames = 0;
-                match crate::profile::time("render: start cycles", || crate::cycles_view::CyclesView::on(engine, plan)) {
+                let started = match standing_in {
+                    Some(_) => crate::profile::time("render: start cycles", || crate::cycles_view::CyclesView::standing_in(engine, &plan)),
+                    None => crate::profile::time("render: start cycles", || crate::cycles_view::CyclesView::on(engine, plan)),
+                };
+                match started {
                     Ok(view) => {
                         cycles = Some(view);
                         shared.keeps_cycles.store(true, Ordering::Release);
@@ -915,7 +997,9 @@ fn render_loop(shared: Arc<Shared>) {
                 // Before the first picture, and whenever a change's picture is
                 // late: a kernel compile after a material change kept the
                 // picture before on screen for minutes, saying nothing.
-                Ok(doing) if cycles_frames == 0 || view.overdue() => {
+                // Not while the stand-in's picture is kept up: nothing the
+                // person asked for waits.
+                Ok(doing) if (cycles_frames == 0 || view.overdue()) && !cycles_kept.is_some_and(|(_, request, look)| (request, look) == (seen_request, seen_style)) => {
                     say(Some(EngineNote::Preparing(doing)));
                     cycles_noted = true;
                 }
@@ -924,7 +1008,7 @@ fn render_loop(shared: Arc<Shared>) {
             match crate::profile::time("render: cycles frame", || view.take_frame(&mut state.framebuffer)) {
                 Some(frame) => {
                     if cycles_frames == 0 || cycles_noted {
-                        say(None);
+                        say(resting.clone());
                         cycles_noted = false;
                     }
                     cycles_frames += 1;
@@ -957,6 +1041,16 @@ fn render_loop(shared: Arc<Shared>) {
                         if was_still && newer.is_some() {
                             continue;
                         }
+                    }
+                    // The stand-in's picture stays up until the card's has
+                    // as many samples - as many as the view takes, at most -
+                    // while nothing changes.
+                    if let Some((samples, request, look)) = cycles_kept {
+                        if (request, look) == (seen_request, seen_style) && frame.samples < samples.min(view.traced_samples()) {
+                            continue;
+                        }
+                        crate::view_timing::trace(format_args!("the stand-in's picture of {samples} samples gave way at the card's {}", frame.samples));
+                        cycles_kept = None;
                     }
                     let moving = view.navigating() || state.request.interacting;
                     let at_full_size = (frame.width, frame.height) == view.full_size();
@@ -1060,6 +1154,7 @@ fn render_loop(shared: Arc<Shared>) {
                     };
                     let clean = denoised.is_some();
                     publish_denoised(&shared, state, style, &display, &selection, denoised, engine, began);
+                    cycles_shown = Some((frame.samples, seen_request));
                     if clean {
                         cycles_denoised_at = Instant::now();
                         cycles_clean = true;
@@ -1101,10 +1196,16 @@ fn render_loop(shared: Arc<Shared>) {
         // model was deleted. A quick look at Solid and back keeps both, and
         // the picture.
         let rendered = state.request.shading == Shading::Rendered;
-        if cycles.is_some() || (gpu_denoiser.is_some() && !rendered) {
+        // What the card holds for a Rendered view drawn there, while the
+        // viewport shows anything else.
+        let card_away = card_view.holds() && !(rendered && state.request.engine == tequila_scene::render::RenderEngine::TequilaGpu);
+        if cycles.is_some() || card_away || (gpu_denoiser.is_some() && !rendered) {
             let away = *cycles_away.get_or_insert_with(Instant::now);
             if away.elapsed() >= CYCLES_KEPT {
                 cycles_away = None;
+                if card_away {
+                    card_view.let_go();
+                }
                 if cycles.take().is_some() {
                     shared.keeps_cycles.store(false, Ordering::Release);
                     cycles_frames = 0;
@@ -1211,14 +1312,117 @@ fn render_loop(shared: Arc<Shared>) {
             // the view showed nothing until the mouse stopped.
             let still = !state.schedule.is_interactive();
             let given_up = || still && (news(&shared, seen_request) || shared.style_generation.load(Ordering::Acquire) != seen_style);
-            let whole = crate::profile::time("render: trace", || render_pass_until(
-                state.intersector.as_ref(),
-                &mut state.framebuffer,
-                &state.context,
-                &state.schedule,
-                samples,
-                &given_up,
-            ));
+            // On the graphics card, where the engine is Tequila's there and
+            // the card draws this as the processor does (`docs/07` R4.3); on
+            // the processor until the card is ready for the scene, set up
+            // beside it (R4.4), and where the card would draw it otherwise
+            // or failed, which the view says.
+            let on_card = state.request.engine == tequila_scene::render::RenderEngine::TequilaGpu && {
+                let size = (state.framebuffer.width, state.framebuffer.height);
+                match crate::profile::time("card: state", || card_view.state(&state.request.scene, &state.context, size, &state.request.devices)) {
+                    crate::card::ViewCard::Draws => {
+                        say(None);
+                        true
+                    }
+                    // Said once it takes over a second: the first time on a
+                    // machine, the card builds its kernel.
+                    crate::card::ViewCard::Preparing(waited) => {
+                        say((waited >= Duration::from_secs(1)).then(|| EngineNote::Preparing("Getting the graphics card ready".to_string())));
+                        false
+                    }
+                    crate::card::ViewCard::Refused(why) => {
+                        say(Some(EngineNote::FellBack { engine: tequila_scene::render::RenderEngine::TequilaGpu, why }));
+                        false
+                    }
+                }
+            };
+            let whole = if on_card {
+                // The card goes on from the processor's samples, past a pass
+                // of the processor's given up or its adaptive sampling too:
+                // each pixel's next are numbered on from the most any holds,
+                // so none draws one twice (`GpuRenderer::render_pass`).
+                // Started again, the Headphones' view fell from 44 samples
+                // to 1 as the card took over, 29 s in.
+                if !state.card_kept {
+                    let most = state.framebuffer.max_samples();
+                    state.card_uneven = state.framebuffer.pixels().iter().any(|p| p.samples != most);
+                    state.card_settled = state.framebuffer.converged_fraction();
+                    state.card_shown = most;
+                }
+                let held = match card_view.samples().filter(|_| state.card_kept) {
+                    Some(held) => held,
+                    None => state.framebuffer.max_samples(),
+                };
+                // Done: every pixel settled, as the processor's adaptive
+                // sampling would leave it, or as many samples as the view
+                // takes. The card rests until something changes, the
+                // picture showing its last samples, and the view goes on up
+                // its sizes.
+                let adaptive = state.schedule.adaptive_sampling_active(held);
+                let done = held >= CARD_VIEW_SAMPLES || (adaptive && state.card_kept && state.card_settled >= 1.0);
+                if done && held == state.card_shown {
+                    advance_schedule(state);
+                    wait_for_news(&shared, seen_request, seen_style, Duration::from_millis(100));
+                    continue;
+                }
+                // The sums stay on the card between calls and come back for a
+                // picture: each of a moving view's and of a size's first few,
+                // then as often as the Cycles view's - every 150 ms over its
+                // first 32 samples and every second after - so that bringing
+                // them back and denoising them takes little of the card's time.
+                let samples = if done { 0 } else { card_view.next_samples(held, !still, CARD_VIEW_SAMPLES - held) };
+                let every = if held < 32 { CARD_VIEW_EARLY } else { CARD_VIEW_LATE };
+                let read_back = done || !still || held < 4 || state.card_read.elapsed() >= every;
+                let fresh = !state.card_kept;
+                match crate::profile::time("render: card", || card_view.render(&state.request.scene, &mut state.framebuffer, &state.context, samples, fresh, read_back)) {
+                    Ok(_) => {
+                        state.card = true;
+                        state.card_kept = true;
+                        if !read_back {
+                            advance_schedule(state);
+                            continue;
+                        }
+                        // A picture of these samples is due: the card brought
+                        // them back for one.
+                        state.card_due = true;
+                        state.card_shown = held + samples;
+                        // How settled each pixel is, as the processor's pass
+                        // works it out, for the view to say and to stop by:
+                        // once a second at most, and at the last samples.
+                        let settle = state.card_settled_at.elapsed() >= CARD_VIEW_LATE || held + samples >= CARD_VIEW_SAMPLES;
+                        if settle && state.schedule.adaptive_sampling_active(held + samples) {
+                            let threshold = state.context.config.adaptive_sampling_threshold;
+                            state.card_settled = crate::profile::time("card: retire", || settle_on_card(&mut state.framebuffer, threshold, held + samples));
+                            state.card_settled_at = Instant::now();
+                        }
+                        true
+                    }
+                    Err(why) => {
+                        eprintln!("Tequila: {why}, so the processor draws the view");
+                        say(Some(EngineNote::FellBack { engine: tequila_scene::render::RenderEngine::TequilaGpu, why }));
+                        state.card_kept = false;
+                        // The card's samples numbered on from the most any
+                        // pixel held: the processor's could be some of them
+                        // again, so its picture starts afresh.
+                        if std::mem::take(&mut state.card_uneven) {
+                            state.framebuffer.clear();
+                            state.clean = false;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                state.card = false;
+                state.card_kept = false;
+                crate::profile::time("render: trace", || render_pass_until(
+                    state.intersector.as_ref(),
+                    &mut state.framebuffer,
+                    &state.context,
+                    &state.schedule,
+                    samples,
+                    &given_up,
+                ))
+            };
             if !whole {
                 continue;
             }
@@ -1229,9 +1433,9 @@ fn render_loop(shared: Arc<Shared>) {
             // noisier one going over it: with a cadence of four, a still
             // view flickered from clean to grainy and back.
             let samples_now = state.framebuffer.min_samples();
-            let due = samples_now <= 1 || state.schedule.should_denoise_every(samples_now, state.request.denoise_cadence);
+            let due = samples_now <= 1 || std::mem::take(&mut state.card_due) || state.schedule.should_denoise_every(samples_now, state.request.denoise_cadence);
             let denoise = state.request.denoise && due;
-            let tequila = tequila_scene::render::RenderEngine::Tequila;
+            let tequila = made_by(&state.request, false, state.card);
             let still = !state.schedule.is_interactive() && state.schedule.resolution_divisor == 1;
             if state.request.denoise && !due && state.clean {
                 // Kept as it is.
@@ -1240,14 +1444,15 @@ fn render_loop(shared: Arc<Shared>) {
                 // moment the camera moves: at a large view's size it takes
                 // a fifth of a second, which the move's first picture waited for.
                 let began = Instant::now();
-                let (buffers, settings) = denoise_input(state);
+                let (buffers, settings) = crate::profile::time("publish: guides", || denoise_input(state));
                 let finished = crate::profile::time("publish: denoise", || finisher.denoise(gpu.clone(), buffers, settings, &given_up));
                 let Ok(denoised) = finished else {
                     crate::view_timing::trace(format_args!("denoise given up after {:.1} ms", began.elapsed().as_secs_f64() * 1000.0));
                     continue;
                 };
                 state.clean = denoised.is_some();
-                publish_denoised(&shared, state, style, &display, &selection, denoised, tequila, began);
+                crate::profile::time("publish: picture", || publish_denoised(&shared, state, style, &display, &selection, denoised, tequila, began));
+                state.card_read = Instant::now();
                 // The smaller sizes the next move and stop will want, made
                 // ready now while the view is still: committing a size's
                 // filters took a third of a second, which the first move of
@@ -1275,27 +1480,56 @@ fn render_loop(shared: Arc<Shared>) {
                 };
                 publish(&shared, state, style, &display, &selection, view_denoiser, denoise, tequila);
                 state.clean = denoise && view_denoiser.is_some();
+                state.card_read = Instant::now();
             }
         }
 
-        // Advance the progressive schedule. While the user is interacting the
-        // schedule is pinned to the fast path; once they stop, it climbs the
-        // resolution ladder.
-        if state.request.interacting {
-            state.schedule.interrupt();
-        } else {
-            let idle = state.started.elapsed().as_millis() as u64;
-            let previous = state.schedule.resolution_divisor;
-            state.schedule.update(idle);
-            if state.schedule.resolution_divisor != previous {
-                // A resolution step restarts accumulation, which §9.2 notes is
-                // cheap: only a few samples are lost.
-                let (width, height) = state.request.traced_size(state.sharp);
-                let (w, h) = state.schedule.render_resolution(width, height);
-                state.framebuffer.resize(w, h);
-                state.framebuffer.clear();
-                state.clean = false;
-            }
+        advance_schedule(state);
+    }
+}
+
+/// The card judging again which pixels of its view have settled
+/// (`Framebuffer::update_adaptive_retirement`), for the view to say and to
+/// stop by, and how much has, after: the card adds to every pixel whether
+/// settled or not. A pixel holding fewer than `count`, the samples of the
+/// rest, is one the processor settled before the card took over (the card
+/// numbering on from the most any held): it stays settled. Woken, it set
+/// the view's count - the least-sampled pixel not settled - back for
+/// nothing, from 64 samples to 29 as the card took the Headphones over; the
+/// processor catches its woken pixels up instead (`render_pass`), which the
+/// card, adding to all at once, cannot.
+fn settle_on_card(framebuffer: &mut Framebuffer, threshold: f32, count: u32) -> f32 {
+    let woken = framebuffer.update_adaptive_retirement(threshold, 16);
+    let pixels = framebuffer.pixels_mut();
+    for i in woken {
+        if pixels[i].samples < count {
+            pixels[i].retired = true;
+        }
+    }
+    framebuffer.converged_fraction()
+}
+
+/// Advance the progressive schedule. While the user is interacting the
+/// schedule is pinned to the fast path; once they stop, it climbs the
+/// resolution ladder.
+fn advance_schedule(state: &mut Built) {
+    if state.request.interacting {
+        state.schedule.interrupt();
+    } else {
+        let idle = state.started.elapsed().as_millis() as u64;
+        let previous = state.schedule.resolution_divisor;
+        state.schedule.update(idle);
+        if state.schedule.resolution_divisor != previous {
+            // A resolution step restarts accumulation, which §9.2 notes is
+            // cheap: only a few samples are lost.
+            let (width, height) = state.request.traced_size(state.sharp);
+            let (w, h) = state.schedule.render_resolution(width, height);
+            state.framebuffer.resize(w, h);
+            state.framebuffer.clear();
+            state.clean = false;
+            state.card_kept = false;
+            state.card_shown = 0;
+            state.card_settled = 0.0;
         }
     }
 }
@@ -1316,6 +1550,18 @@ impl Shared {
 /// starting Cycles again: its kernels are cached, and the scene is sent again
 /// (three seconds for a model of a million triangles on an M-series Mac).
 const CYCLES_KEPT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(10) };
+
+/// How often a still Rendered view drawn on the graphics card brings its
+/// sums back for a picture, over its first 32 samples and after, as the
+/// Cycles view's pictures come (`cycles_wait`): each costs 166 MB from the
+/// card at 1920 x 1080, and a denoise.
+const CARD_VIEW_EARLY: Duration = Duration::from_millis(150);
+const CARD_VIEW_LATE: Duration = Duration::from_secs(1);
+
+/// The most samples the graphics card adds to a still Rendered view: the
+/// card samples every pixel, where the processor's adaptive sampling leaves
+/// the settled ones, so it rests here or once every pixel has settled.
+const CARD_VIEW_SAMPLES: u32 = 4096;
 
 /// Sleep until a request or a style change arrives, or `timeout` passes.
 ///
@@ -1429,6 +1675,14 @@ fn rebuild(mut previous: Option<Built>, request: RenderRequest, device: &Arc<Dev
         first_pixel_ms: None,
         asked: request.submitted,
         clean: false,
+        card: false,
+        card_kept: false,
+        card_read: Instant::now(),
+        card_uneven: false,
+        card_due: false,
+        card_shown: 0,
+        card_settled: 0.0,
+        card_settled_at: Instant::now(),
         request,
         sharp,
         intersector,
@@ -1524,12 +1778,17 @@ fn outline_selection(
 
 /// Tone-map the accumulation buffer and hand it to the UI.
 /// The engine a frame for `request` is made by: the one asked for when it
-/// is Cycles and Cycles is running, otherwise Tequila's own renderer.
-fn made_by(request: &RenderRequest, on_cycles: bool) -> tequila_scene::render::RenderEngine {
-    if on_cycles && request.shading == Shading::Rendered && request.engine.is_cycles() {
+/// is Cycles and Cycles is running, or Tequila's on the graphics card and
+/// the card made it (`on_card`), otherwise Tequila's on the processor.
+fn made_by(request: &RenderRequest, on_cycles: bool, on_card: bool) -> tequila_scene::render::RenderEngine {
+    use tequila_scene::render::RenderEngine;
+    let rendered = request.shading == Shading::Rendered;
+    if on_cycles && rendered && request.engine.is_cycles() {
         request.engine
+    } else if on_card && rendered && request.engine == RenderEngine::TequilaGpu {
+        RenderEngine::TequilaGpu
     } else {
-        tequila_scene::render::RenderEngine::Tequila
+        RenderEngine::Tequila
     }
 }
 
@@ -2299,6 +2558,71 @@ mod tests {
         assert_eq!(next.data[0], 2.0, "the picture asked for, not the one given up");
     }
 
+    /// A still Rendered view on Tequila's renderer on the processor keeps
+    /// adding samples past 16, where adaptive sampling begins: each picture
+    /// it puts up has more than the one before.
+    ///
+    /// The Headphones sample stopped there. A pixel that settled at 16 and
+    /// was woken by a noisy neighbour came back with its 16, and was given
+    /// only as many more each pass as the pixels that never settled: the
+    /// count shown, the fewest any pixel still sampling has, said 16 for as
+    /// long as anyone watched (nine passes, 12 s, at the window's 1920x1079),
+    /// while the picture refined under it, and trailed the picture by 20
+    /// samples and more after. Woken pixels now catch up with the rest in
+    /// the pass that wakes them (`tequila_render_cpu::render_pass`).
+    ///
+    /// The sample itself, small: the demo scene settles no pixel at all. The
+    /// renderer is deterministic, so where its pixels wake is the same each
+    /// run - here, seven pictures of 16 in a row before the fix.
+    #[test]
+    fn a_still_rendered_view_on_the_processor_keeps_adding_samples_past_16() {
+        let mut req = headphones_request(320, 180);
+        assert!(req.config.adaptive_sampling_threshold > 0.0, "the sample is lit to sample adaptively");
+        // A picture after every pass: denoised, only those a denoise is due
+        // for would go up.
+        req.denoise = false;
+        let renderer = Orchestrator::new();
+        renderer.submit(req);
+        let mut seen = 0;
+        let mut shown: Vec<u32> = Vec::new();
+        let mut settled = 0.0;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while shown.last().is_none_or(|&samples| samples < 48) {
+            assert!(Instant::now() < deadline, "the view did not get to 48 samples: {shown:?}");
+            if let Some(image) = renderer.take_image(&mut seen).filter(|image| image.resolution_divisor == 1) {
+                shown.push(image.samples);
+                settled = image.converged_fraction;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(shown.windows(2).all(|pair| pair[1] > pair[0]), "a picture with no more samples than the one before it: {shown:?}");
+        assert!(settled > 0.3, "adaptive sampling settled {:.0}% of the pixels, too few for this to say anything", settled * 100.0);
+    }
+
+    /// The Headphones sample as the window asks for it in a still Rendered
+    /// view on Tequila's renderer: its scene, camera and lighting.
+    fn headphones_request(width: usize, height: usize) -> RenderRequest {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/samples/Headphones.tequila");
+        let document = tequila_format::load(&path).expect("the Headphones sample").document;
+        let mut environments = tequila_scene::environment::EnvironmentCache::new();
+        let environment = environments.environment(&document.environment);
+        let (mut scene, _) = tequila_scene::snapshot::snapshot(&document, environment, &mut tequila_scene::snapshot::MeshCache::new());
+        scene.background = environments.background(&document.environment);
+        let mut config = document.lighting.config();
+        config.spectral = document.render.spectral;
+        RenderRequest {
+            camera: document.cameras.active().camera,
+            width,
+            height,
+            config,
+            scene: Arc::new(scene),
+            reject_fireflies: document.render.reject_fireflies,
+            clamp_indirect: document.render.clamp_indirect,
+            clamp_direct: document.render.clamp_direct,
+            ..request()
+        }
+    }
+
     fn request() -> RenderRequest {
         // The demo scene, which is still the fastest way to get real geometry
         // in front of the renderer in a test.
@@ -2329,6 +2653,261 @@ mod tests {
             pixels_per_point: 1.0,
             checker: None,
             submitted: Instant::now(),
+        }
+    }
+
+    /// Whether this computer has no card Tequila's renderer can use there,
+    /// which skips a test of the view on it, said; unless
+    /// `TEQUILA_REQUIRE_RAY_QUERIES` asks for one.
+    fn no_card() -> bool {
+        match crate::card::card_here() {
+            Ok(_) => false,
+            Err(why) if std::env::var("TEQUILA_REQUIRE_RAY_QUERIES").is_ok_and(|v| v == "1") => panic!("TEQUILA_REQUIRE_RAY_QUERIES is set and {why}"),
+            Err(why) => {
+                eprintln!("skipped: {why}");
+                true
+            }
+        }
+    }
+
+    /// The view's tests on the card one at a time: they set how its set-up
+    /// and its calls behave (`crate::card::VIEW_SETUP_DELAY`,
+    /// `VIEW_SETUP_HELD`, `VIEW_FAILS`).
+    static CARD_VIEW_TESTS: Mutex<()> = Mutex::new(());
+
+    /// A view test's turn on the card, which puts how the card behaves back
+    /// as it was however the test ends.
+    struct CardTurn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl CardTurn {
+        fn take() -> CardTurn {
+            let turn = CardTurn(CARD_VIEW_TESTS.lock().unwrap_or_else(|e| e.into_inner()));
+            turn.reset();
+            turn
+        }
+
+        fn reset(&self) {
+            *crate::card::VIEW_SETUP_DELAY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            crate::card::VIEW_SETUP_HELD.store(false, Ordering::Release);
+            crate::card::VIEW_FAILS.store(false, Ordering::Release);
+        }
+    }
+
+    impl Drop for CardTurn {
+        fn drop(&mut self) {
+            self.reset();
+        }
+    }
+
+    /// The demo scene in a Rendered view of Tequila's renderer on the card,
+    /// denoising off, so its pictures are the samples' own.
+    fn card_request() -> RenderRequest {
+        let mut req = request();
+        req.width = 96;
+        req.height = 64;
+        req.denoise = false;
+        req.engine = tequila_scene::render::RenderEngine::TequilaGpu;
+        req
+    }
+
+    /// The mean of a picture's colour, as displayed.
+    fn mean_level(image: &DisplayImage) -> f64 {
+        image.pixels.chunks_exact(4).map(|p| f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])).sum::<f64>() / (image.pixels.len() / 4 * 3).max(1) as f64
+    }
+
+    /// The pictures of `renderer` until `done` says so of one, which is
+    /// handed back, with every one before it.
+    fn pictures_until(renderer: &Orchestrator, seconds: u64, done: impl Fn(&DisplayImage) -> bool) -> (DisplayImage, Vec<(Instant, DisplayImage)>) {
+        let mut seen = 0;
+        let mut before = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            if let Some(image) = renderer.take_image(&mut seen) {
+                if done(&image) {
+                    return (image, before);
+                }
+                before.push((Instant::now(), image));
+            }
+            assert!(Instant::now() < deadline, "no such picture in {seconds} s; the last {:?}, the note {:?}", before.last().map(|(_, i)| (i.engine, i.samples, i.width)), renderer.engine_note());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Tequila's renderer on the card draws the Rendered view (`docs/07`
+    /// R4.3), and its picture is the processor's: the demo scene still at
+    /// its full size, the mean level of each against the other's.
+    #[test]
+    fn the_card_draws_the_rendered_view() {
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        let renderer = Orchestrator::new();
+        renderer.submit(card_request());
+        let (card, _) = pictures_until(&renderer, 120, |i| i.engine == tequila_scene::render::RenderEngine::TequilaGpu && i.width == 96 && i.samples >= 64);
+        assert_eq!(renderer.view_devices(), crate::card::card_here().clone().unwrap(), "the view names the card it is drawn on");
+        drop(renderer);
+        let processor = Orchestrator::new();
+        let mut req = card_request();
+        req.engine = tequila_scene::render::RenderEngine::Tequila;
+        processor.submit(req);
+        let (on_processor, _) = pictures_until(&processor, 120, |i| i.width == 96 && i.samples >= 64);
+        let (a, b) = (mean_level(&card), mean_level(&on_processor));
+        println!("the card's view {a:.2} at {} samples, the processor's {b:.2} at {}", card.samples, on_processor.samples);
+        assert!((a - b).abs() < 1.5, "the card's view is not the processor's picture: {a:.2} against {b:.2}");
+    }
+
+    /// Never a silent wait (`docs/07` R4.4): with the card a long while
+    /// getting ready, the processor's picture is up within a second, the
+    /// view says the card is being got ready once it has taken over one,
+    /// and the card takes the view over when it is.
+    #[test]
+    fn the_processor_draws_the_view_while_the_card_gets_ready() {
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        *crate::card::VIEW_SETUP_DELAY.lock().unwrap() = Some(Duration::from_secs(3));
+        let renderer = Orchestrator::new();
+        let asked = Instant::now();
+        renderer.submit(card_request());
+        let (first, _) = pictures_until(&renderer, 30, |i| i.samples > 0);
+        let waited = asked.elapsed();
+        assert_eq!(first.engine, tequila_scene::render::RenderEngine::Tequila, "the first picture is the processor's");
+        assert!(waited < Duration::from_secs(1), "the first picture took {waited:?}");
+        let (_, before) = pictures_until(&renderer, 30, |_| asked.elapsed() > Duration::from_millis(1500));
+        assert!(!before.is_empty());
+        assert!(
+            matches!(renderer.engine_note(), Some(EngineNote::Preparing(_))),
+            "a second and a half in, the view says nothing of the card: {:?}",
+            renderer.engine_note()
+        );
+        let (card, _) = pictures_until(&renderer, 120, |i| i.engine == tequila_scene::render::RenderEngine::TequilaGpu);
+        assert!(asked.elapsed() >= Duration::from_secs(3), "the card drew before it was ready");
+        assert!(card.samples >= 1);
+        assert_eq!(renderer.engine_note(), None, "the card draws, and the note stays up");
+    }
+
+    /// The card takes the view over from the processor's samples, past its
+    /// adaptive sampling too: held back until the processor's picture has
+    /// settled in places, its pixels holding several counts, the card's
+    /// first picture has more samples than the processor's last. Started
+    /// again, the Headphones' view fell from 44 samples to 1 as the card
+    /// took over. Held for as long as that takes rather than for a set
+    /// time: with the other tests busy, two seconds' work settled nowhere.
+    #[test]
+    fn the_card_goes_on_from_the_processors_samples() {
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        crate::card::VIEW_SETUP_HELD.store(true, Ordering::Release);
+        let renderer = Orchestrator::new();
+        renderer.submit(card_request());
+        let gpu = tequila_scene::render::RenderEngine::TequilaGpu;
+        let (settled, _) = pictures_until(&renderer, 300, |i| i.engine != gpu && i.width == 96 && i.converged_fraction > 0.0);
+        crate::card::VIEW_SETUP_HELD.store(false, Ordering::Release);
+        let (card, before) = pictures_until(&renderer, 120, |i| i.engine == gpu);
+        let last = before.iter().rev().map(|(_, i)| i).find(|i| i.width == 96).unwrap_or(&settled);
+        println!(
+            "the processor's last picture: {} samples, {:.0}% settled; the card's first: {} samples",
+            last.samples,
+            last.converged_fraction * 100.0,
+            card.samples
+        );
+        assert_eq!(card.width, 96);
+        assert!(card.samples > last.samples, "the card started the picture again: {} samples after the processor's {}", card.samples, last.samples);
+    }
+
+    /// Pixels the processor settled before the card took the view over stay
+    /// settled as the card judges again (`settle_on_card`): woken beside a
+    /// noisy one, a pixel settled at 16 samples among others at 64 set the
+    /// view's count back to 16. One of the card's own, at the count of the
+    /// rest, is woken as ever.
+    #[test]
+    fn pixels_the_processor_settled_stay_settled_on_the_card() {
+        let quiet = tequila_render_core::integrator::PathResult {
+            radiance: tequila_core::spectrum::Spectrum::splat(1.0),
+            coverage: 1.0,
+            ..Default::default()
+        };
+        let mut rng = tequila_core::rng::Pcg32::new(5, 5);
+        let mut noisy = || tequila_render_core::integrator::PathResult {
+            radiance: tequila_core::spectrum::Spectrum::splat(rng.next_f32() * 100.0),
+            coverage: 1.0,
+            ..Default::default()
+        };
+        // Noisy at 64; settled at 16 beside it; settled at 64 beside a
+        // noisy one; noisy at 64.
+        let mut framebuffer = Framebuffer::new(4, 1);
+        for (x, samples, settled) in [(0, 64, false), (1, 16, true), (2, 64, true), (3, 64, false)] {
+            for _ in 0..samples {
+                let result = if settled { quiet } else { noisy() };
+                framebuffer.pixel_mut(x, 0).accumulate(&result, false);
+            }
+            framebuffer.pixel_mut(x, 0).retired = settled;
+        }
+        assert_eq!(framebuffer.min_samples(), 64, "the count shown, before");
+        let settled = settle_on_card(&mut framebuffer, 0.01, 64);
+        assert!(framebuffer.pixel(1, 0).retired, "the pixel the processor settled at 16 was woken");
+        assert!(!framebuffer.pixel(2, 0).retired, "the card's own pixel beside a noisy one stayed settled");
+        assert_eq!(framebuffer.min_samples(), 64, "the count shown went back");
+        assert!((settled - 0.25).abs() < 1e-6, "{settled}");
+    }
+
+    /// A card lost while it draws the view - a reset, a driver that fails -
+    /// hands the view to the processor, which goes on drawing it and says
+    /// why (`docs/07` R4.4). The card lost at the first call after a camera
+    /// move: a still view this small the card finishes within a second.
+    #[test]
+    fn a_card_lost_in_the_view_hands_it_to_the_processor() {
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        let renderer = Orchestrator::new();
+        let req = card_request();
+        renderer.submit(req.clone());
+        pictures_until(&renderer, 120, |i| i.engine == tequila_scene::render::RenderEngine::TequilaGpu && i.width == 96 && i.samples >= 8);
+        crate::card::VIEW_FAILS.store(true, Ordering::Release);
+        let mut moved = req;
+        moved.camera = Camera::look_at(tequila_core::math::vec3(4.0, 4.2, 4.0), Vec3::ZERO, Vec3::Y);
+        moved.scene_generation += 1;
+        moved.submitted = Instant::now();
+        renderer.submit(moved);
+        let (first, _) = pictures_until(&renderer, 60, |i| i.engine == tequila_scene::render::RenderEngine::Tequila && i.width == 96);
+        let (after, _) = pictures_until(&renderer, 60, |i| i.engine == tequila_scene::render::RenderEngine::Tequila && i.width == 96 && i.samples > first.samples + 8);
+        match renderer.engine_note() {
+            Some(EngineNote::FellBack { engine, why }) => {
+                assert_eq!(engine, tequila_scene::render::RenderEngine::TequilaGpu);
+                assert!(why.contains("lost"), "{why}");
+            }
+            other => panic!("the processor draws the view, and nothing is said: {other:?}"),
+        }
+        assert!(after.samples > first.samples, "the processor goes on drawing the view");
+    }
+
+    /// A view the card would draw otherwise than the processor - photon
+    /// caustics, which the card does not trace - is the processor's, and
+    /// the view says why.
+    #[test]
+    fn a_view_the_card_draws_otherwise_is_the_processors() {
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        let renderer = Orchestrator::new();
+        let mut req = card_request();
+        req.config.caustics = true;
+        renderer.submit(req);
+        let (picture, _) = pictures_until(&renderer, 60, |i| i.width == 96 && i.samples >= 8 && renderer.engine_note().is_some());
+        assert_eq!(picture.engine, tequila_scene::render::RenderEngine::Tequila);
+        match renderer.engine_note() {
+            Some(EngineNote::FellBack { engine, why }) => {
+                assert_eq!(engine, tequila_scene::render::RenderEngine::TequilaGpu);
+                assert!(why.contains("caustic"), "{why}");
+            }
+            other => panic!("nothing said of the card: {other:?}"),
         }
     }
 
@@ -2388,6 +2967,74 @@ mod tests {
             assert!(Instant::now() < deadline, "a minute of a black viewport; the note says {note:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// While the card's Cycles kernels are built the view stands in - the
+    /// same cards through CUDA, or a Mac's processor - and moves to the
+    /// card once they are (`tequila_render_cycles::prepare`). The stand-in's
+    /// picture stays up until the card's has as many samples: never one of
+    /// fewer over it, as the view moves. A change after is answered at
+    /// once. Needs `TEQUILA_CYCLES`, `TEQUILA_TEST_CYCLES_GPU` and a card
+    /// whose kernels are built here (OptiX, Metal); these are taken to be
+    /// still building, whether they are or not.
+    #[test]
+    fn the_stand_ins_picture_stays_up_as_the_view_moves_to_the_card() {
+        if let Err(why) = tequila_render_cycles::available() {
+            eprintln!("skipped: {why}");
+            return;
+        }
+        if std::env::var_os("TEQUILA_TEST_CYCLES_GPU").is_none() {
+            eprintln!("skipped: TEQUILA_TEST_CYCLES_GPU is not set");
+            return;
+        }
+        let engine = tequila_scene::render::RenderEngine::CyclesGpu;
+        let plan = crate::render_devices::cycles_plan(engine, &Default::default(), tequila_render_core::devices::Use::View);
+        if !tequila_render_cycles::prepare::builds_kernels(&plan.device) {
+            eprintln!("skipped: {} builds no kernels here, so the view never stands in", plan.device);
+            return;
+        }
+        let renderer = Orchestrator::new();
+        renderer.kernels_building(true);
+        let mut req = request();
+        req.width = 64;
+        req.height = 48;
+        req.denoise = false;
+        req.engine = engine;
+        renderer.submit(req.clone());
+        let (standing_in, _) = pictures_until(&renderer, 120, |i| i.width == 64 && i.samples >= 256);
+        assert!(matches!(renderer.engine_note(), Some(EngineNote::StandingIn(_))), "the view does not stand in: {:?}", renderer.engine_note());
+        // The kernels ready: every picture from here has at least the
+        // samples of the one before, the card's first among them.
+        renderer.kernels_building(false);
+        let mut seen = 0;
+        let mut last = standing_in.samples;
+        let mut on_card_since: Option<Instant> = None;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let card = loop {
+            let on_card = renderer.engine_note().is_none();
+            if let Some(image) = renderer.take_image(&mut seen) {
+                assert!(image.samples >= last, "a picture of {} samples went over one of {last} as the view moved to the card", image.samples);
+                last = image.samples;
+                if on_card_since.is_some() {
+                    break image;
+                }
+            }
+            if on_card && on_card_since.is_none() {
+                on_card_since = Some(Instant::now());
+            }
+            assert!(Instant::now() < deadline, "the card's picture never came: {last} samples, the note {:?}", renderer.engine_note());
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        println!("the stand-in's picture: {} samples; the card's first put up: {}", standing_in.samples, card.samples);
+        assert_eq!(renderer.engine_note(), None, "the view is on the card, and something is said");
+        // A camera moved is answered at once, with the picture it makes.
+        let mut moved = req;
+        moved.camera = Camera::look_at(tequila_core::math::vec3(4.0, 4.2, 4.0), Vec3::ZERO, Vec3::Y);
+        moved.submitted = Instant::now();
+        let asked = Instant::now();
+        renderer.submit(moved);
+        let (answer, _) = pictures_until(&renderer, 30, |i| i.samples < card.samples);
+        println!("a camera moved: a picture of {} samples in {:.0} ms", answer.samples, asked.elapsed().as_secs_f64() * 1000.0);
     }
 
     /// Under Cycles the viewport shows the floor's reflection too: Tequila's,

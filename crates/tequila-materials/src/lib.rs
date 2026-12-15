@@ -21,6 +21,7 @@ pub mod material_type;
 pub mod nodes;
 pub mod microfacet;
 pub mod openpbr;
+pub mod placement;
 pub mod thin_film;
 pub mod tint;
 

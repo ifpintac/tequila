@@ -31,11 +31,13 @@ mod composition;
 mod scripting_tab;
 mod batch;
 mod camera_tab;
+mod card;
 mod environment_tab;
 mod focus_pick;
 mod gizmo_ui;
 mod label_gizmo;
 mod mapping_gizmo;
+mod material_gizmo;
 mod graph_editor;
 mod view_mode;
 mod grid;
@@ -43,6 +45,8 @@ mod image_tab;
 mod image_size;
 mod library_actions;
 mod plugins;
+mod plugin_panels;
+mod plugin_draw;
 mod previews;
 mod plugins_ui;
 mod library_dialogs;
@@ -54,6 +58,7 @@ mod material_tab;
 mod measure_tool;
 mod navigation;
 mod improve_model;
+mod tessellation_ui;
 mod import_dialog;
 mod import_settings;
 mod lighting_offer;
@@ -550,6 +555,7 @@ struct TequilaApp {
     gizmo: gizmo_ui::GizmoUi,
     label_gizmo: label_gizmo::LabelGizmo,
     mapping_gizmo: mapping_gizmo::MappingGizmo,
+    material_gizmo: material_gizmo::MaterialGizmo,
     pin_gizmo: pin_gizmo::PinGizmo,
     measure: measure_tool::MeasureTool,
     /// The Camera tab's Pick focus, armed: a click on the model focuses there.
@@ -740,7 +746,12 @@ fn importable() -> Vec<&'static str> {
 
 /// The notice when the viewport could not use Cycles: what happened, what
 /// it does instead, and what usually fixes it, with Cycles' own words last.
-fn fallback_notice(why: &str) -> String {
+fn fallback_notice(engine: tequila_scene::render::RenderEngine, why: &str) -> String {
+    if engine == tequila_scene::render::RenderEngine::TequilaGpu {
+        // Tequila's renderer on the card hands the view to the processor:
+        // the same picture, drawn more slowly.
+        return format!("The Rendered view is drawn on the processor: {why}.");
+    }
     format!(
         "The graphics card could not render with Cycles, so the viewport uses Tequila's own renderer on the \
          processor. Updating the graphics driver usually fixes this; NVIDIA cards older than the GTX 16 and RTX 20 \
@@ -1053,6 +1064,19 @@ impl TequilaApp {
         app.sections_file = Some(sections_file);
         // The session starts as the person's settings say.
         app.load_preferences(preferences::file());
+        // The graphics card's Cycles kernels, built while the person opens
+        // and sets up a scene rather than when the Rendered view first asks
+        // for them (`tequila_render_cycles::prepare`): seconds where they
+        // are built already, minutes after an update. After the window is
+        // up, and on a thread of its own.
+        let devices = app.prefs.view_devices.clone();
+        let _ = std::thread::Builder::new().name("tequila-cycles-kernels-start".to_string()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            if tequila_render_cycles::available().is_ok() && tequila_render_cycles::prepare::can_prepare() {
+                let plan = render_devices::cycles_plan(tequila_scene::render::RenderEngine::CyclesGpu, &devices, tequila_render_core::devices::Use::View);
+                let _ = tequila_render_cycles::prepare::readiness(&plan.device);
+            }
+        });
         // Renders from earlier sessions, beside the queue and the journal.
         app.render_window.remember_in(&directory);
         // The AI providers the person has connected, beside the other state.
@@ -1195,6 +1219,7 @@ impl TequilaApp {
             gizmo: gizmo_ui::GizmoUi::default(),
             label_gizmo: label_gizmo::LabelGizmo::default(),
             mapping_gizmo: mapping_gizmo::MappingGizmo::default(),
+            material_gizmo: material_gizmo::MaterialGizmo::default(),
             pin_gizmo: pin_gizmo::PinGizmo::default(),
             measure: measure_tool::MeasureTool::default(),
             focus_pick: focus_pick::FocusPick::default(),
@@ -1727,10 +1752,10 @@ impl eframe::App for TequilaApp {
         // (§9.1).
         let upload_started = std::time::Instant::now();
         self.engine_note = self.orchestrator.engine_note();
-        if let Some(orchestrator::EngineNote::FellBack { why, .. }) = &self.engine_note {
+        if let Some(orchestrator::EngineNote::FellBack { engine, why }) = &self.engine_note {
             if self.told_fallback.as_deref() != Some(why.as_str()) {
                 self.told_fallback = Some(why.clone());
-                self.toasts.warn(fallback_notice(why));
+                self.toasts.warn(fallback_notice(*engine, why));
             }
         }
         if let Some(image) = self.orchestrator.take_image(&mut self.seen_generation) {
@@ -1872,6 +1897,11 @@ impl eframe::App for TequilaApp {
                 .response
                 .rect;
             library_tab::keep_dragged_width(ctx, &mut self.library.width, drawn, shown);
+        }
+
+        // Plugins' panels docked to an edge, next to the view.
+        if !self.full_viewport {
+            self.plugin_docks(ctx);
         }
 
         // Under the viewport and between the side panels, as a terminal sits
@@ -2171,9 +2201,12 @@ impl TequilaApp {
         let mut mapping_gizmo = std::mem::take(&mut self.mapping_gizmo);
         let placing_mapping = mapping_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
         self.mapping_gizmo = mapping_gizmo;
+        let mut material_gizmo = std::mem::take(&mut self.material_gizmo);
+        let placing_material = material_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
+        self.material_gizmo = material_gizmo;
 
         let mut gizmo = std::mem::take(&mut self.gizmo);
-        let taken = placing_label || placing_mapping || aiming_pin || measuring || focused;
+        let taken = placing_label || placing_mapping || placing_material || aiming_pin || measuring || focused;
         // Hidden (Shift+G), the gizmo takes no drag either: a click where
         // a handle would be selects or turns the view, as anywhere else. A
         // drag under way as it was hidden is let finish.
@@ -2259,7 +2292,7 @@ impl TequilaApp {
 
         // A trackpad's swipes and pinches (`orbit::Gestures`): a MacBook's
         // only way to pan and zoom.
-        let mut gestures = if !dropping && response.hovered() && !self.label_gizmo.takes_scroll(modifiers) && !self.mapping_gizmo.takes_scroll(modifiers) {
+        let mut gestures = if !dropping && response.hovered() && !self.label_gizmo.takes_scroll(modifiers) && !self.mapping_gizmo.takes_scroll(modifiers) && !self.material_gizmo.takes_scroll(modifiers) {
             ui.input(|i| orbit::Gestures::read(&i.events))
         } else {
             orbit::Gestures::default()
@@ -2286,7 +2319,7 @@ impl TequilaApp {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             // A label being placed takes Ctrl and Shift + scroll for its
             // size and turn.
-            if scroll != 0.0 && !self.label_gizmo.takes_scroll(modifiers) && !self.mapping_gizmo.takes_scroll(modifiers) {
+            if scroll != 0.0 && !self.label_gizmo.takes_scroll(modifiers) && !self.mapping_gizmo.takes_scroll(modifiers) && !self.material_gizmo.takes_scroll(modifiers) {
                 // Alt + scroll changes focal length rather than distance —
                 // the binding from §1.7.
                 if modifiers.alt {
@@ -2454,11 +2487,14 @@ impl TequilaApp {
             cutaway_panel::draw_outlines(ui, rect, &self.camera.camera, &self.project);
             self.draw_light_outlines(ui, rect);
             self.measure.draw(ui, rect, &self.camera.camera, &self.project);
-            if self.show_gizmo || self.gizmo.is_dragging() {
+            // Not over the material's handles while they are out: the part's
+            // own take no drag then, and two sets in one place read as one.
+            if (self.show_gizmo || self.gizmo.is_dragging()) && self.material_gizmo.armed().is_none() {
                 self.gizmo.draw(ui, rect, &self.camera.camera);
             }
             self.label_gizmo.draw(ui, rect, &self.camera.camera, &self.project);
             self.mapping_gizmo.draw(ui, rect, &self.camera.camera, &self.project);
+            self.material_gizmo.draw(ui, rect, &self.camera.camera, &self.project);
             self.pin_gizmo.draw(ui, rect, &self.project);
             self.focus_pick.draw(ui, rect, &self.camera.camera);
             // What the UV editor points at, lit on the part; what the part
@@ -3397,7 +3433,7 @@ impl TequilaApp {
             // (`render_devices`), or the processor by its name.
             let on = self.orchestrator.view_devices();
             let device = match engine {
-                RenderEngine::CyclesGpu if !on.is_empty() && on != "processor" => on,
+                RenderEngine::CyclesGpu | RenderEngine::TequilaGpu if !on.is_empty() && on != "processor" => on,
                 RenderEngine::CyclesGpu if on.is_empty() && cfg!(target_os = "macos") => "graphics card (Metal)".to_string(),
                 RenderEngine::CyclesGpu if on.is_empty() => "graphics card".to_string(),
                 _ => self.readout.processor().to_string(),
@@ -4102,7 +4138,9 @@ impl TequilaApp {
                     "paused".to_string()
                 } else if let Some(orchestrator::EngineNote::Preparing(doing)) = &self.engine_note {
                     preparing_label(doing)
-                } else if let Some(orchestrator::EngineNote::FellBack { .. }) = &self.engine_note {
+                } else if matches!(&self.engine_note, Some(orchestrator::EngineNote::StandingIn(_))) {
+                    format!("{} spp · card getting ready", image.samples)
+                } else if matches!(&self.engine_note, Some(orchestrator::EngineNote::FellBack { engine, .. }) if engine.is_cycles()) {
                     format!("{} spp · standing in for Cycles, which could not render", image.samples)
                 } else if image.converged_fraction >= 0.01 {
                     format!("{} spp · {:.0}% settled", image.samples, image.converged_fraction * 100.0)
@@ -4121,8 +4159,21 @@ impl TequilaApp {
         // once.
         let engine = self.project.render_settings().engine;
         let fell_back = matches!(self.engine_note, Some(orchestrator::EngineNote::FellBack { .. }));
+        // Cycles on a stand-in while the card's kernels are built: what
+        // renders is named, not the card that will.
+        let standing_in = match &self.engine_note {
+            Some(orchestrator::EngineNote::StandingIn(on)) if on == "the processor" => Some("Cycles · processor"),
+            Some(orchestrator::EngineNote::StandingIn(_)) => Some("Cycles · CUDA"),
+            _ => None,
+        };
         let detail = if rendered {
             let on = match engine {
+                _ if standing_in.is_some() => standing_in.unwrap_or_default(),
+                // Tequila's renderer on the card: the picture showing is the
+                // card's, or the processor's while the card is got ready for
+                // the scene or draws it otherwise (`docs/07` R4.3, R4.4).
+                tequila_scene::render::RenderEngine::TequilaGpu if image.engine == tequila_scene::render::RenderEngine::TequilaGpu => "Tequila · graphics card",
+                tequila_scene::render::RenderEngine::TequilaGpu => "Tequila · processor",
                 _ if fell_back => "Tequila",
                 tequila_scene::render::RenderEngine::Tequila => "Tequila",
                 tequila_scene::render::RenderEngine::CyclesCpu => "Cycles · processor",
@@ -4182,7 +4233,12 @@ impl TequilaApp {
             ));
             let response = ui
                 .interact(chip, ui.id().with("viewport-engine"), egui::Sense::click())
-                .on_hover_text("What draws the view, and on what: click to switch between the graphics card and the processor");
+                .on_hover_text(match &self.engine_note {
+                    Some(orchestrator::EngineNote::StandingIn(on)) => format!(
+                        "Cycles renders the view on {on} while the graphics card's programs are built, and moves to the card once they are: once after each update of Tequila, for a few minutes at most. Click to switch between the graphics card and the processor"
+                    ),
+                    _ => "What draws the view, and on what: click to switch between the graphics card and the processor".to_string(),
+                });
             let popup = ui.id().with("viewport-engine-menu");
             if response.clicked() {
                 ui.memory_mut(|m| m.toggle_popup(popup));
@@ -4331,7 +4387,7 @@ impl TequilaApp {
         // ---- Transform tools: down the left -----------------------------
         let strip = egui::Rect::from_min_size(
             egui::pos2(rect.left() + OVERLAY_INSET, chip.bottom() + 10.0),
-            egui::vec2(ISLAND, pad * 2.0 + TOOL * 6.0 + gap),
+            egui::vec2(ISLAND, pad * 2.0 + TOOL * 7.0 + gap * 2.0),
         );
         icons::island(&painter, strip);
         let _ = ui.interact(strip, ui.id().with("tool-strip"), sense);
@@ -4405,6 +4461,38 @@ impl TequilaApp {
                 self.snapping_controls(ui);
             },
         );
+
+        // The material's own placement, under the part's: the same strip,
+        // since it is the other thing a person moves on a part.
+        icons::divider(&painter, egui::pos2(strip.left() + 9.0, y + gap * 0.5), egui::pos2(strip.right() - 9.0, y + gap * 0.5));
+        y += gap;
+        let active = self.project.selection.active();
+        let wears = active.is_some_and(|node| part_material::material_of(self.project.document(), node).is_some());
+        let placing = self.material_gizmo.armed().is_some();
+        let response = button(ui, next(&mut y), "move-material", Icon::PlaceMaterial, placing, wears || placing);
+        if icons::tip(
+            response,
+            "Move material",
+            if placing {
+                "Drag on the part to slide its material, the square sizes it, the circle turns it. Click to finish."
+            } else if wears {
+                "Slide, size and turn the selected part's material: every pattern and picture in it together"
+            } else {
+                "Select a part with a material first"
+            },
+            &self.key(shortcuts::Action::PlaceMaterial),
+        )
+        .clicked()
+        {
+            match (placing, active) {
+                (true, _) => {
+                    self.material_gizmo.disarm();
+                    self.project.status = "Material placement finished".into();
+                }
+                (false, Some(node)) if wears => self.toggle_material_gizmo(node),
+                _ => {}
+            }
+        }
     }
 
     /// Grid, angle and vertex snapping for the transform gizmo.
@@ -4914,6 +5002,10 @@ impl TequilaApp {
             Key::GizmoMove => self.gizmo.mode = GizmoMode::Move,
             Key::GizmoRotate => self.gizmo.mode = GizmoMode::Rotate,
             Key::GizmoScale => self.gizmo.mode = GizmoMode::Scale,
+            Key::PlaceMaterial => match self.project.selection.active() {
+                Some(node) => self.toggle_material_gizmo(node),
+                None => self.toasts.info("Select a part first: its material is what moves"),
+            },
             Key::FrameSelection => self.frame(false),
             Key::FrameAll => self.frame(true),
             Key::ViewFront | Key::ViewBack | Key::ViewLeft | Key::ViewRight | Key::ViewTop | Key::ViewBottom | Key::ViewIsometric => {
@@ -6460,6 +6552,7 @@ impl TequilaApp {
                         .armed()
                         .map(|target| (target.material, target.index));
                     tab.placing_mapping = self.mapping_gizmo.armed().map(|t| (t.material, t.param));
+                    tab.placing_material = self.material_gizmo.armed();
                     tab.substance = std::mem::take(&mut self.substance);
                     tab.show(ui, &mut self.project, &mut templates);
                     self.substance = std::mem::take(&mut tab.substance);
@@ -6472,12 +6565,17 @@ impl TequilaApp {
                     }
                     if let Some((material, index)) = tab.place_label_request.take() {
                         self.mapping_gizmo.disarm();
+                        self.material_gizmo.disarm();
                         self.label_gizmo
                             .toggle(label_gizmo::Target { material, index });
                     }
                     if let Some((material, param)) = tab.place_mapping_request.take() {
                         self.label_gizmo.disarm();
+                        self.material_gizmo.disarm();
                         self.mapping_gizmo.toggle(mapping_gizmo::Target { material, param });
+                    }
+                    if let Some(node) = tab.place_material_request.take() {
+                        self.toggle_material_gizmo(node);
                     }
                     if let Some(message) = tab.take_saved() {
                         // The browser re-reads so the new entry is on the
@@ -6591,6 +6689,7 @@ impl TequilaApp {
                     halt,
                     stopped,
                     relight,
+                    note,
                 } => {
                     if let Some(relight) = relight {
                         self.render_window.set_relight(relight);
@@ -6612,6 +6711,16 @@ impl TequilaApp {
                             tequila_scene::render::Halt::Time => "stopped on time".into(),
                             tequila_scene::render::Halt::Converged => "converged".into(),
                         }};
+                        // Tequila's renderer on the graphics card asked for:
+                        // what rendered it, and why where it was the processor,
+                        // which is said as it finishes too: the job leaves the
+                        // queue for the gallery, and its message with it.
+                        if let Some(note) = note {
+                            if let Some(why) = note.strip_prefix("on the processor") {
+                                self.toasts.info(format!("{}: rendered on the processor{why}.", job.name));
+                            }
+                            job.message = if job.message.is_empty() { note } else { format!("{note} · {}", job.message) };
+                        }
                     }
                     let texture = (width > 0 && height > 0).then(|| {
                         ctx.load_texture(

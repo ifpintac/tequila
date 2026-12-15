@@ -100,31 +100,39 @@ with `--cpu-only` to leave the graphics cards out.
   choose), glTF/GLB, FBX,
   OBJ (with ZBrush polypaint), STL, 3MF, PLY, USD and IFC, with assemblies,
   names, colours and units, and a CAD file's attributes and layers (shown and
-  hidden as groups); very large models; re-tessellate and re-import that
-  keep your work. Send models from Blender (live), SolidWorks and ZBrush
+  hidden as groups); an Import window for where the model goes, which way is
+  up, its unit and its surface detail, with a Detail slider for CAD surfaces;
+  very large models; re-tessellate and re-import that keep your work. Send models from Blender (live), SolidWorks and ZBrush
   ([integrations](integrations)). Open KeyShot scenes (`.ksp`, `.bip`) with
   their materials, lighting and cameras ([notes](docs/keyshot-import.md)).
-- **Materials** - a library of 309 procedural materials (plastics, metals,
+- **Materials** - a library of about 600 procedural materials (plastics, metals,
   glass, paints with flakes, fabrics with real fibres, gems, liquids with
-  bubbles, wood, stone...), a node editor, labels and decals, texture packs, KeyShot
+  bubbles, wood, stone...), wear (scratches, dust, fingerprints, scuffs and
+  edge wear), a node editor, labels and decals, texture packs, KeyShot
   material packages (.kmp), Adobe Substance materials (.sbsar) with their
   settings (maps rendered by Adobe's sbsrender when installed), colourways and
-  variants. Drop a material on a part, on a selection or on a whole group.
+  variants. Drop a material on a part, on a selection or on a whole group;
+  copy and paste it between parts; move it right on the part (slide, size and
+  turn) with **T**.
 - **UV editor and labels** - unwrap a part in a click; cut and stitch seams,
   pin, pack, straighten and relax islands; symmetry, a 2D cursor, snapping,
   rulers, guides and layers; labels placed and sized in millimetres; texel
   density and a stretch heatmap, and SVG or PNG layout export.
 - **Lighting** - HDRI environments and an HDRI editor, sun and sky, area,
-  spot, point and IES lights, light groups you can relight after rendering,
+  spot, point and IES lights drawn in the view as outlines of their size,
+  light groups you can relight after rendering,
   and studio presets that set up lights, cameras, floor and look for any
   product in one step.
-- **Camera and look** - a photographic camera with depth of field,
-  orthographic views, and AgX, ACES and PBR Neutral tone mapping.
-- **Floors** - shadow catchers, contact shadows, and objects-only mirror
-  reflections.
+- **Camera and look** - a photographic camera with depth of field and
+  click-to-focus, orthographic views, and AgX, ACES and PBR Neutral tone mapping.
+- **Floors** - shadow catchers, contact shadows that take light from the
+  product (a white part casts a lighter shadow than a black one), and
+  objects-only mirror reflections.
 - **Rendering** - Cycles on NVIDIA and AMD cards (every card at once) or the
-  processor, and Tequila's own path tracer with spectral rendering for gems;
-  a queue, render layers and passes (Cryptomatte included), region renders,
+  processor, and Tequila's own path tracer with spectral rendering for gems,
+  which can also make final renders on the graphics card (experimental); the
+  processor and each card chosen separately for the live view and for final
+  renders; a Render window to zoom into, pause or stop a render; a queue, render layers and passes (Cryptomatte included), region renders,
   EXR/PNG/JPEG, batch renders of every configuration, turntables, network
   rendering across computers, and **Render wireframe** for line drawings in
   a second or two.
@@ -140,7 +148,8 @@ with `--cpu-only` to leave the graphics cards out.
   materials from a description, or write plugins; a built-in Assistant for
   OpenAI, Claude, Gemini, OpenRouter, Mistral, DeepSeek, xAI, Groq or a local
   model;
-  Python scripting, plugins, a command-line renderer, and a Blender live link.
+  Python scripting, plugins that can be whole tools with their own panels
+  docked beside the view, a command-line renderer, and a Blender live link.
 
 Beyond turntables, animation is not part of Tequila yet; it's on the
 [roadmap](https://ifpintac.github.io/tequila/roadmap.html).

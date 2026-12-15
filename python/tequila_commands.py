@@ -63,6 +63,7 @@ CATALOG = (
     'material.set_procedural',
     'material.set_gradient',
     'material.set_mapping',
+    'material.set_placement',
     'material.set_substance',
     'lighting.set_preset',
     'lighting.set_custom',
@@ -198,6 +199,13 @@ class MaterialCommands(_Commands):
         { "axis": "z", "blend_sharpness": 6, "command": "material.set_mapping", "flip_u": true, "flip_v": false, "material": 1, "offset": [0, 0], "param": "base_color", "pivot": [0, 0], "projection": "uv", "real_world_units": false, "rigid": false, "rotation": 0.5, "scale": [1, 1, 1], "uv_set": 1, "wrap_u": "repeat", "wrap_v": "repeat" }
         """
         return self._apply('material.set_mapping', {'axis': axis, 'blend_sharpness': blend_sharpness, 'flip_u': flip_u, 'flip_v': flip_v, 'material': material, 'offset': offset, 'param': param, 'pivot': pivot, 'projection': projection, 'real_world_units': real_world_units, 'rigid': rigid, 'rotation': rotation, 'scale': scale, 'uv_set': uv_set, 'wrap_u': wrap_u, 'wrap_v': wrap_v})
+
+    def set_placement(self, *, material=_UNSET, offset=_UNSET, scale=_UNSET, turn=_UNSET):
+        r"""`material.set_placement`: Where the whole material sits on its parts: an offset in scene units along the part's own axes, a turn in degrees about its X, Y and Z, and a size (2 is twice as big). Every pattern and every projected picture in the material's graph follows it at once - wood grain, carbon weave, brushed lines, a box-mapped picture - on every part that wears the material; a picture laid on by the UVs keeps to its UV layout.
+
+        { "command": "material.set_placement", "material": 1, "offset": [0.01, 0, -0.005], "scale": 1.5, "turn": [0, 0, 30] }
+        """
+        return self._apply('material.set_placement', {'material': material, 'offset': offset, 'scale': scale, 'turn': turn})
 
     def set_substance(self, *, material=_UNSET, substance=_UNSET):
         r"""`material.set_substance`: A Substance material's file, graph and input values (`docs/02` §5.6), or `null` to make it an ordinary material that keeps the maps it has.

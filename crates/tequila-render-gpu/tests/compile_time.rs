@@ -2,10 +2,12 @@
 //! (`docs/07` §7: one generic interpreter, one call site, so the kernel does
 //! not grow with every material). The driver keeps what it compiled, so the
 //! kernel is salted to be a new one each time; the time is printed, and held
-//! under a generous ceiling that a kernel which had doubled would break.
+//! under a generous ceiling that a kernel which had doubled would break. The
+//! whole kernel is built split (`docs/07` D5): its pipelines, compiled at
+//! once, are what a cold build waits on.
 
 use tequila_render_gpu::device::{self, Needs};
-use tequila_render_gpu::transport::{cold_compile_time, cold_compile_time_edited, cold_compile_time_edited_of, cold_compile_time_of, compile_time_of, GpuRenderer};
+use tequila_render_gpu::transport::{cold_compile_time, cold_compile_time_edited, cold_compile_time_edited_of, cold_compile_time_of, cold_split_compile_time_edited_of, cold_split_compile_time_of, compile_time_of, GpuRenderer};
 use tequila_render_gpu::variants::KernelFeatures;
 use tequila_scene::parity;
 use tequila_scene::snapshot::{snapshot, MeshCache};
@@ -20,9 +22,93 @@ fn the_transport_kernel_compiles_in_reasonable_time() {
     let (snapshot, _) = snapshot(&document, environment, &mut MeshCache::new());
     let renderer = GpuRenderer::new(gpu, &snapshot);
     let salt = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() ^ d.as_secs() as u32);
-    let times: Vec<f64> = (0..2).map(|i| cold_compile_time(&renderer, salt.wrapping_add(i)).as_secs_f64()).collect();
-    eprintln!("the transport kernel compiles cold in {:.2} s and {:.2} s", times[0], times[1]);
+    // As the renderer builds it: split where the card takes the split's
+    // pipelines, else one pipeline.
+    let split = tequila_render_gpu::transport::split_fits(&renderer.gpu);
+    let times: Vec<f64> = (0..2)
+        .map(|i| if split { cold_split_compile_time_of(&renderer, salt.wrapping_add(i), KernelFeatures::ALL) } else { cold_compile_time(&renderer, salt.wrapping_add(i)) }.as_secs_f64())
+        .collect();
+    eprintln!("the transport kernel{} compiles cold in {:.2} s and {:.2} s", if split { ", split," } else { "" }, times[0], times[1]);
     assert!(times.iter().all(|t| *t < 60.0), "the transport kernel takes {times:?} s to compile");
+}
+
+/// The whole kernel as one pipeline, as it was before the split and as the
+/// differential tests still build it, against the split; and, where
+/// `TEQUILA_KERNEL_BEFORE` names another joined source (main's, say), that
+/// kernel as one pipeline, which is what the 60 s ceiling held before the
+/// split. Interleaved, every other round in the opposite order
+/// (`TEQUILA_COMPILE_ROUNDS`, 3), the medians and each one's share of the
+/// first at the end. Run by hand: `cargo test --test compile_time --
+/// --ignored --nocapture one_and_split`.
+#[test]
+#[ignore]
+fn the_whole_kernel_as_one_and_split() {
+    let Some(renderer) = renderer_for("grey_product") else { return };
+    let renderer = &renderer;
+    let salt = salt();
+    let rounds: u32 = std::env::var("TEQUILA_COMPILE_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let before = std::env::var("TEQUILA_KERNEL_BEFORE").ok().map(|path| std::fs::read_to_string(path).expect("the kernel before reads"));
+    let mut cases: Vec<(String, Box<dyn Fn(u32) -> std::time::Duration + '_>)> = Vec::new();
+    if let Some(before) = before {
+        cases.push(("before, one pipeline".to_string(), Box::new(move |s| cold_compile_time_edited_of(renderer, s, &|_| before.clone(), KernelFeatures::ALL))));
+    }
+    cases.push(("one pipeline".to_string(), Box::new(move |s| cold_compile_time(renderer, s))));
+    cases.push(("split".to_string(), Box::new(move |s| cold_split_compile_time_of(renderer, s, KernelFeatures::ALL))));
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); cases.len()];
+    for round in 0..rounds {
+        let mut order: Vec<usize> = (0..cases.len()).collect();
+        if round % 2 == 1 {
+            order.reverse();
+        }
+        for k in order {
+            let s = salt.wrapping_add((round * cases.len() as u32 + k as u32) * 7919);
+            let t = (cases[k].1)(s).as_secs_f64();
+            eprintln!("round {round}, {}: {t:.2} s", cases[k].0);
+            times[k].push(t);
+        }
+    }
+    let median = |t: &Vec<f64>| {
+        let mut t = t.clone();
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2]
+    };
+    let first = median(&times[0]);
+    for ((name, _), t) in cases.iter().zip(&times) {
+        eprintln!("the whole kernel, {name}: median {:.2} s of {:?}, {:.2} of the first", median(t), t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>(), median(t) / first);
+    }
+}
+
+/// What the cutaways cost the whole kernel's cold compile, split and as one
+/// pipeline: each with and without `FEATURE_CUTAWAYS`, interleaved
+/// (`TEQUILA_COMPILE_ROUNDS`, 3). Run by hand: `cargo test --test
+/// compile_time -- --ignored --nocapture cutaways_cost`.
+#[test]
+#[ignore]
+fn what_the_cutaways_cost_to_compile() {
+    let Some(renderer) = renderer_for("grey_product") else { return };
+    let salt = salt();
+    let rounds: u32 = std::env::var("TEQUILA_COMPILE_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let without = KernelFeatures::ALL.without(KernelFeatures::CUTAWAYS);
+    let cases: Vec<(&str, bool, KernelFeatures)> =
+        vec![("split", true, KernelFeatures::ALL), ("split, no cutaways", true, without), ("one pipeline", false, KernelFeatures::ALL), ("one pipeline, no cutaways", false, without)];
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); cases.len()];
+    for round in 0..rounds {
+        let mut order: Vec<usize> = (0..cases.len()).collect();
+        if round % 2 == 1 {
+            order.reverse();
+        }
+        for k in order {
+            let (name, split, kernel) = cases[k];
+            let s = salt.wrapping_add((round * cases.len() as u32 + k as u32) * 7919);
+            let t = if split { cold_split_compile_time_of(&renderer, s, kernel) } else { cold_compile_time_of(&renderer, s, kernel) }.as_secs_f64();
+            eprintln!("round {round}, {name}: {t:.2} s");
+            times[k].push(t);
+        }
+    }
+    for ((name, _, _), mut t) in cases.into_iter().zip(times) {
+        t.sort_by(f64::total_cmp);
+        eprintln!("the whole kernel, {name}: median {:.2} s of {:?}", t[t.len() / 2], t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>());
+    }
 }
 
 /// What each part of the material programs costs the kernel's cold compile,
@@ -205,7 +291,7 @@ fn what_emission_and_cutouts_cost_to_compile() {
         // Every walk's cutouts at walk_ray's one place since the kernel's
         // queries were made there (`r3-queries`): a surface it does not pass
         // whole stops it.
-        ("no cutouts in the walks", Box::new(replace(&[("            let opacity = crossing_opacity(hit, direction, inst.material);", "            let opacity = 1.0;")]))),
+        ("no cutouts in the walks", Box::new(replace(&[("            let opacity = crossing_opacity(hit, direction, hit_mat);", "            let opacity = 1.0;")]))),
         (
             "no programs at crossings",
             Box::new(replace(&[
@@ -307,6 +393,24 @@ fn renderer_for(name: &str) -> Option<GpuRenderer> {
     let environment = environments.environment(&document.environment);
     let (snapshot, _) = snapshot(&document, environment, &mut cache);
     Some(GpuRenderer::with_kernel(gpu, &snapshot, Some(KernelFeatures::ALL)))
+}
+
+/// Each joined source in `TEQUILA_KERNEL_FILES` (separated by `;`) as the
+/// whole kernel as one pipeline, cold, once each: for weighing ways to write
+/// a part of the kernel against the compiler (`docs/07` R3, the split: the
+/// square root). Run by hand: `cargo test --test compile_time -- --ignored
+/// --nocapture kernel_files`.
+#[test]
+#[ignore]
+fn the_kernel_files_compile_in() {
+    let Some(renderer) = renderer_for("grey_product") else { return };
+    let salt = salt();
+    let files = std::env::var("TEQUILA_KERNEL_FILES").expect("TEQUILA_KERNEL_FILES names the joined sources");
+    for (k, path) in files.split(';').enumerate() {
+        let text = std::fs::read_to_string(path).expect("the joined source reads");
+        let t = cold_compile_time_edited_of(&renderer, salt.wrapping_add(k as u32 * 7919), &|_| text.clone(), KernelFeatures::ALL).as_secs_f64();
+        eprintln!("{path}: {t:.2} s");
+    }
 }
 
 fn salt() -> u32 {
@@ -809,5 +913,94 @@ fn what_the_media_cost_to_compile() {
     for ((name, _, _), mut t) in cases.iter().zip(times) {
         t.sort_by(f64::total_cmp);
         eprintln!("{name}: median {:.2} s of {:?}", t[t.len() / 2], t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>());
+    }
+}
+
+/// What cutaways cost the kernel's cold compile (`docs/07` R3, tier B's
+/// cutaways, at walk_ray's one query): the whole kernel as it is and as it
+/// was before the port (the joined source in `TEQUILA_KERNEL_BEFORE`, when
+/// given), the whole kernel with cutaways left out, and with a mesh cutter's
+/// walk left out; the grey product's variant, which has none of them, and
+/// the cutaway scene's own variant, with and without its cutaways;
+/// interleaved so the card's other work falls on all alike,
+/// `TEQUILA_COMPILE_ROUNDS` rounds (3 by default), the medians at the end.
+/// Run by hand: `cargo test --test compile_time -- --ignored --nocapture
+/// cutaways`.
+#[test]
+#[ignore]
+fn what_cutaways_cost_to_compile() {
+    let Some(renderer) = renderer_for("grey_product") else { return };
+    let cutaways = renderer_for("cutaways").map(|r| r.features).unwrap_or(KernelFeatures::ALL);
+    let salt = salt();
+    let before = std::env::var("TEQUILA_KERNEL_BEFORE").ok().map(|path| std::fs::read_to_string(path).expect("the kernel before the port reads"));
+    let no_mesh_walk = |s: String| {
+        let from = "    if (c.kind == CUT_MESH) {\n        var direction = direction_in;";
+        assert!(s.contains(from), "no mesh cutter's walk");
+        s.replace(from, "    if (false) {\n        var direction = direction_in;")
+    };
+    let mut cases: Vec<(String, KernelFeatures, Box<dyn Fn(String) -> String>)> = vec![
+        ("the whole kernel as it is".to_string(), KernelFeatures::ALL, Box::new(|s| s)),
+        ("the whole kernel without cutaways".to_string(), KernelFeatures::ALL.without(KernelFeatures::CUTAWAYS), Box::new(|s| s)),
+        ("the whole kernel without a mesh cutter's walk".to_string(), KernelFeatures::ALL, Box::new(no_mesh_walk)),
+        ("the grey product's variant as it is".to_string(), KernelFeatures::NONE, Box::new(|s| s)),
+        (format!("the cutaway scene's variant ({})", cutaways.names()), cutaways, Box::new(|s| s)),
+        ("the cutaway scene's variant without cutaways".to_string(), cutaways.without(KernelFeatures::CUTAWAYS), Box::new(|s| s)),
+    ];
+    if let Some(before) = before {
+        let again = before.clone();
+        cases.push(("the whole kernel before the port".to_string(), KernelFeatures::ALL, Box::new(move |_| before.clone())));
+        cases.push(("the grey product's variant before the port".to_string(), KernelFeatures::NONE, Box::new(move |_| again.clone())));
+    }
+    let rounds: u32 = std::env::var("TEQUILA_COMPILE_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); cases.len()];
+    for round in 0..rounds {
+        for (k, (name, kernel, edit)) in cases.iter().enumerate() {
+            let t = cold_compile_time_edited_of(&renderer, salt.wrapping_add((round * cases.len() as u32 + k as u32) * 7919), edit.as_ref(), *kernel).as_secs_f64();
+            eprintln!("round {round}, {name}: {t:.2} s");
+            times[k].push(t);
+        }
+    }
+    for ((name, _, _), mut t) in cases.iter().zip(times) {
+        t.sort_by(f64::total_cmp);
+        eprintln!("{name}: median {:.2} s of {:?}", t[t.len() / 2], t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>());
+    }
+}
+
+/// What the denoiser's guides cost the whole kernel's cold compile, split as
+/// the renderer builds it (`docs/07` R4.3): the kernel as it is against the
+/// kernel with the stack's albedo at the guides' vertex left out (an
+/// albedo of nought there), the one piece of shading the guides add.
+/// Interleaved, every other round in the opposite order
+/// (`TEQUILA_COMPILE_ROUNDS`, 3), the medians at the end. Run by hand:
+/// `cargo test --test compile_time -- --ignored --nocapture what_the_guides`.
+#[test]
+#[ignore]
+fn what_the_guides_cost_to_compile() {
+    let Some(renderer) = renderer_for("grey_product") else { return };
+    let salt = salt();
+    let rounds: u32 = std::env::var("TEQUILA_COMPILE_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let without = |source: String| {
+        let at = "(*st).aov_albedo = openpbr_albedo(bsdf, wo);";
+        assert!(source.contains(at), "the guides' albedo is where this test looks for it");
+        source.replace(at, "(*st).aov_albedo = vec3<f32>(0.0);")
+    };
+    let mut times = [Vec::new(), Vec::new()];
+    for round in 0..rounds {
+        let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+        for k in order {
+            let s = salt.wrapping_add((round * 2 + k as u32) * 7919);
+            let t = if k == 0 {
+                cold_split_compile_time_edited_of(&renderer, s, &|source| source, KernelFeatures::ALL)
+            } else {
+                cold_split_compile_time_edited_of(&renderer, s, &without, KernelFeatures::ALL)
+            }
+            .as_secs_f64();
+            eprintln!("round {round}, {}: {t:.2} s", ["with the guides", "without their albedo"][k]);
+            times[k].push(t);
+        }
+    }
+    for (name, mut t) in ["with the guides", "without their albedo"].into_iter().zip(times) {
+        t.sort_by(f64::total_cmp);
+        eprintln!("the whole kernel split, {name}: median {:.2} s of {:?}", t[t.len() / 2], t.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>());
     }
 }

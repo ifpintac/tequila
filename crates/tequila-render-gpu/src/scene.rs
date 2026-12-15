@@ -307,11 +307,18 @@ impl GpuScene {
             }
             indices.extend_from_slice(&mesh.indices);
         }
-        // A buffer may not be empty.
-        for buffer in [&mut positions, &mut normals, &mut uvs, &mut tangents] {
+        // A buffer may not be empty, nor shorter than one of what the kernel
+        // reads it as: the tangents are `vec4`s, and a scene none of whose
+        // meshes has any (none with UVs: the demo scene, a model imported
+        // without them) bound 12 bytes where the card reads 16, which wgpu
+        // refuses at the first dispatch.
+        for buffer in [&mut positions, &mut normals, &mut uvs] {
             if buffer.is_empty() {
                 buffer.extend_from_slice(&[0.0; 3]);
             }
+        }
+        if tangents.is_empty() {
+            tangents.extend_from_slice(&[0.0; 4]);
         }
         if attributes.is_empty() {
             attributes.extend_from_slice(&[0.0; 8]);

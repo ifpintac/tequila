@@ -594,6 +594,17 @@ not locked.
 faces looking against it, each within 60 degrees of it. Absent, it prints on both, as every label did
 before.
 
+Where the whole material sits on its parts is `graph.placement`:
+`{offset, turn, scale}`. `offset` is in scene units along the part's own axes,
+`turn` is degrees about X, Y and Z (applied X, then Y, then Z, as a Mapping
+node's rotation is), and `scale` a size, 2 twice as big. Every pattern and
+projected picture that reads the part's own space (the Object texture
+coordinate, an unwired texture vector, Tequila's patterns, planar to
+tri-planar projections) is moved together; UV-laid pictures, Generated and
+world-space coordinates and labels are not. Absent, the material is where
+its graph puts it, and a field missing from it is the no-change value, so a
+file from before placements opens as it was.
+
 **The parameter block is never written twice.** The surface node's literals live
 in the flat block and nowhere else. Recording them inside `graph` as well would
 be two sources of truth for the same values, and they would be discovered to

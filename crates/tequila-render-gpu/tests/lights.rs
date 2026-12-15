@@ -182,7 +182,7 @@ const N: usize = 20_000;
 /// Each kind's sample, meeting, density and face against the processor's.
 #[test]
 fn each_lamp_is_the_processors() {
-    let Some(h) = Harness::for_test() else { return };
+    let Some(h) = Harness::for_card_maths() else { return };
     let mut rng = Pcg32::new(41, 1);
     let (mut inputs, mut want, mut cases) = (Vec::new(), Vec::new(), Vec::new());
     let (mut sampled, mut met, mut fallback, mut ill) = (0, 0, 0, 0);
@@ -595,7 +595,7 @@ fn ies_lamp(rng: &mut Pcg32) -> Light {
 /// The profile's angles go through the card's arc cosine and arctangent.
 #[test]
 fn an_ies_lamp_is_the_processors() {
-    let Some(h) = Harness::for_test() else { return };
+    let Some(h) = Harness::for_card_maths() else { return };
     let mut rng = Pcg32::new(59, 1);
     const SETS: usize = 20;
     const QUERIES: usize = 1000;
@@ -658,7 +658,7 @@ fn an_ies_lamp_is_the_processors() {
 /// kind, IES lamps among them, at random points facing random ways.
 #[test]
 fn a_lamps_bound_onto_a_point_is_the_processors() {
-    let Some(h) = Harness::for_test() else { return };
+    let Some(h) = Harness::for_card_maths() else { return };
     let mut rng = Pcg32::new(61, 1);
     const SETS: usize = 20;
     const QUERIES: usize = 1000;

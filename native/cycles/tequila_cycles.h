@@ -77,6 +77,16 @@ FSC_API const char *fsc_session_devices(FscSession *session);
  * Cycles hands over its picture so far every second or two, as it does for
  * Blender's render window, for fsc_render_preview to copy out. */
 FSC_API FscSession *fsc_create_watched(const char *device, int threads, const char *kernel_dir);
+/* Build the render kernels of `device` (named as for fsc_create) for scenes
+ * whose shaders trace rays of their own - rounded edges (Bevel), ambient
+ * occlusion - and leave them where Cycles keeps them between runs: OptiX's
+ * cache on disk, Metal's kernel archives. No session and no scene: only the
+ * device, so it takes little of a card's memory and can run while another
+ * session renders. Blocks until the kernels are ready, which the first time
+ * on a card can take minutes; a session on the device made afterwards loads
+ * them in seconds. Returns 1 when they are ready, 0 with the reason in
+ * fsc_last_error. */
+FSC_API int fsc_prepare_kernels(const char *device, const char *kernel_dir);
 FSC_API void fsc_destroy(FscSession *session);
 
 /* Scene-level nodes: "integrator", "film", "background" or "camera". */

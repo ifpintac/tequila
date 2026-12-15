@@ -225,7 +225,7 @@ TOOLS = [
           'denoise': {'type': 'boolean'}, 'camera': {'type': 'integer'},
           'studio': {'type': 'string', 'description': 'A Studio (a view) by name or index, applied for the render and taken back.'},
           'studios': {'type': 'boolean', 'description': 'Every Studio, one render each, named for its view.'},
-          'engine': {'type': 'string', 'enum': ['tequila', 'cycles-cpu', 'cycles-gpu'], 'description': 'The engine for this render; the document\'s when left out.'},
+          'engine': {'type': 'string', 'enum': ['tequila', 'tequila-gpu', 'cycles-cpu', 'cycles-gpu'], 'description': 'The engine for this render; the document\'s when left out. tequila-gpu is Tequila\'s renderer on the graphics card (experimental).'},
           'configurations': {'type': 'boolean', 'description': 'One render for every valid combination of the configurator, named by its choices.'},
           'frames': {'type': 'boolean', 'description': 'One render for every frame of the turntable, the product turned to each frame\'s angle; the file name takes the frame\'s number.'},
           'first': {'type': 'integer', 'description': 'With frames: the first frame to render (default 0).'},
