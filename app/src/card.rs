@@ -297,6 +297,16 @@ impl CardView {
                 if let Some(wait) = *VIEW_SETUP_DELAY.lock().unwrap() {
                     std::thread::sleep(wait);
                 }
+                #[cfg(test)]
+                while VIEW_SETUP_HELD.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // For trying the processor drawing first and the card
+                // taking over, where the card's kernels are long built: its
+                // set-up takes this many seconds more.
+                if let Some(seconds) = std::env::var("TEQUILA_CARD_VIEW_SLOW").ok().and_then(|s| s.parse::<f64>().ok()) {
+                    std::thread::sleep(Duration::from_secs_f64(seconds.clamp(0.0, 3600.0)));
+                }
                 let begun = Instant::now();
                 let wanted = card_for(&devices)?;
                 let gpu = device(wanted)?;
@@ -397,6 +407,11 @@ impl CardView {
 /// its own time.
 #[cfg(test)]
 pub static VIEW_SETUP_DELAY: Mutex<Option<Duration>> = Mutex::new(None);
+
+/// A test's: the card's set-up for the view waits while this is set, for
+/// the test to say when the card takes over.
+#[cfg(test)]
+pub static VIEW_SETUP_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A test's: the view's next call to the card fails as a lost card does.
 #[cfg(test)]

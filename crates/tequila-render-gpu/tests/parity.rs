@@ -1112,6 +1112,81 @@ fn keeping_the_sums_on_the_card_is_one_picture() {
     assert_eq!(forgotten_apart, 0);
 }
 
+/// The card goes on from pixels of several counts - the processor's
+/// adaptive sampling stopped the settled ones early, and the Rendered view
+/// hands the card its picture - numbering every pixel's next samples on
+/// from the most any holds (`GpuRenderer::render_pass`). Pixels holding the
+/// most get the processor's own next samples (`docs/07` D7); those stopped
+/// early get the same ones, none they hold already. Kept on the card or
+/// not, one picture. Firefly rejection off, so each pixel's samples add up
+/// alone, whatever it held.
+#[test]
+fn the_card_goes_on_from_pixels_of_several_counts() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let scene = parity::scene("grey_product").expect("the parity set has it");
+    let document = scene.document();
+    let mut environments = tequila_scene::environment::EnvironmentCache::new();
+    let environment = environments.environment(&document.environment);
+    let (snapshot, _) = snapshot(&document, environment, &mut MeshCache::new());
+    let settings = FrameSettings {
+        camera: scene.camera(&document),
+        config: document.lighting.config(),
+        scene_seed: scene.seed,
+        reject_fireflies: false,
+        clamp_direct: None,
+        clamp_indirect: None,
+    };
+    let renderer = renderer(gpu, &snapshot);
+    let width = scene.width;
+    let mut fewer = Framebuffer::new(scene.width, scene.height);
+    renderer.render_pass(&mut fewer, &settings, 8);
+    let mut more = fewer.clone();
+    renderer.render_pass(&mut more, &settings, 8);
+    // Every other pixel stopped at 8 samples, the first among them; the
+    // rest went on to 16.
+    let stopped = |i: usize| (i % width + i / width) % 2 == 0;
+    let mut uneven = more.clone();
+    for (i, (pixel, few)) in uneven.pixels_mut().iter_mut().zip(fewer.pixels()).enumerate() {
+        if stopped(i) {
+            *pixel = *few;
+        }
+    }
+    let mut went_on = uneven.clone();
+    renderer.render_pass(&mut went_on, &settings, 8);
+    let mut kept = tequila_render_gpu::transport::KeptPixels::new();
+    let mut kept_on = uneven.clone();
+    renderer.render_pass_kept(&mut kept, &mut kept_on, &settings, 8, true);
+    assert_eq!(kept.samples(), Some(24), "the card goes on from the most samples any pixel holds");
+    // The picture the pixels holding the most would have gone on to.
+    let mut all_on = more.clone();
+    renderer.render_pass(&mut all_on, &settings, 8);
+    let bits = |p: &tequila_render_core::framebuffer::Pixel| {
+        [
+            p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.coverage_sum.to_bits(), p.samples,
+            p.albedo_sum.r.to_bits(), p.normal_sum.x.to_bits(), p.first_instance,
+        ]
+    };
+    let (mut most_apart, mut kept_apart, mut worst) = (0, 0, 0.0f32);
+    for (i, (((on, kept), all), (before, most))) in went_on.pixels().iter().zip(kept_on.pixels()).zip(all_on.pixels()).zip(uneven.pixels().iter().zip(more.pixels())).enumerate() {
+        assert_eq!(on.samples, before.samples + 8, "pixel {i} holds {} samples, not its {} and the 8 added", on.samples, before.samples);
+        kept_apart += usize::from(bits(on) != bits(kept));
+        if stopped(i) {
+            // What the 8 added brought, against what the same 8 brought a
+            // pixel holding the most.
+            let added = on.sum - before.sum;
+            let same = all.sum - most.sum;
+            let scale = same.r.abs().max(same.g.abs()).max(same.b.abs()).max(1.0);
+            worst = worst.max((added.r - same.r).abs().max((added.g - same.g).abs()).max((added.b - same.b).abs()) / scale);
+        } else {
+            most_apart += usize::from(bits(on) != bits(all));
+        }
+    }
+    eprintln!("from several counts: {most_apart} pixels holding the most apart from going on alone, {kept_apart} kept on the card apart from not; the samples added where fewer were held, {worst:.2e} apart");
+    assert_eq!(most_apart, 0, "pixels holding the most did not get the processor's own next samples");
+    assert_eq!(kept_apart, 0, "kept on the card, the picture is another");
+    assert!(worst < 1e-4, "pixels stopped early did not get the samples numbered on from the most: {worst:.2e} apart");
+}
+
 /// The Headphones sample (`assets/samples/Headphones.tequila`): its five
 /// graph materials - leather, the brushed stainless hairline that draws the
 /// anisotropy's tangent, the rest grained by noise into their bump - run as
