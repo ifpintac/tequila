@@ -1538,7 +1538,9 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
     while done < samples {
         let batch = BATCH.min(samples - done);
         match &card {
-            Some((renderer, settings)) => renderer.render_pass(&mut framebuffer, settings, batch),
+            // With the processor's adaptive sampling where the lighting
+            // asks for it, as the processor's pass below.
+            Some((renderer, settings)) => renderer.render_pass_settling(&mut framebuffer, settings, batch),
             None => render_pass(&intersector, &mut framebuffer, &context, &schedule, batch),
         }
         done += batch;

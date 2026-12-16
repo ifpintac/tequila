@@ -136,23 +136,42 @@ impl CardPass {
         format!("{samples} samples in {:.2} s, {} calls", self.seconds, self.calls)
     }
 
-    /// Up to `most` more samples into every pixel of `framebuffer`, which
-    /// only the card and the processor's same-ordered samples have filled;
-    /// how many, or why the card failed, with `framebuffer` left as it was
-    /// for the processor to go on from (the card writes its pixels back
-    /// only once a call has finished).
+    /// Up to `most` more samples into every pixel of `framebuffer` still
+    /// sampling, which only the card and the processor's same-ordered
+    /// samples have filled; with adaptive sampling on, every such pixel
+    /// brought to the most any holds and settled pixels left (`docs/07` R4,
+    /// `GpuRenderer::render_pass_settling`), never past `most` more than
+    /// the fewest any holds. How many, or why the card failed, with
+    /// `framebuffer` left as it was for the processor to go on from (the
+    /// card writes its pixels back only once a call has finished).
     pub fn render(&mut self, framebuffer: &mut Framebuffer, most: u32) -> Result<u32, String> {
-        let samples = self.batch.min(most).max(1);
+        let settling = self.settings.config.adaptive_sampling_threshold > 0.0;
+        // Settling, a call with none to add still catches up the pixels
+        // woken behind the rest.
+        let samples = if settling {
+            self.batch.min((framebuffer.min_samples() + most).saturating_sub(framebuffer.max_samples()))
+        } else {
+            self.batch.min(most).max(1)
+        };
         let begun = Instant::now();
         let (renderer, settings) = (&self.renderer, &self.settings);
-        tequila_core::guard::catching(|| renderer.render_pass(framebuffer, settings, samples)).map_err(|why| failure("rendering", why))?;
+        tequila_core::guard::catching(|| {
+            if settling {
+                renderer.render_pass_settling(framebuffer, settings, samples)
+            } else {
+                renderer.render_pass(framebuffer, settings, samples)
+            }
+        })
+        .map_err(|why| failure("rendering", why))?;
         let seconds = begun.elapsed().as_secs_f64();
         self.calls += 1;
         self.seconds += seconds;
         // Aimed at CALL_SECONDS by this call's pace, at most twice or half
         // the last.
-        let wanted = (samples as f64 * CALL_SECONDS / seconds.max(1e-3)) as u32;
-        self.batch = wanted.clamp((self.batch / 2).max(1), self.batch * 2).clamp(1, CALL_SAMPLES);
+        if samples > 0 {
+            let wanted = (samples as f64 * CALL_SECONDS / seconds.max(1e-3)) as u32;
+            self.batch = wanted.clamp((self.batch / 2).max(1), self.batch * 2).clamp(1, CALL_SAMPLES);
+        }
         Ok(samples)
     }
 }
@@ -241,6 +260,12 @@ impl CardView {
     /// holds the view's sums.
     pub fn samples(&self) -> Option<u32> {
         self.kept.samples()
+    }
+
+    /// How much of the view has settled, as the card last judged it, where
+    /// the card holds the view's sums.
+    pub fn settled(&self) -> Option<f32> {
+        self.kept.settled()
     }
 
     /// Who draws a `width` by `height` frame of `scene` from `context`, the
@@ -352,13 +377,15 @@ impl CardView {
 
     /// `samples` more samples into every pixel of the view, for `scene` from
     /// `context`, added to the sums the card keeps of the view (`docs/07`
-    /// R4.6) - taken from `framebuffer`, whose pixels must all hold one
-    /// count, where `fresh` says it was changed elsewhere since - and
-    /// brought back into it when `read_back`. Or why the card failed:
-    /// `scene` is then the processor's to draw, and `framebuffer` is as the
-    /// card last brought it back.
+    /// R4.6) - taken from `framebuffer` where `fresh` says it was changed
+    /// elsewhere since - and brought back into it when `read_back`; where
+    /// `settle`, with the processor's adaptive sampling, every pixel still
+    /// sampling brought to the most any holds and `samples` more, and the
+    /// settled left (`GpuRenderer::render_pass_settling`). Or why the card
+    /// failed: `scene` is then the processor's to draw, and `framebuffer`
+    /// is as the card last brought it back.
     #[allow(clippy::too_many_arguments)]
-    pub fn render(&mut self, scene: &Arc<SceneSnapshot>, framebuffer: &mut Framebuffer, context: &RenderContext, samples: u32, fresh: bool, read_back: bool) -> Result<(), String> {
+    pub fn render(&mut self, scene: &Arc<SceneSnapshot>, framebuffer: &mut Framebuffer, context: &RenderContext, samples: u32, fresh: bool, read_back: bool, settle: bool) -> Result<(), String> {
         let Some((kept_scene, renderer)) = self.ready.as_ref().filter(|(kept, _)| same(kept, scene)) else {
             return Err("the graphics card is not ready for this scene".to_string());
         };
@@ -382,7 +409,7 @@ impl CardView {
             if fails {
                 panic!("the graphics card was lost during the render (a test's)");
             }
-            renderer.render_pass_kept(kept, framebuffer, &settings, samples, read_back)
+            renderer.render_pass_kept(kept, framebuffer, &settings, samples, read_back, settle)
         });
         if let Err(why) = done {
             let why = failure("drawing the view", why);
@@ -394,7 +421,7 @@ impl CardView {
         crate::profile::record(if read_back { "card: call, read back" } else { "card: call" }, begun.elapsed().as_secs_f64() * 1000.0);
         // Paced by the calls that bring nothing back, which take the time
         // their samples take.
-        if !read_back {
+        if !read_back && samples > 0 {
             let seconds = begun.elapsed().as_secs_f64();
             let wanted = (samples as f64 * VIEW_CALL_SECONDS / seconds.max(1e-4)) as u32;
             self.batch = wanted.clamp((self.batch / 2).max(1), self.batch * 2).clamp(1, VIEW_CALL_SAMPLES);

@@ -71,10 +71,14 @@ fn records_have_one_layout_on_both_sides() {
             ground_illumination, light_count, light_hierarchy, lamp_flags, pixel_spread, max_transmission_bounces, shadow_glass,
             glass_flags, row_base, row_stride, background, plate_offset, plate_width, plate_height, camera_flags,
             lens_radius, focus_distance, aperture_blades, aperture_rotation, shift_x, shift_y, filter_width, filter_last,
-            cutters, dome_radius, dome_height, dome_flatten, spectral_base, filter_table,
+            cutters, dome_radius, dome_height, dome_flatten, spectral_base, list_base, list_count, list_pad0, list_pad1, filter_table,
         }
     );
     layout!(&module, PixelSums { sum, background, squares_high, squares_low, samples, first_instance, albedo, normal });
+    // And as the pipelines that settle pixels read them (`settle.wgsl`).
+    let source = shader::source("settle");
+    let settle = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+    layout!(&settle, PixelSums { sum, background, squares_high, squares_low, samples, first_instance, albedo, normal });
     let source = shader::source("openpbr");
     let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
     layout!(

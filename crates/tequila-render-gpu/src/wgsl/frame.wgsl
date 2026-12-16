@@ -9,7 +9,12 @@ struct FrameParams {
     half_width: f32,
     width: u32,
     height: u32,
-    // The first sample index of this dispatch, and how many it draws.
+    // Handed back to the processor (mode bit 0 clear): the first sample
+    // index of this dispatch, and how many it draws. Added up on the card:
+    // the most samples a pixel draws in this dispatch, each its own next
+    // (next_sample); and in a pass that settles pixels (transport.rs's
+    // GpuRenderer::render_pass_settling) the count it brings each pixel
+    // still sampling to, else NO_SAMPLE.
     sample_base: u32,
     samples: u32,
     scene_seed: u32,
@@ -130,6 +135,12 @@ struct FrameParams {
     // Where the spectral tables start in the pictures' texels, under
     // MODE_SPECTRAL.
     spectral_base: u32,
+    // Under MODE_LISTED, the pixels this dispatch draws: list_count of the
+    // list of pixels still sampling (frame_list), from its list_base-th.
+    list_base: u32,
+    list_count: u32,
+    list_pad0: u32,
+    list_pad1: u32,
     filter_table: array<vec4<f32>, 256>,
 };
 
@@ -192,6 +203,8 @@ const LAMPS_SKY_PAST_FLOORS: u32 = 256u;
 // SAMPLE_VECTORS vec4s a sample: radiance (and in w, 1 if the camera ray
 // met geometry), the background a camera ray saw (and in w its hue or
 // wavelength), the denoiser's albedo (and in w the part met), its normal.
+// Added up on the card while pixels settle, the buffer holds instead the
+// pixels still sampling, one a word (settle.wgsl's list_main, frame_list).
 @group(3) @binding(1) var<storage, read_write> frame_samples: array<vec4<f32>>;
 const SAMPLE_VECTORS: u32 = 4u;
 
@@ -209,18 +222,69 @@ struct PixelSums {
     // The part the first sample's camera ray met (Pixel::first_instance),
     // NO_INSTANCE for none.
     first_instance: u32,
-    // The denoiser's guides, summed (Pixel's albedo_sum and normal_sum); w
-    // unused.
+    // The denoiser's guides, summed (Pixel's albedo_sum and normal_sum);
+    // albedo's w 1 where the pixel has settled (Pixel::retired, settle.wgsl),
+    // normal's unused.
     albedo: vec4<f32>,
     normal: vec4<f32>,
 };
 
 @group(3) @binding(2) var<storage, read_write> frame_pixels: array<PixelSums>;
 
+// No sample: a pixel's samples in this dispatch are done; and a pass that
+// settles no pixels (FrameParams::sample_base).
+const NO_SAMPLE: u32 = 0xffffffffu;
+
+// The index of the i-th sample this dispatch draws at `pixel`, or NO_SAMPLE
+// where it draws no more. Handed back to the processor, the dispatch's own,
+// sample_base on. Added up on the card, the pixel's own next, as the
+// processor numbers a pixel's samples (Pixel::samples), so that pixels
+// holding several counts - the processor's adaptive sampling settled some,
+// a pass was given up - each go on from their own; at most `samples` of
+// them; and in a pass that settles pixels, none at a pixel that has settled
+// or holds the count the pass brings the rest to (sample_base). A pixel's
+// count rises as each sample is added up, so the next index is read again
+// for each; a lane that left a sample for another pipeline reads the same
+// one on its return, as nothing was added meanwhile.
+fn next_sample(pixel: u32, i: u32) -> u32 {
+    if (i >= frame.samples) {
+        return NO_SAMPLE;
+    }
+    if ((frame.mode & 1u) == 0u) {
+        return frame.sample_base + i;
+    }
+    let held = frame_pixels[pixel].samples;
+    if (frame.sample_base != NO_SAMPLE && (held >= frame.sample_base || frame_pixels[pixel].albedo.w != 0.0)) {
+        return NO_SAMPLE;
+    }
+    return held;
+}
+
 // FrameParams::mode: the paths carry four wavelengths; and each its hero
 // alone from the start (transport.rs's MODE_SPECTRAL and MODE_ALONE).
 const MODE_SPECTRAL: u32 = 4u;
 const MODE_ALONE: u32 = 8u;
+// The dispatch draws pixels from the list of those still sampling
+// (FrameParams::list_base), not rows of the frame: settled pixels take no
+// room in it.
+const MODE_LISTED: u32 = 16u;
+
+// The k-th pixel of the list of those still sampling: a word's bits, as
+// settle.wgsl wrote them, read through the samples' floats.
+fn frame_list(k: u32) -> u32 {
+    return bitcast<u32>(frame_samples[k / 4u][k % 4u]);
+}
+
+// The pixel the dispatch's item-th draws, x and y: of its rows
+// (FrameParams::row_base), or under MODE_LISTED of its stretch of the
+// list of pixels still sampling.
+fn item_pixel(item: u32) -> vec2<u32> {
+    if ((frame.mode & MODE_LISTED) != 0u) {
+        let pixel = frame_list(frame.list_base + item);
+        return vec2<u32>(pixel % frame.width, pixel / frame.width);
+    }
+    return vec2<u32>(item % frame.width, frame.row_base + (item / frame.width) * frame.row_stride);
+}
 
 fn luminance(c: vec3<f32>) -> f32 {
     return 0.2722287 * c.x + 0.6740818 * c.y + 0.0536895 * c.z;
@@ -265,7 +329,7 @@ fn accumulate(pixel: u32, radiance_in: vec3<f32>, background: vec3<f32>, coverag
     let t = p.squares_high + y;
     p.squares_low = (t - p.squares_high) - y;
     p.squares_high = t;
-    p.albedo = vec4<f32>(p.albedo.xyz + albedo, 0.0);
+    p.albedo = vec4<f32>(p.albedo.xyz + albedo, p.albedo.w);
     p.normal = vec4<f32>(p.normal.xyz + normal, 0.0);
     p.samples += 1u;
     frame_pixels[pixel] = p;

@@ -173,6 +173,12 @@ pub struct FrameParams {
     /// Where the spectral tables start in the pictures' texels
     /// (`spectral.wgsl`), under [`MODE_SPECTRAL`].
     pub spectral_base: u32,
+    /// Under [`MODE_LISTED`], the pixels a dispatch draws: `list_count` of
+    /// the list of pixels still sampling, from its `list_base`-th.
+    pub list_base: u32,
+    pub list_count: u32,
+    pub list_pad0: u32,
+    pub list_pad1: u32,
     pub filter_table: [[f32; 4]; 256],
 }
 
@@ -290,8 +296,10 @@ struct Held {
     readback: wgpu::Buffer,
     width: usize,
     height: usize,
-    /// The samples each pixel holds on the card.
+    /// The samples each pixel holds on the card: the most any holds.
     samples: u32,
+    /// How many of its pixels have settled, as last judged.
+    settled: usize,
     /// Whether the framebuffer was changed since, elsewhere: the next pass
     /// starts from it again.
     stale: bool,
@@ -316,6 +324,13 @@ impl KeptPixels {
     pub fn samples(&self) -> Option<u32> {
         self.held.as_ref().filter(|held| !held.stale).map(|held| held.samples)
     }
+
+    /// How much of the frame has settled (`Framebuffer::converged_fraction`),
+    /// as the card last judged it ([`GpuRenderer::render_pass_settling`]),
+    /// where it holds the framebuffer's sums.
+    pub fn settled(&self) -> Option<f32> {
+        self.held.as_ref().filter(|held| !held.stale).map(|held| held.settled as f32 / (held.width * held.height).max(1) as f32)
+    }
 }
 
 const MODE_ON_CARD: u32 = 1;
@@ -326,6 +341,10 @@ pub const MODE_SPECTRAL: u32 = 4;
 /// With [`MODE_SPECTRAL`], each path carries its hero alone from the start
 /// (`IntegratorConfig::spectral_companions` off).
 pub const MODE_ALONE: u32 = 8;
+/// [`FrameParams::mode`]: the dispatch draws pixels from the list of those
+/// still sampling ([`FrameParams::list_base`]), which settled pixels take
+/// no room in, not rows of the frame.
+const MODE_LISTED: u32 = 16;
 
 /// The spectral tables (`tequila_render_core::spectral`) as `spectral.wgsl`
 /// reads them, at its offsets: the film's response at its 81 nodes, the
@@ -522,6 +541,151 @@ pub fn camera_limits(_camera: &Camera, _config: &IntegratorConfig) -> Vec<&'stat
 /// The most samples a dispatch draws: a bounded buffer.
 const SAMPLES_PER_DISPATCH: u32 = 16;
 
+/// What a round of the transport's dispatches draws.
+#[derive(Clone, Copy)]
+enum Items {
+    /// The frame's rows, in `stride` interleaved sets.
+    Rows { stride: usize },
+    /// `len` of the list of pixels in the output buffer (`settle.wgsl`'s
+    /// `list`) from its `first`, `per` a dispatch.
+    Listed { first: usize, len: usize, per: usize },
+}
+
+/// No sample (`frame.wgsl`'s `NO_SAMPLE`): as a dispatch's `sample_base`,
+/// a pass that settles no pixels.
+const NO_SAMPLE: u32 = u32::MAX;
+
+/// The most samples a dispatch draws at a pixel catching up with the rest
+/// while pixels settle ([`GpuRenderer::render_pass_settling`]): a pixel
+/// woken at 200 samples after settling at 16 would otherwise draw 184 in
+/// one dispatch, a long wait on one invocation where a walk under the
+/// surface takes thousands of steps a sample.
+const CATCH_UP: u32 = 16;
+
+/// The samples after `samples` at which the card next judges which pixels
+/// have settled ([`GpuRenderer::render_pass_settling`]): from the warm-up's
+/// 16 (`Framebuffer::update_adaptive_retirement`'s), every 2 samples - the
+/// processor's final render judges after each pass of 2 - and as the count
+/// grows, every sixteenth of it rounded down to a power of two (4 from 64,
+/// 16 from 256, 256 from 4,096), so that judging costs the same share of a
+/// pass at any count. Fixed counts, not the passes' or the dispatches', so
+/// that the picture is the same however the samples are cut.
+pub fn settle_after(samples: u32) -> u32 {
+    let next = samples.saturating_add(1);
+    let step = ((1u32 << (31 - next.max(1).leading_zeros())) / 16).max(2);
+    next.div_ceil(step).saturating_mul(step).max(16)
+}
+
+/// `settle.wgsl`'s `SettleParams`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct SettleParams {
+    width: u32,
+    height: u32,
+    threshold: f32,
+    warmup: u32,
+    level: u32,
+    lag_base: u32,
+    block_base: u32,
+    blocks: u32,
+}
+
+/// What [`GpuRenderer::settle`] does on the card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    /// Judge which pixels have settled, then list those still sampling and
+    /// those of them to catch up.
+    Judge,
+    /// List the pixels still sampling and those of them to catch up.
+    List,
+    /// List again those to catch up, among the pixels still sampling.
+    Lag,
+}
+
+/// What [`GpuRenderer::settle`] found: how many pixels still sampling hold
+/// fewer samples than the rest, and how many pixels have settled (where it
+/// judged) and still sample (where it listed them).
+#[derive(Clone, Copy)]
+struct Settled {
+    lagging: u32,
+    settled: u32,
+    live: u32,
+}
+
+/// The frame's 8 x 8 blocks, for `settle.wgsl`'s `list`.
+fn blocks(width: usize, height: usize) -> usize {
+    width.div_ceil(8) * height.div_ceil(8)
+}
+
+/// The bytes `settle.wgsl`'s `list` takes for a `width` by `height` frame:
+/// the pixels still sampling, those to catch up and each block's place.
+fn list_bytes(width: usize, height: usize) -> u64 {
+    ((2 * width * height + blocks(width, height)) as u64 * 4).next_multiple_of(16)
+}
+
+/// The warm-up before a pixel may settle: `Framebuffer::update_adaptive_retirement`'s,
+/// as the processor's `render_pass` passes it.
+const SETTLE_WARMUP: u32 = 16;
+
+/// The pipelines that judge which pixels have settled and count those to
+/// catch up (`settle.wgsl`), the same for every kernel, and their buffers.
+struct SettleTools {
+    layout: wgpu::BindGroupLayout,
+    settle: wgpu::ComputePipeline,
+    count: wgpu::ComputePipeline,
+    place: wgpu::ComputePipeline,
+    list: wgpu::ComputePipeline,
+    lag: wgpu::ComputePipeline,
+    params: wgpu::Buffer,
+    lagging: wgpu::Buffer,
+    lagging_back: wgpu::Buffer,
+}
+
+impl SettleTools {
+    fn new(device: &wgpu::Device) -> SettleTools {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("settle"),
+            entries: &[
+                entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                entry(1, storage(false)),
+                entry(2, storage(false)),
+                entry(3, storage(false)),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("settle"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("settle"),
+            source: wgpu::ShaderSource::Wgsl(crate::shader::source("settle").into()),
+        });
+        let pipeline = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let buffer = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        SettleTools {
+            settle: pipeline("settle_main"),
+            count: pipeline("count_main"),
+            place: pipeline("place_main"),
+            list: pipeline("list_main"),
+            lag: pipeline("lag_main"),
+            params: buffer("settle", std::mem::size_of::<SettleParams>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
+            lagging: buffer("lagging", 16, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST),
+            lagging_back: buffer("lagging back", 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            layout,
+        }
+    }
+}
+
 /// How long a dispatch should keep the card from the display, in seconds.
 /// Windows resets a card whose one piece of work runs past two seconds
 /// (its TDR), and on any system the display waits on it meanwhile.
@@ -634,6 +798,8 @@ pub struct GpuRenderer {
     split_widened: std::sync::Mutex<Vec<(KernelFeatures, SplitKernel)>>,
     /// The split's own pipelines and its lanes, made at its first pass.
     lane_tools: std::sync::OnceLock<LaneTools>,
+    /// The pipelines that settle pixels, made at the first pass that does.
+    settle_tools: std::sync::OnceLock<SettleTools>,
     lane_buffers: std::sync::Mutex<Option<LaneBuffers>>,
     /// The words a lane keeps and its mailbox's (`crate::lanes`).
     lane_words: (u32, u32),
@@ -840,6 +1006,18 @@ fn build_stage(
         compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
         cache,
     })
+}
+
+#[cfg(test)]
+mod salt {
+    /// A cold build's timing (`tests/compile_time.rs`, run by hand) salts
+    /// the kernel at its entry points' first test: the whole kernel's and
+    /// the split's must both hold one.
+    #[test]
+    fn the_kernel_has_somewhere_for_the_salt() {
+        assert!(crate::shader::source("transport").contains(super::SALT_SITE), "transport_main no longer starts with {:?}", super::SALT_SITE);
+        assert!(crate::shader::split_source("transport").contains(super::SPLIT_SALT_SITE), "the split's stages no longer start with {:?}", super::SPLIT_SALT_SITE);
+    }
 }
 
 /// The transport split into three pipelines (`docs/07` D5,
@@ -1346,6 +1524,7 @@ impl GpuRenderer {
             split_only: false,
             split_widened: std::sync::Mutex::new(Vec::new()),
             lane_tools: std::sync::OnceLock::new(),
+            settle_tools: std::sync::OnceLock::new(),
             lane_buffers: std::sync::Mutex::new(None),
             lane_words,
             background_flags,
@@ -1832,33 +2011,57 @@ impl GpuRenderer {
             dome_height: self.dome.height,
             dome_flatten: self.dome.flatten as u32,
             spectral_base: if self.spectral_base != 0 || !self.spectral(&settings.config) { self.spectral_base } else { self.late_spectral().1 },
+            list_base: 0,
+            list_count: 0,
+            list_pad0: 0,
+            list_pad1: 0,
         }
     }
 
     /// `samples` more samples into every pixel of `framebuffer`, as the
-    /// processor's `render_pass` adds them: each pixel's next sample indices,
-    /// accumulated in order, where its pixels all hold one count (a fresh
-    /// framebuffer, or one only this has filled; `docs/07` D7). Where they
-    /// hold several - the processor's adaptive sampling stopped the settled
-    /// ones early, or a pass of its was given up - every pixel's samples are
+    /// processor's `render_pass` adds them with adaptive sampling not yet on:
+    /// each pixel's next sample indices, accumulated in order (`docs/07` D7).
+    /// Added up on the card, each pixel goes on from its own count, as the
+    /// processor numbers a pixel's samples, where the pixels hold several -
+    /// the processor's adaptive sampling stopped the settled ones early, or a
+    /// pass of its was given up. Handed back to the processor
+    /// ([`GpuRenderer::accumulate_on_card`] off), every pixel's samples are
     /// numbered on from the most any holds, so none draws a sample it holds
     /// already.
     pub fn render_pass(&self, framebuffer: &mut Framebuffer, settings: &FrameSettings, samples: u32) {
-        self.pass(framebuffer, settings, samples, None);
+        self.pass(framebuffer, settings, samples, None, false);
     }
 
-    /// [`GpuRenderer::render_pass`] into the sums `kept` on the card for
-    /// `framebuffer`'s frame (`docs/07` R4.6): taken from `framebuffer` only
-    /// where `kept` does not hold them (the first pass, or one after
-    /// [`KeptPixels::forget`]), and brought back into it only when
+    /// [`GpuRenderer::render_pass`] with the processor's adaptive sampling
+    /// (`docs/01` §4.4, `tequila_render_cpu::render_pass` with adaptive
+    /// sampling on): every pixel still sampling is brought to the most any
+    /// pixel holds and `samples` more, and pixels whose noise has fallen
+    /// under the threshold (`IntegratorConfig::adaptive_sampling_threshold`;
+    /// none at nought) settle and take no more. The card judges which have
+    /// settled by `Framebuffer::update_adaptive_retirement`'s rule
+    /// (`settle.wgsl`), at fixed counts ([`settle_after`]), so that the
+    /// picture is the same however the samples are cut into passes; and
+    /// catches up the pixels a noisy neighbour woke, as the processor does,
+    /// before it goes on. Each pixel's `retired` comes back with its sums.
+    /// The sums must be added up on the card.
+    pub fn render_pass_settling(&self, framebuffer: &mut Framebuffer, settings: &FrameSettings, samples: u32) {
+        self.pass(framebuffer, settings, samples, None, true);
+    }
+
+    /// [`GpuRenderer::render_pass`], or where `settle`
+    /// [`GpuRenderer::render_pass_settling`], into the sums `kept` on the
+    /// card for `framebuffer`'s frame (`docs/07` R4.6): taken from
+    /// `framebuffer` only where `kept` does not hold them (the first pass, or
+    /// one after [`KeptPixels::forget`]), and brought back into it only when
     /// `read_back`, else `framebuffer` is left as it was. The card adds the
-    /// samples up ([`GpuRenderer::accumulate_on_card`]).
-    pub fn render_pass_kept(&self, kept: &mut KeptPixels, framebuffer: &mut Framebuffer, settings: &FrameSettings, samples: u32, read_back: bool) {
+    /// samples up ([`GpuRenderer::accumulate_on_card`]), and keeps which
+    /// pixels have settled with them.
+    pub fn render_pass_kept(&self, kept: &mut KeptPixels, framebuffer: &mut Framebuffer, settings: &FrameSettings, samples: u32, read_back: bool, settle: bool) {
         assert!(self.accumulate_on_card, "the sums are kept on the card only where it adds them up");
-        self.pass(framebuffer, settings, samples, Some((kept, read_back)));
+        self.pass(framebuffer, settings, samples, Some((kept, read_back)), settle);
     }
 
-    fn pass(&self, framebuffer: &mut Framebuffer, settings: &FrameSettings, samples: u32, mut kept: Option<(&mut KeptPixels, bool)>) {
+    fn pass(&self, framebuffer: &mut Framebuffer, settings: &FrameSettings, samples: u32, mut kept: Option<(&mut KeptPixels, bool)>, settle: bool) {
         assert!(
             !settings.config.floor_reflection_only,
             "the floor's reflection alone is the processor's (tequila-render-cpu's floor.rs); the card renders the whole picture"
@@ -1889,8 +2092,17 @@ impl GpuRenderer {
         };
         let batch = SAMPLES_PER_DISPATCH.min(samples.max(1));
         let on_card = self.accumulate_on_card;
-        // Each sample back, when the processor adds them up; else a word.
-        let sample_bytes = if on_card { 16 } else { (pixels * batch as usize * SAMPLE_VECTORS * 16) as u64 };
+        assert!(!settle || on_card, "the card settles pixels only where it adds their samples up");
+        let settling = settle && settings.config.adaptive_sampling_threshold > 0.0;
+        // Each sample back, when the processor adds them up; settling, the
+        // lists of pixels still sampling (`settle.wgsl`); else a word.
+        let sample_bytes = if !on_card {
+            (pixels * batch as usize * SAMPLE_VECTORS * 16) as u64
+        } else if settling {
+            list_bytes(width, height)
+        } else {
+            16
+        };
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("samples"),
             size: sample_bytes,
@@ -1914,7 +2126,7 @@ impl GpuRenderer {
                         squares_low: (high as f64 - p.sum_squared_luminance) as f32,
                         samples: p.samples,
                         first_instance: p.first_instance,
-                        albedo: [p.albedo_sum.r, p.albedo_sum.g, p.albedo_sum.b, 0.0],
+                        albedo: [p.albedo_sum.r, p.albedo_sum.g, p.albedo_sum.b, if p.retired { 1.0 } else { 0.0 }],
                         normal: [p.normal_sum.x, p.normal_sum.y, p.normal_sum.z, 0.0],
                     }
                 })
@@ -1934,6 +2146,7 @@ impl GpuRenderer {
                     width,
                     height,
                     samples: start,
+                    settled: 0,
                     stale: true,
                 });
             }
@@ -1997,32 +2210,40 @@ impl GpuRenderer {
         };
         // The most a dispatch may do: every pixel, `batch` samples each.
         let most = pixels as u64 * batch as u64;
-        let mut done = 0u32;
-        while done < samples {
-            // As many samples and rows as the card does in DISPATCH_SECONDS:
-            // up to `batch` samples of the whole frame, else one sample of
-            // every `stride`-th row at a time. Each pixel still takes its
-            // samples in order, so the picture is the same however it is cut.
-            let work = self.dispatch_work.load(std::sync::atomic::Ordering::Relaxed).clamp(width as u64, most);
-            let count = ((work / pixels as u64) as u32).clamp(1, batch.min(samples - done));
-            let rows = if count > 1 { height } else { ((work / width as u64) as usize).clamp(1, height) };
-            // Split, never fewer rows than there are lanes for: a slice waits
-            // for its longest path, a walk's thousands of steps, and paced
-            // down by that wait it would leave most of the card idle (its
-            // submissions are paced apart, `split_dispatch`).
-            let rows = lane_buffers.as_ref().map_or(rows, |b| rows.max(b.capacity as usize / width).clamp(1, height));
-            let stride = height.div_ceil(rows);
-            for base in 0..stride {
-                let drawn = (height - base).div_ceil(stride);
-                let mut params = self.params(settings, width, height, start + done, count);
-                params.row_base = base as u32;
-                params.row_stride = stride as u32;
+        // A round of dispatches, each pixel's samples as `sample_base` and
+        // `count` say (FrameParams; frame.wgsl's next_sample), over the
+        // `items`; timed for the card's pace where `paced` says how (the
+        // whole frame or not), else drawn without a wait.
+        let draw = |sample_base: u32, count: u32, items: Items, paced: Option<bool>| {
+            let slices = match items {
+                Items::Rows { stride } => stride,
+                Items::Listed { len, per, .. } => len.div_ceil(per.max(1)),
+            };
+            for slice in 0..slices {
+                let mut params = self.params(settings, width, height, sample_base, count);
+                let (drawn, blocks) = match items {
+                    Items::Rows { stride } => {
+                        let rows = (height - slice).div_ceil(stride);
+                        params.row_base = slice as u32;
+                        params.row_stride = stride as u32;
+                        (width * rows, (width.div_ceil(8), rows.div_ceil(8)))
+                    }
+                    Items::Listed { first, len, per } => {
+                        let drawn = per.min(len - slice * per);
+                        params.mode |= MODE_LISTED;
+                        params.list_base = (first + slice * per) as u32;
+                        params.list_count = drawn as u32;
+                        (drawn, (width.div_ceil(8), drawn.div_ceil(64 * width.div_ceil(8))))
+                    }
+                };
                 self.gpu.queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
                 if let (Some(split), Some(buffers)) = (&split, &lane_buffers) {
                     let begun = std::time::Instant::now();
-                    self.split_dispatch(split, buffers, self.scene_group_for(&settings.config), &frame_group, (width * drawn) as u32);
+                    self.split_dispatch(split, buffers, self.scene_group_for(&settings.config), &frame_group, drawn as u32);
                     self.check_device();
-                    self.timed(drawn as u64 * width as u64 * count as u64, begun.elapsed().as_secs_f64(), most);
+                    if paced.is_some() {
+                        self.timed(drawn as u64 * count as u64, begun.elapsed().as_secs_f64(), most);
+                    }
                     continue;
                 }
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("transport") });
@@ -2033,7 +2254,7 @@ impl GpuRenderer {
                     pass.set_bind_group(1, &self.tables.bind_group, &[]);
                     pass.set_bind_group(2, &self.environment_group, &[]);
                     pass.set_bind_group(3, &frame_group, &[]);
-                    pass.dispatch_workgroups((width as u32).div_ceil(8), (drawn as u32).div_ceil(8), 1);
+                    pass.dispatch_workgroups(blocks.0 as u32, blocks.1 as u32, 1);
                 }
                 let begun = std::time::Instant::now();
                 self.gpu.queue.submit(Some(encoder.finish()));
@@ -2041,14 +2262,95 @@ impl GpuRenderer {
                 // dispatch came near its time; at full size and well inside
                 // it, dispatches queue up without a wait between them.
                 let last = f64::from_bits(self.dispatch_seconds.load(std::sync::atomic::Ordering::Relaxed));
-                if !on_card || work < most || last > DISPATCH_SECONDS / 4.0 {
+                if paced.is_some_and(|part| !on_card || part || last > DISPATCH_SECONDS / 4.0) {
                     self.gpu.wait();
                     self.check_device();
-                    self.timed(drawn as u64 * width as u64 * count as u64, begun.elapsed().as_secs_f64(), most);
+                    self.timed(drawn as u64 * count as u64, begun.elapsed().as_secs_f64(), most);
                 }
             }
+        };
+        // How many pixel samples a dispatch should draw, as the card's pace
+        // so far says.
+        let work = || self.dispatch_work.load(std::sync::atomic::Ordering::Relaxed).clamp(width as u64, most);
+        // Settling, the pixels still sampling that hold fewer than `level`
+        // - woken by a noisy neighbour, or left behind by the processor -
+        // brought to it from their list (`settle.wgsl`), CATCH_UP samples a
+        // dispatch, so that none waits long on one pixel; `lagging` of them
+        // to begin with.
+        let catch_up = |level: u32, mut lagging: u32| {
+            let mut rounds = 0;
+            while lagging > 0 {
+                let per = ((work() / CATCH_UP as u64) as usize).max(width);
+                draw(level, CATCH_UP, Items::Listed { first: pixels, len: lagging as usize, per }, None);
+                lagging = self.settle(pixel_buffer, &output, width, height, &settings.config, level, Settle::Lag).lagging;
+                rounds += 1;
+                assert!(rounds <= level / CATCH_UP + 2, "{lagging} pixels still short of {level} samples after {rounds} rounds");
+            }
+        };
+        // Kept, how many pixels have settled, as last judged: to begin
+        // with, as the card or the framebuffer holds them.
+        let mut settled = match kept.as_ref().map(|(k, _)| k.held.as_ref().filter(|_| holds)) {
+            Some(Some(held)) => held.settled,
+            Some(None) => framebuffer.pixels().iter().filter(|p| p.retired).count(),
+            None => 0,
+        };
+        // Settling, the pixels still sampling, listed.
+        let mut live = pixels;
+        if settling {
+            let found = self.settle(pixel_buffer, &output, width, height, &settings.config, start, Settle::List);
+            live = found.live as usize;
+            catch_up(start, found.lagging);
+        }
+        let end = start + samples;
+        let mut done = start;
+        while done < end {
+            // Every pixel settled: none will wake, as nothing changes their
+            // sums, and the pass is done.
+            if live == 0 {
+                break;
+            }
+            // As many samples and rows as the card does in DISPATCH_SECONDS:
+            // up to `batch` samples of the whole frame, else one sample of
+            // every `stride`-th row at a time; settling, of the pixels still
+            // sampling, as many as that. Each pixel still takes its samples
+            // in order, so the picture is the same however it is cut.
+            // Settling, never past the next count at which pixels settle.
+            let work = work();
+            let settles = if settling { settle_after(done) } else { u32::MAX };
+            let count = ((work / live as u64) as u32).clamp(1, batch.min(end - done)).min(settles - done);
+            let items = if settling {
+                // Split, never fewer than there are lanes for (below).
+                let per = ((work / count as u64) as usize).max(width).max(lane_buffers.as_ref().map_or(0, |b| b.capacity as usize));
+                Items::Listed { first: 0, len: live, per }
+            } else {
+                let rows = if count > 1 { height } else { ((work / width as u64) as usize).clamp(1, height) };
+                // Split, never fewer rows than there are lanes for: a slice
+                // waits for its longest path, a walk's thousands of steps,
+                // and paced down by that wait it would leave most of the
+                // card idle (its submissions are paced apart,
+                // `split_dispatch`).
+                let rows = lane_buffers.as_ref().map_or(rows, |b| rows.max(b.capacity as usize / width).clamp(1, height));
+                Items::Rows { stride: height.div_ceil(rows) }
+            };
+            // Handed back, this dispatch's sample indices; added up on the
+            // card, each pixel's own next, `count` of them, and settling
+            // only up to the count the rest reach.
+            let sample_base = if !on_card {
+                done
+            } else if settling {
+                done + count
+            } else {
+                NO_SAMPLE
+            };
+            draw(sample_base, count, items, Some(work < most));
+            done += count;
+            if settling && done == settles {
+                let found = self.settle(pixel_buffer, &output, width, height, &settings.config, done, Settle::Judge);
+                settled = found.settled as usize;
+                live = found.live as usize;
+                catch_up(done, found.lagging);
+            }
             if on_card {
-                done += count;
                 continue;
             }
             let used = (pixels * count as usize * SAMPLE_VECTORS * 16) as u64;
@@ -2093,7 +2395,6 @@ impl GpuRenderer {
                 }
             }
             readback.unmap();
-            done += count;
         }
         let read_back = kept.as_ref().is_none_or(|(_, read)| *read);
         if on_card && !read_back {
@@ -2126,6 +2427,7 @@ impl GpuRenderer {
                     pixel.first_instance = s.first_instance;
                     pixel.albedo_sum = Spectrum { r: s.albedo[0], g: s.albedo[1], b: s.albedo[2] };
                     pixel.normal_sum = tequila_core::math::Vec3 { x: s.normal[0], y: s.normal[1], z: s.normal[2] };
+                    pixel.retired = s.albedo[3] != 0.0;
                 }
             }
             readback.unmap();
@@ -2133,9 +2435,127 @@ impl GpuRenderer {
         // The card holds the frame's sums now, these samples added.
         if let Some((kept, _)) = kept.as_mut() {
             let held = kept.held.as_mut().expect("made above");
-            held.samples = start + samples;
+            held.samples = done;
+            held.settled = settled;
             held.stale = false;
         }
+    }
+
+    /// On the frame's sums in `pixels`, what `step` says (`settle.wgsl`):
+    /// which pixels have settled, by `config`'s threshold; the list of the
+    /// pixels still sampling, into `list`'s first words; and the list of
+    /// those of them that hold fewer than `level`, which the transport
+    /// catches up, from its `width * height`-th. Waits for the counts.
+    #[allow(clippy::too_many_arguments)]
+    fn settle(&self, pixels: &wgpu::Buffer, list: &wgpu::Buffer, width: usize, height: usize, config: &IntegratorConfig, level: u32, step: Settle) -> Settled {
+        let device = &self.gpu.device;
+        let tools = self.settle_tools.get_or_init(|| SettleTools::new(device));
+        let params = SettleParams {
+            width: width as u32,
+            height: height as u32,
+            threshold: config.adaptive_sampling_threshold,
+            warmup: SETTLE_WARMUP,
+            level,
+            lag_base: (width * height) as u32,
+            block_base: (2 * width * height) as u32,
+            blocks: blocks(width, height) as u32,
+        };
+        self.gpu.queue.write_buffer(&tools.params, 0, bytemuck::bytes_of(&params));
+        // The counts afresh; listing again those to catch up, the count of
+        // those still sampling kept.
+        let counts: &[u8] = if step == Settle::Lag { &[0u8; 8] } else { &[0u8; 16] };
+        self.gpu.queue.write_buffer(&tools.lagging, 0, counts);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("settle"),
+            layout: &tools.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: tools.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: pixels.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: tools.lagging.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: list.as_entire_binding() },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("settle") });
+        let frame = ((width as u32).div_ceil(8), (height as u32).div_ceil(8));
+        // A workgroup for each 64 of the frame's pixels, in rows of at
+        // most 65,535 (a dimension's most: a 4K frame has 129,600).
+        let groups = ((width * height) as u32).div_ceil(64);
+        let lag = (&tools.lag, (groups.min(65_535), groups.div_ceil(65_535)));
+        let list = [(&tools.count, frame), (&tools.place, (1, 1)), (&tools.list, frame), lag];
+        let steps: Vec<(&wgpu::ComputePipeline, (u32, u32))> = match step {
+            Settle::Judge => std::iter::once((&tools.settle, frame)).chain(list).collect(),
+            Settle::List => list.to_vec(),
+            Settle::Lag => vec![lag],
+        };
+        // Each in a pass of its own, so that each reads what the one before
+        // wrote.
+        for (pipeline, (x, y)) in steps {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("settle"), timestamp_writes: None });
+            pass.set_bind_group(0, &group, &[]);
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(x, y, 1);
+        }
+        encoder.copy_buffer_to_buffer(&tools.lagging, 0, &tools.lagging_back, 0, 16);
+        self.gpu.queue.submit(Some(encoder.finish()));
+        tools.lagging_back.slice(..).map_async(wgpu::MapMode::Read, |r| {
+            if let Err(why) = r {
+                eprintln!("  the card's count of settled pixels did not come back: {why}");
+            }
+        });
+        self.gpu.wait();
+        self.check_device();
+        let found = {
+            let view = tools.lagging_back.slice(..).get_mapped_range().expect("the counts are mapped");
+            let words = bytemuck::cast_slice::<u8, u32>(&view[..]);
+            Settled { lagging: words[0], settled: words[1], live: words[2] }
+        };
+        tools.lagging_back.unmap();
+        found
+    }
+
+    /// Which of `framebuffer`'s pixels have settled, judged on the card as
+    /// [`GpuRenderer::render_pass_settling`] judges them, by `threshold`,
+    /// into each pixel's `retired`, and nothing else changed; and how many
+    /// still sampling hold fewer samples than the most any holds, which the
+    /// card would catch up. For tests, against
+    /// `Framebuffer::update_adaptive_retirement`.
+    pub fn settle_on_card(&self, framebuffer: &mut Framebuffer, threshold: f32) -> u32 {
+        let sums: Vec<PixelSums> = framebuffer.pixels().iter().map(|p| {
+            let high = p.sum_squared_luminance as f32;
+            PixelSums {
+                sum: [p.sum.r, p.sum.g, p.sum.b, p.clamped_energy],
+                squares_high: high,
+                squares_low: (high as f64 - p.sum_squared_luminance) as f32,
+                samples: p.samples,
+                albedo: [0.0, 0.0, 0.0, if p.retired { 1.0 } else { 0.0 }],
+                ..PixelSums::default()
+            }
+        }).collect();
+        let device = &self.gpu.device;
+        let bytes = (sums.len() * std::mem::size_of::<PixelSums>()) as u64;
+        let pixels = wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor {
+            label: Some("pixels to settle"),
+            contents: bytemuck::cast_slice(&sums),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let back = device.create_buffer(&wgpu::BufferDescriptor { label: Some("settled back"), size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let config = IntegratorConfig { adaptive_sampling_threshold: threshold, ..IntegratorConfig::default() };
+        let list = device.create_buffer(&wgpu::BufferDescriptor { label: Some("list"), size: list_bytes(framebuffer.width, framebuffer.height), usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let found = self.settle(&pixels, &list, framebuffer.width, framebuffer.height, &config, framebuffer.max_samples(), Settle::Judge);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("settled back") });
+        encoder.copy_buffer_to_buffer(&pixels, 0, &back, 0, bytes);
+        self.gpu.queue.submit(Some(encoder.finish()));
+        back.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.gpu.wait();
+        {
+            let view = back.slice(..).get_mapped_range().expect("the pixels are mapped");
+            let settled: &[PixelSums] = bytemuck::cast_slice(&view[..]);
+            for (pixel, s) in framebuffer.pixels_mut().iter_mut().zip(settled) {
+                pixel.retired = s.albedo[3] != 0.0;
+            }
+        }
+        back.unmap();
+        found.lagging
     }
 
     /// A lost card hands back nothing to trust (a black picture, once, with
