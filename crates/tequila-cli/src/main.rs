@@ -1535,19 +1535,28 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
     // process appearing to hang.
     const BATCH: u32 = 8;
     let mut done = 0;
+    // On the card, the pixels' sums kept there between batches and brought
+    // back with the last (`docs/07` R4.6): taken there and back on every
+    // batch they cost 0.12 s each at 1920 x 1080 on the laptop's RTX 4070.
+    let mut kept = tequila_render_gpu::transport::KeptPixels::new();
     while done < samples {
         let batch = BATCH.min(samples - done);
+        let last = done + batch >= samples;
         match &card {
             // With the processor's adaptive sampling where the lighting
             // asks for it, as the processor's pass below.
-            Some((renderer, settings)) => renderer.render_pass_settling(&mut framebuffer, settings, batch),
+            Some((renderer, settings)) => renderer.render_pass_kept(&mut kept, &mut framebuffer, settings, batch, last, true),
             None => render_pass(&intersector, &mut framebuffer, &context, &schedule, batch),
         }
         done += batch;
+        let converged = match (&card, kept.settled()) {
+            (Some(_), Some(settled)) => settled,
+            _ => framebuffer.converged_fraction(),
+        };
         print!(
             "\r  {done}/{} spp   {:.0}% converged",
             samples,
-            framebuffer.converged_fraction() * 100.0
+            converged * 100.0
         );
         use std::io::Write;
         let _ = std::io::stdout().flush();
@@ -1556,27 +1565,23 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
     let render_time = render_start.elapsed();
     let denoised = if denoise {
         let denoise_start = Instant::now();
-        let result = Denoiser::shared().ok().and_then(|denoiser| {
-            // With alpha, the foreground alone: see `Pixel::mean_foreground`.
-            let buffers = framebuffer.to_denoiser_buffers_with(keep_alpha);
-            denoiser
-                .denoise(
-                    width,
-                    height,
-                    &buffers.color,
-                    &buffers.albedo,
-                    &buffers.normal,
-                    DenoiseSettings {
-                        quality: tequila_denoise::Quality::High,
-                        strength: denoise_strength,
-                        // A project's own choice; otherwise, at a final
-                        // render's sample count the guides are already
-                        // clean, and prefiltering them is wasted effort.
-                        prefilter_guides: tequila_denoise::prefilter_guides(if project { settings.prefilter_guides } else { samples < 64 }, samples),
-                    },
-                )
-                .ok()
+        // With alpha, the foreground alone: see `Pixel::mean_foreground`.
+        let buffers = framebuffer.to_denoiser_buffers_with(keep_alpha);
+        let quality = DenoiseSettings {
+            quality: tequila_denoise::Quality::High,
+            strength: denoise_strength,
+            // A project's own choice; otherwise, at a final
+            // render's sample count the guides are already
+            // clean, and prefiltering them is wasted effort.
+            prefilter_guides: tequila_denoise::prefilter_guides(if project { settings.prefilter_guides } else { samples < 64 }, samples),
+        };
+        // A render made on the card denoised there too, as the
+        // application's are (`docs/07` §2.6 item 11); on the processor
+        // where the card has no denoiser.
+        let on_card = card.as_ref().and_then(|_| tequila_denoise::GpuDenoiser::shared().ok()).and_then(|denoiser| {
+            denoiser.denoise_once(width, height, &buffers.color, &buffers.albedo, &buffers.normal, quality).ok()
         });
+        let result = on_card.or_else(|| Denoiser::shared().ok()?.denoise(width, height, &buffers.color, &buffers.albedo, &buffers.normal, quality).ok());
         if result.is_some() {
             println!(
                 "  denoised in {:.2} s",

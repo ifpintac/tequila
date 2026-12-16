@@ -423,6 +423,34 @@ impl Drop for BatchRenderer {
     }
 }
 
+/// [`region_progress`], or where the card holds samples the framebuffer has
+/// not been given, the card's own count of them.
+fn progress(card: Option<&crate::card::CardPass>, frame: &Framebuffer, region: Option<tequila_render_core::scheduler::Tile>) -> (u32, bool) {
+    match card.and_then(crate::card::CardPass::progress) {
+        Some(progress) => progress,
+        None => region_progress(frame, region),
+    }
+}
+
+/// The card failed partway: the processor goes on from the samples it
+/// brought back, which are the ones it would have made itself, and the job
+/// says so.
+fn card_failed(
+    card: &mut Option<crate::card::CardPass>,
+    note: &mut Option<String>,
+    why: &str,
+    frame: &Framebuffer,
+    region: Option<tequila_render_core::scheduler::Tile>,
+    id: u64,
+    events: &Sender<BatchEvent>,
+) {
+    let samples = region_progress(frame, region).0;
+    eprintln!("Tequila: {why}, so the processor renders the rest");
+    let _ = events.send(BatchEvent::Stage { id, label: "The graphics card failed: rendering on the processor" });
+    *note = Some(format!("on the processor from {samples} samples: {why}"));
+    *card = None;
+}
+
 /// Unsampled pixels outside a crop must not hold its progress at zero.
 fn region_progress(frame: &Framebuffer, region: Option<tequila_render_core::scheduler::Tile>) -> (u32, bool) {
     let Some(r) = region else { return (frame.min_samples(), frame.converged_fraction() >= 1.0); };
@@ -605,15 +633,23 @@ fn run(
     let stopping = || cancel.load(Ordering::Acquire);
     let _ = events.send(BatchEvent::Stage { id: job.id, label: "Rendering" });
     let halt = loop {
-        let (samples, converged) = region_progress(&framebuffer, context.region);
+        let (samples, converged) = progress(card.as_ref(), &framebuffer, context.region);
         let elapsed = started.elapsed();
-        if let Some(reason) = settings.stop_after(samples, elapsed, converged) {
-            break reason;
+        // A cancelled render is not a failed one — it stops for the same
+        // reason a time limit stops it, and it still writes what it has.
+        let stop = settings.stop_after(samples, elapsed, converged).or_else(|| cancel.load(Ordering::Acquire).then_some(Halt::Time));
+        // Stopping, or about to be held, the samples the card holds brought
+        // back for the file and the Render window. A card that fails there
+        // leaves the framebuffer as it last brought it back, which the
+        // processor goes on from.
+        if stop.is_some() || begun.hold.asked() {
+            if let Some(Err(why)) = card.as_mut().map(|pass| pass.bring_back(&mut framebuffer)) {
+                card_failed(&mut card, &mut note, &why, &framebuffer, context.region, job.id, events);
+                continue;
+            }
         }
-        if cancel.load(Ordering::Acquire) {
-            // A cancelled render is not a failed one — it stops for the same
-            // reason a time limit stops it, and it still writes what it has.
-            break Halt::Time;
+        if let Some(reason) = stop {
+            break reason;
         }
         // Paused: held here, between passes, with every sample kept, and
         // then everything above looked at again. Its picture is made again
@@ -631,9 +667,13 @@ fn run(
             continue;
         }
 
+        // The card's samples brought back after the call only where the
+        // Render window shows the render, for its picture; else they stay
+        // on the card until it stops (above).
+        let watched = preview_size(settings.width, settings.height, previews.fit()).is_some();
         let failed = match card.as_mut() {
             // As many samples as the card makes in about a second.
-            Some(pass) => pass.render(&mut framebuffer, settings.max_samples.saturating_sub(samples).max(1)).err(),
+            Some(pass) => pass.render(&mut framebuffer, settings.max_samples.saturating_sub(samples).max(1), watched).err(),
             None => {
                 let remaining = settings.max_samples.saturating_sub(samples).min(BATCH).max(1);
                 render_pass_with_aovs(
@@ -650,18 +690,17 @@ fn run(
         // A card that failed partway: the processor goes on from its
         // samples, which are the ones it would have made itself.
         if let Some(why) = failed {
-            eprintln!("Tequila: {why}, so the processor renders the rest");
-            let _ = events.send(BatchEvent::Stage { id: job.id, label: "The graphics card failed: rendering on the processor" });
-            note = Some(format!("on the processor from {samples} samples: {why}"));
-            card = None;
+            card_failed(&mut card, &mut note, &why, &framebuffer, context.region, job.id, events);
             continue;
         }
         let _ = events.send(BatchEvent::Progress {
             id: job.id,
-            samples: region_progress(&framebuffer, context.region).0,
+            samples: progress(card.as_ref(), &framebuffer, context.region).0,
             seconds: begun.elapsed().as_secs_f64(),
         });
-        if let Some(size) = (samples == 0 || last_preview.elapsed().as_secs_f32() >= 1.0)
+        // A picture of the framebuffer, where it holds what was rendered.
+        let current = card.as_ref().is_none_or(|pass| !pass.behind());
+        if let Some(size) = (current && (samples == 0 || last_preview.elapsed().as_secs_f32() >= 1.0))
             .then(|| preview_size(settings.width, settings.height, previews.fit()))
             .flatten()
         {
@@ -685,7 +724,7 @@ fn run(
     // ---- The file ------------------------------------------------------
     let (path, format) = output_file(&job, samples)?;
 
-    let (color, alpha) = develop(&framebuffer, settings, settings.alpha_mode.transparent_background());
+    let (color, alpha) = develop(&framebuffer, settings, settings.alpha_mode.transparent_background(), card.is_some());
     let (color, alpha) = if settings.alpha_mode == AlphaMode::Silhouette {
         let _ = events.send(BatchEvent::Stage { id: job.id, label: "Cutting out" });
         tequila_render_cpu::Silhouette::trace(&intersector, &context.camera, settings.width, settings.height, SILHOUETTE_SAMPLES, context.scene_seed)
@@ -760,7 +799,7 @@ fn run(
             render_pass_with_aovs(&intersector, &mut layer, None, &context, &schedule, remaining);
         }
         // A layer always carries alpha, so its colour is its foreground.
-        let (color, alpha) = develop(&layer, settings, true);
+        let (color, alpha) = develop(&layer, settings, true, false);
         let output = RenderOutput {
             width: settings.width,
             height: settings.height,
@@ -2050,39 +2089,39 @@ pub(crate) fn output_alpha(settings: &RenderSettings) -> OutputAlphaMode {
 /// The colour and coverage a file gets from an accumulation buffer:
 /// denoised when asked for, and never into the buffer itself. With
 /// `foreground`, for a file with alpha, the colour leaves the background out
-/// ([`tequila_render_core::framebuffer::Pixel::mean_foreground`]).
+/// ([`tequila_render_core::framebuffer::Pixel::mean_foreground`]). A render
+/// made `on_card` is denoised there too, as Cycles' renders on the card
+/// are: 0.15 s at 1920 x 1080 on the laptop's RTX 4070 against 2.9 s on
+/// its processor, the same network and 0.0003 apart (`docs/07` §2.6 item
+/// 11); on the processor where the card has no denoiser or it fails.
 fn develop(
     framebuffer: &Framebuffer,
     settings: &RenderSettings,
     foreground: bool,
+    on_card: bool,
 ) -> (Vec<tequila_core::spectrum::Spectrum>, Vec<f32>) {
     // Denoised for the file, never into the accumulation buffer. §13: "applied
     // for display and for output, never into the accumulation buffer" —
     // accumulating a denoised result would poison convergence, and the passes
     // written beside this image come from the buffer that was not touched.
-    let denoised = settings
-        .denoise
-        .then(|| tequila_denoise::Denoiser::shared().ok())
-        .flatten()
-        .and_then(|denoiser| {
-            let buffers = framebuffer.to_denoiser_buffers_with(foreground);
+    let denoised = settings.denoise.then(|| {
+        let buffers = framebuffer.to_denoiser_buffers_with(foreground);
+        let quality = tequila_denoise::DenoiseSettings {
+            // A finished render is worth the slower filter: it runs
+            // once, against a render that took minutes.
+            quality: tequila_denoise::Quality::High,
+            strength: settings.denoise_strength,
+            prefilter_guides: tequila_denoise::prefilter_guides(settings.prefilter_guides, framebuffer.min_samples()),
+        };
+        let (width, height) = (settings.width, settings.height);
+        let card = on_card.then(tequila_denoise::GpuDenoiser::shared).and_then(Result::ok).and_then(|denoiser| {
             denoiser
-                .denoise(
-                    settings.width,
-                    settings.height,
-                    &buffers.color,
-                    &buffers.albedo,
-                    &buffers.normal,
-                    tequila_denoise::DenoiseSettings {
-                        // A finished render is worth the slower filter: it runs
-                        // once, against a render that took minutes.
-                        quality: tequila_denoise::Quality::High,
-                        strength: settings.denoise_strength,
-                        prefilter_guides: tequila_denoise::prefilter_guides(settings.prefilter_guides, framebuffer.min_samples()),
-                    },
-                )
+                .denoise_once(width, height, &buffers.color, &buffers.albedo, &buffers.normal, quality)
+                .inspect_err(|why| eprintln!("Tequila: the graphics card did not denoise the render ({why}), so the processor does"))
                 .ok()
         });
+        card.or_else(|| tequila_denoise::Denoiser::shared().ok()?.denoise(width, height, &buffers.color, &buffers.albedo, &buffers.normal, quality).ok())
+    }).flatten();
 
     let mut color = Vec::with_capacity(settings.width * settings.height);
     let mut alpha = Vec::with_capacity(settings.width * settings.height);
@@ -9709,9 +9748,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A denoised render on the card, its guides the card's own, against the
-    /// processor's own denoised render of the same samples: the demo scene
-    /// at 64 samples, within the parity set's bar (`docs/07` R4.2 has the
+    /// A denoised render on the card, its guides the card's own and denoised
+    /// there (where the card has a denoiser), against the processor's own
+    /// denoised render of the same samples: the demo scene at 64 samples,
+    /// within the parity set's bar (`docs/07` R4.2 and §2.6 item 11 have the
     /// Headphones sample's measurements).
     #[test]
     fn a_denoised_render_on_the_card_is_the_processors_picture() {
@@ -9798,6 +9838,56 @@ mod tests {
             };
             println!("{run}: {seconds:.2} s, {samples} samples, {}; {path}", note.unwrap_or_default());
         }
+    }
+
+    /// With the Render window closed, a render on the card keeps its pixels'
+    /// sums there between calls (`CardPass`) and brings them back where they
+    /// are wanted: held, the samples it reported are the ones it had; stopped
+    /// there, its file has them, and is the processor's render of as many.
+    #[test]
+    fn a_render_on_the_card_brings_its_samples_back_when_it_stops() {
+        use tequila_scene::render::RenderEngine;
+        if no_card() {
+            return;
+        }
+        let directory = scratch("tequila-batch-card-kept");
+        let renderer = BatchRenderer::new();
+        renderer.show_previews_at(None);
+        let settings = |engine: RenderEngine, max_samples: u32| RenderSettings {
+            engine,
+            width: 64,
+            height: 48,
+            max_samples,
+            max_seconds: None,
+            adaptive: false,
+            denoise: false,
+            filename_template: engine.key().into(),
+            ..Default::default()
+        };
+        renderer.submit(job(10, &directory, settings(RenderEngine::TequilaGpu, 1_000_000)));
+        let started = listen(&renderer, 120.0, |heard| heard.most() >= 4);
+        assert!(started.ended.is_none(), "{}", ended(&started.ended));
+        renderer.pause(true);
+        let pausing = listen(&renderer, 60.0, |heard| heard.stage == PAUSED);
+        assert_eq!(pausing.stage, PAUSED, "{}", ended(&pausing.ended));
+        let settling = listen(&renderer, 0.3, |_| false);
+        let held = started.most().max(pausing.most()).max(settling.most());
+        renderer.cancel();
+        let (card, samples) = match wait_for_finish(&renderer) {
+            BatchEvent::Finished { samples, note, preview, .. } => {
+                let note = note.unwrap_or_default();
+                assert!(note.starts_with("on ") && !note.starts_with("on the processor"), "{note}");
+                (preview, samples)
+            }
+            BatchEvent::Failed { message, .. } => panic!("{message}"),
+            _ => unreachable!(),
+        };
+        assert_eq!(samples, held, "the samples the card had when held");
+        renderer.submit(job(11, &directory, settings(RenderEngine::Tequila, samples)));
+        let (processor, _, processor_samples) = finished(&renderer);
+        assert_eq!(processor_samples, samples);
+        within_parity(apart(&card, &processor), &format!("the card's samples brought back, {samples} of them"));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// A render the card would make otherwise than the processor - here

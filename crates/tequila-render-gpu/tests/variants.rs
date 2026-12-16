@@ -306,6 +306,52 @@ fn a_kept_kernel_starts_the_next_scene_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A renderer on a card for a scene whose kernel another renderer there
+/// built - the Rendered view's, the render before's - takes that kernel up
+/// rather than have the driver build it again (`CardKept`: 3.2 s for the
+/// Headphones on the laptop's RTX 4070, every cache warm), even once the
+/// first is gone, and draws its picture to the bit; a scene of another
+/// kernel builds its own beside it.
+#[test]
+fn a_renderer_takes_up_the_kernel_built_on_its_card() {
+    use tequila_render_gpu::variants::KernelCache;
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let dir = std::env::temp_dir().join(format!("tequila-kernels-shared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = KernelCache::new(&dir, &gpu.info);
+    let (lamps, settings, width, height) = parity_shot("lamp_lit");
+    let picture = |renderer: &GpuRenderer| {
+        let mut framebuffer = Framebuffer::new(width, height);
+        renderer.render_pass(&mut framebuffer, &settings, 16);
+        framebuffer
+    };
+
+    let first = GpuRenderer::with_cache(gpu.clone(), &lamps, &cache);
+    first.wait_for_aside();
+    let drawn = picture(&first);
+    let second = GpuRenderer::with_cache(gpu.clone(), &lamps, &cache);
+    assert_eq!(second.kernel, first.kernel);
+    assert!(second.shares_kernel_with(&first), "the second renderer built the kernel again");
+    eprintln!("the lamps' kernel built in {:.2} s, taken up in {:.4} s", first.kernel_seconds, second.kernel_seconds);
+    drop(first);
+    let third = GpuRenderer::with_cache(gpu.clone(), &lamps, &cache);
+    assert!(third.shares_kernel_with(&second), "the kernel went with the renderer that built it");
+    let again = picture(&third);
+    let same = drawn.pixels().iter().zip(again.pixels()).all(|(a, b)| {
+        a.sum.r.to_bits() == b.sum.r.to_bits() && a.sum.g.to_bits() == b.sum.g.to_bits() && a.sum.b.to_bits() == b.sum.b.to_bits() && a.samples == b.samples
+    });
+    assert!(same, "the kernel taken up drew another picture");
+
+    // Another scene's kernel: its own, and the lamps' still kept.
+    let (grey, _, _, _) = parity_shot("grey_product");
+    let other = GpuRenderer::with_cache(gpu.clone(), &grey, &cache);
+    assert_ne!(other.kernel, third.kernel);
+    assert!(!other.shares_kernel_with(&third));
+    let fourth = GpuRenderer::with_cache(gpu, &lamps, &cache);
+    assert!(fourth.shares_kernel_with(&third), "another scene's kernel put the lamps' out");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// How long a first picture waits for its kernel in a fresh process, as a
 /// second launch of the application would: the scene's renderer built with
 /// its own variant, the whole kernel, or through a kept cache. Run by hand,

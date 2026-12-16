@@ -29,6 +29,7 @@ pub const ENERGY_OFFSETS: [usize; 8] = [0, 1024, 2048, 2080, 2112, 2144, 18528, 
 pub const SHEEN_OFFSETS: [usize; 3] = [0, 3072, 3104];
 
 /// The tables, on one device.
+#[derive(Clone)]
 pub struct Tables {
     pub words: wgpu::Buffer,
     pub layout: wgpu::BindGroupLayout,
