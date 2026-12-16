@@ -1124,14 +1124,14 @@ fn keeping_the_sums_on_the_card_is_one_picture() {
     let mut kept = tequila_render_gpu::transport::KeptPixels::new();
     let mut once = Framebuffer::new(scene.width, scene.height);
     for (samples, read) in [(1, true), (3, false), (4, false), (8, true)] {
-        renderer.render_pass_kept(&mut kept, &mut once, &settings, samples, read);
+        renderer.render_pass_kept(&mut kept, &mut once, &settings, samples, read, false);
     }
     assert_eq!(kept.samples(), Some(16));
     // Forgotten, the next pass takes the framebuffer's sums again: here
     // cleared, so its picture is a fresh render's.
     let mut again = Framebuffer::new(scene.width, scene.height);
     kept.forget();
-    renderer.render_pass_kept(&mut kept, &mut again, &settings, 16, true);
+    renderer.render_pass_kept(&mut kept, &mut again, &settings, 16, true, false);
     let mut fresh = Framebuffer::new(scene.width, scene.height);
     renderer.render_pass(&mut fresh, &settings, 16);
     let bits = |p: &tequila_render_core::framebuffer::Pixel| {
@@ -1149,12 +1149,13 @@ fn keeping_the_sums_on_the_card_is_one_picture() {
 
 /// The card goes on from pixels of several counts - the processor's
 /// adaptive sampling stopped the settled ones early, and the Rendered view
-/// hands the card its picture - numbering every pixel's next samples on
-/// from the most any holds (`GpuRenderer::render_pass`). Pixels holding the
-/// most get the processor's own next samples (`docs/07` D7); those stopped
-/// early get the same ones, none they hold already. Kept on the card or
-/// not, one picture. Firefly rejection off, so each pixel's samples add up
-/// alone, whatever it held.
+/// hands the card its picture - each pixel from its own count, as the
+/// processor numbers a pixel's samples (`GpuRenderer::render_pass`): a
+/// pixel stopped early gets the very samples it would have had going on
+/// without a stop, to the bit (`docs/07` D7), none it holds already and
+/// none skipped. Kept on the card or not, one picture, and the count kept
+/// the most any pixel holds. Firefly rejection off, so each pixel's samples
+/// add up alone, whatever it held.
 #[test]
 fn the_card_goes_on_from_pixels_of_several_counts() {
     let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
@@ -1177,6 +1178,8 @@ fn the_card_goes_on_from_pixels_of_several_counts() {
     renderer.render_pass(&mut fewer, &settings, 8);
     let mut more = fewer.clone();
     renderer.render_pass(&mut more, &settings, 8);
+    let mut most = more.clone();
+    renderer.render_pass(&mut most, &settings, 8);
     // Every other pixel stopped at 8 samples, the first among them; the
     // rest went on to 16.
     let stopped = |i: usize| (i % width + i / width) % 2 == 0;
@@ -1190,36 +1193,293 @@ fn the_card_goes_on_from_pixels_of_several_counts() {
     renderer.render_pass(&mut went_on, &settings, 8);
     let mut kept = tequila_render_gpu::transport::KeptPixels::new();
     let mut kept_on = uneven.clone();
-    renderer.render_pass_kept(&mut kept, &mut kept_on, &settings, 8, true);
-    assert_eq!(kept.samples(), Some(24), "the card goes on from the most samples any pixel holds");
-    // The picture the pixels holding the most would have gone on to.
-    let mut all_on = more.clone();
-    renderer.render_pass(&mut all_on, &settings, 8);
+    renderer.render_pass_kept(&mut kept, &mut kept_on, &settings, 8, true, false);
+    assert_eq!(kept.samples(), Some(24), "the count kept is the most any pixel holds");
     let bits = |p: &tequila_render_core::framebuffer::Pixel| {
         [
             p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.background_sum.r.to_bits(), p.coverage_sum.to_bits(), p.samples,
-            p.albedo_sum.r.to_bits(), p.normal_sum.x.to_bits(), p.first_instance,
+            p.albedo_sum.r.to_bits(), p.normal_sum.x.to_bits(), p.first_instance, p.sum_squared_luminance.to_bits() as u32,
         ]
     };
-    let (mut most_apart, mut kept_apart, mut worst) = (0, 0, 0.0f32);
-    for (i, (((on, kept), all), (before, most))) in went_on.pixels().iter().zip(kept_on.pixels()).zip(all_on.pixels()).zip(uneven.pixels().iter().zip(more.pixels())).enumerate() {
+    let (mut stopped_apart, mut most_apart, mut kept_apart) = (0, 0, 0);
+    for (i, ((on, kept), (before, (to_16, to_24)))) in went_on.pixels().iter().zip(kept_on.pixels()).zip(uneven.pixels().iter().zip(more.pixels().iter().zip(most.pixels()))).enumerate() {
         assert_eq!(on.samples, before.samples + 8, "pixel {i} holds {} samples, not its {} and the 8 added", on.samples, before.samples);
         kept_apart += usize::from(bits(on) != bits(kept));
         if stopped(i) {
-            // What the 8 added brought, against what the same 8 brought a
-            // pixel holding the most.
-            let added = on.sum - before.sum;
-            let same = all.sum - most.sum;
-            let scale = same.r.abs().max(same.g.abs()).max(same.b.abs()).max(1.0);
-            worst = worst.max((added.r - same.r).abs().max((added.g - same.g).abs()).max((added.b - same.b).abs()) / scale);
+            stopped_apart += usize::from(bits(on) != bits(to_16));
         } else {
-            most_apart += usize::from(bits(on) != bits(all));
+            most_apart += usize::from(bits(on) != bits(to_24));
         }
     }
-    eprintln!("from several counts: {most_apart} pixels holding the most apart from going on alone, {kept_apart} kept on the card apart from not; the samples added where fewer were held, {worst:.2e} apart");
-    assert_eq!(most_apart, 0, "pixels holding the most did not get the processor's own next samples");
+    eprintln!("from several counts: {stopped_apart} pixels stopped early apart from going on without a stop, {most_apart} holding the most apart, {kept_apart} kept on the card apart from not");
+    assert_eq!(stopped_apart, 0, "pixels stopped early did not go on from their own count");
+    assert_eq!(most_apart, 0, "pixels holding the most did not get their own next samples");
     assert_eq!(kept_apart, 0, "kept on the card, the picture is another");
-    assert!(worst < 1e-4, "pixels stopped early did not get the samples numbered on from the most: {worst:.2e} apart");
+}
+
+/// The Headphones sample as the tests of the card's adaptive sampling
+/// render it: its snapshot, and its camera and lighting at the parity
+/// set's seed, settling pixels at `threshold`, or at its own where none.
+fn adaptive_headphones(threshold: Option<f32>) -> (tequila_render_core::scene::SceneSnapshot, FrameSettings) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let document = tequila_format::load(&path).expect("the Headphones sample loads").document;
+    let mut environments = tequila_scene::environment::EnvironmentCache::new();
+    let environment = environments.environment(&document.environment);
+    let (mut snap, _) = snapshot(&document, environment, &mut MeshCache::new());
+    snap.background = parity::background(&document);
+    let mut config = parity::config(&document);
+    if let Some(threshold) = threshold {
+        config.adaptive_sampling_threshold = threshold;
+    }
+    assert!(config.adaptive_sampling_threshold > 0.0, "the sample settles no pixels");
+    let settings = FrameSettings {
+        camera: document.cameras.active().camera,
+        config,
+        scene_seed: 7,
+        reject_fireflies: true,
+        clamp_direct: None,
+        clamp_indirect: None,
+    };
+    (snap, settings)
+}
+
+/// A pixel's sums and count, bit for bit.
+fn pixel_bits(p: &tequila_render_core::framebuffer::Pixel) -> [u32; 12] {
+    [
+        p.sum.r.to_bits(), p.sum.g.to_bits(), p.sum.b.to_bits(), p.clamped_energy.to_bits(), p.background_sum.r.to_bits(), p.coverage_sum.to_bits(), p.samples,
+        p.albedo_sum.r.to_bits(), p.normal_sum.x.to_bits(), p.first_instance, p.sum_squared_luminance.to_bits() as u32, (p.sum_squared_luminance.to_bits() >> 32) as u32,
+    ]
+}
+
+/// The card judges which pixels have settled by the processor's rule
+/// (`Framebuffer::update_adaptive_retirement`, `settle.wgsl`): on the same
+/// sums, the same pixels - but for one whose noise, or a neighbour's, is
+/// within a thousandth of the line, which the card works out in single
+/// precision and the processor in double.
+#[test]
+fn the_card_settles_the_pixels_the_processor_would() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let threshold = 0.02;
+    let (snap, settings) = adaptive_headphones(Some(threshold));
+    let renderer = renderer(gpu, &snap);
+    let (width, height) = (480, 270);
+    let mut framebuffer = Framebuffer::new(width, height);
+    renderer.render_pass(&mut framebuffer, &settings, 32);
+    let mut processor = framebuffer.clone();
+    processor.update_adaptive_retirement(threshold, 16);
+    let mut card = framebuffer.clone();
+    renderer.settle_on_card(&mut card, threshold);
+    let (apart, explained) = settled_apart(&framebuffer, &processor, &card, threshold);
+    let settled = processor.converged_fraction();
+    eprintln!(
+        "settled at 32 samples: {:.2}% by the processor, {:.2}% by the card; {apart} pixels apart, {explained} of them within a thousandth of the line",
+        settled * 100.0,
+        card.converged_fraction() * 100.0
+    );
+    assert!(settled > 0.1 && settled < 0.9, "{:.0}% settled: too few or too many for this to say anything", settled * 100.0);
+    assert_eq!(apart, explained, "the card settled pixels the processor would not, or left ones it would settle");
+}
+
+/// The pixels the processor and the card settled differently in
+/// `framebuffer`, judged by `threshold`, and how many of them lie within a
+/// thousandth of the line, their own noise or a neighbour's, where the two
+/// may round apart.
+fn settled_apart(framebuffer: &Framebuffer, processor: &Framebuffer, card: &Framebuffer, threshold: f32) -> (usize, usize) {
+    let (width, height) = (framebuffer.width, framebuffer.height);
+    let near = |error: f32, line: f32| (error / line - 1.0).abs() < 1e-3;
+    let (mut apart, mut explained) = (0, 0);
+    for i in 0..width * height {
+        if processor.pixels()[i].retired == card.pixels()[i].retired {
+            continue;
+        }
+        apart += 1;
+        let (x, y) = (i % width, i / width);
+        let own = near(framebuffer.pixels()[i].relative_error(), threshold);
+        let neighbour = (y.saturating_sub(1)..(y + 2).min(height)).any(|ny| (x.saturating_sub(1)..(x + 2).min(width)).any(|nx| near(framebuffer.pixel(nx, ny).relative_error(), threshold * 4.0)));
+        explained += usize::from(own || neighbour);
+    }
+    (apart, explained)
+}
+
+/// A frame of more than 4,194,240 pixels - past which the card's lists
+/// take more than the 65,535 workgroups a dispatch's row may have - settles
+/// on the card as on the processor, and the card counts the pixels still
+/// sampling it would catch up: 2560 x 1640, tiled from the Headphones at
+/// 480 x 270, its tiles at 24 and 32 samples by turns.
+#[test]
+fn a_frame_past_4k_pixels_settles_on_the_card() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let threshold = 0.02;
+    let (snap, settings) = adaptive_headphones(Some(threshold));
+    let renderer = renderer(gpu, &snap);
+    let (tile_width, tile_height) = (480, 270);
+    let mut fewer = Framebuffer::new(tile_width, tile_height);
+    renderer.render_pass(&mut fewer, &settings, 24);
+    let mut more = fewer.clone();
+    renderer.render_pass(&mut more, &settings, 8);
+    let (width, height) = (2560, 1640);
+    assert!(width * height > 65_535 * 64, "the frame is not past the lists' first row");
+    let mut framebuffer = Framebuffer::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let tile = if (x / tile_width + y / tile_height) % 2 == 0 { &fewer } else { &more };
+            framebuffer.pixels_mut()[y * width + x] = *tile.pixel(x % tile_width, y % tile_height);
+        }
+    }
+    let mut processor = framebuffer.clone();
+    processor.update_adaptive_retirement(threshold, 16);
+    let mut card = framebuffer.clone();
+    let lagging = renderer.settle_on_card(&mut card, threshold) as usize;
+    let (apart, explained) = settled_apart(&framebuffer, &processor, &card, threshold);
+    let behind = |judged: &Framebuffer| judged.pixels().iter().filter(|p| !p.retired && p.samples < 32).count();
+    eprintln!(
+        "{width} x {height}: {:.2}% settled by the processor, {:.2}% by the card, {apart} pixels apart ({explained} within a thousandth of the line); {lagging} still sampling at 24 on the card, {} on the processor",
+        processor.converged_fraction() * 100.0,
+        card.converged_fraction() * 100.0,
+        behind(&processor)
+    );
+    assert_eq!(apart, explained, "the card settled pixels the processor would not, or left ones it would settle");
+    assert_eq!(lagging, behind(&card), "the card counted otherwise the pixels it would catch up");
+    assert!(lagging > 100_000, "too few pixels behind for this to say anything: {lagging}");
+}
+
+/// A settling pass brings every pixel still sampling to the most any holds
+/// and the pass's samples (`GpuRenderer::render_pass_settling`), as the
+/// processor's pass does: pixels the processor settled early that wake
+/// beside noisy ones catch up, each with its own next samples - so a pixel
+/// at the pass's count is, to the bit, the pixel rendered straight there -
+/// and none is left behind. A pixel left with fewer has settled, its noise
+/// under the line. Kept on the card or not, one picture, and the card
+/// counts the settled pixels as the framebuffer does.
+#[test]
+fn a_settling_pass_catches_up_the_pixels_that_wake() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let threshold = 0.01;
+    let (snap, settings) = adaptive_headphones(Some(threshold));
+    let renderer = renderer(gpu, &snap);
+    let (width, height) = (480, 270);
+    let mut at_16 = Framebuffer::new(width, height);
+    renderer.render_pass(&mut at_16, &settings, 16);
+    let mut at_64 = at_16.clone();
+    renderer.render_pass(&mut at_64, &settings, 48);
+    let mut at_72 = at_64.clone();
+    renderer.render_pass(&mut at_72, &settings, 8);
+    // Every other pixel settled at 16 samples, as if by the processor; the
+    // rest at 64, still sampling.
+    let early = |i: usize| (i % width + i / width) % 2 == 0;
+    let mut uneven = at_64.clone();
+    for (i, (pixel, few)) in uneven.pixels_mut().iter_mut().zip(at_16.pixels()).enumerate() {
+        if early(i) {
+            *pixel = *few;
+            pixel.retired = true;
+        }
+    }
+    let mut settled = uneven.clone();
+    renderer.render_pass_settling(&mut settled, &settings, 8);
+    let mut kept = tequila_render_gpu::transport::KeptPixels::new();
+    let mut kept_on = uneven.clone();
+    renderer.render_pass_kept(&mut kept, &mut kept_on, &settings, 8, true, true);
+    assert_eq!(kept.samples(), Some(72));
+    let (mut caught_up, mut left, mut apart, mut kept_apart) = (0, 0, 0, 0);
+    for (i, ((p, k), straight)) in settled.pixels().iter().zip(kept_on.pixels()).zip(at_72.pixels()).enumerate() {
+        kept_apart += usize::from(pixel_bits(p) != pixel_bits(k) || p.retired != k.retired);
+        if !p.retired {
+            assert_eq!(p.samples, 72, "pixel {i}, still sampling, holds {} samples, not the pass's 72", p.samples);
+        }
+        if p.samples == 72 {
+            apart += usize::from(pixel_bits(p) != pixel_bits(straight));
+            caught_up += usize::from(early(i));
+        } else {
+            left += 1;
+            assert!(p.relative_error() < threshold * 1.001, "pixel {i}, settled at {} samples, is noisier than the line: {}", p.samples, p.relative_error());
+        }
+    }
+    let fraction = settled.converged_fraction();
+    eprintln!(
+        "a settling pass from 64 to 72 samples: {caught_up} pixels settled at 16 woke and caught up, {left} stayed settled with fewer; {:.2}% settled; {apart} pixels at 72 apart from rendered straight there, {kept_apart} kept on the card apart from not",
+        fraction * 100.0
+    );
+    assert!(caught_up > 1000, "too few pixels woke for this to say anything");
+    assert!(left > 0, "no pixel stayed settled");
+    assert_eq!(apart, 0, "pixels that caught up did not draw their own next samples");
+    assert_eq!(kept_apart, 0, "kept on the card, the picture is another");
+    let counted = kept.settled().expect("kept");
+    assert!((counted - fraction).abs() < 1e-6, "the card counts {:.4}% settled, the framebuffer {:.4}%", counted * 100.0, fraction * 100.0);
+}
+
+/// The card's adaptive sampling is the processor's: the Headphones at 64
+/// samples, settling pixels at the sample's own threshold, against the
+/// processor's final render, which judges after each pass of 2 samples, as
+/// the card does up to 64 (`settle_after`) - within the parity set's bar,
+/// the same pixels settled and the same samples drawn, within a hair. Cut
+/// into calls of other sizes, the card's picture is the same to the bit.
+#[test]
+fn adaptive_sampling_on_the_card_is_the_processors() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let (snap, settings) = adaptive_headphones(None);
+    let threshold = settings.config.adaptive_sampling_threshold;
+    let (width, height, samples) = (480, 270, 64);
+    let renderer = renderer(gpu, &snap);
+    let time = |settle: bool| {
+        let started = std::time::Instant::now();
+        let mut framebuffer = Framebuffer::new(width, height);
+        if settle {
+            renderer.render_pass_settling(&mut framebuffer, &settings, samples);
+        } else {
+            renderer.render_pass(&mut framebuffer, &settings, samples);
+        }
+        (framebuffer, started.elapsed().as_secs_f64())
+    };
+    // Once for the kernel's build, then each way.
+    let _ = time(false);
+    let (every, every_time) = time(false);
+    let (card, card_time) = time(true);
+    let mut cut = Framebuffer::new(width, height);
+    for n in [3, 13, 1, 30, 17] {
+        renderer.render_pass_settling(&mut cut, &settings, n);
+    }
+    let cut_apart = card.pixels().iter().zip(cut.pixels()).filter(|(a, b)| pixel_bits(a) != pixel_bits(b) || a.retired != b.retired).count();
+
+    let started = std::time::Instant::now();
+    let intersector = EmbreeIntersector::build(&Device::shared().expect("an Embree device"), snap).expect("builds");
+    let context = RenderContext { camera: settings.camera, config: settings.config.clone(), scene_seed: settings.scene_seed, ..RenderContext::default() };
+    let mut schedule = ProgressiveSchedule::default();
+    schedule.update(60_000);
+    let mut processor = Framebuffer::new(width, height);
+    while processor.min_samples() < samples && processor.converged_fraction() < 1.0 {
+        render_pass(&intersector, &mut processor, &context, &schedule, 2);
+    }
+    let processor_time = started.elapsed().as_secs_f64();
+
+    let (mut sum, mut far) = (0.0f64, 0usize);
+    for (a, b) in card.pixels().iter().zip(processor.pixels()) {
+        let (a, b) = (a.mean(), b.mean());
+        let d = [(a.r - b.r).abs(), (a.g - b.g).abs(), (a.b - b.b).abs()];
+        sum += (d[0] + d[1] + d[2]) as f64;
+        far += usize::from(d[0].max(d[1]).max(d[2]) > 0.02);
+    }
+    let pixels = width * height;
+    let mean = sum / (pixels * 3) as f64;
+    let drawn = |f: &Framebuffer| f.pixels().iter().map(|p| p.samples as u64).sum::<u64>() as f64 / pixels as f64;
+    let settled_apart = card.pixels().iter().zip(processor.pixels()).filter(|(a, b)| a.retired != b.retired).count();
+    eprintln!(
+        "adaptive at {threshold}, {width}x{height}, {samples} samples: mean |difference| {mean:.6}, {far} pixels ({:.3}%) more than 0.02 apart; \
+         settled {:.2}% on the card, {:.2}% on the processor, {settled_apart} pixels settled one way and not the other; \
+         samples a pixel {:.2} on the card, {:.2} on the processor; cut into calls, {cut_apart} pixels apart; \
+         the card {card_time:.2} s settling against {every_time:.2} s sampling every pixel, the processor {processor_time:.2} s",
+        100.0 * far as f64 / pixels as f64,
+        card.converged_fraction() * 100.0,
+        processor.converged_fraction() * 100.0,
+        drawn(&card),
+        drawn(&processor),
+    );
+    assert!(mean < 0.002, "the mean absolute difference is {mean:.6}, not under 0.002");
+    assert!(far * 1000 <= pixels, "{far} pixels more than 0.02 apart");
+    assert!(settled_apart * 200 <= pixels, "{settled_apart} pixels settled on one and not the other");
+    assert!((drawn(&card) / drawn(&processor) - 1.0).abs() < 0.01, "the card drew {:.2} samples a pixel, the processor {:.2}", drawn(&card), drawn(&processor));
+    assert!(card.converged_fraction() > 0.05, "too few pixels settled for this to say anything");
+    assert_eq!(cut_apart, 0, "cut into calls of other sizes, the card's picture is another");
+    let _ = every;
 }
 
 /// The Headphones sample (`assets/samples/Headphones.tequila`): its five

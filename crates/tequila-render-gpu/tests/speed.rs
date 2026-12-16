@@ -232,6 +232,94 @@ fn what_a_call_costs() {
     }
 }
 
+/// What settling pixels saves on the card (`docs/07` R4,
+/// `GpuRenderer::render_pass_settling`): the scene at `TEQUILA_WIDTH` x
+/// `TEQUILA_HEIGHT` (1920 x 1080), `TEQUILA_SAMPLES` (256) samples in calls
+/// of `TEQUILA_CALL` (32) as the application's final render makes them,
+/// settling pixels at `TEQUILA_THRESHOLD` (0.01, the Headphones' own) and
+/// sampling every pixel, taking turns `TEQUILA_ROUNDS` (2) times: the
+/// seconds, the samples drawn a pixel and how much settled.
+#[test]
+#[ignore]
+fn what_settling_saves() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let (scene, mut settings, label) = shot(7);
+    let (width, height) = (env_or("TEQUILA_WIDTH", 1920usize), env_or("TEQUILA_HEIGHT", 1080usize));
+    let samples = env_or("TEQUILA_SAMPLES", 256u32);
+    let call = env_or("TEQUILA_CALL", 32u32);
+    let rounds = env_or("TEQUILA_ROUNDS", 2usize);
+    settings.config.adaptive_sampling_threshold = env_or("TEQUILA_THRESHOLD", 0.01f32);
+    let renderer = GpuRenderer::new(gpu, &scene);
+    let mut warm = Framebuffer::new(width, height);
+    renderer.render_pass_settling(&mut warm, &settings, 20);
+    let mut times = [Vec::new(), Vec::new()];
+    let mut last: [Option<Framebuffer>; 2] = [None, None];
+    for round in 0..rounds {
+        for settle in [round % 2 == 0, round % 2 == 1] {
+            let mut framebuffer = Framebuffer::new(width, height);
+            let started = std::time::Instant::now();
+            // As the final render goes on: to the samples asked of every
+            // pixel still sampling, or until every pixel has settled.
+            while framebuffer.min_samples() < samples && framebuffer.converged_fraction() < 1.0 {
+                if settle {
+                    let more = call.min(samples - framebuffer.max_samples());
+                    renderer.render_pass_settling(&mut framebuffer, &settings, more);
+                } else {
+                    let more = call.min(samples - framebuffer.min_samples());
+                    renderer.render_pass(&mut framebuffer, &settings, more);
+                }
+            }
+            times[usize::from(settle)].push(started.elapsed().as_secs_f64());
+            last[usize::from(settle)] = Some(framebuffer);
+        }
+    }
+    let pixels = (width * height) as f64;
+    eprintln!("{label} at {width} x {height}, {samples} samples in calls of {call}, settling at {}:", settings.config.adaptive_sampling_threshold);
+    for (which, name) in [(1, "settling"), (0, "every pixel")] {
+        let framebuffer = last[which].as_ref().expect("rendered");
+        let drawn = framebuffer.pixels().iter().map(|p| p.samples as f64).sum::<f64>() / pixels;
+        eprintln!("  {name}: {:.2} s, {drawn:.1} samples a pixel, {:.1}% settled, {:?}", median(&times[which]), framebuffer.converged_fraction() * 100.0, times[which]);
+    }
+    // Where the samples went, for a person to see: each pixel's samples,
+    // dark for few and bright for all of them, as a picture.
+    if let Some(folder) = std::env::var_os("TEQUILA_PICTURES") {
+        let framebuffer = last[1].as_ref().expect("rendered");
+        let path = std::path::Path::new(&folder).join("samples-a-pixel.bmp");
+        std::fs::write(&path, samples_map(framebuffer, samples)).unwrap();
+        eprintln!("  each pixel's samples: {}", path.display());
+    }
+}
+
+/// A picture of each pixel's samples, as a 24-bit BMP: the fewest the
+/// settling allows (16) dark blue, `most` bright yellow.
+fn samples_map(framebuffer: &Framebuffer, most: u32) -> Vec<u8> {
+    let (width, height) = (framebuffer.width, framebuffer.height);
+    let row = (width * 3).next_multiple_of(4);
+    let size = 54 + row * height;
+    let mut bmp = Vec::with_capacity(size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(size as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(width as i32).to_le_bytes());
+    bmp.extend_from_slice(&(height as i32).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&[0; 24]);
+    let (few, many) = ([40.0f32, 20.0, 70.0], [250.0f32, 220.0, 90.0]);
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let samples = framebuffer.pixels()[y * width + x].samples;
+            let t = ((samples.max(16) - 16) as f32 / (most - 16).max(1) as f32).clamp(0.0, 1.0).sqrt();
+            let [r, g, b] = std::array::from_fn(|c| (few[c] + (many[c] - few[c]) * t) as u8);
+            bmp.extend_from_slice(&[b, g, r]);
+        }
+        bmp.resize(bmp.len() + row - width * 3, 0);
+    }
+    bmp
+}
+
 fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);

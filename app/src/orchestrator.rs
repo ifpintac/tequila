@@ -625,20 +625,10 @@ struct Built {
     /// the card last brought them back.
     card_kept: bool,
     card_read: Instant,
-    /// Whether the card took the framebuffer over from pixels of several
-    /// counts, numbering its samples on from the most any held
-    /// (`GpuRenderer::render_pass`): the processor, numbering each pixel's
-    /// from its own count, would draw some a second time.
-    card_uneven: bool,
     /// The card brought its sums back for a picture, which is due.
     card_due: bool,
-    /// The samples of the card's last picture, how much of it had settled
-    /// (`Framebuffer::converged_fraction`) and when that was worked out:
-    /// over a view's every pixel each costs 10 and 110 ms at 1920 x 1080,
-    /// too much for each of the card's calls.
+    /// The samples of the card's last picture.
     card_shown: u32,
-    card_settled: f32,
-    card_settled_at: Instant,
 }
 
 fn render_loop(shared: Arc<Shared>) {
@@ -1339,27 +1329,27 @@ fn render_loop(shared: Arc<Shared>) {
             let whole = if on_card {
                 // The card goes on from the processor's samples, past a pass
                 // of the processor's given up or its adaptive sampling too:
-                // each pixel's next are numbered on from the most any holds,
-                // so none draws one twice (`GpuRenderer::render_pass`).
-                // Started again, the Headphones' view fell from 44 samples
-                // to 1 as the card took over, 29 s in.
+                // each pixel from its own count, as the processor numbers
+                // them (`GpuRenderer::render_pass`), and the pixels it
+                // settled caught up where they wake. Started again, the
+                // Headphones' view fell from 44 samples to 1 as the card
+                // took over, 29 s in.
                 if !state.card_kept {
-                    let most = state.framebuffer.max_samples();
-                    state.card_uneven = state.framebuffer.pixels().iter().any(|p| p.samples != most);
-                    state.card_settled = state.framebuffer.converged_fraction();
-                    state.card_shown = most;
+                    state.card_shown = state.framebuffer.max_samples();
                 }
                 let held = match card_view.samples().filter(|_| state.card_kept) {
                     Some(held) => held,
                     None => state.framebuffer.max_samples(),
                 };
-                // Done: every pixel settled, as the processor's adaptive
-                // sampling would leave it, or as many samples as the view
-                // takes. The card rests until something changes, the
-                // picture showing its last samples, and the view goes on up
-                // its sizes.
-                let adaptive = state.schedule.adaptive_sampling_active(held);
-                let done = held >= CARD_VIEW_SAMPLES || (adaptive && state.card_kept && state.card_settled >= 1.0);
+                // Refining, the card settles pixels as the processor's
+                // adaptive sampling does, from the same 16 samples
+                // (`GpuRenderer::render_pass_settling`). Done: every pixel
+                // settled, or as many samples as the view takes. The card
+                // rests until something changes, the picture showing its
+                // last samples, and the view goes on up its sizes.
+                let settle = state.schedule.regime == tequila_render_core::scheduler::Regime::Refining;
+                let settled = card_view.settled().filter(|_| state.card_kept && settle);
+                let done = held >= CARD_VIEW_SAMPLES || settled.is_some_and(|settled| settled >= 1.0);
                 if done && held == state.card_shown {
                     advance_schedule(state);
                     wait_for_news(&shared, seen_request, seen_style, Duration::from_millis(100));
@@ -1374,7 +1364,7 @@ fn render_loop(shared: Arc<Shared>) {
                 let every = if held < 32 { CARD_VIEW_EARLY } else { CARD_VIEW_LATE };
                 let read_back = done || !still || held < 4 || state.card_read.elapsed() >= every;
                 let fresh = !state.card_kept;
-                match crate::profile::time("render: card", || card_view.render(&state.request.scene, &mut state.framebuffer, &state.context, samples, fresh, read_back)) {
+                match crate::profile::time("render: card", || card_view.render(&state.request.scene, &mut state.framebuffer, &state.context, samples, fresh, read_back, settle)) {
                     Ok(_) => {
                         state.card = true;
                         state.card_kept = true;
@@ -1383,31 +1373,18 @@ fn render_loop(shared: Arc<Shared>) {
                             continue;
                         }
                         // A picture of these samples is due: the card brought
-                        // them back for one.
+                        // them back for one, with which have settled.
                         state.card_due = true;
-                        state.card_shown = held + samples;
-                        // How settled each pixel is, as the processor's pass
-                        // works it out, for the view to say and to stop by:
-                        // once a second at most, and at the last samples.
-                        let settle = state.card_settled_at.elapsed() >= CARD_VIEW_LATE || held + samples >= CARD_VIEW_SAMPLES;
-                        if settle && state.schedule.adaptive_sampling_active(held + samples) {
-                            let threshold = state.context.config.adaptive_sampling_threshold;
-                            state.card_settled = crate::profile::time("card: retire", || settle_on_card(&mut state.framebuffer, threshold, held + samples));
-                            state.card_settled_at = Instant::now();
-                        }
+                        state.card_shown = card_view.samples().unwrap_or(held + samples);
                         true
                     }
                     Err(why) => {
                         eprintln!("Tequila: {why}, so the processor draws the view");
                         say(Some(EngineNote::FellBack { engine: tequila_scene::render::RenderEngine::TequilaGpu, why }));
+                        // The processor goes on from the card's last picture,
+                        // each pixel from its own count, as the card numbered
+                        // them.
                         state.card_kept = false;
-                        // The card's samples numbered on from the most any
-                        // pixel held: the processor's could be some of them
-                        // again, so its picture starts afresh.
-                        if std::mem::take(&mut state.card_uneven) {
-                            state.framebuffer.clear();
-                            state.clean = false;
-                        }
                         continue;
                     }
                 }
@@ -1488,27 +1465,6 @@ fn render_loop(shared: Arc<Shared>) {
     }
 }
 
-/// The card judging again which pixels of its view have settled
-/// (`Framebuffer::update_adaptive_retirement`), for the view to say and to
-/// stop by, and how much has, after: the card adds to every pixel whether
-/// settled or not. A pixel holding fewer than `count`, the samples of the
-/// rest, is one the processor settled before the card took over (the card
-/// numbering on from the most any held): it stays settled. Woken, it set
-/// the view's count - the least-sampled pixel not settled - back for
-/// nothing, from 64 samples to 29 as the card took the Headphones over; the
-/// processor catches its woken pixels up instead (`render_pass`), which the
-/// card, adding to all at once, cannot.
-fn settle_on_card(framebuffer: &mut Framebuffer, threshold: f32, count: u32) -> f32 {
-    let woken = framebuffer.update_adaptive_retirement(threshold, 16);
-    let pixels = framebuffer.pixels_mut();
-    for i in woken {
-        if pixels[i].samples < count {
-            pixels[i].retired = true;
-        }
-    }
-    framebuffer.converged_fraction()
-}
-
 /// Advance the progressive schedule. While the user is interacting the
 /// schedule is pinned to the fast path; once they stop, it climbs the
 /// resolution ladder.
@@ -1529,7 +1485,6 @@ fn advance_schedule(state: &mut Built) {
             state.clean = false;
             state.card_kept = false;
             state.card_shown = 0;
-            state.card_settled = 0.0;
         }
     }
 }
@@ -1558,9 +1513,8 @@ const CYCLES_KEPT: Duration = if cfg!(test) { Duration::from_millis(500) } else 
 const CARD_VIEW_EARLY: Duration = Duration::from_millis(150);
 const CARD_VIEW_LATE: Duration = Duration::from_secs(1);
 
-/// The most samples the graphics card adds to a still Rendered view: the
-/// card samples every pixel, where the processor's adaptive sampling leaves
-/// the settled ones, so it rests here or once every pixel has settled.
+/// The most samples the graphics card adds to a still Rendered view: it
+/// rests here, or once every pixel has settled.
 const CARD_VIEW_SAMPLES: u32 = 4096;
 
 /// Sleep until a request or a style change arrives, or `timeout` passes.
@@ -1678,11 +1632,8 @@ fn rebuild(mut previous: Option<Built>, request: RenderRequest, device: &Arc<Dev
         card: false,
         card_kept: false,
         card_read: Instant::now(),
-        card_uneven: false,
         card_due: false,
         card_shown: 0,
-        card_settled: 0.0,
-        card_settled_at: Instant::now(),
         request,
         sharp,
         intersector,
@@ -2599,6 +2550,49 @@ mod tests {
         assert!(settled > 0.3, "adaptive sampling settled {:.0}% of the pixels, too few for this to say anything", settled * 100.0);
     }
 
+    /// The Headphones sample's still Rendered view as `docs/07` R4 times
+    /// it, at 1920 x 1079, on each engine `TEQUILA_TIMED` names (`card`,
+    /// `cycles`; both by default): the samples its full-size pictures show
+    /// and how much has settled, each second for `TEQUILA_SECONDS` (20) after
+    /// it is asked for. Run by hand.
+    #[test]
+    #[ignore = "times the Headphones sample's Rendered view, for a person to read"]
+    fn the_headphones_view_timed() {
+        use tequila_scene::render::RenderEngine;
+        let seconds: u64 = std::env::var("TEQUILA_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+        let runs = std::env::var("TEQUILA_TIMED").unwrap_or_else(|_| "card,cycles".to_string());
+        let _turn = CardTurn::take();
+        for run in runs.split(',').map(str::trim) {
+            let engine = match run {
+                "card" => RenderEngine::TequilaGpu,
+                "cycles" => RenderEngine::CyclesGpu,
+                other => panic!("TEQUILA_TIMED: no run {other}"),
+            };
+            let renderer = Orchestrator::new();
+            let req = RenderRequest { engine, ..headphones_request(1920, 1079) };
+            let asked = Instant::now();
+            renderer.submit(req);
+            let mut seen = 0u64;
+            let mut shown: Option<(u32, f32, f64, RenderEngine)> = None;
+            let mut said = 1;
+            while said <= seconds {
+                if let Some(image) = renderer.take_image(&mut seen).filter(|image| image.resolution_divisor == 1 && image.width == 1920) {
+                    if shown.is_none_or(|(_, _, _, drawn)| drawn != image.engine) {
+                        println!("{run}: {:?}'s first full-size picture {:.2} s after it was asked for, {} samples", image.engine, asked.elapsed().as_secs_f64(), image.samples);
+                    }
+                    shown = Some((image.samples, image.converged_fraction, asked.elapsed().as_secs_f64(), image.engine));
+                }
+                if asked.elapsed() >= Duration::from_secs(said) {
+                    if let Some((samples, settled, at, _)) = shown {
+                        println!("{run} at {said:2} s: {samples:5} samples, {:5.1}% settled (shown at {at:.2} s)", settled * 100.0);
+                    }
+                    said += 1;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
     /// The Headphones sample as the window asks for it in a still Rendered
     /// view on Tequila's renderer: its scene, camera and lighting.
     fn headphones_request(width: usize, height: usize) -> RenderRequest {
@@ -2817,42 +2811,6 @@ mod tests {
         );
         assert_eq!(card.width, 96);
         assert!(card.samples > last.samples, "the card started the picture again: {} samples after the processor's {}", card.samples, last.samples);
-    }
-
-    /// Pixels the processor settled before the card took the view over stay
-    /// settled as the card judges again (`settle_on_card`): woken beside a
-    /// noisy one, a pixel settled at 16 samples among others at 64 set the
-    /// view's count back to 16. One of the card's own, at the count of the
-    /// rest, is woken as ever.
-    #[test]
-    fn pixels_the_processor_settled_stay_settled_on_the_card() {
-        let quiet = tequila_render_core::integrator::PathResult {
-            radiance: tequila_core::spectrum::Spectrum::splat(1.0),
-            coverage: 1.0,
-            ..Default::default()
-        };
-        let mut rng = tequila_core::rng::Pcg32::new(5, 5);
-        let mut noisy = || tequila_render_core::integrator::PathResult {
-            radiance: tequila_core::spectrum::Spectrum::splat(rng.next_f32() * 100.0),
-            coverage: 1.0,
-            ..Default::default()
-        };
-        // Noisy at 64; settled at 16 beside it; settled at 64 beside a
-        // noisy one; noisy at 64.
-        let mut framebuffer = Framebuffer::new(4, 1);
-        for (x, samples, settled) in [(0, 64, false), (1, 16, true), (2, 64, true), (3, 64, false)] {
-            for _ in 0..samples {
-                let result = if settled { quiet } else { noisy() };
-                framebuffer.pixel_mut(x, 0).accumulate(&result, false);
-            }
-            framebuffer.pixel_mut(x, 0).retired = settled;
-        }
-        assert_eq!(framebuffer.min_samples(), 64, "the count shown, before");
-        let settled = settle_on_card(&mut framebuffer, 0.01, 64);
-        assert!(framebuffer.pixel(1, 0).retired, "the pixel the processor settled at 16 was woken");
-        assert!(!framebuffer.pixel(2, 0).retired, "the card's own pixel beside a noisy one stayed settled");
-        assert_eq!(framebuffer.min_samples(), 64, "the count shown went back");
-        assert!((settled - 0.25).abs() < 1e-6, "{settled}");
     }
 
     /// A card lost while it draws the view - a reset, a driver that fails -

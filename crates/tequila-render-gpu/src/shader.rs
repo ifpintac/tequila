@@ -39,6 +39,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("media", include_str!("wgsl/media.wgsl")),
     ("transport", include_str!("wgsl/transport.wgsl")),
     ("lanes", include_str!("wgsl/lanes.wgsl")),
+    ("settle", include_str!("wgsl/settle.wgsl")),
 ];
 
 const INCLUDE: &str = "//#include ";

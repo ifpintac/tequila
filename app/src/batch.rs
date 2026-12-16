@@ -9678,6 +9678,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    /// With adaptive sampling on, a queued render on the card settles the
+    /// pixels the processor's would, and is its picture: the demo scene at
+    /// 64 samples, the denoiser off, within the parity set's bar.
+    #[test]
+    fn a_queued_render_on_the_card_settles_as_the_processors_does() {
+        if no_card() {
+            return;
+        }
+        let directory = scratch("tequila-batch-card-adaptive");
+        let renderer = BatchRenderer::new();
+        let settings = |engine: RenderEngine| RenderSettings {
+            engine,
+            width: 96,
+            height: 64,
+            max_samples: 64,
+            adaptive: true,
+            denoise: false,
+            filename_template: engine.key().into(),
+            ..Default::default()
+        };
+        renderer.submit(job(6, &directory, settings(RenderEngine::TequilaGpu)));
+        let (card, note, samples) = finished(&renderer);
+        renderer.submit(job(7, &directory, settings(RenderEngine::Tequila)));
+        let (processor, _, processor_samples) = finished(&renderer);
+        assert_eq!(samples, processor_samples, "the card and the processor say different samples");
+        let note = note.unwrap_or_default();
+        assert!(note.starts_with("on ") && !note.starts_with("on the processor"), "{note}");
+        within_parity(apart(&card, &processor), &format!("adaptive, the card's render {note}"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     /// A denoised render on the card, its guides the card's own, against the
     /// processor's own denoised render of the same samples: the demo scene
     /// at 64 samples, within the parity set's bar (`docs/07` R4.2 has the
@@ -9707,6 +9738,66 @@ mod tests {
         assert!(note.starts_with("on ") && !note.starts_with("on the processor"), "{note}");
         within_parity(apart(&card, &processor), &format!("denoised, the card's render {note}"));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// The Headphones sample's final render as `docs/07` R4 times it: 1920
+    /// x 1080, 256 samples, denoised, its own adaptive sampling, from its
+    /// camera - on each engine `TEQUILA_TIMED` names (`card`; `card-every`,
+    /// the card without adaptive sampling; `cycles`; `processor`; the first
+    /// three by default), its picture written into `TEQUILA_PICTURES`, and
+    /// the job's seconds and samples said. Run by hand.
+    #[test]
+    #[ignore = "times the Headphones sample's final render, for a person to read"]
+    fn the_headphones_final_render_timed() {
+        use tequila_scene::render::RenderEngine;
+        let Some(folder) = std::env::var_os("TEQUILA_PICTURES").map(std::path::PathBuf::from) else {
+            eprintln!("skipped: TEQUILA_PICTURES names no folder");
+            return;
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/samples/Headphones.tequila");
+        let document = tequila_format::load(&path).expect("the Headphones sample").document;
+        let mut project = crate::project::Project::with_document(document, Arc::new(tequila_scene::demo::studio_environment()));
+        let runs = std::env::var("TEQUILA_TIMED").unwrap_or_else(|_| "card,card-every,cycles".to_string());
+        for run in runs.split(',').map(str::trim) {
+            let own = project.render_settings().clone();
+            let (engine, adaptive) = match run {
+                "card" => (RenderEngine::TequilaGpu, own.adaptive),
+                "card-every" => (RenderEngine::TequilaGpu, false),
+                "cycles" => (RenderEngine::CyclesGpu, own.adaptive),
+                "processor" => (RenderEngine::Tequila, own.adaptive),
+                other => panic!("TEQUILA_TIMED: no run {other}"),
+            };
+            let settings = RenderSettings {
+                engine,
+                width: 1920,
+                height: 1080,
+                max_samples: 256,
+                max_seconds: None,
+                denoise: true,
+                adaptive,
+                format: OutputFormat::Png,
+                filename_template: run.into(),
+                output_directory: folder.display().to_string(),
+                ..own
+            };
+            let camera = project.document().cameras.active_index();
+            let id = project.enqueue(run, camera, settings);
+            let job = project.take_queued_snapshot(id).expect("the render's job");
+            let renderer = BatchRenderer::new();
+            renderer.submit(job);
+            let (path, seconds, samples, note) = loop {
+                if let Some(event) = renderer.drain().into_iter().find(|e| matches!(e, BatchEvent::Finished { .. } | BatchEvent::Failed { .. })) {
+                    match event {
+                        BatchEvent::Finished { path, seconds, samples, note, .. } => break (path, seconds, samples, note),
+                        BatchEvent::Failed { message, .. } => panic!("{run}: {message}"),
+                        _ => unreachable!(),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            println!("{run}: {seconds:.2} s, {samples} samples, {}; {path}", note.unwrap_or_default());
+        }
     }
 
     /// A render the card would make otherwise than the processor - here

@@ -5612,16 +5612,34 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
 }
 
 @compute @workgroup_size(8, 8)
-fn transport_main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let y = frame.row_base + id.y * frame.row_stride;
+fn transport_main(@builtin(global_invocation_id) global: vec3<u32>) {
+    // Under MODE_LISTED, the dispatch's items are its stretch of the list of
+    // pixels still sampling, each workgroup's 64 on from the one before's,
+    // the workgroups (frame.width + 7) / 8 to a row.
+    var id = global;
+    if ((frame.mode & MODE_LISTED) != 0u) {
+        let item = ((global.y / 8u) * ((frame.width + 7u) / 8u) + global.x / 8u) * 64u + (global.y % 8u) * 8u + global.x % 8u;
+        if (item >= frame.list_count) {
+            return;
+        }
+        let at = item_pixel(item);
+        id = vec3<u32>(at.x, at.y, 0u);
+    } else {
+        id.y = frame.row_base + global.y * frame.row_stride;
+    }
+    let y = id.y;
     if (id.x >= frame.width || y >= frame.height) {
         return;
     }
     let pixel = y * frame.width + id.x;
     let pixels = frame.width * frame.height;
 //#if split
-    for (var i = 0u; i < frame.samples; i++) {
-        let out = path(id.x, y, frame.sample_base + i, false);
+    for (var i = 0u; ; i++) {
+        let s = next_sample(pixel, i);
+        if (s == NO_SAMPLE) {
+            break;
+        }
+        let out = path(id.x, y, s, false);
         sample_out(pixel, pixels, i, out);
     }
 }
@@ -5675,9 +5693,13 @@ fn stage_main(@builtin(global_invocation_id) id: vec3<u32>) {
     lane_base = lane_word(lane, LANE_HEADER);
     let pixels = frame.width * frame.height;
     loop {
-        // The pixel's samples done: the next pixel no lane has taken, or
-        // none, and the lane is done.
-        if (i >= frame.samples) {
+        let at = item_pixel(item);
+        let x = at.x;
+        let y = at.y;
+        let s = next_sample(y * frame.width + x, i);
+        // The pixel's samples done (or none to draw, settled): the next
+        // pixel no lane has taken, or none, and the lane is done.
+        if (s == NO_SAMPLE) {
             item = atomicAdd(&lanes.counts[3], 1u);
             if (item >= atomicLoad(&lanes.counts[2])) {
                 lane_enqueue(0u, lane);
@@ -5686,6 +5708,7 @@ fn stage_main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             i = 0u;
             resume = false;
+            continue;
         }
         if (SPLIT_STAGE == SPLIT_SHADE && !resume) {
             lanes.words[lane_word(lane, 0u)] = item;
@@ -5694,10 +5717,8 @@ fn stage_main(@builtin(global_invocation_id) id: vec3<u32>) {
             lane_enqueue(SPLIT_TRACE, lane);
             return;
         }
-        let x = item % frame.width;
-        let y = frame.row_base + (item / frame.width) * frame.row_stride;
         lane_parked = SPLIT_STAYS;
-        let out = path(x, y, frame.sample_base + i, resume);
+        let out = path(x, y, s, resume);
         if (lane_parked != SPLIT_STAYS) {
             lanes.words[lane_word(lane, 0u)] = item;
             lanes.words[lane_word(lane, 1u)] = i;
@@ -5738,8 +5759,12 @@ fn program_main(@builtin(global_invocation_id) id: vec3<u32>) {
     lane_enqueue(SPLIT_TRACE, lane);
 }
 //#else
-    for (var i = 0u; i < frame.samples; i++) {
-        let out = path(id.x, y, frame.sample_base + i);
+    for (var i = 0u; ; i++) {
+        let s = next_sample(pixel, i);
+        if (s == NO_SAMPLE) {
+            break;
+        }
+        let out = path(id.x, y, s);
         if ((frame.mode & 1u) != 0u) {
             // How luminous the film finds the light a dispersed path
             // carries (Pixel::accumulate_with's hue), 1 for any other.
