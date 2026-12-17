@@ -817,13 +817,13 @@ struct Aside {
 }
 
 impl Aside {
-    fn spawn(device: &wgpu::Device, layout: &wgpu::PipelineLayout, cache: &KernelCache, kernel: KernelFeatures, take_up: bool) -> Aside {
+    fn spawn(kept: &std::sync::Arc<CardKept>, device: &wgpu::Device, layout: &wgpu::PipelineLayout, cache: &KernelCache, kernel: KernelFeatures, take_up: bool) -> Aside {
         let ready = std::sync::Arc::new(std::sync::OnceLock::new());
-        let (device, layout, cache, slot) = (device.clone(), layout.clone(), cache.clone(), ready.clone());
+        let (kept, device, layout, cache, slot) = (kept.clone(), device.clone(), layout.clone(), cache.clone(), ready.clone());
         let thread = std::thread::Builder::new()
             .name("transport kernel".into())
             .spawn(move || {
-                let pipeline = kept_pipeline(&device, &layout, &cache, kernel);
+                let pipeline = kept_pipeline(&kept, &device, &layout, &cache, kernel);
                 let _ = slot.set(pipeline);
             })
             .ok();
@@ -844,6 +844,134 @@ impl Aside {
     }
 }
 
+/// The layouts the transport's pipelines are built on, and the tables, which
+/// are the same for every scene: made once a device ([`CardKept`]), so that
+/// every renderer on it builds its pipelines on the very same layouts and
+/// one renderer's kernel is another's.
+#[derive(Clone)]
+struct Layouts {
+    tables: Tables,
+    scene_layout: wgpu::BindGroupLayout,
+    environment_layout: wgpu::BindGroupLayout,
+    frame_layout: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    split_frame_layout: wgpu::BindGroupLayout,
+    split_layout: wgpu::PipelineLayout,
+}
+
+impl Layouts {
+    fn new(device: &wgpu::Device) -> Layouts {
+        let tables = Tables::new(device);
+        let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene"),
+            entries: &[
+                entry(0, wgpu::BindingType::AccelerationStructure { vertex_return: false }),
+                entry(1, storage(true)),
+                entry(2, storage(true)),
+                entry(3, storage(true)),
+                entry(4, storage(true)),
+                entry(5, storage(true)),
+                entry(6, storage(true)),
+                entry(7, storage(true)),
+                entry(8, storage(true)),
+                entry(9, storage(true)),
+                entry(10, storage(true)),
+                entry(11, storage(true)),
+                entry(12, storage(true)),
+                entry(13, storage(true)),
+                entry(14, storage(true)),
+                entry(15, storage(true)),
+                entry(16, storage(true)),
+                entry(17, storage(true)),
+                entry(18, storage(true)),
+                entry(19, storage(true)),
+                entry(20, storage(true)),
+            ],
+        });
+        let environment_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("environment"),
+            entries: &[entry(0, storage(true)), entry(1, storage(true)), entry(2, storage(true))],
+        });
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame"),
+            entries: &[
+                entry(
+                    0,
+                    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                ),
+                entry(1, storage(false)),
+                entry(2, storage(false)),
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("transport"),
+            bind_group_layouts: &[Some(&scene_layout), Some(&tables.layout), Some(&environment_layout), Some(&frame_layout)],
+            immediate_size: 0,
+        });
+        // The split's: the frame's group with the lanes (crate::lanes) as
+        // well, a buffer the kernel as one pipeline does without - on a Mac,
+        // a slot of the 29 Metal gives a pipeline.
+        let split_frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame, split"),
+            entries: &[
+                entry(
+                    0,
+                    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                ),
+                entry(1, storage(false)),
+                entry(2, storage(false)),
+                entry(3, storage(false)),
+            ],
+        });
+        let split_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("transport, split"),
+            bind_group_layouts: &[Some(&scene_layout), Some(&tables.layout), Some(&environment_layout), Some(&split_frame_layout)],
+            immediate_size: 0,
+        });
+        Layouts { tables, scene_layout, environment_layout, frame_layout, layout, split_frame_layout, split_layout }
+    }
+}
+
+/// The most transport kernels a device keeps built ([`CardKept`]): a
+/// scene's own, a few scenes' or a frame's widened ones.
+const KERNELS_KEPT: usize = 6;
+
+/// What the renderers on one device share (`GpuDevice`'s): the layouts and
+/// tables they are built on, made once, and the transport kernels built on
+/// it so far, the last [`KERNELS_KEPT`]. A renderer whose kernel another
+/// built - the Rendered view's, the render before's - takes it up at once,
+/// where building it again took 3.2 s on the laptop's RTX 4070 with every
+/// cache warm, all of it the driver's own (`docs/07` §2.6 item 11).
+#[derive(Default)]
+pub struct CardKept {
+    layouts: std::sync::OnceLock<Layouts>,
+    kernels: std::sync::Mutex<Vec<(KernelFeatures, wgpu::ComputePipeline)>>,
+}
+
+impl CardKept {
+    fn layouts(&self, device: &wgpu::Device) -> &Layouts {
+        self.layouts.get_or_init(|| Layouts::new(device))
+    }
+
+    /// The kernel keeping `kernel`'s parts as one pipeline, where one has
+    /// been built on this device; kept the newest.
+    fn kernel(&self, kernel: KernelFeatures) -> Option<wgpu::ComputePipeline> {
+        let mut kernels = self.kernels.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let at = kernels.iter().position(|(k, _)| *k == kernel)?;
+        let found = kernels.remove(at);
+        kernels.push(found.clone());
+        Some(found.1)
+    }
+
+    fn keep(&self, kernel: KernelFeatures, pipeline: &wgpu::ComputePipeline) {
+        let mut kernels = self.kernels.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        kernels.retain(|(k, _)| *k != kernel);
+        kernels.push((kernel, pipeline.clone()));
+        let over = kernels.len().saturating_sub(KERNELS_KEPT);
+        kernels.drain(..over);
+    }
+}
+
 /// How a renderer's kernel is chosen.
 enum KernelChoice<'a> {
     /// Built for the parts it keeps, the scene's own where none.
@@ -854,10 +982,15 @@ enum KernelChoice<'a> {
 
 /// Build `kernel` through what `cache` keeps of it, and keep what the
 /// build leaves.
-fn kept_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, cache: &KernelCache, kernel: KernelFeatures) -> wgpu::ComputePipeline {
+fn kept_pipeline(kept: &CardKept, device: &wgpu::Device, layout: &wgpu::PipelineLayout, cache: &KernelCache, kernel: KernelFeatures) -> wgpu::ComputePipeline {
+    // Built on this device already: its layouts are every renderer's.
+    if let Some(pipeline) = kept.kernel(kernel) {
+        return pipeline;
+    }
     let pipeline_cache = cache.pipeline_cache(device, kernel);
     let pipeline = build_pipeline(device, layout, None, crate::shader::source("transport"), kernel, pipeline_cache.as_ref());
     cache.keep(kernel, pipeline_cache.as_ref());
+    kept.keep(kernel, &pipeline);
     pipeline
 }
 
@@ -872,20 +1005,20 @@ fn kept_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, cache: &K
 /// is one pipeline, which renders many times faster and compiles no slower.
 type Kernels = (KernelFeatures, Option<wgpu::ComputePipeline>, Option<(KernelFeatures, SplitKernel)>, Option<Aside>);
 
-fn kept_kernel(device: &wgpu::Device, layout: &wgpu::PipelineLayout, split_layout: &wgpu::PipelineLayout, split: bool, features: KernelFeatures, cache: &KernelCache) -> Kernels {
+fn kept_kernel(kept: &std::sync::Arc<CardKept>, device: &wgpu::Device, layout: &wgpu::PipelineLayout, split_layout: &wgpu::PipelineLayout, split: bool, features: KernelFeatures, cache: &KernelCache) -> Kernels {
     let all = KernelFeatures::ALL;
     let knows_all = if split { cache.knows_split(all) } else { cache.knows(all) };
     if cache.knows(features) || !knows_all {
-        let pipeline = kept_pipeline(device, layout, cache, features);
-        let aside = (!knows_all).then(|| if split { Aside::spawn_split(device, split_layout, cache, all) } else { Aside::spawn(device, layout, cache, all, false) });
+        let pipeline = kept_pipeline(kept, device, layout, cache, features);
+        let aside = (!knows_all).then(|| if split { Aside::spawn_split(device, split_layout, cache, all) } else { Aside::spawn(kept, device, layout, cache, all, false) });
         return (features, Some(pipeline), None, aside);
     }
     if !split {
-        let pipeline = kept_pipeline(device, layout, cache, all);
-        return (all, Some(pipeline), None, Some(Aside::spawn(device, layout, cache, features, true)));
+        let pipeline = kept_pipeline(kept, device, layout, cache, all);
+        return (all, Some(pipeline), None, Some(Aside::spawn(kept, device, layout, cache, features, true)));
     }
     let whole = split_pipelines_kept(device, split_layout, None, &crate::shader::split_source("transport"), all, Some(cache));
-    (all, None, Some((all, whole)), Some(Aside::spawn(device, layout, cache, features, true)))
+    (all, None, Some((all, whole)), Some(Aside::spawn(kept, device, layout, cache, features, true)))
 }
 
 /// Whether `device` takes the split's pipelines: the buffers their layout
@@ -1246,7 +1379,8 @@ impl GpuRenderer {
 
     fn upload(gpu: GpuDevice, scene: &SceneSnapshot, choice: KernelChoice) -> GpuRenderer {
         let device = &gpu.device;
-        let tables = Tables::new(device);
+        let layouts = gpu.kept.layouts(device);
+        let tables = layouts.tables.clone();
         let uploaded = GpuScene::upload(device, &gpu.queue, scene);
         let environment = GpuEnvironment::upload(device, &scene.environment, &scene.background);
         let shadow_far = scene.bounds().bounding_radius().max(1.0) * 1e4;
@@ -1345,72 +1479,7 @@ impl GpuRenderer {
         );
         let texture_header = init("texture header", bytemuck::cast_slice(&pictures.header));
 
-        let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene"),
-            entries: &[
-                entry(0, wgpu::BindingType::AccelerationStructure { vertex_return: false }),
-                entry(1, storage(true)),
-                entry(2, storage(true)),
-                entry(3, storage(true)),
-                entry(4, storage(true)),
-                entry(5, storage(true)),
-                entry(6, storage(true)),
-                entry(7, storage(true)),
-                entry(8, storage(true)),
-                entry(9, storage(true)),
-                entry(10, storage(true)),
-                entry(11, storage(true)),
-                entry(12, storage(true)),
-                entry(13, storage(true)),
-                entry(14, storage(true)),
-                entry(15, storage(true)),
-                entry(16, storage(true)),
-                entry(17, storage(true)),
-                entry(18, storage(true)),
-                entry(19, storage(true)),
-                entry(20, storage(true)),
-            ],
-        });
-        let environment_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("environment"),
-            entries: &[entry(0, storage(true)), entry(1, storage(true)), entry(2, storage(true))],
-        });
-        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("frame"),
-            entries: &[
-                entry(
-                    0,
-                    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                ),
-                entry(1, storage(false)),
-                entry(2, storage(false)),
-            ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("transport"),
-            bind_group_layouts: &[Some(&scene_layout), Some(&tables.layout), Some(&environment_layout), Some(&frame_layout)],
-            immediate_size: 0,
-        });
-        // The split's: the frame's group with the lanes (crate::lanes) as
-        // well, a buffer the kernel as one pipeline does without - on a Mac,
-        // a slot of the 29 Metal gives a pipeline.
-        let split_frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("frame, split"),
-            entries: &[
-                entry(
-                    0,
-                    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                ),
-                entry(1, storage(false)),
-                entry(2, storage(false)),
-                entry(3, storage(false)),
-            ],
-        });
-        let split_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("transport, split"),
-            bind_group_layouts: &[Some(&scene_layout), Some(&tables.layout), Some(&environment_layout), Some(&split_frame_layout)],
-            immediate_size: 0,
-        });
+        let Layouts { scene_layout, environment_layout, frame_layout, layout, split_frame_layout, split_layout, .. } = layouts.clone();
         let glass_scene = GlassScene::of(scene);
         let cut_programs = programs.headers.iter().any(|h| h.flags & crate::program::PROGRAM_CUTS != 0);
         let background_flags = match &scene.background {
@@ -1440,7 +1509,7 @@ impl GpuRenderer {
                 let kernel = kernel.map_or(features, |k| k | features);
                 (kernel, Some(transport_pipeline(device, &layout, None, kernel)), None, None)
             }
-            KernelChoice::Kept(cache) => kept_kernel(device, &layout, &split_layout, split_fits(&gpu), features, cache),
+            KernelChoice::Kept(cache) => kept_kernel(&gpu.kept, device, &layout, &split_layout, split_fits(&gpu), features, cache),
         };
         let kernel_seconds = started.elapsed().as_secs_f64();
         let scene_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1545,6 +1614,13 @@ impl GpuRenderer {
             Some(aside) if aside.take_up && aside.ready.get().is_some() => aside.kernel,
             _ => self.kernel,
         }
+    }
+
+    /// Whether the next pass of this renderer and of `other` render with
+    /// the one kernel, built once (`CardKept`), not two built alike.
+    #[doc(hidden)]
+    pub fn shares_kernel_with(&self, other: &GpuRenderer) -> bool {
+        matches!((self.pipeline_now(), other.pipeline_now()), (Some(a), Some(b)) if a == b)
     }
 
     /// Wait for a kernel being built aside, if one is.
@@ -1653,7 +1729,15 @@ impl GpuRenderer {
         if let Some((_, pipeline)) = widened.iter().find(|(k, _)| *k == wide) {
             return pipeline.clone();
         }
-        let pipeline = transport_pipeline(&self.gpu.device, &self.layout, None, wide);
+        // Built on this device already, by another renderer.
+        let pipeline = match self.gpu.kept.kernel(wide) {
+            Some(pipeline) => pipeline,
+            None => {
+                let pipeline = transport_pipeline(&self.gpu.device, &self.layout, None, wide);
+                self.gpu.kept.keep(wide, &pipeline);
+                pipeline
+            }
+        };
         widened.push((wide, pipeline.clone()));
         pipeline
     }

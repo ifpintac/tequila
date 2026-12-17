@@ -25,6 +25,10 @@ pub struct GpuDevice {
     /// when one piece of work runs past two seconds), or its driver failed.
     /// Nothing it hands back after that can be trusted.
     lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the renderers on this device share: the layouts and tables they
+    /// are built on, and the transport kernels built so far
+    /// ([`crate::transport::CardKept`]).
+    pub(crate) kept: std::sync::Arc<crate::transport::CardKept>,
 }
 
 /// The backends Tequila renders through (`docs/07` §3): no DX12, no GL.
@@ -132,7 +136,7 @@ impl GpuDevice {
                 eprintln!("  the graphics card was lost ({reason:?}): {message}");
             }
         });
-        Ok(GpuDevice { adapter, device, queue, info, needs, lost })
+        Ok(GpuDevice { adapter, device, queue, info, needs, lost, kept: Default::default() })
     }
 
     /// A line for logs: which card, through what, with which driver.

@@ -137,6 +137,49 @@ mod tests {
         assert_eq!(keeps(&[(64, 64)]), vec![true]);
         assert!(keeps(&[]).is_empty());
     }
+
+    /// A frame denoised once - a final render's - comes out as the kept
+    /// filters give it at its size, and leaves the sets kept for the view as
+    /// they were: none added, none put out. On a device of its own, so that
+    /// no other test's frames come between. Skipped with no card denoiser.
+    #[test]
+    fn a_frame_denoised_once_keeps_nothing() {
+        use super::GpuDenoiser;
+        use crate::DenoiseSettings;
+        let gpu = match GpuDenoiser::create() {
+            Ok(gpu) => gpu,
+            Err(why) => {
+                eprintln!("skipped: {why}");
+                return;
+            }
+        };
+        let frame = |width: usize, height: usize| {
+            let mut rng = tequila_core::rng::Pcg32::new(3, 5);
+            let (mut color, mut albedo, mut normal) = (Vec::new(), Vec::new(), Vec::new());
+            for y in 0..height {
+                for x in 0..width {
+                    let a = if (x / 4 + y / 4) % 2 == 0 { 0.2 } else { 0.7 };
+                    color.extend_from_slice(&[a * (0.2 + 1.6 * rng.next_f32()); 3]);
+                    albedo.extend_from_slice(&[a; 3]);
+                    normal.extend_from_slice(&[0.0, 0.0, 1.0]);
+                }
+            }
+            (color, albedo, normal)
+        };
+        let settings = DenoiseSettings { prefilter_guides: true, ..DenoiseSettings::default() };
+        let (view, (width, height)) = ((96, 64), (160, 120));
+        let (color, albedo, normal) = frame(view.0, view.1);
+        gpu.denoise(view.0, view.1, &color, &albedo, &normal, settings).expect("the view's frame");
+        assert_eq!(gpu.committed(), 1);
+        let (color, albedo, normal) = frame(width, height);
+        let once = gpu.denoise_once(width, height, &color, &albedo, &normal, settings).expect("denoised once");
+        assert_eq!(gpu.committed(), 1, "a frame denoised once kept its filters");
+        let state = gpu.state.lock().unwrap();
+        assert!(state.bound.iter().any(|b| (b.width, b.height) == view), "a frame denoised once put the view's filters out");
+        drop(state);
+        let kept = gpu.denoise(width, height, &color, &albedo, &normal, settings).expect("denoised with filters kept");
+        assert!(once.data.iter().zip(&kept.data).all(|(a, b)| a.to_bits() == b.to_bits()), "denoised once, the frame came out otherwise");
+    }
 }
 
 struct State {
@@ -233,6 +276,36 @@ impl GpuDenoiser {
         normal: &[f32],
         settings: DenoiseSettings,
     ) -> Result<DenoisedImage, String> {
+        self.denoise_with(width, height, color, albedo, normal, settings, true)
+    }
+
+    /// [`GpuDenoiser::denoise`] for a frame denoised once, a final render's:
+    /// its filters committed for it and let go after, so that the sets kept
+    /// for the Rendered view's sizes stay as they are, and the card holds
+    /// none of a finished render's working memory.
+    pub fn denoise_once(
+        &self,
+        width: usize,
+        height: usize,
+        color: &[f32],
+        albedo: &[f32],
+        normal: &[f32],
+        settings: DenoiseSettings,
+    ) -> Result<DenoisedImage, String> {
+        self.denoise_with(width, height, color, albedo, normal, settings, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_with(
+        &self,
+        width: usize,
+        height: usize,
+        color: &[f32],
+        albedo: &[f32],
+        normal: &[f32],
+        settings: DenoiseSettings,
+        keep: bool,
+    ) -> Result<DenoisedImage, String> {
         let expected = width * height * 3;
         if color.len() != expected || albedo.len() != expected || normal.len() != expected {
             return Err("denoiser buffer size mismatch".into());
@@ -250,70 +323,26 @@ impl GpuDenoiser {
         // SAFETY: buffers are created on this device and bound before the
         // filters run; every call below is serialized by the mutex.
         unsafe {
-            match found {
+            // Kept, the set for this size last; else one of its own, let go
+            // when it has run.
+            let once;
+            let bound = match found {
                 Some(at) => {
                     let set = state.bound.remove(at);
                     state.bound.push(set);
+                    state.bound.last().expect("pushed")
+                }
+                None if keep => {
+                    let set = self.bind(width, height, bytes, settings)?;
+                    state.bound.push(set);
+                    kept(&mut state.bound);
+                    state.bound.last().expect("pushed")
                 }
                 None => {
-                    let device = self.device.0;
-                    let rt = CString::new("RT").unwrap();
-                    let bound = Bound {
-                        width,
-                        height,
-                        quality,
-                        beauty: sys::oidnNewFilter(device, rt.as_ptr()),
-                        albedo_filter: sys::oidnNewFilter(device, rt.as_ptr()),
-                        normal_filter: sys::oidnNewFilter(device, rt.as_ptr()),
-                        color: sys::oidnNewBuffer(device, bytes),
-                        albedo: sys::oidnNewBuffer(device, bytes),
-                        normal: sys::oidnNewBuffer(device, bytes),
-                        output: sys::oidnNewBuffer(device, bytes),
-                    };
-                    check_error(device)?;
-                    let image = |filter, name: &str, buffer| {
-                        let name = CString::new(name).unwrap();
-                        sys::oidnSetFilterImage(filter, name.as_ptr(), buffer, sys::OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
-                    };
-                    let set_int = |filter, name: &str, value: i32| {
-                        let name = CString::new(name).unwrap();
-                        sys::oidnSetFilterInt(filter, name.as_ptr(), value);
-                    };
-                    let limits = (self.kind == "Metal").then_some((GUIDE_MEMORY_MB, BEAUTY_MEMORY_MB));
-                    // The guides are filtered in place, so the beauty filter reads
-                    // them clean.
-                    // Bound as what they are; see `run_guide_filter`.
-                    for (filter, buffer, guide) in [(bound.albedo_filter, bound.albedo, "albedo"), (bound.normal_filter, bound.normal, "normal")] {
-                        image(filter, guide, buffer);
-                        image(filter, "output", buffer);
-                        set_int(filter, "quality", guide_quality(settings.quality));
-                        if let Some((guides, _)) = limits {
-                            set_int(filter, "maxMemoryMB", guides);
-                        }
-                        sys::oidnCommitFilter(filter);
-                    }
-                    image(bound.beauty, "color", bound.color);
-                    image(bound.beauty, "albedo", bound.albedo);
-                    image(bound.beauty, "normal", bound.normal);
-                    image(bound.beauty, "output", bound.output);
-                    let set_bool = |name: &str, value: bool| {
-                        let name = CString::new(name).unwrap();
-                        sys::oidnSetFilterBool(bound.beauty, name.as_ptr(), value);
-                    };
-                    set_bool("hdr", true);
-                    // Clean either way; see `DenoiseSettings::prefilter_guides`.
-                    set_bool("cleanAux", true);
-                    set_int(bound.beauty, "quality", quality);
-                    if let Some((_, beauty)) = limits {
-                        set_int(bound.beauty, "maxMemoryMB", beauty);
-                    }
-                    sys::oidnCommitFilter(bound.beauty);
-                    check_error(device)?;
-                    state.bound.push(bound);
-                    kept(&mut state.bound);
+                    once = self.bind(width, height, bytes, settings)?;
+                    &once
                 }
-            }
-            let bound = state.bound.last().expect("bound above");
+            };
             sys::oidnWriteBuffer(bound.color, 0, bytes, color.as_ptr().cast());
             sys::oidnWriteBuffer(bound.albedo, 0, bytes, albedo.as_ptr().cast());
             sys::oidnWriteBuffer(bound.normal, 0, bytes, normal.as_ptr().cast());
@@ -334,6 +363,75 @@ impl GpuDenoiser {
                 }
             }
             Ok(DenoisedImage { width, height, data: output })
+        }
+    }
+
+    /// Filters committed to a `width` x `height` frame at `settings`'
+    /// quality, with buffers of `bytes` bound to them.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds the state's lock, which serializes every call on
+    /// the device.
+    unsafe fn bind(&self, width: usize, height: usize, bytes: usize, settings: DenoiseSettings) -> Result<Bound, String> {
+        let quality = settings.quality.raw();
+        let device = self.device.0;
+        let rt = CString::new("RT").unwrap();
+        // SAFETY: as the caller holds the lock; each handle is released
+        // once, by `Bound`'s drop.
+        unsafe {
+            let bound = Bound {
+                width,
+                height,
+                quality,
+                beauty: sys::oidnNewFilter(device, rt.as_ptr()),
+                albedo_filter: sys::oidnNewFilter(device, rt.as_ptr()),
+                normal_filter: sys::oidnNewFilter(device, rt.as_ptr()),
+                color: sys::oidnNewBuffer(device, bytes),
+                albedo: sys::oidnNewBuffer(device, bytes),
+                normal: sys::oidnNewBuffer(device, bytes),
+                output: sys::oidnNewBuffer(device, bytes),
+            };
+            check_error(device)?;
+            let image = |filter, name: &str, buffer| {
+                let name = CString::new(name).unwrap();
+                sys::oidnSetFilterImage(filter, name.as_ptr(), buffer, sys::OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+            };
+            let set_int = |filter, name: &str, value: i32| {
+                let name = CString::new(name).unwrap();
+                sys::oidnSetFilterInt(filter, name.as_ptr(), value);
+            };
+            let limits = (self.kind == "Metal").then_some((GUIDE_MEMORY_MB, BEAUTY_MEMORY_MB));
+            // The guides are filtered in place, so the beauty filter reads
+            // them clean.
+            // Bound as what they are; see `run_guide_filter`.
+            for (filter, buffer, guide) in [(bound.albedo_filter, bound.albedo, "albedo"), (bound.normal_filter, bound.normal, "normal")] {
+                image(filter, guide, buffer);
+                image(filter, "output", buffer);
+                set_int(filter, "quality", guide_quality(settings.quality));
+                if let Some((guides, _)) = limits {
+                    set_int(filter, "maxMemoryMB", guides);
+                }
+                sys::oidnCommitFilter(filter);
+            }
+            image(bound.beauty, "color", bound.color);
+            image(bound.beauty, "albedo", bound.albedo);
+            image(bound.beauty, "normal", bound.normal);
+            image(bound.beauty, "output", bound.output);
+            let set_bool = |name: &str, value: bool| {
+                let name = CString::new(name).unwrap();
+                sys::oidnSetFilterBool(bound.beauty, name.as_ptr(), value);
+            };
+            set_bool("hdr", true);
+            // Clean either way; see `DenoiseSettings::prefilter_guides`.
+            set_bool("cleanAux", true);
+            set_int(bound.beauty, "quality", quality);
+            if let Some((_, beauty)) = limits {
+                set_int(bound.beauty, "maxMemoryMB", beauty);
+            }
+            sys::oidnCommitFilter(bound.beauty);
+            check_error(device)?;
+            Ok(bound)
         }
     }
 }

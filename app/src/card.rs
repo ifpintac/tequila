@@ -80,10 +80,9 @@ fn kernels() -> std::path::PathBuf {
 
 /// How long a call to the card should take: short enough that progress,
 /// the preview (once a second), a pause and a cancel answer within about a
-/// second, long enough that bringing each pixel's sums back and forth costs
-/// little next to the rendering: 0.07 s a call at 1920 x 1080 on the
-/// laptop's RTX 4070 (`tests/speed.rs`' `what_a_call_costs`), so 7% here,
-/// where calls of a third of a second, the first rule's, gave it a quarter.
+/// second, long enough that a call's own cost - listing the pixels still
+/// sampling, and bringing their sums back where a preview wants them -
+/// is little next to the rendering.
 const CALL_SECONDS: f64 = 1.0;
 
 /// The most samples one call renders.
@@ -101,6 +100,14 @@ pub struct CardPass {
     /// The calls made, and the seconds they took, for the log.
     calls: u32,
     seconds: f64,
+    /// The pixels' sums, kept on the card from one call to the next
+    /// (`docs/07` R4.6, as the Rendered view keeps them): taking every
+    /// pixel's sums to the card and back on each call cost 0.12 s a call at
+    /// 1920 x 1080 on the laptop's RTX 4070, a sixth of a final render's
+    /// sampling, where nothing looked at them in between.
+    kept: KeptPixels,
+    /// Whether the card holds samples the framebuffer has not been given.
+    behind: bool,
 }
 
 impl CardPass {
@@ -127,7 +134,7 @@ impl CardPass {
             clamp_direct: context.clamp_direct,
             clamp_indirect: context.clamp_indirect,
         };
-        Ok(CardPass { renderer, settings, batch: 1, card, calls: 0, seconds: 0.0 })
+        Ok(CardPass { renderer, settings, batch: 1, card, calls: 0, seconds: 0.0, kept: KeptPixels::new(), behind: false })
     }
 
     /// What the card has done, for the log: "256 samples in 15.9 s, 20
@@ -141,28 +148,31 @@ impl CardPass {
     /// samples have filled; with adaptive sampling on, every such pixel
     /// brought to the most any holds and settled pixels left (`docs/07` R4,
     /// `GpuRenderer::render_pass_settling`), never past `most` more than
-    /// the fewest any holds. How many, or why the card failed, with
-    /// `framebuffer` left as it was for the processor to go on from (the
-    /// card writes its pixels back only once a call has finished).
-    pub fn render(&mut self, framebuffer: &mut Framebuffer, most: u32) -> Result<u32, String> {
+    /// the fewest any holds. The sums stay on the card, and come back into
+    /// `framebuffer` where `read_back` asks for them (else see
+    /// [`CardPass::bring_back`]). How many, or why the card failed, with
+    /// `framebuffer` as the card last brought it back, for the processor to
+    /// go on from.
+    pub fn render(&mut self, framebuffer: &mut Framebuffer, most: u32, read_back: bool) -> Result<u32, String> {
         let settling = self.settings.config.adaptive_sampling_threshold > 0.0;
+        // What the pixels still sampling hold: where the card holds the
+        // sums, all of them its count, which every pixel still sampling is
+        // brought to by the end of a call; else as the framebuffer has them.
+        let (fewest, held) = match self.kept.samples() {
+            Some(held) => (held, held),
+            None => (framebuffer.min_samples(), framebuffer.max_samples()),
+        };
         // Settling, a call with none to add still catches up the pixels
         // woken behind the rest.
         let samples = if settling {
-            self.batch.min((framebuffer.min_samples() + most).saturating_sub(framebuffer.max_samples()))
+            self.batch.min((fewest + most).saturating_sub(held))
         } else {
             self.batch.min(most).max(1)
         };
         let begun = Instant::now();
-        let (renderer, settings) = (&self.renderer, &self.settings);
-        tequila_core::guard::catching(|| {
-            if settling {
-                renderer.render_pass_settling(framebuffer, settings, samples)
-            } else {
-                renderer.render_pass(framebuffer, settings, samples)
-            }
-        })
-        .map_err(|why| failure("rendering", why))?;
+        let (renderer, settings, kept) = (&self.renderer, &self.settings, &mut self.kept);
+        tequila_core::guard::catching(|| renderer.render_pass_kept(kept, framebuffer, settings, samples, read_back, settling)).map_err(|why| failure("rendering", why))?;
+        self.behind = !read_back;
         let seconds = begun.elapsed().as_secs_f64();
         self.calls += 1;
         self.seconds += seconds;
@@ -173,6 +183,34 @@ impl CardPass {
             self.batch = wanted.clamp((self.batch / 2).max(1), self.batch * 2).clamp(1, CALL_SAMPLES);
         }
         Ok(samples)
+    }
+
+    /// Whether the card holds samples `framebuffer` has not been given:
+    /// brought back with [`CardPass::bring_back`] before anything looks at
+    /// it.
+    pub fn behind(&self) -> bool {
+        self.behind
+    }
+
+    /// The samples the pixels still sampling hold, and whether every pixel
+    /// has settled, as the card holds them (`region_progress`, without
+    /// reading the framebuffer); none before the first call.
+    pub fn progress(&self) -> Option<(u32, bool)> {
+        Some((self.kept.samples()?, self.kept.settled()? >= 1.0))
+    }
+
+    /// The sums the card holds brought back into `framebuffer`, adding no
+    /// samples; or why the card failed, `framebuffer` then as it last
+    /// brought it back.
+    pub fn bring_back(&mut self, framebuffer: &mut Framebuffer) -> Result<(), String> {
+        if !self.behind {
+            return Ok(());
+        }
+        let settling = self.settings.config.adaptive_sampling_threshold > 0.0;
+        let (renderer, settings, kept) = (&self.renderer, &self.settings, &mut self.kept);
+        tequila_core::guard::catching(|| renderer.render_pass_kept(kept, framebuffer, settings, 0, true, settling)).map_err(|why| failure("bringing the picture back", why))?;
+        self.behind = false;
+        Ok(())
     }
 }
 
