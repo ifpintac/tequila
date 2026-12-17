@@ -70,7 +70,7 @@ if [ "$(uname -s)" = "Linux" ]; then
         cp -L "$library" "$out/libs/$base"
         patchelf --set-rpath '$ORIGIN' "$out/libs/$base"
     done
-    for file in "$occt"/share/opencascade/*LGPL* "$occt"/share/opencascade/*EXCEPTION* "$occt"/*LGPL* "$occt"/*EXCEPTION* "$here"/build/opencascade/OCCT-*/LICENSE_LGPL_21.txt "$here"/build/opencascade/OCCT-*/OCCT_LGPL_EXCEPTION.txt; do
+    for file in "$occt"/share/doc/opencascade*/*LGPL* "$occt"/share/doc/opencascade*/*EXCEPTION* "$occt"/share/opencascade/*LGPL* "$occt"/share/opencascade/*EXCEPTION* "$occt"/*LGPL* "$occt"/*EXCEPTION* "$here"/build/opencascade/OCCT-*/LICENSE_LGPL_21.txt "$here"/build/opencascade/OCCT-*/OCCT_LGPL_EXCEPTION.txt; do
         [ -f "$file" ] && cp "$file" "$out/licenses/opencascade/"
     done
     check
@@ -92,9 +92,13 @@ mkdir -p "$out/libs" "$out/licenses"
 
 link=()
 for name in "${libs[@]}"; do link+=("-l$name"); done
+# Room in its header for the longer names dylibbundler gives its libraries:
+# an OpenCASCADE that build-occt-library.sh built names them @rpath/...,
+# shorter than what replaces them.
 clang++ -std=c++17 -O2 -DNDEBUG \
     -I"$occt/include/opencascade" "$here/tequila_occt.cpp" \
     -L"$occt/lib" "${link[@]}" \
+    -Wl,-headerpad_max_install_names \
     -o "$out/tequila-occt"
 
 # Every library it loads that is not the system's, copied into libs/ and
@@ -120,15 +124,35 @@ done
 
 # Their licence texts: OpenCASCADE's (LGPL 2.1 with its exception) and each
 # library's that came with it, by the Homebrew package it is from.
-for formula in opencascade $(brew deps --installed opencascade 2>/dev/null); do
-    prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
-    [ -d "$prefix" ] || continue
-    found=()
-    while IFS= read -r file; do found+=("$file"); done < <(find "$prefix/" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname '*LGPL*' -o -iname '*EXCEPTION*' -o -iname 'NOTICE*' \))
+licences() { # <folder> <name>: the licence files at the top of the folder
+    local found=()
+    while IFS= read -r file; do found+=("$file"); done < <(find "$1/" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname '*LGPL*' -o -iname '*EXCEPTION*' -o -iname 'NOTICE*' \))
     if [ "${#found[@]}" -gt 0 ]; then
-        mkdir -p "$out/licenses/$formula"
-        cp "${found[@]}" "$out/licenses/$formula/"
+        mkdir -p "$out/licenses/$2"
+        cp "${found[@]}" "$out/licenses/$2/"
     fi
-done
+}
+if [ "$occt" -ef "$(brew --prefix opencascade 2>/dev/null || true)" ]; then
+    for formula in opencascade $(brew deps --installed opencascade 2>/dev/null); do
+        prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+        [ -d "$prefix" ] && licences "$prefix" "$formula"
+    done
+else
+    # One build-occt-library.sh built (the Intel Mac's): OpenCASCADE's
+    # licence where it installs it, and the Homebrew packages of the
+    # libraries copied beside it (FreeType and what FreeType loads).
+    for folder in "$occt" "$occt"/share/doc/opencascade*; do
+        [ -d "$folder" ] && licences "$folder" opencascade
+    done
+    for library in "$out"/libs/*.dylib; do
+        for original in "$(brew --prefix)"/opt/*/lib/"$(basename "$library")"; do
+            [ -e "$original" ] || continue
+            # The package's own folder in the Cellar, whichever of its
+            # names (freetype, freetype2) found it.
+            prefix="$(cd "$(dirname "$original")/.." && pwd -P)"
+            licences "$prefix" "$(basename "$(dirname "$prefix")")"
+        done
+    done
+fi
 
 check
