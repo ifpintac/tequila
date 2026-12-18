@@ -1,6 +1,6 @@
-# Turntables and 360-degree spins
+# Turntables, 360-degree spins and exploded views
 
-Tequila animates one thing: the product turning about its vertical axis, with the camera and the light standing still, as a product on a turntable is photographed. Two things come out of it: a **spin viewer** (a folder of pictures a web page turns with the mouse) and a **turntable** (numbered frames for a video).
+Tequila animates two things, with the camera and the light standing still: the product turning about its vertical axis, as a product on a turntable is photographed, and its parts coming apart and going back together - an **exploded view**. Out of them come a **spin viewer** (a folder of pictures a web page turns with the mouse), a **turntable** and an exploded view (numbered frames for a video).
 
 ## 1. Set up the shot first
 
@@ -60,9 +60,23 @@ tequila_stop {"all": true}
 
 If the person only needs the product seen from all round on a web page, the spin viewer above is the shorter way.
 
+## 4. An exploded view
+
+The Snapshots tab's **Exploded view** works each part's way out for you: select the assembly (or nothing, for the whole product), choose Outward or an axis and a spread, and Make. The largest part stays; the others go away from it, in proportion, each whole with whatever is under it, so the tree never changes. From a script it is the same animation with an `explode` block, each move in the part's own axes and units:
+
+```json
+{"command": "animation.set", "animation": {"frames": 48, "fps": 24, "interpolation": "linear", "keys": [],
+  "explode": {"interpolation": "ease", "moves": [{"node": 12, "offset": [0, 0.05, 0]}],
+    "keys": [{"frame": 0, "amount": 0}, {"frame": 23, "amount": 1}, {"frame": 47, "amount": 0}]}}}
+```
+
+- `amount` 0 is together, 1 each part as far as its `offset`. Keys like these come apart and go back together; add `keys` with `product_yaw` to turn it as well.
+- Show it apart for a still: `{"command": "animation.explode", "amount": 1}`; `"amount": 0` puts every part back exactly where it stood, even after the view was replaced. Each is one undo step.
+- The frames render as a turntable's do (`tequila_queue {"frames": true}`): each frame is posed from scratch, so it comes out the same whichever frames came before.
+
 ## Good to know
 
 - The product turns about the vertical through its middle; the floor's shadow and reflection turn with it, the lighting does not.
 - A turning product shows every side: finish the back and the underside's materials before rendering.
 - Depth of field with a turning product: focus on the axis the product turns about, or the near edge swings in and out of focus.
-- For a camera that moves round a still product, or parts that move, there is no animation in Tequila.
+- Parts move only as an exploded view does: straight out and back. For a camera that moves round a still product, or parts that turn or follow paths, there is no animation in Tequila.

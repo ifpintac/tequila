@@ -112,7 +112,17 @@ fn document_with_everything() -> SceneDocument {
     };
     document.studios = vec![tequila_scene::studio::Studio::capture("Hero", &document)];
     document.product_turn = tequila_scene::studio::ProductTurn { yaw: 0.9, pivot: [0.0, 0.0] };
-    document.animation = Some(tequila_scene::animation::Animation::turntable(36, 24.0, 360.0));
+    let mut animation = tequila_scene::animation::Animation::turntable(36, 24.0, 360.0);
+    animation.explode = Some(tequila_scene::animation::Explode {
+        moves: vec![tequila_scene::animation::PartMove { node: ids[1], offset: vec3(0.0, 0.1, 0.0) }],
+        keys: vec![tequila_scene::animation::ExplodeKey { frame: 0, amount: 0.0 }, tequila_scene::animation::ExplodeKey { frame: 35, amount: 1.0 }],
+        interpolation: tequila_scene::animation::Interpolation::Ease,
+    });
+    document.animation = Some(animation);
+    document.exploded = tequila_scene::animation::Exploded {
+        amount: 0.5,
+        moves: vec![tequila_scene::animation::PartMove { node: ids[1], offset: vec3(0.0, 0.1, 0.0) }],
+    };
     document.configurator = tequila_scene::configurator::Configurator::draft(&document);
     document.material_templates = vec![tequila_scene::templates::MaterialTemplate {
         name: "Fasteners".into(),

@@ -557,9 +557,15 @@ pub enum Command {
     /// vertical axis, as a Studio's view or a frame of a turntable does;
     /// nothing else moves.
     TurnProduct { yaw: f32 },
-    /// `animation.set` — the product turning over frames, or `None` for a
-    /// still. Setting it turns nothing until a frame is shown.
+    /// `animation.set` — the product turning, or its parts coming apart,
+    /// over frames, or `None` for a still. Setting it moves nothing until a
+    /// frame is shown.
     SetAnimation { animation: Option<Box<crate::animation::Animation>> },
+    /// `animation.explode` — show the product `amount` apart with the
+    /// animation's exploded view: 0 together, 1 each part as far as its
+    /// move takes it. Each part moves by the difference from what it was
+    /// shown at, in its own axes; 0 puts every part back where it stood.
+    ExplodeProduct { amount: f32 },
     /// `configurator.set` — the configurator: its options, rules and
     /// layout. Setting it does not apply a configuration.
     SetConfigurator { configurator: Box<crate::configurator::Configurator> },
@@ -1265,6 +1271,7 @@ impl Command {
             Command::ApplyStudio { .. } => "studio.apply",
             Command::TurnProduct { .. } => "studio.turn_product",
             Command::SetAnimation { .. } => "animation.set",
+            Command::ExplodeProduct { .. } => "animation.explode",
             Command::SetConfigurator { .. } => "configurator.set",
             Command::Configure { .. } => "configurator.choose",
             Command::SetMaterialTemplates { .. } => "material.set_templates",
@@ -1282,7 +1289,7 @@ impl Command {
 
     /// Every command name. `docs/05` §3.8 asserts each is reachable from both
     /// the UI and the scripting API.
-    pub const CATALOG: [&'static str; 79] = [
+    pub const CATALOG: [&'static str; 80] = [
         "material.add_decal",
         "material.set_decals",
         "scene.import",
@@ -1350,6 +1357,7 @@ impl Command {
         "studio.apply",
         "studio.turn_product",
         "animation.set",
+        "animation.explode",
         "configurator.set",
         "configurator.choose",
         "material.set_templates",
@@ -1395,7 +1403,7 @@ impl Command {
             | Command::Ungroup { .. }
             | Command::Reparent { .. }
             | Command::SetUnits { .. } => SceneChange::GeometryEdit,
-            Command::SetTransform { .. } | Command::TurnProduct { .. } => SceneChange::InstanceTransform,
+            Command::SetTransform { .. } | Command::TurnProduct { .. } | Command::ExplodeProduct { .. } => SceneChange::InstanceTransform,
             Command::SetAnimation { .. } => SceneChange::SelectionChange,
             Command::SetVisibility { .. } | Command::SetLayerVisibility { .. } | Command::SetRays { .. } | Command::SetValues { .. } => {
                 SceneChange::VisibilityToggle
@@ -1517,6 +1525,9 @@ impl Command {
             (Command::SetImageStyle { .. }, Command::SetImageStyle { .. }) => true,
             (Command::SetRenderSettings { .. }, Command::SetRenderSettings { .. }) => true,
             (Command::SetCamera { index: a, .. }, Command::SetCamera { index: b, .. }) => a == b,
+            // The Apart slider's drag, one per frame: each is a pose, so the
+            // first's undo and the last's amount are the whole drag.
+            (Command::ExplodeProduct { .. }, Command::ExplodeProduct { .. }) => true,
             (Command::SetLight { node: a, .. }, Command::SetLight { node: b, .. }) => a == b,
             // A texture dragged across the part in the viewport, one per
             // frame: one step to undo.
@@ -1561,6 +1572,8 @@ enum Undo {
         added: Box<Undo>,
         previous: Vec<(NodeId, NodeKind, Transform, Option<MaterialKey>, std::collections::BTreeMap<String, String>, Option<String>, Vec<String>)>,
         hidden: Vec<NodeId>,
+        /// How far apart the product was shown, and with which moves.
+        exploded: crate::animation::Exploded,
     },
     /// A part that became a group of parts. The node keeps its identity, so
     /// undoing is a matter of putting its mesh back and taking the children
@@ -1669,6 +1682,9 @@ enum Undo {
     /// The product's roots' transforms and its turn, before a turn.
     ProductTurn { transforms: Vec<(NodeId, Transform)>, turn: crate::studio::ProductTurn },
     Animation(Option<crate::animation::Animation>),
+    /// The parts' transforms and how far apart the product was, before it
+    /// was shown another amount apart.
+    Exploded { transforms: Vec<(NodeId, Transform)>, exploded: crate::animation::Exploded },
     MaterialTemplates(Vec<crate::templates::MaterialTemplate>),
     /// Everything a Studio can change, as it was.
     StudioApplied(Box<StudioUndo>),
@@ -2537,7 +2553,13 @@ fn execute(
             for &node in &payload.hidden {
                 document.tree.get_mut(node)?.visible = false;
             }
-            Ok(Undo::Reimported { added: Box::new(added), previous, hidden: payload.hidden.clone() })
+            // A part the file places is where the file says, together: its
+            // move is no longer applied, so putting the product back
+            // together must not take it off again. The rest stay apart.
+            let exploded = document.exploded.clone();
+            let placed: std::collections::BTreeSet<NodeId> = payload.updates.iter().filter(|u| u.transform.is_some()).map(|u| u.node).collect();
+            crate::animation::forget_moves(document, &placed);
+            Ok(Undo::Reimported { added: Box::new(added), previous, hidden: payload.hidden.clone(), exploded })
         }
 
         Command::AddGroup { parent, name } => {
@@ -3470,9 +3492,30 @@ fn execute(
                 if a.frames == 0 || !(a.fps > 0.0) || a.keys.iter().any(|k| !k.product_yaw.is_finite()) {
                     return Err(CommandError::InvalidValue("an animation needs frames, a rate and keys that are numbers"));
                 }
+                if let Some(explode) = &a.explode {
+                    if explode.keys.iter().any(|k| !k.amount.is_finite()) || explode.moves.iter().any(|m| !m.offset.is_finite()) {
+                        return Err(CommandError::InvalidValue("an exploded view needs keys and moves that are numbers"));
+                    }
+                }
             }
             let previous = std::mem::replace(&mut document.animation, animation.as_deref().cloned());
             Ok(Undo::Animation(previous))
+        }
+
+        Command::ExplodeProduct { amount } => {
+            if !amount.is_finite() {
+                return Err(CommandError::InvalidValue("how far apart must be a number"));
+            }
+            let moves = match document.animation.as_ref().and_then(|a| a.explode.as_ref()) {
+                Some(explode) => explode.moves.clone(),
+                // Together needs no exploded view: it is how a product
+                // whose view was taken away is put back.
+                None if *amount == 0.0 => Vec::new(),
+                None => return Err(CommandError::InvalidValue("there is no exploded view to show; make one first (animation.set)")),
+            };
+            let exploded = document.exploded.clone();
+            let transforms = crate::animation::explode_product(document, *amount, &moves);
+            Ok(Undo::Exploded { transforms, exploded })
         }
 
         Command::ApplyStudioPreset { preset, options } => match reissue.composite {
@@ -3644,7 +3687,8 @@ fn revert(document: &mut SceneDocument, undo: &Undo) -> Result<(), CommandError>
             Ok(())
         }
 
-        Undo::Reimported { added, previous, hidden } => {
+        Undo::Reimported { added, previous, hidden, exploded } => {
+            document.exploded = exploded.clone();
             for &node in hidden {
                 document.tree.get_mut(node)?.visible = true;
             }
@@ -3985,6 +4029,13 @@ fn revert(document: &mut SceneDocument, undo: &Undo) -> Result<(), CommandError>
         }
         Undo::Animation(previous) => {
             document.animation = previous.clone();
+            Ok(())
+        }
+        Undo::Exploded { transforms, exploded } => {
+            for (id, transform) in transforms {
+                document.tree.get_mut(*id)?.transform = *transform;
+            }
+            document.exploded = exploded.clone();
             Ok(())
         }
         Undo::Studios(studios) => {

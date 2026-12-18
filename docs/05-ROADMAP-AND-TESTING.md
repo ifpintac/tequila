@@ -525,6 +525,8 @@ Alembic deformation import serve neither.
 - [ ] Motion blur (transform and deformation) via Embree multi-segment motion (§01 §8.4).
 - [ ] Motion ease curves.
 - [ ] Animation Wizard: turntable, exploded view, fly-through, part reveal, studio sequence.
+      Turntable and exploded view are in, on the Snapshots tab (§04 §10's
+      *As built, December 11*); the others wait for the timeline.
 - [ ] Physics: Rapier integration, rigid bodies, mass/friction/restitution, joint constraints (hinge, slider, ball, fixed), bake-to-keyframes.
 - [ ] Animation rendering: per-frame output, samples-per-frame consistency, resumable sequences.
 - [ ] Deformation animation import (Alembic/FBX).

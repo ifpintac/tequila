@@ -56,3 +56,43 @@ fn frames_are_numbered_and_a_rendered_one_is_skipped() {
     assert_eq!(said.matches("is already there").count(), 3, "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An assembly coming apart over five frames and back together, as the
+/// Snapshots tab makes it: rendered with `--frames`, the first and last
+/// frames are the assembly together, pixel for pixel, the middle one is
+/// apart; and a frame rendered by itself, in a run of its own, is the same
+/// image as when it was rendered among the others - each frame is posed
+/// from the project, not from the frame before it.
+#[test]
+fn an_exploded_view_renders_the_same_frame_whichever_frames_come_with_it() {
+    use tequila_scene::animation::{parts_to_explode, plan_moves, Animation, Direction};
+    // A folder of its own: `scratch` empties the one the turntable's test
+    // is using, and the two run at once.
+    let dir = std::env::temp_dir().join(format!("tequila-exploded-frames-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut document = tequila_scene::demo::small_assembly();
+    let moves = plan_moves(&document, &parts_to_explode(&document, &[]), Direction::Outward, 0.5);
+    assert_eq!(moves.len(), 3);
+    document.animation = Some(Animation::exploded(5, 24.0, moves, true));
+    let project = dir.join("exploded.tequila");
+    tequila_format::save(&project, &document, &Default::default()).expect("the project saves");
+
+    let output = dir.join("apart.png");
+    run(&project, &output, "0-4");
+    // The pixels, not the file: a file may say when it was made.
+    let frame = |n: u32| {
+        let file = std::fs::File::open(dir.join(format!("apart_{n:04}.png"))).unwrap_or_else(|_| panic!("frame {n} was not written"));
+        let mut reader = png::Decoder::new(std::io::BufReader::new(file)).read_info().expect("a PNG");
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut pixels).expect("its pixels");
+        pixels
+    };
+    assert!(frame(0) == frame(4), "together at the first and the last, yet the pictures differ");
+    assert!(frame(0) != frame(2), "the middle frame is not apart");
+    let middle = frame(2);
+    std::fs::remove_file(dir.join("apart_0002.png")).unwrap();
+    run(&project, &output, "2");
+    assert!(frame(2) == middle, "frame 2 rendered alone differs from frame 2 rendered after 0 and 1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
