@@ -145,6 +145,16 @@ impl Scheme {
             .map(|(what, _)| what)
     }
 
+    /// Whether a box may take a drag of `button` with `modifiers` held
+    /// (`box_select`: Shift and the left button). Not where one of the
+    /// person's drags asks for a key held with that button - Maya's Alt
+    /// and the left button orbits, and goes on orbiting with Shift held
+    /// too - but over a drag that asks for none, as Tequila's plain left
+    /// drag orbits: Shift is what turns that into a box.
+    pub fn leaves_to_box(&self, button: Button, modifiers: &egui::Modifiers) -> bool {
+        button == Button::Left && modifiers.shift && !self.move_for(button, modifiers).is_some_and(|what| self.drag(what).keys_held() > 0)
+    }
+
     pub fn drag(&self, what: Move) -> Drag {
         match what {
             Move::Orbit => self.orbit,
@@ -324,6 +334,27 @@ mod tests {
         let fusion = Preset::Fusion.scheme().unwrap();
         assert_eq!(fusion.move_for(Button::Middle, &held(true, true, false)), Some(Move::Zoom));
         assert_eq!(fusion.move_for(Button::Middle, &held(false, true, false)), Some(Move::Orbit));
+    }
+
+    /// Shift and the left button draws a box in every preset: over
+    /// Tequila's plain left orbit, and where the left button moves
+    /// nothing. Where a preset's own drag asks for a key with the left
+    /// button (Maya's Alt), that drag keeps it, Shift or not; and a
+    /// Custom drag of Shift and the left button is the person's.
+    #[test]
+    fn a_box_takes_shift_and_the_left_button_unless_a_drag_asks_for_keys() {
+        for preset in Preset::ALL.into_iter().filter(|p| *p != Preset::Custom) {
+            let scheme = preset.scheme().unwrap();
+            assert!(scheme.leaves_to_box(Button::Left, &held(false, true, false)), "{preset:?}");
+            assert!(scheme.leaves_to_box(Button::Left, &held(true, true, false)), "{preset:?}: Ctrl+Shift takes away");
+            assert!(!scheme.leaves_to_box(Button::Left, &NONE), "{preset:?}: no Shift, no box");
+            assert!(!scheme.leaves_to_box(Button::Middle, &held(false, true, false)), "{preset:?}: only the left button");
+        }
+        assert!(!Preset::Maya.scheme().unwrap().leaves_to_box(Button::Left, &held(false, true, true)));
+        assert!(Preset::KeyShot.scheme().unwrap().leaves_to_box(Button::Left, &held(false, true, true)), "Alt takes whole groups");
+        let mut custom = Preset::KeyShot.scheme().unwrap();
+        custom.set(Move::Pan, Drag::from_key("shift+left").unwrap());
+        assert!(!custom.leaves_to_box(Button::Left, &held(false, true, false)));
     }
 
     /// A drag given to one move is swapped with the move that had it.

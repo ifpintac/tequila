@@ -19,6 +19,7 @@ mod assistant_agents;
 mod assistant_connections;
 mod assistant_panel;
 mod axis_legend;
+mod box_select;
 mod channel;
 use tequila_core::clock;
 mod color_picker;
@@ -532,6 +533,9 @@ struct TequilaApp {
     /// The selection before the viewport's last click, for a double-click
     /// to step up from (`select_enclosing`).
     selected_before_click: Vec<tequila_scene::tree::NodeId>,
+    /// A box being drawn over the viewport with Shift and the left button
+    /// (`box_select`), from the press to the release.
+    box_drawing: Option<box_select::Drawing>,
     /// Where the viewport is on screen, for a screenshot of just the picture.
     viewport_rect: egui::Rect,
     /// Whether the pending screenshot is of the viewport rather than the window.
@@ -1208,6 +1212,7 @@ impl TequilaApp {
             maximize_on_fit: false,
             fit_waits: 0,
             selected_before_click: Vec::new(),
+            box_drawing: None,
             viewport_rect: egui::Rect::NOTHING,
             screenshot_viewport: false,
             screenshot_window: None,
@@ -2264,11 +2269,47 @@ impl TequilaApp {
         // chose another. The left button is the gizmo's and the axis
         // legend's first, whatever it does here.
         let scheme = self.prefs.navigation();
+
+        // ---- A box (§4.1, `box_select`) ---------------------------------
+        //
+        // Shift and a left drag draws a box rather than turning the view,
+        // unless the person's own navigation asks for a key with the left
+        // button (`Scheme::leaves_to_box`). Begun, the drag is the box's
+        // until the button is let go, whatever keys are let go first, and
+        // Esc puts it away taking nothing.
+        if self.box_drawing.is_none()
+            && !dropping
+            && !over_legend
+            && !over_gizmo
+            && !gizmo_dragging
+            && !presenting
+            && response.drag_started_by(egui::PointerButton::Primary)
+            && scheme.leaves_to_box(navigation::Button::Left, &modifiers)
+        {
+            let from = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos());
+            if let Some(from) = from {
+                self.box_drawing = Some(box_select::Drawing { from, to: from });
+            }
+        }
+        if let Some(drawing) = &mut self.box_drawing {
+            if let Some(to) = ui.input(|i| i.pointer.interact_pos()) {
+                drawing.to = to;
+            }
+            let cancelled = ui.input_mut(|i| i.consume_key(i.modifiers, egui::Key::Escape));
+            if cancelled {
+                self.box_drawing = None;
+            } else if !ui.input(|i| i.pointer.primary_down()) {
+                let drawing = *drawing;
+                self.box_drawing = None;
+                profile::time("ui: box select", || self.select_in_box(drawing, rect, modifiers));
+            }
+        }
+
         for button in navigation::Button::ALL {
             if dropping || !response.dragged_by(button.pointer()) {
                 continue;
             }
-            if button == navigation::Button::Left && (over_legend || gizmo_dragging) {
+            if button == navigation::Button::Left && (over_legend || gizmo_dragging || self.box_drawing.is_some()) {
                 continue;
             }
             match scheme.move_for(button, &modifiers) {
@@ -2403,7 +2444,9 @@ impl TequilaApp {
             self.uv_editor.viewport_hover = pointed;
         }
 
-        let dragging = response.dragged() || gestures.moves() || ui.input(|i| i.raw_scroll_delta.y != 0.0);
+        // A box being drawn moves nothing: the picture goes on settling
+        // under it.
+        let dragging = (response.dragged() && self.box_drawing.is_none()) || gestures.moves() || ui.input(|i| i.raw_scroll_delta.y != 0.0);
         if dragging != self.interacting {
             self.interacting = dragging;
             moved = true;
@@ -2497,6 +2540,11 @@ impl TequilaApp {
             self.material_gizmo.draw(ui, rect, &self.camera.camera, &self.project);
             self.pin_gizmo.draw(ui, rect, &self.project);
             self.focus_pick.draw(ui, rect, &self.camera.camera);
+            if let Some(drawing) = self.box_drawing {
+                let modifiers = ui.input(|i| i.modifiers);
+                let groups = modifiers.alt || self.project.selection.level() == tequila_scene::selection::SelectionLevel::Object;
+                drawing.draw(&ui.painter_at(rect), modifiers.command, groups);
+            }
             // What the UV editor points at, lit on the part; what the part
             // itself or another part hides found again only when that or
             // the view changes.
@@ -3212,6 +3260,106 @@ impl TequilaApp {
         if let Some(group) = enclosing_group(self.project.document(), node, &self.selected_before_click) {
             self.project.selection.select_many([group], SelectionMode::Replace);
         }
+    }
+
+    /// What a box drawn over the view takes (`box_select`), joined to the
+    /// selection or taken from it with the keys a click uses: Shift adds,
+    /// Ctrl+Shift takes away, and Alt (or the Object level) takes whole
+    /// groups - a window a group wholly inside, a crossing any group it
+    /// touches. At the Material level each part taken brings the parts
+    /// sharing its material, as a click does. Hidden and locked parts are
+    /// not taken. Selecting is not a step to undo, a box no more than a
+    /// click.
+    fn select_in_box(&mut self, drawing: box_select::Drawing, rect: egui::Rect, modifiers: egui::Modifiers) {
+        use tequila_scene::selection::{resolve, top_level_ancestor, SelectionLevel};
+        use tequila_scene::tree::NodeId;
+        let kind = drawing.kind();
+        let window = kind == box_select::Kind::Window;
+        // Only what is in the picture: with the render frame on, the view
+        // around it shows nothing to take.
+        let on_screen = drawing.rect().intersect(rect);
+        if !on_screen.is_positive() {
+            return;
+        }
+        let Some(reach) = box_select::Reach::new(&self.camera.camera, rect, on_screen) else {
+            self.project.status = "A 360° camera's view has no edges to draw a box between".into();
+            return;
+        };
+        let Some(picker) = self.orchestrator.picker() else {
+            return;
+        };
+        let level = if modifiers.alt { SelectionLevel::Object } else { self.project.selection.level() };
+        let chosen: Vec<NodeId> = {
+            let scene = picker.scene();
+            let document = self.project.document();
+            let mapping = self.project.mapping();
+            // The parts on screen: not a light's stand-in, not a part's
+            // fibres (the part itself is judged), not one hidden or locked.
+            let mut nodes = Vec::new();
+            let mut parts = Vec::new();
+            for instance in &scene.instances {
+                let Some(node) = mapping.node_of(instance.id) else {
+                    continue;
+                };
+                if mapping.is_grown(instance.id) || !document.tree.is_effectively_visible(node) || document.tree.is_effectively_locked(node) {
+                    continue;
+                }
+                let mesh = scene.mesh(instance.mesh);
+                nodes.push(node);
+                parts.push(box_select::Part { positions: &mesh.positions, indices: &mesh.indices, bounds: mesh.bounds(), to_world: &instance.transform.matrix });
+            }
+            let taken = reach.taken(kind, &parts);
+            // A window takes a part, or a group, only when all of it is
+            // inside; a crossing when any of it is touched.
+            let gather = |into: &mut std::collections::BTreeMap<NodeId, bool>, id: NodeId, took: bool| {
+                let all = into.entry(id).or_insert(window);
+                *all = if window { *all && took } else { *all || took };
+            };
+            let mut by_part = std::collections::BTreeMap::new();
+            for (node, took) in nodes.iter().zip(taken) {
+                gather(&mut by_part, *node, took);
+            }
+            match level {
+                SelectionLevel::Object => {
+                    let mut by_group = std::collections::BTreeMap::new();
+                    for (node, took) in &by_part {
+                        gather(&mut by_group, top_level_ancestor(document, *node), *took);
+                    }
+                    by_group.into_iter().filter(|(_, took)| *took).map(|(group, _)| group).collect()
+                }
+                SelectionLevel::Material => {
+                    let mut out = std::collections::BTreeSet::new();
+                    for (node, _) in by_part.iter().filter(|(_, took)| **took) {
+                        out.extend(resolve(document, SelectionLevel::Material, *node));
+                    }
+                    out.into_iter().collect()
+                }
+                SelectionLevel::Part | SelectionLevel::Face => by_part.into_iter().filter(|(_, took)| *took).map(|(part, _)| part).collect(),
+            }
+        };
+        if chosen.is_empty() {
+            self.project.status = if window {
+                "Nothing was wholly inside the box. Drawn right to left, a box takes whatever it touches".into()
+            } else {
+                "The box touched nothing".into()
+            };
+            return;
+        }
+        let remove = modifiers.command;
+        let count = chosen.len();
+        self.project.selection.select_many(chosen, if remove { SelectionMode::Remove } else { SelectionMode::Add });
+        let what = match (level, count) {
+            (SelectionLevel::Object, 1) => "1 group".to_string(),
+            (SelectionLevel::Object, n) => format!("{n} groups"),
+            (_, 1) => "1 part".to_string(),
+            (_, n) => format!("{n} parts"),
+        };
+        self.project.status = match (window, remove) {
+            (true, false) => format!("Selected {what} wholly inside the box"),
+            (false, false) => format!("Selected {what} the box touched"),
+            (true, true) => format!("Took {what} wholly inside the box out of the selection"),
+            (false, true) => format!("Took {what} the box touched out of the selection"),
+        };
     }
 
     fn pick_at(&mut self, modifiers: egui::Modifiers, rect: egui::Rect, at: Option<egui::Pos2>) {
@@ -6444,7 +6592,7 @@ impl TequilaApp {
                 let selected = self.project.selection.active();
                 if selected.is_none() {
                     ui.add_space(2.0);
-                    theme::note(ui, "Click a part here or in the view to move it, hide it from reflections or read its details.");
+                    theme::note(ui, "Click a part here or in the view to move it, hide it from reflections or read its details. Shift and a drag in the view boxes several.");
                 }
                 // The sections, in the person's own order: by default what
                 // was just picked first - a shape's dimensions and a
@@ -7339,7 +7487,7 @@ impl TequilaApp {
                 let scheme = self.prefs.navigation();
                 let (swipe, shift_swipe) = if self.prefs.trackpad_orbits { ("Shift + Swipe", "Two-finger swipe") } else { ("Two-finger swipe", "Shift + Swipe") };
                 let mac = cfg!(target_os = "macos");
-                let navigate: Vec<(&str, String)> = vec![
+                let mut navigate: Vec<(&str, String)> = vec![
                     ("Orbit", if mac { format!("{} / {shift_swipe}", scheme.orbit.shown()) } else { scheme.orbit.shown() }),
                     ("Pan", if mac { format!("{swipe} / {}", scheme.pan.shown()) } else { scheme.pan.shown() }),
                     ("Zoom", if mac { "Pinch / Ctrl + Swipe / Scroll".to_string() } else { "Scroll".to_string() }),
@@ -7347,6 +7495,13 @@ impl TequilaApp {
                     ("Focal length", if mac { "Alt + Swipe / Alt + Scroll".to_string() } else { "Alt + Scroll".to_string() }),
                     ("Select the part's group", "Double-click".to_string()),
                 ];
+                // The box (`box_select`), where the person's own drags
+                // leave Shift and the left button to it.
+                if scheme.leaves_to_box(navigation::Button::Left, &egui::Modifiers::SHIFT) {
+                    navigate.push(("Select what is inside a box (drag rightward)", "Shift + Left drag".to_string()));
+                    navigate.push(("Select what a box touches (drag leftward)", "Shift + Left drag".to_string()));
+                    navigate.push(("Take away with a box", "Ctrl + Shift + Left drag".to_string()));
+                }
                 // Then every key as it is now (`shortcuts`; Preferences ›
                 // Keyboard changes them). An action left without a key is
                 // not listed.
