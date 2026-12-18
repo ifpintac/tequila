@@ -175,6 +175,12 @@ pub struct Picker {
 }
 
 impl Picker {
+    /// The scene on screen, which a box drawn over the view (`box_select`)
+    /// is judged against: what a click picks from, as it is placed now.
+    pub fn scene(&self) -> &SceneSnapshot {
+        self.intersector.scene()
+    }
+
     pub fn pick(&self, ray: &Ray) -> Option<Hit> {
         if self.solid {
             return tequila_render_core::preview::intersect_solid(self.intersector.as_ref(), *ray);
