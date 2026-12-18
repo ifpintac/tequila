@@ -4,7 +4,9 @@ name: Mac release
 # with the OpenCASCADE STEP reader (Homebrew's OpenCASCADE) and Cycles for
 # Metal (built from source, with Blender's libraries for macOS), and one
 # built on an Intel Mac (Tequila-<version>-intel.dmg) with the STEP reader
-# and without Cycles, which Blender 5 no longer builds for Intel Macs. Run
+# (OpenCASCADE built here, as on Linux: Homebrew no longer packages for
+# Intel Macs) and without Cycles, which Blender 5 no longer builds for
+# Intel Macs. Run
 # it by hand (Actions > Mac release > Run workflow), or it runs when a
 # release is published and attaches the disk images to it.
 #
@@ -46,6 +48,7 @@ jobs:
             arch: x86_64
     env:
       CYCLES_WORK: ${{ github.workspace }}/../cycles-work
+      OCCT_WORK: ${{ github.workspace }}/../occt-work
     steps:
       - uses: actions/checkout@v4
 
@@ -56,12 +59,18 @@ jobs:
           workspaces: ". -> target-package"
           key: ${{ matrix.arch }}
 
+      # Homebrew's OpenCASCADE on Apple silicon. Homebrew stopped packaging
+      # for Intel Macs, where it builds everything from source, and in
+      # December 2026 OpenCASCADE's TBB stopped building there: the Intel
+      # Mac builds OpenCASCADE itself, with FreeType from Homebrew.
       - name: Tools
         run: |
-          brew install opencascade dylibbundler
           if [ "${{ matrix.arch }}" = arm64 ]; then
-            brew install ninja git-lfs
+            brew install opencascade dylibbundler ninja git-lfs
             git lfs install
+          else
+            brew install dylibbundler freetype
+            command -v cmake >/dev/null || brew install cmake
           fi
 
       - name: Cache third-party SDKs
@@ -83,8 +92,31 @@ jobs:
           key: cycles-macos-arm64-${{ hashFiles('native/cycles/**') }}
           restore-keys: cycles-macos-arm64-
 
+      # Kept once built, keyed on the script that decides it, as Linux's is:
+      # the first build takes an hour or more on the Intel Mac.
+      - name: Restore OpenCASCADE
+        if: matrix.arch == 'x86_64'
+        id: occt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.OCCT_WORK }}/install
+          key: occt-8.0.1-macos-x86_64-${{ hashFiles('native/occt/build-occt-library.sh') }}
+
+      - name: OpenCASCADE
+        if: matrix.arch == 'x86_64'
+        run: bash native/occt/build-occt-library.sh "$OCCT_WORK"
+
+      - name: Keep OpenCASCADE
+        if: matrix.arch == 'x86_64' && steps.occt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.OCCT_WORK }}/install
+          key: occt-8.0.1-macos-x86_64-${{ hashFiles('native/occt/build-occt-library.sh') }}
+
       - name: STEP reader (OpenCASCADE)
-        run: bash native/occt/build-occt.sh
+        run: |
+          if [ "${{ matrix.arch }}" = x86_64 ]; then export OCCT_DIR="$OCCT_WORK/install"; fi
+          bash native/occt/build-occt.sh
 
       - name: Cycles for Metal
         if: matrix.arch == 'arm64'
