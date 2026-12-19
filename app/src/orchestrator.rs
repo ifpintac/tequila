@@ -150,6 +150,14 @@ impl RenderRequest {
         (points(self.width), points(self.height))
     }
 
+    /// Whether the graphics card draws this view straight to the window -
+    /// Solid there ([`crate::solid_gpu`]) - and the render thread traces
+    /// nothing: its framebuffer stays as it was made, empty, and is never
+    /// the viewport's picture.
+    fn traces_nothing(&self) -> bool {
+        self.shading == Shading::Fast && self.gpu_solid
+    }
+
     /// Whether `other` asks for this picture but for denoising it: the
     /// viewport's denoise switch, which changes what is shown and not what
     /// is traced.
@@ -1234,7 +1242,7 @@ fn render_loop(shared: Arc<Shared>) {
             4
         };
 
-        if state.request.shading == Shading::Fast && state.request.gpu_solid {
+        if state.request.traces_nothing() {
             // The picture is the GPU's. The BVH above is still wanted, for
             // clicking on parts; tracing a frame nobody shows is not.
             wait_for_news(&shared, seen_request, seen_style, Duration::from_millis(100));
@@ -1894,7 +1902,12 @@ fn publish_denoised(
 ) {
     let fb = &state.framebuffer;
     let (width, height) = (fb.width, fb.height);
-    if width == 0 || height == 0 {
+    // Solid on the graphics card: the view is the card's, and this
+    // framebuffer was never traced into. A selection develops the picture
+    // again to ring it, and put up this one: empty, at a pixel a point, it
+    // became the viewport's picture, and the size at the window's bottom
+    // right went to half the screen's pixels on a Retina screen and stayed.
+    if width == 0 || height == 0 || state.request.traces_nothing() {
         return;
     }
     let denoised = denoised.filter(|image| image.width == width && image.height == height);
@@ -3153,6 +3166,47 @@ mod tests {
         let ringed = redraw(vec![0]);
         let changed = ringed.pixels.chunks_exact(4).zip(plain.pixels.chunks_exact(4)).filter(|(a, b)| a != b).count();
         assert!(changed > 20, "selecting the sphere drew no outline ({changed} pixels changed)");
+    }
+
+    /// Solid on the graphics card, on a Retina screen: the card draws the
+    /// view and the render thread traces nothing, so nothing it does puts
+    /// up a picture of its own - not a selection, which develops the
+    /// picture again to ring it, nor a new look or the denoise switch. A
+    /// selection did: the framebuffer never traced into, empty and at a
+    /// pixel a point, became the viewport's picture, and the size in the
+    /// status bar went to half the screen's pixels and stayed.
+    #[test]
+    fn solid_on_the_graphics_card_puts_up_no_picture_of_the_renderers() {
+        let renderer = Orchestrator::new();
+        let mut req = request();
+        req.shading = Shading::Fast;
+        req.gpu_solid = true;
+        req.pixels_per_point = 2.0;
+        renderer.submit(req.clone());
+        // Built: what a click picks against is there.
+        let built_by = Instant::now() + Duration::from_secs(60);
+        while renderer.picker().is_none() {
+            assert!(Instant::now() < built_by, "the scene was never built");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut seen = 0;
+        let mut put_up = |what: &str| {
+            std::thread::sleep(Duration::from_millis(500));
+            if let Some(image) = renderer.take_image(&mut seen) {
+                panic!("{what} put up the renderer's picture over the card's: {} x {}, {} samples", image.width, image.height, image.samples);
+            }
+        };
+        put_up("building the scene");
+        renderer.set_selection(vec![0]);
+        put_up("selecting a part");
+        renderer.set_selection(Vec::new());
+        put_up("selecting nothing");
+        renderer.set_style(ImageStyle { exposure: 1.0, ..ImageStyle::default() });
+        put_up("a new look");
+        req.denoise = !req.denoise;
+        renderer.submit(req);
+        put_up("the denoise switch");
+        assert!(renderer.picker().is_some(), "a click still picks");
     }
 
     /// Tequila's renderer in the Rendered view on a Retina screen (two pixels

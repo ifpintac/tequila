@@ -893,6 +893,20 @@ fn render_scale(native_pixels_per_point: Option<f32>, pixels_per_point: f32) -> 
     if native_pixels_per_point.unwrap_or(1.0) > 1.0 { pixels_per_point } else { 1.0 }
 }
 
+/// The viewport's size as the status bar gives it, in pixels: the picture's
+/// own, `picture`, where the renderer draws the view. Where the graphics
+/// card draws Solid (`card_draws`) it draws straight to the window and
+/// leaves no picture to measure, so the size is the view's, `points` at
+/// `pixels_per_point` - whatever picture the renderer put up last, the
+/// Rendered view's from before Solid, or none.
+fn view_size_shown(card_draws: bool, picture: (usize, usize), points: (usize, usize), pixels_per_point: f32) -> (usize, usize) {
+    if !card_draws && picture.0 > 0 && picture.1 > 0 {
+        return picture;
+    }
+    let pixels = |n: usize| (n as f32 * pixels_per_point).round() as usize;
+    (pixels(points.0), pixels(points.1))
+}
+
 /// The render's size, in pixels, for a viewport `points` across.
 fn render_pixels(points: (usize, usize), scale: f32) -> (usize, usize) {
     let pixels = |n: usize| ((n as f32 * scale).round() as usize).max(1);
@@ -4835,14 +4849,7 @@ impl TequilaApp {
             } else {
                 "CPU preview".to_string()
             };
-            // The graphics card draws straight to the viewport, leaving no
-            // image behind to measure: its size is the viewport's, in pixels.
-            let (width, height) = if image.width > 0 {
-                (image.width as usize, image.height as usize)
-            } else {
-                let ppp = ui.ctx().pixels_per_point();
-                ((self.viewport_size.0 as f32 * ppp).round() as usize, (self.viewport_size.1 as f32 * ppp).round() as usize)
-            };
+            let (width, height) = view_size_shown(self.gpu_solid(), (image.width, image.height), self.viewport_size, ui.ctx().pixels_per_point());
             icons::tip(
                 ui.label(small(format!("{engine} · {width} × {height}"), theme::p().text_faint)),
                 "Rendering statistics",
@@ -8217,6 +8224,26 @@ mod undo_tests {
         // A desktop monitor fits it already; nothing shrinks past the minimum.
         assert_eq!(fitted_window(first, egui::vec2(1920.0, 1080.0)), None);
         assert_eq!(fitted_window(first, egui::vec2(600.0, 400.0)), Some(egui::vec2(640.0, 480.0)));
+    }
+
+    /// The size at the window's bottom right in Solid on the graphics card,
+    /// on a Retina screen: the view's pixels, whatever picture the renderer
+    /// put up last. Selecting a part once had it put up an empty one at a
+    /// pixel a point, and the size went from 2104 x 1182 to 1052 x 591 and
+    /// stayed; back from the Rendered view, it gave that view's picture.
+    /// The renderer's own pictures are measured as they are.
+    #[test]
+    fn the_status_bar_gives_the_graphics_cards_solid_the_views_own_pixels() {
+        let view = (1052, 591);
+        assert_eq!(view_size_shown(true, (0, 0), view, 2.0), (2104, 1182));
+        assert_eq!(view_size_shown(true, (1052, 591), view, 2.0), (2104, 1182), "a picture at a pixel a point");
+        assert_eq!(view_size_shown(true, (1920, 1079), view, 2.0), (2104, 1182), "the Rendered view's, from before");
+        assert_eq!(view_size_shown(true, (1920, 1079), view, 1.0), (1052, 591), "a standard screen");
+        // The Rendered view held to the render's pixels, and the processor's
+        // Solid at a pixel a point, are what they are.
+        assert_eq!(view_size_shown(false, (1920, 1079), view, 2.0), (1920, 1079));
+        assert_eq!(view_size_shown(false, (1052, 591), view, 2.0), (1052, 591));
+        assert_eq!(view_size_shown(false, (0, 0), view, 2.0), (2104, 1182), "before the renderer's first picture");
     }
 
     /// The preview has the viewport's pixels, but no more than the final
