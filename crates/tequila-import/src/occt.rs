@@ -16,6 +16,11 @@
 //! besides its shape: named attributes, the layers it is on (an IGES
 //! file's levels) and whether they are all switched off.
 //!
+//! The helper repairs ("heals") the solids it reads and divides them side by
+//! side on every core; OpenCASCADE itself does it one solid after another.
+//! Should the helper crash on a file that way, it is asked once more in
+//! OpenCASCADE's own way ([`Way`]). Both give the same answer, byte for byte.
+//!
 //! The helper is found beside Tequila (`occt/tequila-occt.exe`), where
 //! `TEQUILA_OCCT` says, or in a development build's `native/occt/build`.
 //! Without it, STEP is read by truck as before.
@@ -129,6 +134,27 @@ impl Format {
     }
 }
 
+/// How the helper works through the solids it reads: side by side, or as
+/// OpenCASCADE does on its own, one after another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    SideBySide,
+    Plain,
+}
+
+/// Why there is no answer from the helper.
+struct Failure {
+    why: String,
+    /// It crashed, rather than saying what was wrong with the file.
+    crashed: bool,
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Failure { why, crashed: false }
+    }
+}
+
 /// Read `bytes` (a file in `format`) with the helper at `chord` (a fraction
 /// of each part's size) and `angle` (radians), reporting its steps as it
 /// goes. The helper is stopped as soon as `stop` says so: an import
@@ -149,15 +175,20 @@ fn read_in(temporary: &Path, helper: &Path, bytes: &[u8], format: Format, (chord
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     // Absolute, as it is started in another folder.
     let helper = std::path::absolute(helper).unwrap_or_else(|_| helper.to_path_buf());
-    let result = run(&helper, &folder, bytes, format, (chord, angle), progress, stop);
+    let ask = |way| run(&helper, &folder, bytes, format, (chord, angle), way, progress, stop);
+    let result = ask(Way::SideBySide).or_else(|failure| if failure.crashed { ask(Way::Plain) } else { Err(failure) });
     let _ = std::fs::remove_dir_all(&folder);
-    result
+    result.map_err(|failure| failure.why)
 }
+
+/// Set for the helper to do everything as OpenCASCADE alone does.
+const PLAIN: &str = "TEQUILA_OCCT_PLAIN";
 
 /// The helper's answer, beside the file it reads.
 const ANSWER: &str = "model.fsocc";
 
-fn run(helper: &Path, folder: &Path, bytes: &[u8], format: Format, (chord, angle): (f64, f64), progress: &dyn Fn(Step), stop: &dyn Fn() -> bool) -> Result<Read, String> {
+#[allow(clippy::too_many_arguments)]
+fn run(helper: &Path, folder: &Path, bytes: &[u8], format: Format, (chord, angle): (f64, f64), way: Way, progress: &dyn Fn(Step), stop: &dyn Fn() -> bool) -> Result<Read, Failure> {
     let input = folder.join(format.file_name());
     let output = folder.join(ANSWER);
     std::fs::write(&input, bytes).map_err(|e| format!("{}: {e}", input.display()))?;
@@ -177,6 +208,9 @@ fn run(helper: &Path, folder: &Path, bytes: &[u8], format: Format, (chord, angle
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if way == Way::Plain {
+        command.env(PLAIN, "1");
+    }
     #[cfg(windows)]
     {
         // A console program started from the window would open a console.
@@ -212,15 +246,15 @@ fn run(helper: &Path, folder: &Path, bytes: &[u8], format: Format, (chord, angle
             Ok(None) if stop() => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("the read was cancelled".to_string());
+                return Err("the read was cancelled".to_string().into());
             }
             Ok(None) if started.elapsed() > LONGEST => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("OpenCASCADE was still reading after {} minutes", LONGEST.as_secs() / 60));
+                return Err(format!("OpenCASCADE was still reading after {} minutes", LONGEST.as_secs() / 60).into());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.to_string().into()),
         }
     };
     let _ = reader.join();
@@ -230,10 +264,12 @@ fn run(helper: &Path, folder: &Path, bytes: &[u8], format: Format, (chord, angle
     let complaint = complaint.join().unwrap_or_default();
     if !status.success() {
         let why = complaint.lines().find(|l| !l.trim().is_empty()).unwrap_or("it stopped").trim().to_string();
-        return Err(format!("OpenCASCADE could not read the file: {why}"));
+        // It ends with 1 or 2 when it has something to say.
+        let crashed = !matches!(status.code(), Some(1 | 2));
+        return Err(Failure { why: format!("OpenCASCADE could not read the file: {why}"), crashed });
     }
     let bytes = std::fs::read(&output).map_err(|e| format!("OpenCASCADE's answer could not be read: {e}"))?;
-    parse(&bytes)
+    Ok(parse(&bytes)?)
 }
 
 /// The helper's answer: a header, its JSON, and the meshes' arrays.
@@ -413,6 +449,72 @@ mod tests {
         let shape = |read: &Read| read.bodies.iter().map(|b| (b.name.clone(), b.faces, b.groups.iter().map(|(_, m)| m.indices.len()).sum::<usize>())).collect::<Vec<_>>();
         assert!(!named.bodies.is_empty());
         assert_eq!(shape(&named), shape(&plain));
+    }
+
+    /// Working side by side changes nothing in the answer: not a name, a
+    /// colour, a layer or a triangle. Skipped where the helper is not
+    /// installed or built.
+    #[test]
+    fn side_by_side_gives_opencascades_own_answer() {
+        let Some(helper) = helper() else {
+            eprintln!("skipped: OpenCASCADE's helper is not here");
+            return;
+        };
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let folder = std::env::temp_dir().join(format!("tequila-healing-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let answer = |model: &Path, way: Way| {
+            let output = folder.join(ANSWER);
+            let mut command = Command::new(&helper);
+            command.arg(model).arg(&output).args(["0.001", "0.5"]);
+            if way == Way::Plain {
+                command.env(PLAIN, "1");
+            }
+            let run = command.output().expect("the helper starts");
+            assert!(run.status.success(), "{way:?} on {}: {}", model.display(), String::from_utf8_lossy(&run.stderr));
+            std::fs::read(&output).unwrap()
+        };
+        // The last with two of its solids made of one shell.
+        let whole = std::fs::read_to_string(data.join("healing.step")).unwrap();
+        let shell = |name: &str| whole.split(&format!("MANIFOLD_SOLID_BREP('{name}',")).nth(1).and_then(|rest| rest.split(')').next()).expect("the solid is there");
+        let shared = folder.join("shared.step");
+        std::fs::write(&shared, whole.replace(&format!("('Socket',{})", shell("Socket")), &format!("('Socket',{})", shell("Ball")))).unwrap();
+        let models = ["healing.step", "two_bodies.step", "assembly.step", "layers.step", "inches.step"].map(|name| data.join(name));
+        for model in models.iter().chain([&shared]) {
+            assert!(answer(model, Way::SideBySide) == answer(model, Way::Plain), "{} reads differently", model.display());
+        }
+        let read = parse(&answer(&models[0], Way::SideBySide)).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+
+        // And what it says is what the file was made with
+        // (tests/data/make_healing_fixture.cpp).
+        let said: Vec<_> = read.bodies.iter().filter(|b| b.faces > 0).map(|b| (b.name.as_str(), b.faces, b.lost, b.groups.len(), b.about.layers.join(", "))).collect();
+        let none = String::new;
+        assert_eq!(said, [("Cover", 16, 0, 2, none()), ("Knob", 5, 0, 1, none()), ("Ball", 1, 0, 1, none()), ("Socket", 4, 0, 1, "Inserts".to_string())]);
+        let parts: Vec<_> = read.products[0].children.iter().map(|p| (p.name.as_str(), p.about.layers.join(", "))).collect();
+        assert_eq!(parts, [("Cover", "Outer".to_string()), ("Knob", "Controls".to_string()), ("Knob", "Controls".to_string()), ("Pair", none())]);
+    }
+
+    /// A helper that crashes is asked once more, to heal as OpenCASCADE does
+    /// on its own; one that says what is wrong is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_crashes_is_asked_again_the_plain_way() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("tequila-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("answer"), answer(2, ONE)).unwrap();
+        let helper = folder.join("helper.sh");
+        let read_with = |script: &str| {
+            std::fs::write(&helper, format!("#!/bin/sh\n[ -n \"${PLAIN}\" ] && exec cp '{}' \"$2\"\n{script}\n", folder.join("answer").display())).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            read(&helper, b"a file", Format::Step, 0.001, 0.5, &|_| {}, &|| false)
+        };
+        let crashed = read_with("kill -SEGV $$").map(|read| read.bodies.len());
+        let refused = read_with("echo 'not a STEP file' >&2; exit 1").map(|read| read.bodies.len());
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(crashed, Ok(1));
+        assert_eq!(refused, Err("OpenCASCADE could not read the file: not a STEP file".to_string()));
     }
 
     #[test]

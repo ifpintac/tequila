@@ -56,7 +56,7 @@ if [ "$(uname -s)" = "Linux" ]; then
     # Its libraries in libs/ beside it, found there wherever it is unpacked.
     # The linker looks for what each library itself needs (TKGeomAlgo,
     # TKHLR, TKBO) by -rpath-link, not -L.
-    g++ -std=c++17 -O2 -DNDEBUG \
+    g++ -std=c++17 -O2 -DNDEBUG -pthread \
         -I"$occt/include/opencascade" "$here/tequila_occt.cpp" \
         -L"$occt_lib" "${link[@]}" \
         -Wl,-rpath-link,"$occt_lib" \

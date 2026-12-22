@@ -27,7 +27,14 @@
 // not Tequila's window. Progress goes to standard output: "reading PERCENT"
 // while OCCT turns the file into shapes, then "progress DONE TOTAL" in faces
 // as they are divided. The file is read as IGES when its name ends in .igs
-// or .iges, and as STEP otherwise.
+// or .iges, and as STEP otherwise. With TEQUILA_OCCT_PLAIN set, everything is
+// done as OpenCASCADE alone does it (healing.hxx, postponed.hxx).
+
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+
+#include "postponed.hxx"
 
 #include <BRepBndLib.hxx>
 #include <DESTEP_Parameters.hxx>
@@ -241,19 +248,25 @@ std::string about_json(const About& about)
 class Printer : public Message_ProgressIndicator
 {
 public:
-  void Show(const Message_ProgressScope&, const bool isForce) override
+  // From so far along: what came before has been said already.
+  explicit Printer(double from = 0.0) : myFrom(from) {}
+
+  void Show(const Message_ProgressScope&, const bool) override { say(myFrom + GetPosition() * (1.0 - myFrom)); }
+
+  static void say(double part)
   {
-    const int percent = static_cast<int>(GetPosition() * 100.0);
-    if (percent != myShown || isForce)
+    static int shown   = -1;
+    const int  percent = static_cast<int>(part * 100.0);
+    if (percent != shown)
     {
-      myShown = percent;
+      shown = percent;
       std::printf("reading %d\n", percent);
       std::fflush(stdout);
     }
   }
 
 private:
-  int myShown = -1;
+  double myFrom;
 };
 
 std::string name_of(const TDF_Label& label)
@@ -283,8 +296,10 @@ void matrix_of(const TopLoc_Location& location, double scale, double out[16])
 class Reader
 {
 public:
-  Reader(double chord, double angle)
-      : myChord(chord), myAngle(angle)
+  // `side_by_side` heals a STEP file's solids and divides the parts side by
+  // side, rather than one after another.
+  Reader(double chord, double angle, bool side_by_side)
+      : myChord(chord), myAngle(angle), mySideBySide(side_by_side), myAhead(side_by_side)
   {
   }
 
@@ -296,7 +311,14 @@ public:
     // what positions are written in.
     XCAFDoc_DocumentTool::SetLengthUnit(myDoc, 1.0, UnitsMethods_LengthUnit_Millimeter);
     myIges = is_iges(path);
-    if (!(myIges ? read_iges(path, error) : read_step(path, error)))
+    bool done = myIges ? read_iges(path, error) : read_step(path, error);
+    if (!done && myTogether)
+    {
+      // From the start, healing one at a time.
+      myAhead = false;
+      done    = read_step(path, error);
+    }
+    if (!done)
     {
       return false;
     }
@@ -343,7 +365,13 @@ public:
       myUnitName = lengths.First().ToCString();
     }
     myUnitMm = unit_in_mm(myUnitName);
-    occ::handle<Printer> printer = new Printer();
+    const double healed = 0.95;
+    if (myAhead && !healing::read_ahead(reader, myDoc, [&](double part) { Printer::say(part * healed); }))
+    {
+      myTogether = true;
+      return false;
+    }
+    occ::handle<Printer> printer = new Printer(myAhead ? healed : 0.0);
     if (!reader.Transfer(myDoc, printer->Start()))
     {
       error = "OpenCASCADE could not turn the file's entities into shapes";
@@ -415,29 +443,17 @@ public:
       collect_parts(roots.Value(i));
     }
     double model = 0.0;
-    int    total = 0;
     for (auto& part : myParts)
     {
       Bnd_Box box;
       BRepBndLib::Add(myShapes->GetShape(part.label), box);
       part.size = box.IsVoid() ? 0.0 : std::sqrt(box.SquareExtent());
       model     = std::max(model, part.size);
-      for (TopExp_Explorer f(myShapes->GetShape(part.label), TopAbs_FACE); f.More(); f.Next())
-      {
-        ++total;
-      }
     }
-    int done = 0;
+    divide(model);
     for (auto& part : myParts)
     {
-      const double tolerance = std::max({part.size * myChord, model * myChord * 0.1, 1e-4});
-      mesh_part(part, tolerance);
-      for (TopExp_Explorer f(myShapes->GetShape(part.label), TopAbs_FACE); f.More(); f.Next())
-      {
-        ++done;
-      }
-      std::printf("progress %d %d\n", done, total);
-      std::fflush(stdout);
+      gather(part);
     }
     for (int i = 1; i <= roots.Length(); ++i)
     {
@@ -573,20 +589,63 @@ private:
     return nullptr;
   }
 
-  // A part divided, its faces grouped into bodies (one per solid; faces in
-  // no solid make one more) and, within a body, by colour.
-  void mesh_part(Part& part, double tolerance)
+  // Every part divided, side by side, the largest first. OCCT divides a
+  // part's faces side by side too, which a part with a core's share of the
+  // work or more is still worth.
+  void divide(double model)
   {
-    const TopoDS_Shape shape = myShapes->GetShape(part.label);
-    try
+    struct Work
     {
-      BRepMesh_IncrementalMesh mesher(shape, tolerance, false, myAngle, true);
-    }
-    catch (const Standard_Failure&)
+      TopoDS_Shape shape;
+      double       tolerance;
+      int          faces;
+    };
+    std::vector<Work> work;
+    healing::Parts    parts;
+    bool              separate = mySideBySide;
+    int               total    = 0;
+    for (const auto& part : myParts)
     {
-      // Faces left without a triangulation are counted as lost below.
+      Work one{myShapes->GetShape(part.label), std::max({part.size * myChord, model * myChord * 0.1, 1e-4}), 0};
+      for (TopExp_Explorer f(one.shape, TopAbs_FACE); f.More(); f.Next())
+      {
+        ++one.faces;
+      }
+      total += one.faces;
+      // Two parts with a face or an edge in common are not divided at once.
+      separate = separate && parts.claim(one.shape, work.size());
+      work.push_back(one);
     }
+    if (separate)
+    {
+      std::stable_sort(work.begin(), work.end(), [](const Work& a, const Work& b) { return a.faces > b.faces; });
+    }
+    const int  cores = static_cast<int>(crew::cores());
+    std::mutex mutex;
+    int        done       = 0;
+    const auto divide_one = [&](size_t i) {
+      const Work& one = work[i];
+      try
+      {
+        BRepMesh_IncrementalMesh mesher(one.shape, one.tolerance, false, myAngle, !separate || one.faces >= total / cores);
+      }
+      catch (const Standard_Failure&)
+      {
+        // Faces left without a triangulation are counted as lost below.
+      }
+      std::lock_guard<std::mutex> lock(mutex);
+      done += one.faces;
+      std::printf("progress %d %d\n", done, total);
+      std::fflush(stdout);
+    };
+    crew::share(work.size(), divide_one, separate ? 1 : work.size());
+  }
 
+  // A divided part's faces grouped into bodies (one per solid; faces in no
+  // solid make one more) and, within a body, by colour.
+  void gather(Part& part)
+  {
+    const TopoDS_Shape       shape = myShapes->GetShape(part.label);
     std::vector<FaceSet>     solids;
     std::vector<std::string> solid_names;
     std::vector<About>       solid_about;
@@ -902,6 +961,11 @@ private:
   }
 
   double                         myChord, myAngle;
+  bool                           mySideBySide;
+  // The solids are healed side by side; not when, as the first try finds out
+  // (myTogether), some have faces in common.
+  bool                           myAhead;
+  bool                           myTogether = false;
   bool                           myIges = false;
   occ::handle<TDocStd_Document>  myDoc;
   occ::handle<XCAFDoc_ShapeTool> myShapes;
@@ -925,9 +989,13 @@ int main(int argc, char** argv)
   }
   // OCCT's own messages would interleave with the progress lines.
   Message::DefaultMessenger()->RemovePrinters(STANDARD_TYPE(Message_Printer));
+  // Side by side on every core, unless OpenCASCADE's own way, one solid after
+  // another, is asked for: Tequila does when this way crashed on a file, and
+  // its tests do, as both must give the same answer.
+  const bool side_by_side = !std::getenv("TEQUILA_OCCT_PLAIN") && healing::install();
   try
   {
-    Reader      reader(std::atof(argv[3]), std::atof(argv[4]));
+    Reader      reader(std::atof(argv[3]), std::atof(argv[4]), side_by_side);
     std::string error;
     if (!reader.read(argv[1], error))
     {
