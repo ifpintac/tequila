@@ -234,7 +234,7 @@ impl StudioTab {
         let draft = &mut self.exploded;
         crate::theme::note(
             ui,
-            "The product's parts moving apart and back together, rendered as one numbered image a frame. Made from the selection, or the whole product when nothing is selected; the largest part stays, and each part keeps its place in the tree and comes back exactly where it was.",
+            "The product's parts moving apart and back together, rendered as one numbered image a frame. Made from the selection, or the whole product when nothing is selected; the largest part stays, and the whole product rises if a part would go through the floor. Each part keeps its place in the tree and comes back exactly where it was.",
         );
         let options = [(Direction::Outward, "Outward"), (Direction::X, "X"), (Direction::Y, "Y"), (Direction::Z, "Z")];
         crate::field::choice(ui, "Direction", &mut draft.direction, &options);
@@ -275,7 +275,8 @@ impl StudioTab {
                     project.abandon_group();
                     project.status = "Nothing to take apart: select an assembly, or two or more of its parts".into();
                 } else {
-                    let count = moves.len();
+                    // Not the moves: the whole product's rise is one too.
+                    let count = parts.len();
                     let made = project.apply(Command::SetAnimation { animation: Some(Box::new(Animation::exploded(draft.frames, draft.fps, moves, draft.back))) });
                     project.end_group();
                     project.end_interaction();
