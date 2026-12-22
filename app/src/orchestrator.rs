@@ -1601,8 +1601,10 @@ fn rebuild(mut previous: Option<Built>, request: RenderRequest, device: &Arc<Dev
             if updated {
                 intersector
             } else {
+                // Parts came, went or were hidden: the meshes that are
+                // still here keep the BVHs they have.
                 Arc::new(
-                    EmbreeIntersector::build(device, (*request.scene).clone())
+                    EmbreeIntersector::build_from(device, (*request.scene).clone(), Some(&intersector))
                         .expect("failed to build the scene BVH"),
                 )
             }

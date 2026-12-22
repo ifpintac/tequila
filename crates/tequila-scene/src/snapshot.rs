@@ -98,12 +98,13 @@ impl SnapshotMapping {
 /// the whole acceleration structure once a frame — the slow path, reached
 /// silently, with nothing failing.
 ///
-/// The cache is the caller's, and the caller must clear it whenever the
-/// geometry itself could have changed. `Command::scene_change` already says
-/// when that is.
+/// The cache is the caller's. A conversion is kept with the stamp of the
+/// mesh it was made from ([`crate::geometry::GeometryStore::stamped`]), so
+/// one whose mesh has been replaced since is made again and every other
+/// holds, whatever changed the document: an edit, an undo or a redo.
 #[derive(Debug, Default)]
 pub struct MeshCache {
-    converted: BTreeMap<MeshKey, Arc<RenderMesh>>,
+    converted: BTreeMap<MeshKey, Converted>,
     /// Compiled graphs, with the content hash they were compiled from. A
     /// snapshot is rebuilt on every edit, and recompiling every material each
     /// time would put a compile on the interactive path for materials nobody
@@ -154,17 +155,55 @@ pub struct MeshCache {
     /// mesh: what a part asks of the scene's budget of fibres, found before
     /// any are grown.
     fuzz_areas: BTreeMap<usize, (Arc<RenderMesh>, f64)>,
-    /// The ground quad and the extent it was built for.
+    /// The ground quad, with what it was asked for as and the extent it was
+    /// built to.
     ///
     /// Cached for the same reason every other mesh is: the backend decides
     /// whether it can update transforms in place by comparing `Arc` pointers,
     /// and a ground plane reallocated on every snapshot would fail that
     /// comparison and rebuild every BVH in the scene once a frame — the slow
     /// path, reached silently, with nothing failing.
-    ground: Option<(u32, Arc<RenderMesh>)>,
+    ground: Option<Ground>,
+}
+
+#[derive(Debug)]
+struct Ground {
+    /// The size stated, or [`Ground::FITTED`].
+    asked: u32,
+    extent: f32,
+    mesh: Arc<RenderMesh>,
+    /// Whether a fitted one is to be measured again: the model may have
+    /// changed size.
+    measure_again: bool,
+}
+
+impl Ground {
+    const FITTED: u32 = u32::MAX;
+}
+
+/// A mesh as the renderer takes it.
+#[derive(Debug)]
+struct Converted {
+    /// The stamp of the mesh it was made from. `None` for one handed over
+    /// with an import ([`MeshCache::adopt`]) before the document had given
+    /// the mesh its stamp: it takes the first it is asked for.
+    stamp: Option<u64>,
+    mesh: Arc<RenderMesh>,
 }
 
 impl MeshCache {
+    /// The conversion of `source`, stored under `key` with `stamp`: the one
+    /// kept, if it was made from that very mesh.
+    fn conversion(&mut self, key: MeshKey, source: &crate::geometry::Mesh, stamp: u64) -> Arc<RenderMesh> {
+        if let Some(kept) = self.converted.get_mut(&key).filter(|kept| kept.stamp.is_none_or(|s| s == stamp)) {
+            kept.stamp = Some(stamp);
+            return kept.mesh.clone();
+        }
+        let mesh = Arc::new(to_render_mesh(source));
+        self.converted.insert(key, Converted { stamp: Some(stamp), mesh: mesh.clone() });
+        mesh
+    }
+
     pub fn new() -> MeshCache {
         MeshCache::default()
     }
@@ -260,28 +299,32 @@ impl MeshCache {
     ///
     /// - A stated size is keyed on its bits, so typing a new one resizes the
     ///   floor at once.
-    /// - A fitted size is computed once and then held until the cache is
-    ///   cleared — which [`Command::scene_change`] arranges for exactly the
-    ///   edits that can change the scene's extent. Re-measuring on every
-    ///   snapshot would make the floor breathe while a part is dragged, and
-    ///   would reallocate the mesh each frame, which costs far more than the
-    ///   two triangles suggest: the backend compares `Arc` pointers to decide
-    ///   whether it can update transforms in place, and one mismatch sends the
-    ///   whole scene down the rebuild path.
+    /// - A fitted size is computed once and then held until
+    ///   [`MeshCache::refit`] — which [`Command::scene_change`] arranges for
+    ///   exactly the edits that can change the scene's extent. Re-measuring
+    ///   on every snapshot would make the floor breathe while a part is
+    ///   dragged, and would reallocate the mesh each frame, which costs far
+    ///   more than the two triangles suggest: the backend compares `Arc`
+    ///   pointers to decide whether it can update transforms in place, and
+    ///   one mismatch sends the whole scene down the rebuild path.
+    ///
+    /// For the same reason a floor measured again and found the size it was
+    /// is the same mesh: most edits that ask for the measuring, and most
+    /// undos, leave the model the size it is.
     fn ground(&mut self, stated: f32, measure: impl FnOnce() -> f32) -> Option<Arc<RenderMesh>> {
-        const FITTED: u32 = u32::MAX;
-        let key = if stated > 0.0 { stated.to_bits() } else { FITTED };
-        if let Some((cached, mesh)) = &self.ground {
-            if *cached == key {
-                return Some(mesh.clone());
-            }
+        let asked = if stated > 0.0 { stated.to_bits() } else { Ground::FITTED };
+        if let Some(kept) = self.ground.as_ref().filter(|kept| kept.asked == asked && !kept.measure_again) {
+            return Some(kept.mesh.clone());
         }
         let extent = if stated > 0.0 { stated * 0.5 } else { measure() };
         if !(extent > 0.0) {
             return None;
         }
-        let mesh = Arc::new(ground_mesh(extent));
-        self.ground = Some((key, mesh.clone()));
+        let mesh = match &self.ground {
+            Some(kept) if kept.extent.to_bits() == extent.to_bits() => kept.mesh.clone(),
+            _ => Arc::new(ground_mesh(extent)),
+        };
+        self.ground = Some(Ground { asked, extent, mesh: mesh.clone(), measure_again: false });
         Some(mesh)
     }
 
@@ -324,9 +367,11 @@ impl MeshCache {
         Some(mesh)
     }
 
-    /// Forget everything. Call when a command may have rewritten mesh data.
+    /// Forget everything: for another document.
     pub fn clear(&mut self) {
         self.converted.clear();
+        self.proxies.clear();
+        self.ground = None;
         self.refit();
     }
 
@@ -334,17 +379,26 @@ impl MeshCache {
     /// conversion of `key`, so the snapshot does not convert it again on the
     /// window's thread.
     pub fn adopt(&mut self, key: MeshKey, converted: Arc<RenderMesh>) {
-        self.converted.insert(key, converted);
+        self.converted.insert(key, Converted { stamp: None, mesh: converted });
     }
 
-    /// Forget what is built from the scene as a whole - the ground fitted
-    /// to the model, the lights' stand-ins, their profiles - and keep the
-    /// converted meshes. For an edit that changes what is in the scene or
-    /// around it without rewriting any mesh: a light, the ground, a
-    /// cutaway, a group, a delete.
+    /// Let go of conversions handed over for meshes that never came: their
+    /// import failed. Kept, they would be taken for the next meshes given
+    /// the same keys.
+    pub fn forget_unclaimed(&mut self) {
+        self.converted.retain(|_, kept| kept.stamp.is_some());
+    }
+
+    /// Work out again what follows from the scene as a whole - the ground
+    /// fitted to the model, the lights' profiles - and keep the converted
+    /// meshes. For an edit that changes what is in the scene or around it: a
+    /// light, the ground, a cutaway, a group, a delete, an undo. What comes
+    /// out as it was is the same mesh still, so the renderer sees nothing
+    /// new where nothing is; a light's stand-in is kept by the shape it has.
     pub fn refit(&mut self) {
-        self.ground = None;
-        self.proxies.clear();
+        if let Some(ground) = &mut self.ground {
+            ground.measure_again = true;
+        }
         self.photometry.clear();
     }
 
@@ -491,7 +545,7 @@ pub fn snapshot_with(
         if !placed.shown(node.id) {
             continue;
         }
-        let Some(source) = document.geometry.get(mesh) else {
+        let Some((source, stamp)) = document.geometry.stamped(mesh) else {
             // A dangling mesh reference is a broken document, which `validate`
             // catches on load. Skipping keeps a live editing session from
             // panicking on the frame between two commands.
@@ -530,11 +584,7 @@ pub fn snapshot_with(
 
         let mesh_id = *mesh_ids.entry(mesh).or_insert_with(|| {
             let id = MeshId(meshes.len() as u32);
-            let converted = cache
-                .converted
-                .entry(mesh)
-                .or_insert_with(|| Arc::new(to_render_mesh(source)));
-            meshes.push(converted.clone());
+            meshes.push(cache.conversion(mesh, source, stamp));
             id
         });
         let material_id = match node.material {
@@ -677,6 +727,8 @@ pub fn snapshot_with(
         let used: std::collections::BTreeSet<MeshKey> = document.tree.iter().filter_map(|node| node.mesh()).collect();
         cache.converted.retain(|key, _| used.contains(key));
     }
+    // And the stand-ins of lights that are gone.
+    cache.proxies.retain(|node, _| document.tree.contains(*node));
 
     // Light and shadow linking: each linked light's parts, as the instances
     // under them.
@@ -1744,6 +1796,71 @@ mod tests {
             !Arc::ptr_eq(&first.meshes[0], &second.meshes[0]),
             "a cleared cache still returned the old conversion"
         );
+    }
+
+    /// A floor fitted again to a model of the same size is the same floor to
+    /// the renderer, and one the model outgrew is not. Made anew at every
+    /// undo, it had Cycles translate the whole scene again for a slider.
+    #[test]
+    fn a_floor_fitted_again_to_the_same_model_is_the_same_mesh() {
+        let (mut document, mut bus, ids) = assembly(2);
+        document.environment.ground.enabled = true;
+        document.environment.ground.shadows = true;
+        document.environment.ground.size = 0.0;
+        let mut cache = MeshCache::new();
+        let floor = |document: &SceneDocument, cache: &mut MeshCache| snapshot(document, environment(), cache).0.meshes.last().unwrap().clone();
+        let first = floor(&document, &mut cache);
+        cache.refit();
+        assert!(Arc::ptr_eq(&first, &floor(&document, &mut cache)), "the same size, and another mesh");
+
+        bus.apply(&mut document, Command::set_transform(ids[1], Transform::translation(vec3(50.0, 0.0, 0.0)))).unwrap();
+        assert!(Arc::ptr_eq(&first, &floor(&document, &mut cache)), "a floor holds still while a part is dragged");
+        cache.refit();
+        let grown = floor(&document, &mut cache);
+        assert!(grown.positions[0].length() > first.positions[0].length(), "the floor did not grow with the model");
+        cache.clear();
+        assert!(!Arc::ptr_eq(&grown, &floor(&document, &mut cache)), "another document has a floor of its own");
+    }
+
+    /// The cache need not be told which mesh changed: one stored again under
+    /// its key is converted again, and nothing else is.
+    #[test]
+    fn a_mesh_stored_again_under_its_key_is_converted_again() {
+        let (mut document, _, _) = assembly(2);
+        let key = document.geometry.keys().next().expect("a mesh");
+        let mut cache = MeshCache::new();
+        let (first, _) = snapshot(&document, environment(), &mut cache);
+        let (again, _) = snapshot(&document, environment(), &mut cache);
+        assert!(Arc::ptr_eq(&first.meshes[0], &again.meshes[0]), "nothing changed");
+
+        let bigger = Mesh::new(vec![Vec3::ZERO, vec3(9.0, 0.0, 0.0), vec3(0.0, 9.0, 0.0)], vec![0, 1, 2]);
+        document.geometry.insert_with_key(key, bigger);
+        let (second, _) = snapshot(&document, environment(), &mut cache);
+        assert_eq!(second.meshes[0].positions[1], vec3(9.0, 0.0, 0.0), "the mesh from before the edit is drawn");
+    }
+
+    /// A conversion made on an import's own thread is taken for the mesh
+    /// that import brings, and for no other.
+    #[test]
+    fn an_adopted_conversion_is_for_the_mesh_it_came_with() {
+        let (mut document, _, _) = assembly(1);
+        let key = document.geometry.keys().next().expect("a mesh");
+        let mesh = document.geometry.get(key).unwrap().clone();
+        let mut cache = MeshCache::new();
+        let made = Arc::new(to_render_mesh(&mesh));
+        cache.adopt(key, made.clone());
+        let (scene, _) = snapshot(&document, environment(), &mut cache);
+        assert!(Arc::ptr_eq(&scene.meshes[0], &made), "it was converted a second time");
+        // Once taken it is that mesh's, and goes when the mesh does.
+        document.geometry.insert_with_key(key, mesh);
+        let (scene, _) = snapshot(&document, environment(), &mut cache);
+        assert!(!Arc::ptr_eq(&scene.meshes[0], &made), "another mesh was given it");
+
+        // And an import that failed leaves nothing for the next to find.
+        cache.adopt(MeshKey(99), made);
+        assert_eq!(cache.len(), 2);
+        cache.forget_unclaimed();
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]

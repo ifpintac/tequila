@@ -13,7 +13,7 @@ use crate::embree_sys as sys;
 use tequila_core::ids::{InstanceId, MaterialId};
 use tequila_core::math::{Ray, Vec2, Vec3};
 use tequila_render_core::intersect::{shadow_ray, Hit, Intersector};
-use tequila_render_core::scene::SceneSnapshot;
+use tequila_render_core::scene::{Mesh, SceneSnapshot};
 use std::sync::Arc;
 
 /// An Embree device. One per process is plenty; it holds no scene state.
@@ -148,6 +148,10 @@ pub struct EmbreeIntersector {
     /// it hit by hit. Only an Embree built without ray masks gets here; the
     /// shipped SDK has them.
     walk_shadows: bool,
+    /// Each mesh's own BVH, by its place in the snapshot, `None` where it
+    /// has nothing to meet: what the next build takes up for the meshes it
+    /// still has. See [`EmbreeIntersector::build_from`].
+    mesh_scenes: Vec<Option<Arc<RawScene>>>,
 }
 
 impl EmbreeIntersector {
@@ -157,6 +161,19 @@ impl EmbreeIntersector {
     /// roughly an order of magnitude cheaper than a rebuild and is the right
     /// choice for animation playback, where topology is unchanged.
     pub fn build(device: &Arc<Device>, scene: SceneSnapshot) -> Result<Self, String> {
+        Self::build_from(device, scene, None)
+    }
+
+    /// [`EmbreeIntersector::build`], taking up the BVH of every mesh that
+    /// `previous` was built over and `scene` still has.
+    ///
+    /// A part hidden, shown, deleted or added changes which instances there
+    /// are, which [`EmbreeIntersector::update_transforms`] refuses, and the
+    /// whole of the scene used to be built again for it: two and a half
+    /// seconds on 2,000 parts to hide one. Only the top level depends on
+    /// that, and a mesh is the same mesh when its `Arc` is, as there: the
+    /// ones `previous` holds are alive, so no other can be at their address.
+    pub fn build_from(device: &Arc<Device>, scene: SceneSnapshot, previous: Option<&EmbreeIntersector>) -> Result<Self, String> {
         // SAFETY: the device handle is valid for the lifetime of `device`.
         let masks = unsafe {
             sys::rtcGetDeviceProperty(device.raw(), sys::RTC_DEVICE_PROPERTY_RAY_MASK_SUPPORTED)
@@ -165,7 +182,19 @@ impl EmbreeIntersector {
         // ---- Bottom level: one scene per unique mesh -------------------
         let mut mesh_scenes: Vec<Option<Arc<RawScene>>> = vec![None; scene.meshes.len()];
 
+        let built: std::collections::HashMap<*const Mesh, &Arc<RawScene>> = previous
+            .iter()
+            .flat_map(|p| p.scene.meshes.iter().zip(&p.mesh_scenes))
+            .filter_map(|(mesh, built)| Some((Arc::as_ptr(mesh), built.as_ref()?)))
+            // An Embree scene can only go into another of its own device.
+            .filter(|(_, built)| Arc::ptr_eq(&built._device, device))
+            .collect();
+
         for (mesh_index, mesh) in scene.meshes.iter().enumerate() {
+            if let Some(kept) = built.get(&Arc::as_ptr(mesh)) {
+                mesh_scenes[mesh_index] = Some((*kept).clone());
+                continue;
+            }
             if let Some(fibres) = &mesh.fibres {
                 if fibres.segment_count() > 0 {
                     mesh_scenes[mesh_index] = Some(Arc::new(fibre_scene(device, fibres, masks)?));
@@ -319,6 +348,7 @@ impl EmbreeIntersector {
             instance_lookup,
             instance_geometry,
             walk_shadows,
+            mesh_scenes,
         })
     }
 
@@ -1244,6 +1274,48 @@ mod tests {
             Spectrum::splat(0.9),
             "the intersector kept the old snapshot"
         );
+    }
+
+    /// Hiding a part, or bringing one in, builds the top level again and
+    /// nothing else: every mesh that is still there keeps the BVH it has,
+    /// and the rays meet what they would in a build from nothing.
+    #[test]
+    fn a_build_from_another_keeps_the_bvhs_of_the_meshes_they_share() {
+        let device = Device::shared().expect("Embree");
+        let place = |i: u32, mesh: u32| {
+            let mut instance = Instance::new(InstanceId(i), MeshId(mesh), MaterialId(0));
+            instance.transform = Transform::translation(vec3(4.0 * mesh as f32, 0.0, -(mesh as f32)));
+            instance
+        };
+        let all = scene_with(vec![quad(), quad(), quad()], vec![place(0, 0), place(1, 1), place(2, 2)]);
+        let first = EmbreeIntersector::build(&device, all.clone()).unwrap();
+
+        // The first part goes, which gives the others new places, and one
+        // that was not there before comes in at the end.
+        let mut fewer = all.clone();
+        fewer.meshes = vec![all.meshes[1].clone(), all.meshes[2].clone(), Arc::new(quad())];
+        fewer.instances = (0..3).map(|i| {
+            let mut instance = place(i, i);
+            instance.transform = Transform::translation(vec3(4.0 * (i + 1) as f32, 0.0, -((i + 1) as f32)));
+            instance
+        }).collect();
+        let kept = EmbreeIntersector::build_from(&device, fewer.clone(), Some(&first)).unwrap();
+        let fresh = EmbreeIntersector::build(&device, fewer).unwrap();
+
+        let bvh = |of: &EmbreeIntersector, mesh: usize| Arc::as_ptr(of.mesh_scenes[mesh].as_ref().expect("a BVH"));
+        assert_eq!(bvh(&kept, 0), bvh(&first, 1), "the second mesh was built again");
+        assert_eq!(bvh(&kept, 1), bvh(&first, 2), "the third mesh was built again");
+        assert!((0..3).all(|i| bvh(&first, i) != bvh(&kept, 2)), "a new mesh took another's BVH");
+
+        // The build the BVHs came from can go: they are held, not borrowed.
+        drop(first);
+        for x in 0..80 {
+            let ray = Ray::new(vec3(x as f32 * 0.2 - 1.5, 0.3, 5.0), vec3(0.0, 0.0, -1.0));
+            let (a, b) = (kept.intersect(&ray), fresh.intersect(&ray));
+            assert_eq!(a.is_some(), b.is_some(), "at x = {}", ray.origin.x);
+            let (Some(a), Some(b)) = (a, b) else { continue };
+            assert_eq!((a.instance, a.material, a.position), (b.instance, b.material, b.position), "at x = {}", ray.origin.x);
+        }
     }
 
     /// Anything structural has to fall back to a rebuild, and must leave the

@@ -451,27 +451,15 @@ impl Project {
 
     /// The only way to change the document.
     pub fn apply(&mut self, command: Command) -> Result<(), CommandError> {
-        // Only a command that writes mesh data can invalidate a converted
-        // mesh. A move, a material change or a rename cannot, and keeping the
-        // conversions is what lets the renderer update transforms in place
-        // rather than rebuilding. Nor can the rest of §9.3's "geometry edits"
-        // - lighting, the environment's ground, cutaways, grouping, deleting:
-        // they restart the render but leave every mesh as it was, and
-        // treating them as mesh edits reconverted and re-uploaded every mesh
-        // in the scene on each frame of a slider drag, which froze a
-        // 700,000-triangle assembly. Mesh keys are never reused within a
-        // document (the store's counter only goes up), so a conversion kept
-        // under a key is that key's mesh until one of these rewrites it.
-        //
-        // An import adds meshes under new keys, and keys only go up between
-        // history moves (which clear the cache), so it rewrites none of the
-        // meshes already converted: it refits, as the edits below do. It used
-        // to clear them all, reconverting every model in the scene each time
-        // one more was brought in.
-        let rewrites_meshes = matches!(
-            command,
-            Command::Reimport { .. } | Command::SplitIntoParts { .. } | Command::SetUnits { .. }
-        );
+        // No command clears the converted meshes: each conversion is kept
+        // with the stamp of the mesh it was made from
+        // (`GeometryStore::stamped`), and a command that writes a mesh gives
+        // that mesh, and only that one, another. What §9.3 calls geometry
+        // edits - lighting, the environment's ground, cutaways, grouping,
+        // deleting, an import, a split - restart the render and refit what
+        // is built from the scene as a whole. Treated as edits of every mesh
+        // they reconverted and re-uploaded each one on every frame of a
+        // slider drag, which froze a 700,000-triangle assembly.
         let heavy = self.is_heavy(&command);
         let geometry_edit = command.scene_change() == SceneChange::GeometryEdit;
         let camera_edit = command.scene_change() == SceneChange::CameraTransform;
@@ -495,7 +483,12 @@ impl Project {
             }
             _ => None,
         };
-        self.bus.apply(&mut self.document, command)?;
+        if let Err(error) = self.bus.apply(&mut self.document, command) {
+            // An import that did not go in leaves its conversions with no
+            // mesh to be of.
+            self.meshes.forget_unclaimed();
+            return Err(error);
+        }
         if studio.is_some() {
             self.last_studio = studio;
         }
@@ -519,9 +512,7 @@ impl Project {
         }
         // A new edit truncates redo, here and in any replay of the journal.
         self.journal_redos = 0;
-        if rewrites_meshes {
-            self.meshes.clear();
-        } else if geometry_edit {
+        if geometry_edit {
             self.meshes.refit();
         }
         if invalidates_render && camera_edit {
@@ -567,10 +558,13 @@ impl Project {
 
     pub fn undo(&mut self) {
         if self.bus.undo(&mut self.document).ok().flatten().is_some() {
-            // Conservative: undo can restore deleted geometry, and it is not a
-            // per-frame operation, so a reconversion costs nothing that
-            // matters.
-            self.meshes.clear();
+            // The conversions stay: each is kept with the stamp of the mesh
+            // it was made from, so a mesh the undo put back or took away is
+            // seen to be another. Cleared, as they were, every undo - of a
+            // slider, of a name - converted the whole model again, sent it
+            // to the graphics card again and built every part's BVH again:
+            // three and a half seconds to a picture on 2,000 parts.
+            self.meshes.refit();
             self.after_change();
             if self.bus.depth() < self.journal_depth {
                 // Below where the journal starts: recovery has no record of
@@ -585,7 +579,7 @@ impl Project {
 
     pub fn redo(&mut self) {
         if self.bus.redo(&mut self.document).ok().flatten().is_some() {
-            self.meshes.clear();
+            self.meshes.refit();
             self.after_change();
             if self.journal_redos > 0 {
                 self.journal_marker(tequila_format::journal::Marker::Redo);
@@ -688,7 +682,7 @@ impl Project {
         match result {
             Ok(0) => 0,
             Ok(count) => {
-                self.meshes.clear();
+                self.meshes.refit();
                 self.after_change();
                 count
             }
@@ -1876,6 +1870,37 @@ mod tests {
         for (a, b) in before.meshes.iter().zip(&after.meshes) {
             assert!(Arc::ptr_eq(a, b));
         }
+    }
+
+    /// Undo and redo hand the renderer the meshes it already has. They used
+    /// to convert every one again, so undoing a slider on 2,000 parts sent
+    /// the whole model to the graphics card and built every BVH again.
+    #[test]
+    fn undo_and_redo_keep_the_converted_meshes() {
+        let mut project = demo();
+        let node = first_part(&project);
+        let before = project.scene();
+        let same = |project: &Project, what: &str| {
+            let now = project.scene();
+            assert_eq!(before.meshes.len(), now.meshes.len());
+            for (a, b) in before.meshes.iter().zip(&now.meshes) {
+                assert!(Arc::ptr_eq(a, b), "{what} converted a mesh again");
+            }
+        };
+        project.apply(Command::set_transform(node, Transform::translation(vec3(0.0, 3.0, 0.0)))).unwrap();
+        project.undo();
+        same(&project, "undoing a move");
+        assert_eq!(project.scene().instances[0].transform, before.instances[0].transform);
+        project.redo();
+        same(&project, "redoing a move");
+        assert_ne!(project.scene().instances[0].transform, before.instances[0].transform);
+        project.undo();
+
+        // A part hidden and brought back is the part it was.
+        project.apply(Command::set_visibility(node, false)).unwrap();
+        assert_eq!(project.scene().instances.len() + 1, before.instances.len());
+        project.undo();
+        same(&project, "undoing a hidden part");
     }
 
     /// And an edit that *does* change geometry must reconvert, or the renderer

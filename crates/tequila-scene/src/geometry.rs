@@ -747,10 +747,40 @@ fn bits(x: f32) -> u32 {
 }
 
 /// Deduplicated mesh storage.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// Each mesh is kept with a stamp, a number no other stored mesh has ever
+/// had: storing a mesh, under a new key or an old one, gives it a new one,
+/// and nothing else does. What is worked out from a mesh - its conversion
+/// for the renderer - can be kept with the stamp it was worked out from,
+/// and holds for exactly as long as the stamp does, whatever undo and redo
+/// have done to the document in between.
+#[derive(Clone, Debug, Default)]
 pub struct GeometryStore {
-    meshes: BTreeMap<MeshKey, Mesh>,
+    meshes: BTreeMap<MeshKey, Stored>,
     next_key: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Stored {
+    mesh: Mesh,
+    stamp: u64,
+}
+
+impl Stored {
+    fn new(mesh: Mesh) -> Stored {
+        // One count for every store there is: a document's copy keeps its
+        // meshes' stamps, and what either is given after that differs.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Stored { mesh, stamp: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+}
+
+/// The same meshes under the same keys. When each was stored is not part of
+/// what a store holds: a project saved and opened again is the same project.
+impl PartialEq for GeometryStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.next_key == other.next_key && self.meshes.len() == other.meshes.len() && self.iter().eq(other.iter())
+    }
 }
 
 impl GeometryStore {
@@ -770,11 +800,16 @@ impl GeometryStore {
     }
 
     pub fn get(&self, key: MeshKey) -> Option<&Mesh> {
-        self.meshes.get(&key)
+        self.meshes.get(&key).map(|stored| &stored.mesh)
+    }
+
+    /// The mesh under `key` with its stamp, which no other mesh has had.
+    pub fn stamped(&self, key: MeshKey) -> Option<(&Mesh, u64)> {
+        self.meshes.get(&key).map(|stored| (&stored.mesh, stored.stamp))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (MeshKey, &Mesh)> {
-        self.meshes.iter().map(|(k, m)| (*k, m))
+        self.meshes.iter().map(|(k, stored)| (*k, &stored.mesh))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = MeshKey> + '_ {
@@ -793,7 +828,7 @@ impl GeometryStore {
     /// restoring keys that already exist in the file.
     pub fn insert_with_key(&mut self, key: MeshKey, mesh: Mesh) {
         self.next_key = self.next_key.max(key.0 + 1);
-        self.meshes.insert(key, mesh);
+        self.meshes.insert(key, Stored::new(mesh));
     }
 
     /// Store a mesh, returning an existing key if an identical shape is
@@ -804,14 +839,14 @@ impl GeometryStore {
     /// two distinct parts rendering as one would be a silently wrong image.
     pub fn insert_deduplicated(&mut self, mesh: Mesh) -> (MeshKey, bool) {
         let hash = mesh.content_hash();
-        for (&key, existing) in &self.meshes {
+        for (key, existing) in self.iter() {
             if existing.content_hash() == hash && existing.is_same_shape_as(&mesh) {
                 return (key, true);
             }
         }
         let key = MeshKey(self.next_key);
         self.next_key += 1;
-        self.meshes.insert(key, mesh);
+        self.meshes.insert(key, Stored::new(mesh));
         (key, false)
     }
 
@@ -823,7 +858,7 @@ impl GeometryStore {
     }
 
     pub fn total_triangles(&self) -> usize {
-        self.meshes.values().map(|m| m.triangle_count()).sum()
+        self.iter().map(|(_, m)| m.triangle_count()).sum()
     }
 }
 
@@ -831,6 +866,36 @@ impl GeometryStore {
 mod tests {
     use super::*;
     use tequila_core::math::{vec2, vec3, vec4};
+
+    /// A stamp says which mesh was stored, not under what key or how it
+    /// looks, and is no part of what makes two stores the same.
+    #[test]
+    fn a_stamp_is_new_for_every_mesh_stored_and_for_nothing_else() {
+        let mut store = GeometryStore::new();
+        // Of another size: moved alone, a shape is taken for the same one.
+        let tall = || Mesh::new(vec![Vec3::ZERO, vec3(1.0, 0.0, 0.0), vec3(0.0, 5.0, 0.0)], vec![0, 1, 2]);
+        let (a, _) = store.insert_deduplicated(triangle(Vec3::ZERO));
+        let (b, _) = store.insert_deduplicated(tall());
+        let stamp = |store: &GeometryStore, key| store.stamped(key).expect("a mesh").1;
+        let (first, second) = (stamp(&store, a), stamp(&store, b));
+        assert_ne!(first, second);
+
+        // Storing it again under its key: another mesh, whatever it looks like.
+        let copy = store.clone();
+        store.insert_with_key(a, triangle(Vec3::ZERO));
+        assert_ne!(stamp(&store, a), first);
+        assert_eq!(stamp(&store, b), second, "the other mesh was left alone");
+        assert_eq!(stamp(&copy, a), first, "a copy keeps the stamps it was made with");
+        assert_eq!(copy, store, "the same meshes are the same store");
+
+        // One already there is not stored twice, so its stamp holds.
+        let held = stamp(&store, b);
+        assert_eq!(store.insert_deduplicated(tall()), (b, true));
+        assert_eq!(stamp(&store, b), held);
+
+        store.insert_with_key(a, tall());
+        assert_ne!(copy, store, "another shape under the key is another store");
+    }
 
     fn triangle(offset: Vec3) -> Mesh {
         Mesh::new(
