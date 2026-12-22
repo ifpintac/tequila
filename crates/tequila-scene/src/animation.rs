@@ -239,12 +239,26 @@ impl Animation {
     }
 }
 
+/// The product to take apart when nothing is selected: its top nodes, less
+/// what was put there to stage it. A backdrop or a wall is never part of a
+/// product; another added shape - a plane it stands on, a disc - is only
+/// when there is nothing else.
+fn staged_product(document: &SceneDocument) -> Vec<NodeId> {
+    let shape = |id: NodeId| document.tree.get(id).and_then(|n| n.shape).map(|s| s.shape);
+    let mut roots = crate::studio::product_roots(document);
+    roots.retain(|&id| !shape(id).is_some_and(|s| s.is_backdrop()));
+    if roots.iter().any(|&id| shape(id).is_none()) {
+        roots.retain(|&id| shape(id).is_none());
+    }
+    roots
+}
+
 /// The parts an exploded view moves, from what is selected: the nodes
-/// themselves when several are, or the product's top nodes when none is;
-/// and while that is one node holding others, what it holds - an assembly
-/// comes apart into its own parts and sub-assemblies, each of which moves
-/// whole, so the tree is never changed. Lights, cutaways and a studio's
-/// own lights never move.
+/// themselves when several are, or the product's top nodes when none is
+/// ([`staged_product`]: a backdrop is no part of it); and while that is one
+/// node holding others, what it holds - an assembly comes apart into its own
+/// parts and sub-assemblies, each of which moves whole, so the tree is never
+/// changed. Lights, cutaways and a studio's own lights never move.
 pub fn parts_to_explode(document: &SceneDocument, selected: &[NodeId]) -> Vec<NodeId> {
     use crate::tree::NodeKind;
     let movable = |id: &NodeId| {
@@ -252,7 +266,7 @@ pub fn parts_to_explode(document: &SceneDocument, selected: &[NodeId]) -> Vec<No
             !matches!(n.kind, NodeKind::Light { .. } | NodeKind::Cutaway { .. }) && !n.metadata.contains_key(crate::studio::STUDIO_LIGHTS)
         })
     };
-    let mut parts: Vec<NodeId> = if selected.is_empty() { crate::studio::product_roots(document) } else { selected.to_vec() };
+    let mut parts: Vec<NodeId> = if selected.is_empty() { staged_product(document) } else { selected.to_vec() };
     parts.retain(movable);
     // A node inside another chosen one moves with it.
     let chosen = parts.clone();
@@ -267,6 +281,30 @@ pub fn parts_to_explode(document: &SceneDocument, selected: &[NodeId]) -> Vec<No
     parts
 }
 
+/// A box round what each of `ids` holds: all of it, and only what is shown.
+fn boxes_of(document: &SceneDocument, ids: &[NodeId]) -> Vec<(tequila_core::math::Aabb, tequila_core::math::Aabb)> {
+    use tequila_core::math::Aabb;
+    let index: std::collections::BTreeMap<NodeId, usize> = ids.iter().enumerate().map(|(at, &id)| (id, at)).collect();
+    let mut boxes = vec![(Aabb::EMPTY, Aabb::EMPTY); ids.len()];
+    let placed = document.placements();
+    for node in document.tree.iter() {
+        let crate::tree::NodeKind::Part { mesh } = node.kind else { continue };
+        let Some(mesh) = document.geometry.get(mesh) else { continue };
+        let bounds = mesh.bounds().transformed(&placed.world(node.id));
+        let mut above = Some(node.id);
+        while let Some(id) = above {
+            if let Some(&at) = index.get(&id) {
+                boxes[at].0.extend(&bounds);
+                if placed.shown(node.id) {
+                    boxes[at].1.extend(&bounds);
+                }
+            }
+            above = document.tree.get(id).and_then(|n| n.parent);
+        }
+    }
+    boxes
+}
+
 /// Each of `parts`' moves for an exploded view, worked out from where
 /// their geometry stands. The largest part - a housing, a base - stays
 /// where it is, and the others move away from its middle: outward, each
@@ -276,58 +314,121 @@ pub fn parts_to_explode(document: &SceneDocument, selected: &[NodeId]) -> Vec<No
 /// another. When every part's middle is in one place - rings on one axle -
 /// they are spaced out evenly instead, along the axis (Y outward), in the
 /// order given. Parts with no geometry do not move.
+///
+/// Only what is shown decides any of that: a hidden part, such as another
+/// variant's, moves as it would beside the shown ones, and is where it
+/// belongs if it is shown while the product is apart.
+///
+/// Where there is a floor and a part would go through it, the whole product
+/// rises as it comes apart, by just enough that its lowest part ends on the
+/// floor: under it, the parts were missing from the render.
 pub fn plan_moves(document: &SceneDocument, parts: &[NodeId], direction: Direction, spread: f32) -> Vec<PartMove> {
-    let mesh_bounds = |mesh| document.geometry.get(mesh).map(|m| m.bounds());
-    let placed = document.placements();
-    let boxes: Vec<(NodeId, tequila_core::math::Aabb)> = parts
+    use tequila_core::math::Aabb;
+    let usable = |b: &Aabb| !b.is_empty() && b.center().is_finite();
+    // Each part with a box to lay out by, and whether it is shown.
+    let boxes: Vec<(NodeId, Aabb, bool)> = parts
         .iter()
-        .map(|&id| (id, document.tree.bounds(id, &mesh_bounds)))
-        .filter(|(_, b)| !b.is_empty() && b.center().is_finite())
+        .zip(boxes_of(document, parts))
+        .filter_map(|(&id, (all, shown))| if usable(&shown) { Some((id, shown, true)) } else { usable(&all).then_some((id, all, false)) })
         .collect();
-    if boxes.len() < 2 || !spread.is_finite() {
+    let shown = || boxes.iter().enumerate().filter(|(_, (_, _, shown))| *shown).map(|(index, (_, b, _))| (index, b));
+    if shown().count() < 2 || !spread.is_finite() {
         return Vec::new();
     }
-    let mut whole = tequila_core::math::Aabb::EMPTY;
-    for (_, b) in &boxes {
+    let mut whole = Aabb::EMPTY;
+    for (_, b) in shown() {
         whole.extend(b);
     }
     let size = whole.diagonal().length();
     // The first of the largest, so a tie goes the same way every time.
-    let mut anchor = 0;
-    for (index, (_, b)) in boxes.iter().enumerate() {
-        if b.diagonal().length() > boxes[anchor].1.diagonal().length() {
-            anchor = index;
+    let mut anchor: Option<(usize, &Aabb)> = None;
+    for (index, b) in shown() {
+        if anchor.is_none_or(|(_, largest)| b.diagonal().length() > largest.diagonal().length()) {
+            anchor = Some((index, b));
         }
     }
-    let middle = boxes[anchor].1.center();
+    let Some((anchor, largest)) = anchor else { return Vec::new() };
+    let middle = largest.center();
     let along = |d: Vec3| match direction.axis() {
         Some(axis) => axis * d.dot(axis),
         None => d,
     };
-    let reach = boxes.iter().map(|(_, b)| along(b.center() - middle).length()).fold(0.0f32, f32::max);
+    let reach = shown().map(|(_, b)| along(b.center() - middle).length()).fold(0.0f32, f32::max);
     let spaced = reach <= size * 1e-4;
-    let others = (boxes.len() - 1) as f32;
+    let others = (shown().count() - 1) as f32;
     let mut rank = 0.0;
-    boxes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, (id, b))| {
-            if index == anchor {
-                return None;
-            }
-            let world = if spaced {
-                // Evenly, the last a spread away.
+    // Where each goes, in the world.
+    let mut moves: Vec<(NodeId, Vec3)> = Vec::new();
+    let mut lowest = whole.min.y;
+    for (index, (id, b, shown)) in boxes.iter().enumerate() {
+        if index == anchor {
+            continue;
+        }
+        let world = if spaced {
+            // Evenly, the last a spread away.
+            if *shown {
                 rank += 1.0;
-                direction.axis().unwrap_or(Vec3::Y) * (spread * size * rank / others)
-            } else {
-                along(b.center() - middle) * (spread * size / reach)
-            };
-            // The move as the node's own axes see it: its world transform
-            // carries a vector in its own space into the world.
-            let offset = placed.world(*id).inverse.transform_vector(world);
-            (offset.is_finite() && offset != Vec3::ZERO).then_some(PartMove { node: *id, offset })
+            }
+            direction.axis().unwrap_or(Vec3::Y) * (spread * size * rank / others)
+        } else {
+            along(b.center() - middle) * (spread * size / reach)
+        };
+        if *shown {
+            lowest = lowest.min(b.min.y + world.y);
+        }
+        moves.push((*id, world));
+    }
+
+    if let Some(floor) = floor_under(document, whole.min.y) {
+        let lift = floor - lowest;
+        // Not for a hair's breadth: a rounding is no part gone through.
+        if lift > size * 1e-5 {
+            // The product's top nodes, so that what was not chosen to come
+            // apart rises with what was; and those of parts chosen by hand
+            // from outside it.
+            let mut roots = staged_product(document);
+            for &part in parts {
+                let mut top = part;
+                while let Some(parent) = document.tree.get(top).and_then(|n| n.parent) {
+                    top = parent;
+                }
+                if !roots.contains(&top) {
+                    roots.push(top);
+                }
+            }
+            for root in roots {
+                let up = Vec3::Y * lift;
+                match moves.iter_mut().find(|(id, _)| *id == root) {
+                    Some((_, world)) => *world += up,
+                    None => moves.push((root, up)),
+                }
+            }
+        }
+    }
+
+    // Each move as the node's own axes see it: its world transform carries
+    // a vector in its own space into the world.
+    let placed = document.placements();
+    moves
+        .into_iter()
+        .filter_map(|(node, world)| {
+            let offset = placed.world(node).inverse.transform_vector(world);
+            (offset.is_finite() && offset != Vec3::ZERO).then_some(PartMove { node, offset })
         })
         .collect()
+}
+
+/// How low the product's parts may go, for one whose lowest point is at
+/// `lowest`: the floor (at zero), or a backdrop it stands on; or `lowest`
+/// itself when it already reaches below. `None` with nothing under it.
+fn floor_under(document: &SceneDocument, lowest: f32) -> Option<f32> {
+    let placed = document.placements();
+    let backdrop = document.tree.iter().any(|n| n.shape.is_some_and(|s| s.shape == crate::shapes::Shape::Backdrop) && placed.shown(n.id));
+    if backdrop {
+        Some(lowest)
+    } else {
+        document.environment.ground.enabled.then(|| lowest.min(0.0))
+    }
 }
 
 /// Show the product `amount` apart with `moves`, from as far apart as
@@ -536,6 +637,144 @@ mod tests {
         let moves = plan_moves(&on_axle, &[id(&on_axle, "Base"), cap], Direction::Z, 1.0);
         let w = on_axle.placements().world(cap).matrix.transform_vector(moves[0].offset);
         assert!(w.z > 0.0 && w.x.abs() < 1e-6 && w.y.abs() < 1e-6, "{w:?}");
+    }
+
+    /// The lowest point of what is shown.
+    fn lowest(document: &SceneDocument) -> f32 {
+        crate::snapshot::visible_bounds(document).min.y
+    }
+
+    /// The assembly with its left part down on the floor, below the base's
+    /// middle, so that taking it apart sends that part down.
+    fn low_assembly() -> SceneDocument {
+        let mut document = crate::demo::small_assembly();
+        let left = id(&document, "Left");
+        document.tree.get_mut(left).unwrap().transform = Transform::translation(tequila_core::math::vec3(-0.05, 0.015, 0.0));
+        document
+    }
+
+    fn take_apart(document: &mut SceneDocument, selected: &[NodeId], direction: Direction, amount: f32) {
+        let moves = plan_moves(document, &parts_to_explode(document, selected), direction, 0.5);
+        let mut bus = CommandBus::new();
+        bus.apply(document, Command::SetAnimation { animation: Some(Box::new(Animation::exploded(25, 24.0, moves, true))) }).unwrap();
+        bus.apply(document, Command::ExplodeProduct { amount }).unwrap();
+    }
+
+    /// A part that would go through the floor lifts the whole product by
+    /// just enough, all the way along, and the layout is the one without a
+    /// floor; with none, the largest part stays. Under the floor the parts
+    /// were missing from the render.
+    #[test]
+    fn a_product_taken_apart_stays_above_the_floor() {
+        let start = low_assembly();
+        for direction in [Direction::Outward, Direction::Y] {
+            let mut floating = start.clone();
+            floating.environment.ground.enabled = false;
+            take_apart(&mut floating, &[], direction, 1.0);
+            assert!(lowest(&floating) < -0.001, "nothing went below: the test tests nothing");
+            assert_eq!(centre(&floating, "Base"), centre(&start, "Base"));
+
+            let mut standing = start.clone();
+            for amount in [0.1, 0.5, 0.9, 1.0] {
+                take_apart(&mut standing, &[], direction, amount);
+                assert!(lowest(&standing) > -1e-6, "{direction:?} at {amount}: {} below the floor", lowest(&standing));
+                standing = start.clone();
+            }
+            take_apart(&mut standing, &[], direction, 1.0);
+            assert!(lowest(&standing).abs() < 1e-6, "it rose further than it had to: {}", lowest(&standing));
+            let up = centre(&standing, "Base") - centre(&floating, "Base");
+            assert!(up.y > 0.001 && up.x.abs() < 1e-6 && up.z.abs() < 1e-6, "{up:?}");
+            for name in ["Lid", "Left", "Knob", "Stem"] {
+                assert!((centre(&standing, name) - centre(&floating, name) - up).length() < 1e-6, "{name} did not rise with the rest");
+            }
+            CommandBus::new().apply(&mut standing, Command::ExplodeProduct { amount: 0.0 }).unwrap();
+            assert!(close(&transforms(&standing), &transforms(&start), 1e-6), "it did not go back down");
+        }
+        // Nothing goes down: nothing rises.
+        let mut level = crate::demo::small_assembly();
+        let base = centre(&level, "Base");
+        take_apart(&mut level, &[], Direction::Y, 1.0);
+        assert_eq!(centre(&level, "Base"), base);
+    }
+
+    /// Some of the parts taken apart: when they need room, the ones that
+    /// were not chosen rise with them.
+    #[test]
+    fn the_rest_of_the_product_rises_with_the_chosen_parts() {
+        let start = low_assembly();
+        let mut document = start.clone();
+        let chosen = [id(&start, "Base"), id(&start, "Left")];
+        take_apart(&mut document, &chosen, Direction::Y, 1.0);
+        let up = centre(&document, "Base") - centre(&start, "Base");
+        assert!(up.y > 0.001, "{up:?}");
+        for name in ["Lid", "Knob"] {
+            assert!((centre(&document, name) - centre(&start, name) - up).length() < 1e-6, "{name} was left behind");
+        }
+        assert!(lowest(&document).abs() < 1e-6);
+    }
+
+    /// A hidden part - another variant, one an update dropped - decides
+    /// nothing: the largest shown part stays, the hidden one goes where it
+    /// belongs among the shown ones, and only a shown one lifts the product.
+    #[test]
+    fn a_hidden_part_does_not_decide_the_layout() {
+        let mut start = crate::demo::small_assembly();
+        let hide = |document: &mut SceneDocument, names: &[&str]| {
+            let states = names.iter().map(|n| (id(document, n), false)).collect();
+            CommandBus::new().apply(document, Command::SetVisibility { states }).unwrap();
+        };
+        hide(&mut start, &["Base"]);
+        let mut floating = start.clone();
+        floating.environment.ground.enabled = false;
+        take_apart(&mut floating, &[], Direction::Y, 1.0);
+        let went = |document: &SceneDocument, name: &str| centre(document, name) - centre(&start, name);
+        assert_eq!(went(&floating, "Lid"), Vec3::ZERO, "the largest shown part stays");
+        // The base stands level with the left part, so it goes as far down.
+        assert!(went(&floating, "Left").y < -0.001);
+        assert!((went(&floating, "Base") - went(&floating, "Left")).length() < 1e-6);
+
+        // The base's underside is the lowest of all, but it is not shown.
+        let mut standing = start.clone();
+        take_apart(&mut standing, &[], Direction::Y, 1.0);
+        assert!(went(&standing, "Lid").y > 0.001);
+        assert!(lowest(&standing).abs() < 1e-6, "{}", lowest(&standing));
+
+        // One shown part has nothing to come apart from.
+        hide(&mut start, &["Left", "Knob"]);
+        assert!(plan_moves(&start, &parts_to_explode(&start, &[]), Direction::X, 0.5).is_empty());
+    }
+
+    /// With nothing selected, a backdrop and a plane it stands on are no
+    /// part of the product: the assembly comes apart, not away from them,
+    /// and stays above the backdrop.
+    #[test]
+    fn a_backdrop_is_no_part_of_the_product() {
+        use crate::shapes::{add, Shape};
+        let mut document = low_assembly();
+        document.environment.ground.enabled = false;
+        let mut bus = CommandBus::new();
+        let mut staging = Vec::new();
+        for shape in [Shape::Backdrop, Shape::Plane] {
+            let (payload, node) = add(&document, shape, None);
+            bus.apply(&mut document, Command::Import { payload: Box::new(payload) }).unwrap();
+            staging.push(node);
+        }
+        let names = |d: &SceneDocument| parts_to_explode(d, &[]).into_iter().map(|i| d.tree.get(i).unwrap().name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&document), ["Base", "Lid", "Left", "Knob"]);
+        let before = staging.iter().map(|&n| document.tree.get(n).unwrap().transform).collect::<Vec<_>>();
+        take_apart(&mut document, &[], Direction::Y, 1.0);
+        let after = staging.iter().map(|&n| document.tree.get(n).unwrap().transform).collect::<Vec<_>>();
+        assert_eq!(before, after, "the staging moved");
+        let left = document.tree.bounds(id(&document, "Left"), &|mesh| document.geometry.get(mesh).map(|m| m.bounds()));
+        assert!(left.min.y > -1e-6, "through the backdrop: {}", left.min.y);
+
+        // A scene of added shapes and nothing else is the product.
+        let mut shapes = SceneDocument::new();
+        for shape in [Shape::Cube, Shape::Sphere, Shape::Backdrop] {
+            let (payload, _) = add(&shapes, shape, None);
+            bus.apply(&mut shapes, Command::Import { payload: Box::new(payload) }).unwrap();
+        }
+        assert_eq!(names(&shapes), ["Cube", "Sphere"]);
     }
 
     /// Amounts at frames: together at the first, apart at the last, eased;

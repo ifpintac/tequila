@@ -62,7 +62,7 @@ If the person only needs the product seen from all round on a web page, the spin
 
 ## 4. An exploded view
 
-The Snapshots tab's **Exploded view** works each part's way out for you: select the assembly (or nothing, for the whole product), choose Outward or an axis and a spread, and Make. The largest part stays; the others go away from it, in proportion, each whole with whatever is under it, so the tree never changes. From a script it is the same animation with an `explode` block, each move in the part's own axes and units:
+The Snapshots tab's **Exploded view** works each part's way out for you: select the assembly (or nothing, for the whole product), choose Outward or an axis and a spread, and Make. The largest part stays; the others go away from it, in proportion, each whole with whatever is under it, so the tree never changes. Where a part would go through the floor, the whole product rises as it comes apart, by just enough (one more move, on the product's top node): a part under the floor is missing from the render. Hidden parts do not decide the layout, and with nothing selected a backdrop is no part of the product. From a script it is the same animation with an `explode` block, each move in the part's own axes and units:
 
 ```json
 {"command": "animation.set", "animation": {"frames": 48, "fps": 24, "interpolation": "linear", "keys": [],

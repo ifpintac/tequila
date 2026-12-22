@@ -487,7 +487,7 @@ mod tests {
         let together = transforms(&document);
         let moves = plan_moves(&document, &parts_to_explode(&document, &[]), Direction::Outward, 0.5);
         let moved: Vec<&str> = moves.iter().map(|m| document.tree.get(m.node).unwrap().name.as_str()).collect();
-        assert_eq!(moved, ["Screw", "Cap", "Washer"], "the housing is the largest and stays");
+        assert_eq!(moved, ["Screw", "Cap", "Washer", "Bracket"], "the housing is the largest and stays, and the model rises off the floor it reaches down to");
         bus.apply(&mut document, Command::SetAnimation { animation: Some(Box::new(Animation::exploded(10, 24.0, moves, false))) }).unwrap();
         bus.apply(&mut document, Command::ExplodeProduct { amount: 1.0 }).unwrap();
         bus.end_interaction();
@@ -513,7 +513,7 @@ mod tests {
         assert!(!document.tree.get(washer).unwrap().visible);
         assert_eq!(document.tree.get(washer).unwrap().transform, apart[&washer], "the hidden washer moved");
         let left: Vec<NodeId> = document.exploded.moves.iter().map(|m| m.node).collect();
-        assert_eq!(left, [washer], "the placed parts' moves are still counted as applied");
+        assert_eq!(left, [washer, root], "the placed parts' moves are still counted as applied, or the model's rise is not");
         let updated = transforms(&document);
 
         bus.apply(&mut document, Command::ExplodeProduct { amount: 0.0 }).unwrap();
@@ -523,7 +523,8 @@ mod tests {
         }
         let back = document.tree.get(washer).unwrap().transform.matrix;
         assert!((0..4).all(|r| (0..4).all(|c| (back.m[r][c] - together[&washer].matrix.m[r][c]).abs() < 1e-7)), "the washer did not go back");
-        assert_eq!(document.tree.get(root).unwrap().transform, together[&root], "the model moved");
+        let stands = document.tree.get(root).unwrap().transform.matrix;
+        assert!((0..4).all(|r| (0..4).all(|c| (stands.m[r][c] - together[&root].matrix.m[r][c]).abs() < 1e-6)), "the model moved");
         assert!(document.exploded.is_together());
 
         // Apart again: the screw out from where the file put it.
@@ -543,7 +544,7 @@ mod tests {
         assert!(document.tree.get(washer).unwrap().visible);
         bus.redo(&mut document).unwrap();
         assert_eq!(transforms(&document), updated, "redoing the update came out otherwise");
-        assert_eq!(document.exploded.moves.iter().map(|m| m.node).collect::<Vec<_>>(), [washer]);
+        assert_eq!(document.exploded.moves.iter().map(|m| m.node).collect::<Vec<_>>(), [washer, root]);
     }
 
     /// The work done on a model survives its update: a part renamed, given
