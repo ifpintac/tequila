@@ -204,6 +204,27 @@ impl MeshCache {
         mesh
     }
 
+    /// Convert every mesh `shown` that has no conversion yet, side by side:
+    /// a project just opened has none, and one at a time they held the
+    /// window. A part or two is left to [`MeshCache::conversion`], where
+    /// sharing them out would cost more than it saves.
+    fn convert_ahead(&mut self, document: &SceneDocument, shown: impl Iterator<Item = MeshKey>) {
+        use rayon::prelude::*;
+        const TRIANGLES: usize = 50_000;
+        let missing: BTreeMap<MeshKey, (&crate::geometry::Mesh, u64)> = shown
+            .filter_map(|key| Some((key, document.geometry.stamped(key)?)))
+            .filter(|(key, (_, stamp))| !self.converted.get(key).is_some_and(|kept| kept.stamp.is_none_or(|s| s == *stamp)))
+            .collect();
+        if missing.len() < 2 || missing.values().map(|(mesh, _)| mesh.triangle_count()).sum::<usize>() < TRIANGLES {
+            return;
+        }
+        let made: Vec<_> = missing
+            .into_par_iter()
+            .map(|(key, (mesh, stamp))| (key, Converted { stamp: Some(stamp), mesh: Arc::new(to_render_mesh(mesh)) }))
+            .collect();
+        self.converted.extend(made);
+    }
+
     pub fn new() -> MeshCache {
         MeshCache::default()
     }
@@ -468,6 +489,7 @@ pub fn snapshot_with(
     let mut light_nodes = Vec::new();
     let mut cutters = Vec::new();
     let placed = document.placements();
+    cache.convert_ahead(document, document.tree.iter().filter(|node| placed.shown(node.id)).filter_map(|node| node.mesh()));
 
     for node in document.tree.iter() {
         if let NodeKind::Light { settings } = &node.kind {
@@ -1796,6 +1818,38 @@ mod tests {
             !Arc::ptr_eq(&first.meshes[0], &second.meshes[0]),
             "a cleared cache still returned the old conversion"
         );
+    }
+
+    /// A project just opened has its meshes converted side by side, and
+    /// each part still gets its own, once. A hidden one waits to be shown.
+    #[test]
+    fn meshes_converted_side_by_side_are_what_they_are_alone() {
+        let (mut document, mut bus, ids) = assembly(6);
+        let strip = |n: usize| {
+            let positions = (0..n + 2).map(|i| vec3(i as f32, (i % 2) as f32, n as f32)).collect();
+            Mesh::new(positions, (0..n as u32).flat_map(|i| [i, i + 1, i + 2]).collect())
+        };
+        for (i, id) in ids[1..].iter().enumerate() {
+            let key = MeshKey(100 + i as u64);
+            document.geometry.insert_with_key(key, strip(20_000 + i));
+            document.tree.get_mut(*id).unwrap().kind = NodeKind::Part { mesh: key };
+        }
+        bus.apply(&mut document, Command::set_visibility(ids[3], false)).unwrap();
+        let mut cache = MeshCache::new();
+        cache.convert_ahead(&document, (100..106).filter(|key| *key != 102).map(MeshKey));
+        assert_eq!(cache.len(), 5, "every shown mesh is converted ahead");
+        let ahead: Vec<_> = cache.converted.values().map(|c| c.mesh.clone()).collect();
+        let (scene, _) = snapshot(&document, environment(), &mut cache);
+        assert_eq!(scene.meshes.len(), 5);
+        for (mesh, made) in scene.meshes.iter().zip(&ahead) {
+            assert!(Arc::ptr_eq(mesh, made), "a mesh was converted twice");
+        }
+        for (mesh, n) in scene.meshes.iter().zip([20_000, 20_001, 20_003, 20_004, 20_005]) {
+            assert_eq!(mesh.triangle_count(), n, "a part has another's mesh");
+            let alone = to_render_mesh(&strip(n));
+            assert_eq!((&mesh.positions, &mesh.indices, &mesh.normals), (&alone.positions, &alone.indices, &alone.normals));
+            assert_eq!(mesh.curvature, alone.curvature);
+        }
     }
 
     /// A floor fitted again to a model of the same size is the same floor to

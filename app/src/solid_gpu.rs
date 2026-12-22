@@ -2160,7 +2160,7 @@ impl Gpu {
             delete_mesh(gl, old);
         }
         if let Some((key, mesh, uvs)) = wanted {
-            let gpu = upload_mesh(gl, &mesh)?;
+            let gpu = upload_mesh(gl, &mesh, &mesh_data(&mesh))?;
             gl.bind_vertex_array(Some(gpu.vao));
             let buffer = gl.create_buffer()?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
@@ -2506,11 +2506,19 @@ impl Gpu {
             return Ok(());
         }
         let mut live_meshes = std::collections::HashSet::new();
+        let mut new_meshes = Vec::new();
         for mesh in &scene.meshes {
             let key = Arc::as_ptr(mesh) as usize;
-            live_meshes.insert(key);
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.meshes.entry(key) {
-                slot.insert(upload_mesh(gl, mesh)?);
+            if live_meshes.insert(key) && !self.meshes.contains_key(&key) {
+                new_meshes.push(mesh);
+            }
+        }
+        // Laid out side by side, then handed to the card one after another
+        // as OpenGL has it. One at a time, a model of 2,000 parts held the
+        // window for half a second as it opened.
+        for some in batches(&new_meshes) {
+            for (mesh, data) in some.iter().zip(mesh_data_of(some)) {
+                self.meshes.insert(Arc::as_ptr(mesh) as usize, upload_mesh(gl, mesh, &data)?);
             }
         }
         let stale: Vec<usize> = self.meshes.keys().copied().filter(|k| !live_meshes.contains(k)).collect();
@@ -2644,35 +2652,101 @@ unsafe fn delete_mesh(gl: &glow::Context, mesh: GpuMesh) {
     }
 }
 
-unsafe fn upload_mesh(gl: &glow::Context, mesh: &Arc<Mesh>) -> Result<GpuMesh, String> {
-    let (data, indices) = vertex_data(mesh);
+/// What the card is given of a mesh, laid out for it.
+struct MeshData {
+    vertices: Vec<f32>,
+    /// `None` for a faceted mesh, drawn a corner at a time.
+    indices: Option<Vec<u32>>,
+    /// The wireframe's lines: every edge once, over the same vertices.
+    edges: Vec<u32>,
+    /// The model's own edges: a CAD part's B-rep edges, or a mesh's creases
+    /// and borders when it brought none. Positions, two a line.
+    lines: Vec<f32>,
+    bounds: (Vec3, Vec3),
+}
+
+impl MeshData {
+    /// How many vertices are drawn. Each is VERTEX_FLOATS long: dividing by
+    /// eight drew half as many again as there are, off the end of the buffer.
+    fn count(&self) -> usize {
+        self.indices.as_ref().map_or(self.vertices.len() / VERTEX_FLOATS, Vec::len)
+    }
+}
+
+fn mesh_data(mesh: &Mesh) -> MeshData {
+    let (vertices, indices) = vertex_data(mesh);
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = Vec3::splat(f32::NEG_INFINITY);
+    for p in &mesh.positions {
+        low = low.min(*p);
+        high = high.max(*p);
+    }
+    let made;
+    let lines = if mesh.edge_lines.len() >= 2 {
+        &mesh.edge_lines
+    } else {
+        made = tequila_scene::measure::FeatureEdges::of(mesh).segments(mesh);
+        &made
+    };
+    let lines = lines.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
+    let mut data = MeshData { vertices, indices, edges: Vec::new(), lines, bounds: (low, high) };
+    data.edges = edge_indices(mesh, data.count(), data.indices.is_some());
+    data
+}
+
+/// Fewer triangles than this are laid out on the thread that asks: sharing
+/// out a part or two costs more than it saves.
+const SIDE_BY_SIDE_TRIANGLES: usize = 50_000;
+
+/// [`mesh_data`] of each of `meshes`, in order.
+fn mesh_data_of(meshes: &[&Arc<Mesh>]) -> Vec<MeshData> {
+    use rayon::prelude::*;
+    if meshes.len() < 2 || meshes.iter().map(|m| m.triangle_count()).sum::<usize>() < SIDE_BY_SIDE_TRIANGLES {
+        return meshes.iter().map(|mesh| mesh_data(mesh)).collect();
+    }
+    meshes.par_iter().map(|mesh| mesh_data(mesh)).collect()
+}
+
+/// `meshes` in runs of about four million triangles at most, so what is laid
+/// out and not yet on the card stays within half a gigabyte or so, whatever
+/// the size of the model.
+fn batches<'a, 'b>(meshes: &'a [&'b Arc<Mesh>]) -> Vec<&'a [&'b Arc<Mesh>]> {
+    const TRIANGLES: usize = 4_000_000;
+    let mut batches = Vec::new();
+    let (mut start, mut held) = (0, 0);
+    for (i, mesh) in meshes.iter().enumerate() {
+        if held > 0 && held + mesh.triangle_count() > TRIANGLES {
+            batches.push(&meshes[start..i]);
+            (start, held) = (i, 0);
+        }
+        held += mesh.triangle_count();
+    }
+    if start < meshes.len() {
+        batches.push(&meshes[start..]);
+    }
+    batches
+}
+
+unsafe fn upload_mesh(gl: &glow::Context, mesh: &Arc<Mesh>, data: &MeshData) -> Result<GpuMesh, String> {
     let vao = gl.create_vertex_array()?;
     gl.bind_vertex_array(Some(vao));
     let vbo = gl.create_buffer()?;
     gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(&data), glow::STATIC_DRAW);
+    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(&data.vertices), glow::STATIC_DRAW);
     let stride = (VERTEX_FLOATS * 4) as i32;
     for (location, size, offset) in [(0u32, 3, 0), (1, 3, 12), (2, 2, 24), (3, 4, 32)] {
         gl.enable_vertex_attrib_array(location);
         gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, stride, offset);
     }
     let mut buffers = vec![vbo];
-    let (count, indexed) = match indices {
-        Some(indices) => {
-            let ebo = gl.create_buffer()?;
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes_of(&indices), glow::STATIC_DRAW);
-            buffers.push(ebo);
-            (indices.len() as i32, true)
-        }
-        // Each vertex is VERTEX_FLOATS long: dividing by eight drew half as
-        // many again as there are, off the end of the buffer.
-        None => ((data.len() / VERTEX_FLOATS) as i32, false),
-    };
+    if let Some(indices) = &data.indices {
+        let ebo = gl.create_buffer()?;
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes_of(indices), glow::STATIC_DRAW);
+        buffers.push(ebo);
+    }
     gl.bind_vertex_array(None);
 
-    // The wireframe's lines: every edge once, over the same vertices.
-    let edges = edge_indices(mesh, count as usize, indexed);
     let edge_vao = gl.create_vertex_array()?;
     gl.bind_vertex_array(Some(edge_vao));
     gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
@@ -2680,35 +2754,32 @@ unsafe fn upload_mesh(gl: &glow::Context, mesh: &Arc<Mesh>) -> Result<GpuMesh, S
     gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
     let edge_buffer = gl.create_buffer()?;
     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(edge_buffer));
-    gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes_of(&edges), glow::STATIC_DRAW);
+    gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes_of(&data.edges), glow::STATIC_DRAW);
     buffers.push(edge_buffer);
     gl.bind_vertex_array(None);
 
-    // The model's own edges: a CAD part's B-rep edges, or a mesh's creases
-    // and borders when it brought none.
-    let lines = if mesh.edge_lines.len() >= 2 {
-        mesh.edge_lines.clone()
-    } else {
-        tequila_scene::measure::FeatureEdges::of(mesh).segments(mesh)
-    };
-    let line_data: Vec<f32> = lines.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
     let model_vao = gl.create_vertex_array()?;
     gl.bind_vertex_array(Some(model_vao));
     let model_buffer = gl.create_buffer()?;
     gl.bind_buffer(glow::ARRAY_BUFFER, Some(model_buffer));
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(&line_data), glow::STATIC_DRAW);
+    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(&data.lines), glow::STATIC_DRAW);
     gl.enable_vertex_attrib_array(0);
     gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, 0);
     buffers.push(model_buffer);
     gl.bind_vertex_array(None);
     gl.bind_buffer(glow::ARRAY_BUFFER, None);
-    let mut low = Vec3::splat(f32::INFINITY);
-    let mut high = Vec3::splat(f32::NEG_INFINITY);
-    for p in &mesh.positions {
-        low = low.min(*p);
-        high = high.max(*p);
-    }
-    Ok(GpuMesh { bounds: (low, high), vao, buffers, count, indexed, edge_vao, edge_count: edges.len() as i32, model_vao, model_count: (lines.len() / 2 * 2) as i32, _mesh: mesh.clone() })
+    Ok(GpuMesh {
+        bounds: data.bounds,
+        vao,
+        buffers,
+        count: data.count() as i32,
+        indexed: data.indices.is_some(),
+        edge_vao,
+        edge_count: data.edges.len() as i32,
+        model_vao,
+        model_count: (data.lines.len() / 6 * 2) as i32,
+        _mesh: mesh.clone(),
+    })
 }
 
 /// Every edge of a mesh once, as pairs of indices into its vertex data: an
@@ -3265,6 +3336,49 @@ mod tests {
         scene.instances.truncate(1);
         assert!(shadow_footprint(&scene).is_none(), "nothing to catch it");
         assert!(shadow_footprint(&standing(Vec3::splat(1.0), 0.0, 5.0)).is_none(), "five heights up");
+    }
+
+    /// A model's meshes are laid out side by side in runs the card's memory
+    /// can follow: every one once, in order, and as it is laid out alone.
+    #[test]
+    fn meshes_laid_out_side_by_side_are_what_they_are_alone() {
+        use tequila_core::math::vec3;
+        let strip = |n: usize| {
+            let positions = (0..n + 2).map(|i| vec3(i as f32, (i % 2) as f32, 0.1 * n as f32)).collect();
+            let mut mesh = Mesh::new(positions, (0..n as u32).flat_map(|i| [i, i + 1, i + 2]).collect());
+            if n % 3 != 0 {
+                mesh.normals = vec![Vec3::Z; n + 2];
+            }
+            Arc::new(mesh)
+        };
+        let meshes: Vec<_> = (0..40).map(|i| strip(1 + i * 137)).collect();
+        let meshes: Vec<_> = meshes.iter().collect();
+        assert!(meshes.iter().map(|m| m.triangle_count()).sum::<usize>() > SIDE_BY_SIDE_TRIANGLES);
+        let together = mesh_data_of(&meshes);
+        assert_eq!(together.len(), meshes.len());
+        for (mesh, data) in meshes.iter().zip(&together) {
+            let alone = mesh_data(mesh);
+            assert_eq!(data.vertices, alone.vertices);
+            assert_eq!(data.indices, alone.indices);
+            assert_eq!(data.edges, alone.edges);
+            // The same lines, in no order: creases are found in a hash set.
+            let lines = |data: &MeshData| {
+                let mut lines: Vec<[u32; 6]> = data.lines.chunks_exact(6).map(|l| std::array::from_fn(|i| l[i].to_bits())).collect();
+                lines.sort_unstable();
+                lines
+            };
+            assert_eq!(lines(data), lines(&alone));
+            assert_eq!(data.bounds, alone.bounds);
+            assert_eq!(data.count(), mesh.triangle_count() * 3);
+        }
+
+        assert!(batches(&[]).is_empty());
+        let million = strip(1_500_000);
+        let small = strip(1);
+        let model = [&small, &million, &million, &small, &million, &million, &million];
+        let runs = batches(&model);
+        assert_eq!(runs.iter().map(|run| run.len()).collect::<Vec<_>>(), [4, 2, 1]);
+        assert!(runs.concat().iter().zip(&model).all(|(a, b)| Arc::ptr_eq(a, b)), "a mesh was left out or moved");
     }
 
     #[test]

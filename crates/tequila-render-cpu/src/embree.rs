@@ -180,92 +180,32 @@ impl EmbreeIntersector {
         } != 0;
 
         // ---- Bottom level: one scene per unique mesh -------------------
-        let mut mesh_scenes: Vec<Option<Arc<RawScene>>> = vec![None; scene.meshes.len()];
-
-        let built: std::collections::HashMap<*const Mesh, &Arc<RawScene>> = previous
+        let built: std::collections::HashMap<usize, &Arc<RawScene>> = previous
             .iter()
             .flat_map(|p| p.scene.meshes.iter().zip(&p.mesh_scenes))
-            .filter_map(|(mesh, built)| Some((Arc::as_ptr(mesh), built.as_ref()?)))
+            .filter_map(|(mesh, built)| Some((Arc::as_ptr(mesh) as usize, built.as_ref()?)))
             // An Embree scene can only go into another of its own device.
             .filter(|(_, built)| Arc::ptr_eq(&built._device, device))
             .collect();
-
-        for (mesh_index, mesh) in scene.meshes.iter().enumerate() {
-            if let Some(kept) = built.get(&Arc::as_ptr(mesh)) {
-                mesh_scenes[mesh_index] = Some((*kept).clone());
-                continue;
-            }
-            if let Some(fibres) = &mesh.fibres {
-                if fibres.segment_count() > 0 {
-                    mesh_scenes[mesh_index] = Some(Arc::new(fibre_scene(device, fibres, masks)?));
-                }
-                continue;
-            }
-            if mesh.triangle_count() == 0 {
-                continue;
-            }
-            let buffers = Arc::new(VertexBuffers {
-                positions: mesh
-                    .positions
-                    .iter()
-                    .map(|p| [p.x, p.y, p.z, 0.0])
-                    .collect(),
-                indices: mesh.indices.clone(),
-            });
-
-            // SAFETY: every pointer handed to Embree below points into
-            // `buffers`, which is moved into the returned `RawScene` and so
-            // outlives the Embree scene.
-            unsafe {
-                let blas = sys::rtcNewScene(device.raw());
-                if blas.is_null() {
-                    return Err("failed to create an Embree scene".into());
-                }
-                sys::rtcSetSceneBuildQuality(blas, sys::RTC_BUILD_QUALITY_HIGH);
-
-                let geom = sys::rtcNewGeometry(device.raw(), sys::RTC_GEOMETRY_TYPE_TRIANGLE);
-                sys::rtcSetSharedGeometryBuffer(
-                    geom,
-                    sys::RTC_BUFFER_TYPE_VERTEX,
-                    0,
-                    sys::RTC_FORMAT_FLOAT3,
-                    buffers.positions.as_ptr().cast(),
-                    0,
-                    std::mem::size_of::<[f32; 4]>(),
-                    buffers.positions.len(),
-                );
-                sys::rtcSetSharedGeometryBuffer(
-                    geom,
-                    sys::RTC_BUFFER_TYPE_INDEX,
-                    0,
-                    sys::RTC_FORMAT_UINT3,
-                    buffers.indices.as_ptr().cast(),
-                    0,
-                    std::mem::size_of::<[u32; 3]>(),
-                    mesh.triangle_count(),
-                );
-                if masks {
-                    // Embree 4's default is 1, not every bit.
-                    sys::rtcSetGeometryMask(geom, u32::MAX);
-                }
-                sys::rtcCommitGeometry(geom);
-                sys::rtcAttachGeometry(blas, geom);
-                // Embree refcounts geometries; the scene holds the reference
-                // from here on, so drop ours.
-                sys::rtcReleaseGeometry(geom);
-                sys::rtcCommitScene(blas);
-
-                if let Some(code) = device.take_error() {
-                    sys::rtcReleaseScene(blas);
-                    return Err(format!("Embree error {code} while building a mesh BVH"));
-                }
-
-                mesh_scenes[mesh_index] = Some(Arc::new(RawScene {
-                    handle: blas,
-                    _device: device.clone(),
-                    _buffers: vec![buffers],
-                    _children: Vec::new(),
-                }));
+        let kept = |mesh: &Arc<Mesh>| built.get(&(Arc::as_ptr(mesh) as usize)).map(|&scene| scene.clone());
+        // The small meshes side by side, a core each: Embree shares out the
+        // build of a big mesh and works through a small one on one core, so
+        // a model of thousands of small parts used one core of all there
+        // are. The big ones after, one at a time, each with every core and
+        // no more than one's working memory.
+        use rayon::prelude::*;
+        let mut mesh_scenes = scene
+            .meshes
+            .par_iter()
+            .map(|mesh| match kept(mesh) {
+                Some(scene) => Ok(Some(scene)),
+                None if mesh.triangle_count() > SHARED_OUT_TRIANGLES => Ok(None),
+                None => mesh_scene(device, mesh, masks),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        for (mesh, slot) in scene.meshes.iter().zip(&mut mesh_scenes) {
+            if slot.is_none() && mesh.triangle_count() > SHARED_OUT_TRIANGLES {
+                *slot = mesh_scene(device, mesh, masks)?;
             }
         }
 
@@ -574,6 +514,78 @@ impl EmbreeIntersector {
             id: 0,
             flags: 0,
         }
+    }
+}
+
+/// A mesh with more triangles than this is built by itself, on every core
+/// (see [`EmbreeIntersector::build_from`]).
+const SHARED_OUT_TRIANGLES: usize = 100_000;
+
+/// The BVH of one mesh, over its fibres if it has them; `None` for one with
+/// nothing to meet.
+fn mesh_scene(device: &Arc<Device>, mesh: &Mesh, masks: bool) -> Result<Option<Arc<RawScene>>, String> {
+    if let Some(fibres) = &mesh.fibres {
+        if fibres.segment_count() == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(Arc::new(fibre_scene(device, fibres, masks)?)));
+    }
+    if mesh.triangle_count() == 0 {
+        return Ok(None);
+    }
+    let buffers = Arc::new(VertexBuffers {
+        positions: mesh.positions.iter().map(|p| [p.x, p.y, p.z, 0.0]).collect(),
+        indices: mesh.indices.clone(),
+    });
+
+    // SAFETY: every pointer handed to Embree below points into `buffers`,
+    // which is moved into the returned `RawScene` and so outlives the Embree
+    // scene. Scenes of one device may be built on several threads at once,
+    // and the error read back is this thread's own.
+    unsafe {
+        let blas = sys::rtcNewScene(device.raw());
+        if blas.is_null() {
+            return Err("failed to create an Embree scene".into());
+        }
+        sys::rtcSetSceneBuildQuality(blas, sys::RTC_BUILD_QUALITY_HIGH);
+
+        let geom = sys::rtcNewGeometry(device.raw(), sys::RTC_GEOMETRY_TYPE_TRIANGLE);
+        sys::rtcSetSharedGeometryBuffer(
+            geom,
+            sys::RTC_BUFFER_TYPE_VERTEX,
+            0,
+            sys::RTC_FORMAT_FLOAT3,
+            buffers.positions.as_ptr().cast(),
+            0,
+            std::mem::size_of::<[f32; 4]>(),
+            buffers.positions.len(),
+        );
+        sys::rtcSetSharedGeometryBuffer(
+            geom,
+            sys::RTC_BUFFER_TYPE_INDEX,
+            0,
+            sys::RTC_FORMAT_UINT3,
+            buffers.indices.as_ptr().cast(),
+            0,
+            std::mem::size_of::<[u32; 3]>(),
+            mesh.triangle_count(),
+        );
+        if masks {
+            // Embree 4's default is 1, not every bit.
+            sys::rtcSetGeometryMask(geom, u32::MAX);
+        }
+        sys::rtcCommitGeometry(geom);
+        sys::rtcAttachGeometry(blas, geom);
+        // Embree refcounts geometries; the scene holds the reference from
+        // here on, so drop ours.
+        sys::rtcReleaseGeometry(geom);
+        sys::rtcCommitScene(blas);
+
+        if let Some(code) = device.take_error() {
+            sys::rtcReleaseScene(blas);
+            return Err(format!("Embree error {code} while building a mesh BVH"));
+        }
+        Ok(Some(Arc::new(RawScene { handle: blas, _device: device.clone(), _buffers: vec![buffers], _children: Vec::new() })))
     }
 }
 
@@ -1274,6 +1286,41 @@ mod tests {
             Spectrum::splat(0.9),
             "the intersector kept the old snapshot"
         );
+    }
+
+    /// Many small meshes are built side by side and big ones by themselves,
+    /// and each instance still gets its own mesh's BVH.
+    #[test]
+    fn meshes_built_side_by_side_keep_their_places() {
+        let device = Device::shared().expect("Embree");
+        // A sheet one unit across at height `z`, in `n` by `n` squares.
+        let sheet = |n: usize, z: f32| {
+            let at = |i: usize| i as f32 / n as f32;
+            let positions = (0..=n).flat_map(|y| (0..=n).map(move |x| vec3(at(x), at(y), z))).collect();
+            let indices = (0..n)
+                .flat_map(|y| (0..n).map(move |x| (y * (n + 1) + x) as u32))
+                .flat_map(|a| { let b = a + n as u32 + 1; [a, a + 1, b + 1, a, b + 1, b] })
+                .collect();
+            Mesh::new(positions, indices)
+        };
+        let big = |i: usize| i % 100 == 50;
+        let meshes: Vec<Mesh> = (0..300).map(|i| sheet(if big(i) { 230 } else { 1 + i % 7 }, i as f32 * 0.01)).collect();
+        assert!(meshes[50].triangle_count() > SHARED_OUT_TRIANGLES);
+        let instances = (0..300)
+            .map(|i| {
+                let mut instance = Instance::new(InstanceId(i), MeshId(i), MaterialId(0));
+                instance.transform = Transform::translation(vec3(2.0 * i as f32, 0.0, 0.0));
+                instance
+            })
+            .collect();
+        let intersector = EmbreeIntersector::build(&device, scene_with(meshes, instances)).unwrap();
+        for i in 0..300u32 {
+            // Inside a triangle of every sheet, not on a line between two.
+            let ray = Ray::new(vec3(2.0 * i as f32 + 0.31, 0.572, 9.0), vec3(0.0, 0.0, -1.0));
+            let hit = intersector.intersect(&ray).expect("each part is there");
+            assert_eq!(hit.instance, InstanceId(i));
+            assert!((hit.position.z - i as f32 * 0.01).abs() < 1e-4, "part {i} has another's mesh: {:?}", hit.position);
+        }
     }
 
     /// Hiding a part, or bringing one in, builds the top level again and
