@@ -226,7 +226,7 @@ def render_set(cli, engine, device, samples, out, kinds, limit, log, every=True,
     if 'studios' in kinds:
         headphones = SAMPLES_DIR / 'Headphones.tequila'
         with tequila.open(headphones, cli=cli, args=args) as session:
-            studios = session.studios().list()
+            studios = session.studios.list()
             studios = studios.get('studios', studios) if isinstance(studios, dict) else studios
             for studio in studios[:limit]:
                 sid = studio.get('id') if isinstance(studio, dict) else studio
@@ -236,7 +236,7 @@ def render_set(cli, engine, device, samples, out, kinds, limit, log, every=True,
                 started = time.time()
                 try:
                     session.open_project(headphones, discard=True)
-                    session.studios().apply(sid)
+                    session.studios.apply(sid)
                     session.render(out / rel, width=960, height=540, samples=samples)
                     record(rel, 'studios', str(sid), started)
                 except tequila.TequilaError as error:

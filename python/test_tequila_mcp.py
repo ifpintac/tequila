@@ -1,5 +1,6 @@
 import base64
 import difflib
+import inspect
 import io
 import json
 import socketserver
@@ -10,6 +11,7 @@ import threading
 import unittest
 from pathlib import Path
 
+import tequila
 import tequila_mcp
 from tequila_mcp import Bridge, handle, serve, TOOLS
 
@@ -300,6 +302,36 @@ class BridgeTests(unittest.TestCase):
         result = handle(bridge, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'tequila_scene'}})['result']
         self.assertTrue(result['isError'])
         self.assertIn('open', result['content'][0]['text'])
+
+
+class ClientTests(unittest.TestCase):
+    """The Python client itself, as its documentation has scripts call it."""
+
+    def setUp(self):
+        self.app = FakeTequila()
+
+    def tearDown(self):
+        self.app.close()
+
+    def test_studios_and_help_are_called_as_documented(self):
+        # `help` was once put between `studios` and its @property, and took it.
+        with tequila.Client(self.app.discovery) as fs:
+            fs.studios.apply('product-studio-medium', front='-z')
+            fs.help('scene.set_visibility')
+            fs.help()
+        studio, one, every = self.app.received[1:]
+        self.assertEqual((studio['op'], studio['action'], studio['preset'], studio['front']),
+                         ('studio_preset', 'apply', 'product-studio-medium', '-z'))
+        self.assertEqual((one['op'], one['command']), ('help', 'scene.set_visibility'))
+        self.assertEqual(every['op'], 'help')
+        self.assertNotIn('command', every)
+
+    def test_a_property_takes_nothing(self):
+        # One that does was meant to be called, and has a neighbour's decorator.
+        for kind in vars(tequila).values():
+            for name, member in vars(kind).items() if isinstance(kind, type) else ():
+                if isinstance(member, property):
+                    self.assertEqual(list(inspect.signature(member.fget).parameters), ['self'], f'{kind.__name__}.{name}')
 
 
 class RestrictedTests(unittest.TestCase):
