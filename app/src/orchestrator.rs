@@ -3735,6 +3735,101 @@ mod tests {
         assert_eq!(view.renewals(), 2, "the delete went into the running session");
     }
 
+    /// Hiding a part, showing it and undoing either change Cycles' scene in
+    /// place, on the session there is: the scene translated again took most
+    /// of a second on 2,000 parts, and a card with memory of its own had a
+    /// new session made for it first. What the session still holds of the
+    /// hidden parts is let go as a deleted part's is, by a session made
+    /// afresh when the scene is next translated. Skipped where Cycles is not
+    /// installed (`TEQUILA_CYCLES`).
+    #[test]
+    fn parts_hidden_and_shown_stay_in_the_running_cycles_session() {
+        if let Err(why) = tequila_render_cycles::available() {
+            eprintln!("skipped: {why}");
+            return;
+        }
+        use tequila_core::math::{vec3, Transform};
+        use tequila_core::spectrum::Spectrum;
+        use tequila_materials::material_type::MaterialType;
+        use tequila_render_core::material::Material;
+        use tequila_scene::command::Command;
+        use tequila_scene::material::MaterialDefinition;
+        let plastic = |name: &str, r: f32, b: f32| MaterialDefinition::new(name, MaterialType::Plastic, Material::plastic(Spectrum { r, g: 0.1, b }, 0.3));
+        let ball = |x: f32, material: usize| (tequila_scene::demo::uv_sphere(0.5, 32, 16), Transform::translation(vec3(x, 0.5, 0.0)), material);
+        let document = tequila_scene::demo::document_of(vec![plastic("Red", 0.8, 0.1), plastic("Blue", 0.1, 0.8)], &[ball(-1.2, 0), ball(0.0, 1), ball(1.2, 0)]);
+        let parts: Vec<_> = document.tree.iter().filter(|n| n.mesh().is_some()).map(|n| n.id).collect();
+        let mut project = crate::project::Project::with_document(document, Arc::new(tequila_scene::demo::studio_environment()));
+
+        let mut view = crate::cycles_view::CyclesView::new(tequila_scene::render::RenderEngine::CyclesCpu).expect("a Cycles session");
+        view.renew_on_new_parts = true;
+        let mut req = request();
+        (req.width, req.height) = (64, 48);
+        req.camera = Camera::look_at(Vec3 { x: 0.0, y: 1.0, z: 5.0 }, Vec3 { x: 0.0, y: 0.5, z: 0.0 }, Vec3::Y);
+        req.engine = tequila_scene::render::RenderEngine::CyclesCpu;
+        let mut framebuffer = tequila_render_core::framebuffer::Framebuffer::new(64, 48);
+        // Synced, and a picture of the view at its size: which instances are
+        // in it, by how many pixels each has.
+        let mut shown = |view: &mut crate::cycles_view::CyclesView, project: &crate::project::Project| {
+            req.scene = project.scene();
+            req.scene_generation += 1;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !view.sync(&req).expect("synced") {
+                assert!(Instant::now() < deadline, "Cycles never took the change");
+                view.take_frame(&mut framebuffer);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            loop {
+                view.sync(&req).expect("synced");
+                if view.take_frame(&mut framebuffer).is_some_and(|frame| frame.samples >= 4 && frame.width == 64) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Cycles never drew the change");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            parts
+                .iter()
+                .map(|part| match project.mapping().instance_of(*part) {
+                    Some(instance) => framebuffer.pixels().iter().filter(|pixel| pixel.first_instance == instance.0).count(),
+                    None => 0,
+                })
+                .collect::<Vec<usize>>()
+        };
+
+        let all = shown(&mut view, &project);
+        assert!(all.iter().all(|&pixels| pixels > 20), "every ball is in the picture: {all:?}");
+        let made = (view.translations(), view.renewals());
+
+        project.apply(Command::set_visibility(parts[0], false)).expect("hidden");
+        let hidden = shown(&mut view, &project);
+        assert_eq!(hidden[0], 0, "the hidden ball is still there: {hidden:?}");
+        assert_eq!(hidden[1..], all[1..], "the others moved, or are called each other");
+        project.undo();
+        assert_eq!(shown(&mut view, &project), all, "undone, the picture is not the one before");
+        project.redo();
+        assert_eq!(shown(&mut view, &project), hidden, "done again, the picture is not the one before");
+        project.apply(Command::set_visibility_of([parts[1], parts[2]], false)).expect("hidden");
+        project.apply(Command::set_visibility_of(parts.clone(), true)).expect("shown");
+        assert_eq!(shown(&mut view, &project), all, "shown again, the picture is not the one before");
+        assert_eq!((view.translations(), view.renewals()), made, "a part hidden or shown translated the scene again");
+
+        // New light while a part is hidden: the scene is translated again,
+        // and as the session holds a part it no longer has, in a new one.
+        project.apply(Command::set_visibility(parts[0], false)).expect("hidden");
+        shown(&mut view, &project);
+        project.apply(Command::AddLight { parent: None, name: "Lamp".into(), settings: Box::default() }).expect("a lamp");
+        shown(&mut view, &project);
+        assert_eq!((view.translations(), view.renewals()), (made.0 + 1, made.1 + 1), "the hidden ball went in the running session");
+        // And with none hidden since, in the one there is.
+        let lamp = project.document().tree.iter().find(|n| n.light().is_some()).expect("the lamp").id;
+        project.apply(Command::set_transform(lamp, Transform::translation(vec3(0.0, 3.0, 0.0)))).expect("moved");
+        shown(&mut view, &project);
+        assert_eq!((view.translations(), view.renewals()), (made.0 + 2, made.1 + 1), "a lamp moved made a new session");
+        // Deleted, a part is let go at once.
+        project.apply(Command::DeleteNodes { nodes: vec![parts[1]] }).expect("deleted");
+        shown(&mut view, &project);
+        assert_eq!((view.translations(), view.renewals()), (made.0 + 3, made.1 + 2), "the delete went into the running session");
+    }
+
     /// Orbiting a Cycles viewport shows Cycles' pictures as it goes, each a
     /// picture of the view. It showed none until the mouse stopped: every
     /// move restarted Cycles before its picture of the last was made, and the

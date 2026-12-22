@@ -34,7 +34,11 @@ use tequila_texture::projection::{Mapping, Projection as TextureProjection};
 
 use crate::{ffi, Node, Session, Shader};
 
+mod held;
 mod wear;
+
+pub use held::{Held, Plan};
+use held::LookOf;
 
 /// Tequila world (Y up) to Cycles world (Z up): x stays, y becomes z, and z
 /// becomes -y. Row major.
@@ -780,19 +784,13 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
         let matrix = Y_UP_TO_Z_UP * instance.transform.matrix;
         let catches = instance.shadow_catcher.is_some_and(|c| c.shadows) && !occlusion;
         let object = builder.session.object(cycles_mesh, &rows(&matrix), visibility, catches)?;
-        // One more than the instance's id, so a live frame's object pass
-        // names it (0 being nothing).
-        let pass_id = instance.id.0.saturating_add(1) as i32;
-        builder.session.set_int(object, "pass_id", pass_id)?;
+        number(builder.session, object, instance)?;
         // Its scale, for a texture of a real-world size (`Builder::position`):
         // scene units per unit of the part's own space.
         builder.session.set_float3(object, "color", object_colour(instance))?;
         // The number the part says of itself (Object Info's Number), in the
         // object's alpha, which nothing else reads.
         builder.session.set_float(object, "alpha", instance.number)?;
-        // Object Info's Random, as Tequila's renderer draws it.
-        let random_id = SceneSnapshot::object_random_id(instance.id.index());
-        builder.session.set_int(object, "random_id", random_id as i32)?;
         if instance.holdout {
             builder.session.set_bool(object, "use_holdout", true)?;
         }
@@ -1060,6 +1058,15 @@ fn conductor_colours(ior: &tequila_materials::fresnel::ComplexIor) -> (Spectrum,
     (f0, Spectrum { r: tint(f82.r, f0.r), g: tint(f82.g, f0.g), b: tint(f82.b, f0.b) })
 }
 
+/// Tell `object` which of the scene's instances it is.
+fn number(session: &mut Session, object: Node, instance: &tequila_render_core::scene::Instance) -> Result<(), String> {
+    // One more than the instance's id, so a live frame's object pass names
+    // it (0 being nothing).
+    session.set_int(object, "pass_id", instance.id.0.saturating_add(1) as i32)?;
+    // Object Info's Random, as Tequila's renderer draws it.
+    session.set_int(object, "random_id", SceneSnapshot::object_random_id(instance.id.index()) as i32)
+}
+
 /// Whether `old` and `new` show the same things under the same light, apart
 /// from their materials and where their parts are: the same meshes (by
 /// pointer, as the snapshot builder shares an unchanged one), lights, world
@@ -1078,11 +1085,16 @@ fn same_stage(old: &SceneSnapshot, new: &SceneSnapshot, moves: bool) -> bool {
                 && ((moves && a.shadow_catcher.is_none()) || a.transform == b.transform)
                 && a.light_proxy == b.light_proxy
         })
-        // By what they hold: every snapshot builds its light set anew, and a
-        // comparison by pointer took every edit for new lighting - a dragged
-        // part, and every step of a label being resized, translated the whole
-        // scene again, meshes and all.
-        && (std::sync::Arc::ptr_eq(&old.lights, &new.lights) || old.lights.lights() == new.lights.lights())
+        && same_surroundings(old, new)
+}
+
+/// Whether `old` and `new` have the same lights, world and background.
+fn same_surroundings(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
+    // The lights by what they hold: every snapshot builds its light set anew,
+    // and a comparison by pointer took every edit for new lighting - a
+    // dragged part, and every step of a label being resized, translated the
+    // whole scene again, meshes and all.
+    (std::sync::Arc::ptr_eq(&old.lights, &new.lights) || old.lights.lights() == new.lights.lights())
         && std::sync::Arc::ptr_eq(&old.environment, &new.environment)
         && std::mem::discriminant(&old.background) == std::mem::discriminant(&new.background)
         && match (&old.background, &new.background) {
@@ -1262,27 +1274,11 @@ fn changed_materials_of(old: &SceneSnapshot, new: &SceneSnapshot) -> Option<Vec<
     if old.materials.len() != new.materials.len() || old.programs.len() != new.programs.len() || old.bumps.len() != new.bumps.len() {
         return None;
     }
-    fn same<T>(a: Option<&std::sync::Arc<T>>, b: Option<&std::sync::Arc<T>>) -> bool {
-        match (a, b) {
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-    let same_textures = std::sync::Arc::ptr_eq(&old.textures, &new.textures) || old.textures.same_as(&new.textures);
-    let changed = (0..new.materials.len())
-        .filter(|&i| {
-            let program = new.programs.get(i).and_then(|p| p.as_ref());
-            old.materials[i] != new.materials[i]
-                || !same(old.programs.get(i).and_then(|p| p.as_ref()), program)
-                || !same(old.bumps.get(i).and_then(|b| b.as_ref()), new.bumps.get(i).and_then(|b| b.as_ref()))
-                || (!same_textures
-                    && program.is_some_and(|program| {
-                        program.requirements.textures.iter().any(|id| !old.textures.same_entry(&new.textures, *id))
-                    }))
-        })
-        .collect();
-    Some(changed)
+    let same = |i: usize| match (LookOf::of(old, i), LookOf::of(new, i)) {
+        (Some(a), Some(b)) => a.same(&b),
+        _ => false,
+    };
+    Some((0..new.materials.len()).filter(|&i| !same(i)).collect())
 }
 
 /// Build the shaders of materials `changed` again in place, as `scene` has
@@ -1306,16 +1302,7 @@ pub fn update_materials(
     if !session.can_reopen() || changed.iter().any(|&i| i >= shaders.len()) {
         return Ok(false);
     }
-    // A clear solid modelled as several parts has a shader of its own
-    // (`solids`), built from its parts' materials: changed, the scene is
-    // translated again.
-    let joined = |material: usize| {
-        scene.instances.iter().enumerate().any(|(index, instance)| {
-            instance.material.index() == material
-                && scene.instances.iter().enumerate().filter(|(j, _)| scene.solid(tequila_core::ids::InstanceId(*j as u32)) == scene.solid(tequila_core::ids::InstanceId(index as u32))).count() > 1
-        })
-    };
-    if changed.iter().any(|&material| joined(material)) {
+    if changed.iter().any(|&material| wears_a_joined_solid(scene, material)) {
         return Ok(false);
     }
     let mut out = Translation::default();
@@ -1340,6 +1327,16 @@ pub fn update_materials(
         eprintln!("Cycles: {warning}");
     }
     Ok(true)
+}
+
+/// Whether a clear solid modelled as several parts wears `material`: it has a
+/// shader of its own (`solids`), built from its parts' materials, and the
+/// scene is translated again when one of them changes.
+fn wears_a_joined_solid(scene: &SceneSnapshot, material: usize) -> bool {
+    let solid = |index: usize| scene.solid(tequila_core::ids::InstanceId(index as u32));
+    scene.instances.iter().enumerate().any(|(index, instance)| {
+        instance.material.index() == material && (0..scene.instances.len()).filter(|&j| solid(j) == solid(index)).count() > 1
+    })
 }
 
 /// Keep a live view's kernels for shaders that trace rays of their own -
@@ -1371,10 +1368,12 @@ pub fn keep_raytrace_kernels(session: &mut Session) -> Result<(), String> {
     Ok(())
 }
 
-/// Place the objects of an earlier translation where `scene` has them.
+/// Place the objects of an earlier translation where `scene` has them. Not
+/// the floors, which only a new scene moves: a ground fitted again after a
+/// part was hidden is the one sent, scaled ([`Held`]).
 pub fn move_objects(session: &mut Session, scene: &SceneSnapshot, objects: &[Option<Node>]) -> Result<(), String> {
     for (instance, object) in scene.instances.iter().zip(objects) {
-        if let Some(object) = object {
+        if let Some(object) = object.as_ref().filter(|_| instance.shadow_catcher.is_none()) {
             let matrix = Y_UP_TO_Z_UP * instance.transform.matrix;
             session.set_transform(*object, "tfm", &rows(&matrix))?;
             // Its scale with it, which textures of a real-world size read: a

@@ -71,9 +71,7 @@ pub fn attributes(scene: &SceneSnapshot) -> HashMap<usize, Outside> {
         let (Some(mesh), Some(material)) = (scene.meshes.get(instance.mesh.index()), scene.materials.get(instance.material.index())) else {
             continue;
         };
-        // A clear solid: something a path is inside once it is through the
-        // surface. A thin wall is a pane, never a medium.
-        if mesh.fibres.is_some() || material.geometry_thin_walled || material.transmission_weight < 0.5 {
+        if !clear(mesh, material) {
             continue;
         }
         let world: Vec<Vec3> = mesh.positions.iter().map(|p| instance.transform.matrix.transform_point(*p)).collect();
@@ -138,6 +136,33 @@ pub fn attributes(scene: &SceneSnapshot) -> HashMap<usize, Outside> {
         }
     }
     out
+}
+
+/// Whether a part may be a clear solid: something a path is inside once it is
+/// through the surface. A thin wall is a pane, never a medium.
+fn clear(mesh: &tequila_render_core::scene::Mesh, material: &tequila_materials::openpbr::Material) -> bool {
+    mesh.fibres.is_none() && !material.geometry_thin_walled && material.transmission_weight >= 0.5
+}
+
+/// Whether one of `parts` may meet another clear part as [`attributes`] has
+/// it, by the boxes around them alone: hidden or shown, what the other is
+/// sent with changes.
+pub fn any_may_meet(scene: &SceneSnapshot, parts: &[usize]) -> bool {
+    let boxes: Vec<(usize, Bounds)> = scene
+        .instances
+        .iter()
+        .enumerate()
+        .filter(|(_, instance)| !instance.light_proxy && instance.shadow_catcher.is_none())
+        .filter_map(|(index, instance)| {
+            let (mesh, material) = (scene.meshes.get(instance.mesh.index())?, scene.materials.get(instance.material.index())?);
+            clear(mesh, material).then(|| {
+                let bounds = mesh.bounds().transformed(&instance.transform);
+                (index, Bounds { lo: bounds.min, hi: bounds.max })
+            })
+        })
+        .collect();
+    let parts: std::collections::HashSet<usize> = parts.iter().copied().collect();
+    boxes.iter().filter(|(index, _)| parts.contains(index)).any(|(index, a)| boxes.iter().any(|(other, b)| other != index && a.overlaps(b)))
 }
 
 /// `mesh` with every edge longer than `longest` split at its middle,
