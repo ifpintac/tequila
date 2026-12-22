@@ -389,6 +389,75 @@ pub fn demo_document_sized(material: DemoMaterial, roughness: f32, radius: f32) 
     document
 }
 
+/// A small assembly to take apart: a base with a lid on it and a part
+/// beside it, and a knob - a sub-assembly of a cap and a stem, turned a
+/// quarter and doubled in size - on the other side; and a light, which is
+/// no part of it. A few centimetres across, as a product is. For exploded
+/// views and anything else that needs parts in a tree.
+pub fn small_assembly() -> crate::SceneDocument {
+    use crate::command::{reserve_keys, Command, ImportPayload};
+    use crate::material::MaterialDefinition;
+    use crate::tree::{NodeKind, SceneNode};
+    use crate::CommandBus;
+
+    let mut document = crate::SceneDocument::new();
+    let mut bus = CommandBus::new();
+    let radii = [0.03, 0.02, 0.015, 0.006, 0.004];
+    let (meshes, materials, ids) = reserve_keys(&document, radii.len(), 1, 7);
+    let material = DemoMaterial::Plastic;
+    let part = |index: usize, name: &str, mesh: usize, parent: usize, at: Vec3| {
+        let mut node = SceneNode::new(ids[index], name, NodeKind::Part { mesh: meshes[mesh] });
+        node.parent = Some(ids[parent]);
+        node.transform = Transform::translation(at);
+        node.material = Some(materials[0]);
+        node
+    };
+    let mut assembly = SceneNode::new(ids[0], "Assembly", NodeKind::Group);
+    assembly.children = vec![ids[1], ids[2], ids[3], ids[4]];
+    let base = part(1, "Base", 0, 0, vec3(0.0, 0.03, 0.0));
+    let lid = part(2, "Lid", 1, 0, vec3(0.0, 0.07, 0.0));
+    let left = part(3, "Left", 2, 0, vec3(-0.05, 0.03, 0.0));
+    let mut knob = SceneNode::new(ids[4], "Knob", NodeKind::Group);
+    knob.parent = Some(ids[0]);
+    knob.children = vec![ids[5], ids[6]];
+    knob.transform = Transform::from_matrix(
+        tequila_core::math::Mat4::translation(vec3(0.05, 0.03, 0.0))
+            * tequila_core::math::Mat4::rotation(Vec3::Z, std::f32::consts::FRAC_PI_2)
+            * tequila_core::math::Mat4::scale(Vec3::splat(2.0)),
+    )
+    .expect("the knob's transform inverts");
+    let cap = part(5, "Cap", 3, 4, vec3(0.0, 0.0, 0.0));
+    let stem = part(6, "Stem", 4, 4, vec3(0.006, 0.0, 0.0));
+    bus.apply(
+        &mut document,
+        Command::Import {
+            payload: Box::new(ImportPayload {
+                meshes: meshes.iter().zip(radii).map(|(&key, radius)| (key, to_document_mesh(&uv_sphere(radius, 24, 12)))).collect(),
+                textures: Vec::new(),
+                materials: vec![(materials[0], MaterialDefinition::new(material.label(), material.material_type(), material.build(0.3)))],
+                nodes: vec![assembly, base, lid, left, knob, cap, stem],
+                roots: vec![ids[0]],
+            }),
+        },
+    )
+    .expect("the assembly is well formed");
+    bus.apply(
+        &mut document,
+        Command::AddLight { parent: None, name: "Key".into(), settings: Box::new(crate::lighting::LightSettings::default()) },
+    )
+    .expect("a light");
+    // Looking at it from the front and above, with room round it for its
+    // parts to come apart.
+    let mut view = document.cameras.active().clone();
+    view.camera = crate::bench::product_camera(&document, 4.0 / 3.0);
+    view.camera.set_vertical_fov(1.0, 4.0 / 3.0);
+    view.target = crate::snapshot::visible_bounds(&document).center();
+    let index = document.cameras.active_index();
+    bus.apply(&mut document, Command::SetCamera { index, camera: Box::new(view) }).expect("a camera");
+    document.meta.name = "Small assembly".into();
+    document
+}
+
 /// The renderer's mesh in the document's layout.
 ///
 /// The demo geometry is built in the renderer's form because that is what

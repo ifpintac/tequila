@@ -47,7 +47,7 @@ Every word of `search` must match: try fewer if nothing comes back. Wrong colour
 | Colourways, saved set-ups (Snapshots), a configurator, a whole studio at once | `variants` |
 | A render: quick or final, size, format, transparent background, layers, every view | `rendering` |
 | Brighter, more contrast, warmer, a vignette, a filmic look | `image` |
-| A turntable or a 360-degree spin | `animation` |
+| A turntable, a 360-degree spin or an exploded view | `animation` |
 | A model that came in too big, as one lump, faceted, lying down or with parts missing | `fixing` |
 | A file brought in, updated from its file, saved, or exported (glTF, USD, AR, web) | `files` |
 | A button, panel, batch job or automation inside Tequila | `plugins` |

@@ -1594,3 +1594,54 @@ fn a_relative_texture_path_is_found_beside_the_project() {
     assert_eq!(tequila_format::load(&project).unwrap().document.textures.get(id).unwrap().path, absolute);
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// An exploded view is saved with its moves and keys, and a product saved
+/// while apart opens apart and still goes back together exactly: the
+/// amount shown and the moves it was shown with are saved with it. Saved
+/// twice, the bytes are the same.
+#[test]
+fn an_exploded_view_and_a_product_saved_apart_reopen_as_they_were() {
+    use tequila_scene::animation::{parts_to_explode, plan_moves, Animation, Direction};
+    let mut document = tequila_scene::demo::small_assembly();
+    let assembled: Vec<_> = document.tree.iter().map(|n| (n.id, n.transform)).collect();
+    let moves = plan_moves(&document, &parts_to_explode(&document, &[]), Direction::Outward, 0.5);
+    let mut animation = Animation::exploded(48, 24.0, moves, true);
+    animation.keys = vec![tequila_scene::animation::TurnKey { frame: 0, product_yaw: 0.0 }, tequila_scene::animation::TurnKey { frame: 48, product_yaw: 1.0 }];
+    let mut bus = CommandBus::new();
+    bus.apply(&mut document, Command::SetAnimation { animation: Some(Box::new(animation)) }).unwrap();
+    bus.apply(&mut document, Command::ExplodeProduct { amount: 0.6 }).unwrap();
+
+    let bytes = write(&document, &Preserved::default());
+    let reopened = read(&bytes).expect("the file we just wrote must read");
+    assert_eq!(reopened.document.animation, document.animation);
+    assert_eq!(reopened.document.exploded, document.exploded);
+    let again = write(&reopened.document, &reopened.preserved);
+    assert!(again == bytes, "a second save of an exploded product changed the bytes");
+
+    let mut reopened = reopened.document;
+    CommandBus::new().apply(&mut reopened, Command::ExplodeProduct { amount: 0.0 }).unwrap();
+    for ((id, before), node) in assembled.iter().zip(reopened.tree.iter()) {
+        assert_eq!(*id, node.id);
+        let (a, b) = (before.matrix.transform_point(tequila_core::math::Vec3::ZERO), node.transform.matrix.transform_point(tequila_core::math::Vec3::ZERO));
+        assert!((a - b).length() < 1e-6, "{} did not go back after reopening: {a:?} against {b:?}", node.name);
+    }
+    assert!(reopened.exploded.is_together());
+    let together = write(&reopened, &Preserved::default());
+    assert!(!String::from_utf8_lossy(&together).contains("\"exploded\""), "a product back together still writes how far apart it was");
+}
+
+/// An animation taken away stays away: the file it was opened from had one,
+/// and saving again must not bring it back as a field this build did not
+/// know.
+#[test]
+fn an_animation_taken_away_is_not_saved_again() {
+    let mut document = tequila_scene::demo::small_assembly();
+    let mut bus = CommandBus::new();
+    bus.apply(&mut document, Command::SetAnimation { animation: Some(Box::new(tequila_scene::animation::Animation::turntable(36, 24.0, 360.0))) }).unwrap();
+    let reopened = read(&write(&document, &Preserved::default())).unwrap();
+    assert!(reopened.preserved.is_empty(), "known fields were kept as unknown: {:?}", reopened.preserved.summary());
+    let mut document = reopened.document;
+    bus.apply(&mut document, Command::SetAnimation { animation: None }).unwrap();
+    let saved = read(&write(&document, &reopened.preserved)).unwrap();
+    assert_eq!(saved.document.animation, None, "the removed turntable came back");
+}
