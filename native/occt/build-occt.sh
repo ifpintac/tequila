@@ -26,18 +26,24 @@ out="$here/build/occt"
 # The same libraries build-occt.bat links.
 libs=(TKernel TKMath TKG2d TKG3d TKGeomBase TKBRep TKTopAlgo TKMesh TKShHealing TKXSBase TKDE TKDESTEP TKDEIGES TKXCAF TKLCAF TKCAF TKCDF TKRWMesh TKService TKV3d TKVCAF)
 
-# The one check that matters: it reads a STEP file.
+# The one check that matters: it reads STEP files, and healing and meshing
+# side by side gives what OpenCASCADE does alone, to the byte.
 check() {
-    local fixture="$here/../../crates/tequila-import/tests/data/two_bodies.step"
-    local answer
-    answer="$(mktemp -t tequila-occt.XXXXXX)"
-    if "$out/tequila-occt" "$fixture" "$answer" 0.002 0.5 >/dev/null && [ -s "$answer" ]; then
-        echo "Built and checked: $out/tequila-occt"
-    else
-        echo "Built, but it did not read $fixture" >&2
-        exit 1
-    fi
-    rm -f "$answer"
+    local data="$here/../../crates/tequila-import/tests/data"
+    local answers name
+    answers="$(mktemp -d -t tequila-occt.XXXXXX)"
+    for name in two_bodies healing assembly layers; do
+        if ! "$out/tequila-occt" "$data/$name.step" "$answers/ours" 0.002 0.5 >/dev/null || [ ! -s "$answers/ours" ]; then
+            echo "Built, but it did not read $data/$name.step" >&2
+            exit 1
+        fi
+        if ! TEQUILA_OCCT_PLAIN=1 "$out/tequila-occt" "$data/$name.step" "$answers/plain" 0.002 0.5 >/dev/null || ! cmp "$answers/ours" "$answers/plain"; then
+            echo "Built, but it does not read $data/$name.step as OpenCASCADE alone does" >&2
+            exit 1
+        fi
+    done
+    rm -rf "$answers"
+    echo "Built and checked: $out/tequila-occt"
 }
 
 if [ "$(uname -s)" = "Linux" ]; then
@@ -56,7 +62,7 @@ if [ "$(uname -s)" = "Linux" ]; then
     # Its libraries in libs/ beside it, found there wherever it is unpacked.
     # The linker looks for what each library itself needs (TKGeomAlgo,
     # TKHLR, TKBO) by -rpath-link, not -L.
-    g++ -std=c++17 -O2 -DNDEBUG \
+    g++ -std=c++17 -O2 -DNDEBUG -pthread \
         -I"$occt/include/opencascade" "$here/tequila_occt.cpp" \
         -L"$occt_lib" "${link[@]}" \
         -Wl,-rpath-link,"$occt_lib" \
