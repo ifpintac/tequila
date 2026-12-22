@@ -115,7 +115,7 @@ different places; there is no seam attribute to set.
 
 ## Commands
 
-79 commands, each applied as `{"op":"apply","command":{"command":<name>, ...}}`, or from Python as
+80 commands, each applied as `{"op":"apply","command":{"command":<name>, ...}}`, or from Python as
 `fs.commands.<group>.<verb>(field=...)`. Ids and keys in the examples are
 placeholders: read the real ones from the scene first.
 
@@ -894,13 +894,26 @@ view or a frame of a turntable does; nothing else moves.
 
 #### `animation.set`
 
-The product turning over frames, or `None` for a still. Setting it turns
-nothing until a frame is shown.
+The product turning, or its parts coming apart, over frames, or `None` for a
+still. Setting it moves nothing until a frame is shown.
 
 `fs.commands.animation.set(animation=...)`
 
 ```json
 { "animation": { "fps": 24, "frames": 36, "interpolation": "linear", "keys": [ { "frame": 0, "product_yaw": 0 }, { "frame": 36, "product_yaw": 6.2831855 } ] }, "command": "animation.set" }
+```
+
+#### `animation.explode`
+
+Show the product `amount` apart with the animation's exploded view: 0
+together, 1 each part as far as its move takes it. Each part moves by the
+difference from what it was shown at, in its own axes; 0 puts every part
+back where it stood.
+
+`fs.commands.animation.explode(amount=...)`
+
+```json
+{ "amount": 1, "command": "animation.explode" }
 ```
 
 ### configurator

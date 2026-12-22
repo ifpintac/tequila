@@ -6159,8 +6159,9 @@ impl TequilaApp {
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         let reading = path.clone();
+        let quality = tequila_import::reload_quality(self.project.document(), &roots, None);
         std::thread::spawn(move || {
-            let _ = sender.send(tequila_import::read_file(&reading).map(Arrived::Read));
+            let _ = sender.send(tequila_import::read_file_with(&reading, quality).map(Arrived::Read));
         });
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.project.status = format!("Updating from {name}\u{2026}");
@@ -7169,14 +7170,14 @@ impl TequilaApp {
     }
 
     /// The animation's frames `first` to `last`, one job each: the product
-    /// turned to each frame's angle and captured, then turned back, so the
-    /// queue holds the frames and the document is as it was. The file name
-    /// takes `{frame}` when its template names none, and a frame whose file
-    /// is already there is left out, so a turntable stopped halfway is
-    /// finished by queueing it again.
+    /// turned to each frame's angle and its parts as far apart as the frame
+    /// says, captured, then put back, so the queue holds the frames and the
+    /// document is as it was. The file name takes `{frame}` when its
+    /// template names none, and a frame whose file is already there is left
+    /// out, so a turntable stopped halfway is finished by queueing it again.
     pub(crate) fn queue_frames(&mut self, first: u32, last: u32, settings: Option<tequila_scene::render::RenderSettings>) -> Vec<u64> {
         let Some(animation) = self.project.document().animation.clone() else {
-            self.project.status = "There is no animation to render: make a turntable in the Snapshots tab first".into();
+            self.project.status = "There is no animation to render: make a turntable or an exploded view in the Snapshots tab first".into();
             return Vec::new();
         };
         let mut settings = settings.unwrap_or_else(|| self.project.render_settings().clone());
@@ -7190,8 +7191,8 @@ impl TequilaApp {
                 done += 1;
                 continue;
             }
-            let Some(yaw) = animation.yaw_at(frame) else { continue };
-            if self.project.apply(tequila_scene::Command::TurnProduct { yaw }).is_err() {
+            let pose = animation.pose(frame);
+            if pose.is_empty() || pose.into_iter().any(|command| self.project.apply(command).is_err()) {
                 continue;
             }
             queued.push(self.project.enqueue_frame(format!("Frame {frame}"), settings.clone(), frame));
@@ -7935,6 +7936,32 @@ mod frame_tests {
         assert_eq!(app.queue_frames(0, 2, None).len(), 2, "the rendered frame was queued again");
         let _ = std::fs::remove_dir_all(&directory);
     }
+
+    /// An exploded view's frames queue one job each, and the document is
+    /// left as it was - shown part-way apart, it stays exactly that far
+    /// apart, every part where it stood.
+    #[test]
+    fn an_exploded_views_frames_queue_and_leave_the_parts_where_they_were() {
+        use tequila_scene::animation::{parts_to_explode, plan_moves, Animation, Direction};
+        let project = Project::with_document(tequila_scene::demo::small_assembly(), Arc::new(tequila_scene::demo::studio_environment()));
+        let mut app = TequilaApp::assemble(project, Vec::new());
+        let directory = std::env::temp_dir().join(format!("tequila-queue-exploded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut settings = app.project.render_settings().clone();
+        settings.output_directory = directory.display().to_string();
+        app.project.apply(tequila_scene::Command::SetRenderSettings { settings: Box::new(settings) }).unwrap();
+        let document = app.project.document();
+        let moves = plan_moves(document, &parts_to_explode(document, &[]), Direction::Y, 0.5);
+        app.project.apply(tequila_scene::Command::SetAnimation { animation: Some(Box::new(Animation::exploded(5, 24.0, moves, true))) }).unwrap();
+        app.project.apply(tequila_scene::Command::ExplodeProduct { amount: 0.3 }).unwrap();
+        let before = app.project.document().clone();
+        assert_eq!(app.queue_frames(0, 99, None).len(), 5, "a job a frame");
+        let after = app.project.document();
+        assert_eq!(after.exploded, before.exploded, "queueing changed how far apart it is shown");
+        let transforms = |d: &tequila_scene::SceneDocument| d.tree.iter().map(|n| (n.id, n.transform)).collect::<Vec<_>>();
+        assert_eq!(transforms(after), transforms(&before), "queueing left a part moved");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }
 
 #[cfg(test)]
@@ -8387,6 +8414,44 @@ mod undo_tests {
             plan: None,
         });
         app.poll_imports();
+    }
+
+    /// The menu's Reload from file divides a CAD model as finely as it was,
+    /// not at the default.
+    #[test]
+    fn reload_from_file_keeps_the_models_tessellation() {
+        let directory = std::env::temp_dir().join(format!("tequila-menu-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("fixture.step");
+        std::fs::write(&file, include_bytes!("../../crates/tequila-import/tests/data/two_bodies.step")).unwrap();
+        let mut app = TequilaApp::for_tests();
+        import_through_the_menu(&mut app, file);
+        let pin = app.project.document().tree.iter().find(|n| n.name == "Pin").expect("a pin").id;
+        let divided = |app: &TequilaApp| {
+            let document = app.project.document();
+            let root = tequila_scene::reimport::import_roots(document, pin)[0];
+            let quality = document.tree.get(root).unwrap().metadata.get(tequila_import::step::TESSELLATION).cloned();
+            let mesh = document.tree.get(pin).unwrap().mesh().expect("a mesh");
+            (quality.unwrap_or_default(), document.geometry.get(mesh).unwrap().indices.len() / 3)
+        };
+        let finish = |app: &mut TequilaApp| {
+            let started = std::time::Instant::now();
+            while !app.imports.is_empty() {
+                assert!(started.elapsed().as_secs() < 60, "the update never arrived");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.poll_imports();
+            }
+        };
+
+        let medium = divided(&app);
+        app.retessellate(pin, tequila_import::step::Tessellation::Ultra);
+        finish(&mut app);
+        let ultra = divided(&app);
+        assert!(ultra.1 > medium.1, "{ultra:?} from {medium:?}");
+        app.update_model(pin, false);
+        finish(&mut app);
+        assert_eq!(divided(&app), ultra, "Reload from file changed the tessellation");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     fn names(app: &TequilaApp) -> Vec<String> {

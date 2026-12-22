@@ -81,6 +81,7 @@ CATALOG = (
     'studio.apply',
     'studio.turn_product',
     'animation.set',
+    'animation.explode',
     'configurator.set',
     'configurator.choose',
     'material.set_templates',
@@ -603,11 +604,18 @@ class AnimationCommands(_Commands):
     """The `animation.*` commands."""
 
     def set(self, *, animation=_UNSET):
-        r"""`animation.set`: The product turning over frames, or `None` for a still. Setting it turns nothing until a frame is shown.
+        r"""`animation.set`: The product turning, or its parts coming apart, over frames, or `None` for a still. Setting it moves nothing until a frame is shown.
 
         { "animation": { "fps": 24, "frames": 36, "interpolation": "linear", "keys": [ { "frame": 0, "product_yaw": 0 }, { "frame": 36, "product_yaw": 6.2831855 } ] }, "command": "animation.set" }
         """
         return self._apply('animation.set', {'animation': animation})
+
+    def explode(self, *, amount=_UNSET):
+        r"""`animation.explode`: Show the product `amount` apart with the animation's exploded view: 0 together, 1 each part as far as its move takes it. Each part moves by the difference from what it was shown at, in its own axes; 0 puts every part back where it stood.
+
+        { "amount": 1, "command": "animation.explode" }
+        """
+        return self._apply('animation.explode', {'amount': amount})
 
 
 class ConfiguratorCommands(_Commands):
