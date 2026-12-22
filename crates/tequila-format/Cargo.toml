@@ -12,6 +12,7 @@ authors.workspace = true
 tequila-core.workspace = true
 # Reading deflated ZIP members: plugins, material packages and skills that
 # people zipped themselves (Windows' Compressed folder deflates everything).
+# And every member's checksum, with the processor's instructions for it.
 flate2 = "1"
 tequila-scene.workspace = true
 tequila-color.workspace = true
