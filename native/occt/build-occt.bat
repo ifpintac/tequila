@@ -38,4 +38,19 @@ copy /y "%THIRD%\freetype-2.13.3-x64\LICENSE.TXT" "%OUT%\occt\licenses\FreeType-
 copy /y "%THIRD%\tbb-2021.13.0-x64\LICENSE.txt" "%OUT%\occt\licenses\oneTBB-LICENSE.txt" >nul || exit /b 1
 rem The linker's by-products for the helper are not part of it.
 del /q "%OUT%\occt\tequila-occt.exp" "%OUT%\occt\tequila-occt.lib" 2>nul
-echo built %OUT%\occt\tequila-occt.exe
+
+rem It reads STEP files, and healing and meshing side by side gives what
+rem OpenCASCADE does alone, to the byte.
+set DATA=%ROOT%\crates\tequila-import\tests\data
+set MODELS=two_bodies healing assembly layers
+set TEQUILA_OCCT_PLAIN=
+for %%m in (%MODELS%) do (
+  "%OUT%\occt\tequila-occt.exe" "%DATA%\%%m.step" "%OUT%\%%m.ours" 0.002 0.5 >nul || (echo Built, but it did not read %%m.step& exit /b 1)
+)
+set TEQUILA_OCCT_PLAIN=1
+for %%m in (%MODELS%) do (
+  "%OUT%\occt\tequila-occt.exe" "%DATA%\%%m.step" "%OUT%\%%m.plain" 0.002 0.5 >nul || (echo Built, but it did not read %%m.step the plain way& exit /b 1)
+  fc /b "%OUT%\%%m.ours" "%OUT%\%%m.plain" >nul || (echo Built, but it does not read %%m.step as OpenCASCADE alone does& exit /b 1)
+  del /q "%OUT%\%%m.ours" "%OUT%\%%m.plain"
+)
+echo Built and checked: %OUT%\occt\tequila-occt.exe
