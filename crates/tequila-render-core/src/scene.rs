@@ -69,7 +69,7 @@ pub struct Mesh {
 /// its tip, with a radius at each, in the mesh's own space. Every fibre has
 /// as many points as every other, so segment `s` belongs to fibre
 /// `s / SEGMENTS` and no index table is needed.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fibres {
     pub points: Vec<Vec3>,
     pub radii: Vec<f32>,
@@ -211,6 +211,21 @@ impl Mesh {
         self
     }
 
+    /// Whether `other` renders as this one does: the same shape, shading and
+    /// measurements, value for value, whichever allocation holds them.
+    pub fn same_as(&self, other: &Mesh) -> bool {
+        self.positions == other.positions
+            && self.indices == other.indices
+            && self.normals == other.normals
+            && self.uvs == other.uvs
+            && self.tangents == other.tangents
+            && self.curvature == other.curvature
+            && self.occlusion == other.occlusion
+            && self.closeness == other.closeness
+            && self.colors == other.colors
+            && self.fibres == other.fibres
+    }
+
     #[inline]
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
@@ -347,6 +362,33 @@ impl Default for ShadowCatcher {
             part: false,
         }
     }
+}
+
+/// Which part of the document an instance is, or, with `fibres`, grew on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Origin {
+    pub part: u64,
+    pub fibres: bool,
+}
+
+/// What a snapshot's instances and materials are in the document they were
+/// made from, as numbers that stay theirs from one snapshot to the next.
+///
+/// A hidden part has no instance, so hiding one moves every later instance,
+/// mesh and material up by one: by their places alone, two snapshots with a
+/// part hidden between them have nothing in common. A live renderer reads
+/// here which of what it holds is which, and hides the one part.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Origins {
+    /// By instance; `None` for what is no part: the ground, a light's
+    /// stand-in, a bubble.
+    pub instances: Vec<Option<Origin>>,
+    /// By material; `None` for one the snapshot made up, such as the grey of
+    /// a part with none.
+    pub materials: Vec<Option<u64>>,
+    /// The parts the document has but does not show, in order: what tells a
+    /// part hidden from a part deleted.
+    pub hidden: Vec<u64>,
 }
 
 /// One renderable placement of a mesh.
@@ -511,6 +553,9 @@ pub struct SceneSnapshot {
     shadowless: ShadowlessCache,
     /// Which parts are pieces of one solid ([`SceneSnapshot::solid`]).
     solids: SolidCache,
+    /// What the instances and materials are in the document
+    /// ([`SceneSnapshot::origins`]).
+    origins: Option<Arc<Origins>>,
 }
 
 /// [`SceneSnapshot::has_shadowless_parts`], worked out once a render rather
@@ -985,8 +1030,21 @@ impl SceneSnapshot {
             bending: BendingCache::default(),
             shadowless: ShadowlessCache::default(),
             solids: SolidCache::default(),
+            origins: None,
             materials,
         }
+    }
+
+    /// Say what the instances and materials are in the document.
+    pub fn with_origins(mut self, origins: Origins) -> Self {
+        self.origins = Some(Arc::new(origins));
+        self
+    }
+
+    /// What the instances and materials are in the document, where the
+    /// snapshot was made from one and still has as many of each.
+    pub fn origins(&self) -> Option<&Origins> {
+        self.origins.as_deref().filter(|o| o.instances.len() == self.instances.len() && o.materials.len() == self.materials.len())
     }
 
     /// Cut the scene with these volumes.

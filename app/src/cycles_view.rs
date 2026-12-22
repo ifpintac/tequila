@@ -8,9 +8,10 @@
 //!
 //! What restarts what: a new scene is translated again; an edit to materials
 //! alone - a label resized, a colour picked - builds only their shaders again;
-//! a part dragged only moves Cycles' objects; and a camera move or a resize
-//! only moves Cycles' camera, which is the cheap path and the one orbiting
-//! takes sixty times a second.
+//! a part dragged only moves Cycles' objects; a part hidden or shown again
+//! only takes its object out or puts it back (`translate::Held`); and a
+//! camera move or a resize only moves Cycles' camera, which is the cheap path
+//! and the one orbiting takes sixty times a second.
 
 use crate::orchestrator::RenderRequest;
 use tequila_core::spectrum::Spectrum;
@@ -157,11 +158,10 @@ pub struct CyclesView {
     /// Textures already on the device, so an edit that leaves them alone does
     /// not send them again.
     images: translate::Images,
-    /// The Cycles object of each instance, to move a dragged part without
-    /// translating the scene again.
-    objects: Vec<Option<tequila_render_cycles::Node>>,
-    /// Each material's Cycles shader, to build a changed one again in place.
-    shaders: Vec<tequila_render_cycles::Node>,
+    /// The Cycles object of each instance and shader of each material, to
+    /// move a dragged part, build a changed material again and hide and show
+    /// parts without translating the scene again.
+    held: translate::Held,
     /// The lighting the scene was translated with: Ground illumination, the
     /// bounce limits, and the glass shadows pass (which follows from how
     /// caustics are found).
@@ -249,8 +249,7 @@ impl CyclesView {
             seen: 0,
             paused: false,
             images: translate::Images::default(),
-            objects: Vec::new(),
-            shaders: Vec::new(),
+            held: translate::Held::default(),
             lighting: (false, 0, 0, tequila_render_core::settings::ShadowGlass::Clear),
             background_under: false,
             under: Vec::new(),
@@ -332,7 +331,13 @@ impl CyclesView {
         let config = &request.config;
         let lighting = (config.ground_illumination, config.max_bounces, config.max_transmission_bounces, config.shadow_glass());
         let relit = lighting != self.lighting;
-        let mut rescene = (!same && !moved && repainted.is_none()) || relit;
+        // Parts hidden, shown, or either undone: their objects go and come
+        // back in place, and nothing else is touched.
+        let rearranged = (!same && !moved && repainted.is_none() && !relit)
+            .then(|| self.scene.as_ref().and_then(|scene| Some((scene.clone(), self.held.plan(scene, &request.scene)?))))
+            .flatten()
+            .filter(|(_, plan)| !plan.repaints() || self.session.can_reopen());
+        let mut rescene = (!same && !moved && repainted.is_none() && rearranged.is_none()) || relit;
         let moved = moved && !relit;
         let repainted = repainted.filter(|_| !relit);
         // The camera moved (an orbit, a pan, a zoom, a 3D mouse) or the scene
@@ -340,7 +345,7 @@ impl CyclesView {
         // smaller picture while it goes on, since Cycles no longer divides
         // it itself. A resized view is neither, and starts at its size.
         let now = std::time::Instant::now();
-        let changed = self.camera.is_some_and(|camera| camera != request.camera) || rescene || moved || repainted.is_some();
+        let changed = self.camera.is_some_and(|camera| camera != request.camera) || rescene || moved || repainted.is_some() || rearranged.is_some();
         if changed && self.camera.is_some() && self.full == full {
             self.navigation.moved_at = Some(now);
         }
@@ -358,7 +363,7 @@ impl CyclesView {
         // on from one sample to a still view's.
         let samples = if navigating { MOVING_SAMPLES } else { view_samples() };
         let recamera = self.camera != Some(request.camera) || self.size != size || self.samples != samples;
-        if !rescene && !moved && repainted.is_none() && !recamera {
+        if !rescene && !moved && repainted.is_none() && rearranged.is_none() && !recamera {
             self.navigation.dragging_since = dragging_since;
             return Ok(false);
         }
@@ -389,8 +394,11 @@ impl CyclesView {
         // view rendered, ended in an illegal-address error and the view fell
         // back to the processor; a fresh session is what entering the
         // Rendered view makes, which works. A Mac's Metal keeps the rebuild
-        // in place, which works there and is quicker.
-        if rescene && self.renew_on_new_parts && self.scene.as_ref().is_some_and(|scene| translate::parts_came_or_went(scene, &request.scene)) {
+        // in place, which works there and is quicker. Parts hidden in place
+        // are still in the session, and clearing it lets go of them as
+        // deleting them would.
+        let comes_or_goes = self.held.hides_parts() || self.scene.as_ref().is_some_and(|scene| translate::parts_came_or_went(scene, &request.scene));
+        if rescene && self.renew_on_new_parts && comes_or_goes {
             self.renew()?;
         }
         let view = translate::View {
@@ -408,7 +416,7 @@ impl CyclesView {
         if let Some(changed) = &repainted {
             // A library that cannot rebuild a shader in place, or a shader that
             // would not build, translates everything instead.
-            match translate::update_materials(&mut self.session, &request.scene, &self.shaders, changed, &mut self.images, request.config.light_source_materials, request.config.shadow_glass()) {
+            match translate::update_materials(&mut self.session, &request.scene, &self.held.shaders, changed, &mut self.images, request.config.light_source_materials, request.config.shadow_glass()) {
                 Ok(true) => {}
                 Ok(false) => rescene = true,
                 Err(error) => {
@@ -417,9 +425,25 @@ impl CyclesView {
                 }
             }
         }
+        if let Some((shown, plan)) = &rearranged {
+            let config = &request.config;
+            let done = self.held.rearrange(&mut self.session, shown, &request.scene, plan, &mut self.images, config.light_source_materials, config.shadow_glass());
+            if done != Ok(true) {
+                eprintln!("Cycles: hiding or showing a part in place failed ({}); translating the scene again", done.err().unwrap_or_default());
+                rescene = true;
+                if self.renew_on_new_parts {
+                    self.session.end_edit(size.0, size.1, samples);
+                    self.renew()?;
+                    self.session.begin_edit();
+                }
+            }
+        }
         let result = if rescene {
             self.translations += 1;
             self.session.clear_scene();
+            // Nothing of the old scene is left to change in place, whether
+            // or not the new one can be made.
+            self.held = translate::Held::default();
             translate::build_with(&mut self.session, &request.scene, &view, &mut self.images).and_then(|translation| {
                 // The kernels for shaders that trace rays of their own, loaded
                 // from the first picture: a material with rounded edges
@@ -429,8 +453,7 @@ impl CyclesView {
                 for warning in &translation.warnings {
                     eprintln!("Cycles: {warning}");
                 }
-                self.objects = translation.objects;
-                self.shaders = translation.shaders;
+                self.held = translate::Held::of(&request.scene, translation.objects, translation.shaders);
                 self.background_under = translation.background_under;
                 self.floor_reflection = translation.floor_reflection;
                 translate::configure(
@@ -445,7 +468,7 @@ impl CyclesView {
             })
         } else {
             let placed = if moved {
-                translate::move_objects(&mut self.session, &request.scene, &self.objects)
+                translate::move_objects(&mut self.session, &request.scene, &self.held.objects)
             } else {
                 Ok(())
             };

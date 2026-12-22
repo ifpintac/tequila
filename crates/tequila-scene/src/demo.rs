@@ -389,6 +389,35 @@ pub fn demo_document_sized(material: DemoMaterial, roughness: f32, radius: f32) 
     document
 }
 
+/// A document of these parts under one group, each a mesh where it stands
+/// and which of `materials` it wears, on the environment's own floor: for
+/// tests that need a scene of several.
+pub fn document_of(materials: Vec<crate::material::MaterialDefinition>, parts: &[(Mesh, Transform, usize)]) -> crate::SceneDocument {
+    use crate::command::{reserve_keys, Command, ImportPayload};
+    use crate::tree::{NodeKind, SceneNode};
+    let mut document = crate::SceneDocument::new();
+    let (meshes, keys, ids) = reserve_keys(&document, parts.len(), materials.len(), parts.len() + 1);
+    let mut root = SceneNode::new(ids[0], "Parts", NodeKind::Group);
+    root.children = ids[1..].to_vec();
+    let mut nodes = vec![root];
+    for (i, (_, transform, material)) in parts.iter().enumerate() {
+        let mut part = SceneNode::new(ids[i + 1], format!("Part {}", i + 1), NodeKind::Part { mesh: meshes[i] });
+        part.parent = Some(ids[0]);
+        part.transform = *transform;
+        part.material = Some(keys[*material]);
+        nodes.push(part);
+    }
+    let payload = ImportPayload {
+        meshes: parts.iter().zip(&meshes).map(|((mesh, ..), key)| (*key, to_document_mesh(mesh))).collect(),
+        textures: Vec::new(),
+        materials: keys.into_iter().zip(materials).collect(),
+        nodes,
+        roots: vec![ids[0]],
+    };
+    crate::CommandBus::new().apply(&mut document, Command::Import { payload: Box::new(payload) }).expect("the parts are well formed");
+    document
+}
+
 /// A small assembly to take apart: a base with a lid on it and a part
 /// beside it, and a knob - a sub-assembly of a cap and a stem, turned a
 /// quarter and doubled in size - on the other side; and a light, which is

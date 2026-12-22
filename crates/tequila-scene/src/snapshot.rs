@@ -24,7 +24,7 @@ use tequila_core::ids::{InstanceId, MaterialId, MeshId};
 use tequila_render_core::environment::Environment;
 use tequila_render_core::light::LightSet;
 use tequila_render_core::material::Material;
-use tequila_render_core::scene::{Instance, Mesh as RenderMesh, SceneSnapshot, ShadowCatcher};
+use tequila_render_core::scene::{Instance, Mesh as RenderMesh, Origin, Origins, SceneSnapshot, ShadowCatcher};
 use tequila_materials::graph::{CompiledGraph, TextureId};
 use tequila_render_core::shade::TextureTable;
 use tequila_texture::texture::Texture;
@@ -709,8 +709,13 @@ pub fn snapshot_with(
     // they were all kept for as long as Tequila ran: a model of 446 parts
     // wearing sixteen 4K maps, deleted, left 5.9 GB behind. Undoing the
     // delete reads them again.
+    // A hidden part keeps its own, as it keeps its mesh: showing it again
+    // read them from their files, and sent them to the graphics card again.
+    let hidden: Vec<&crate::tree::SceneNode> = document.tree.iter().filter(|node| node.mesh().is_some() && !placed.shown(node.id)).collect();
+    let kept: Vec<Arc<CompiledGraph>> =
+        hidden.iter().filter_map(|node| node.material).collect::<std::collections::BTreeSet<_>>().iter().filter_map(|key| cache.programs.get(key).map(|(_, program)| program.clone())).collect();
     let asked: std::collections::BTreeSet<TextureId> =
-        programs.iter().flatten().flat_map(|p| p.requirements.textures.iter().chain(&p.requirements.volumes).copied()).collect();
+        programs.iter().flatten().chain(&kept).flat_map(|p| p.requirements.textures.iter().chain(&p.requirements.volumes).copied()).collect();
     cache.keep_textures(|id| asked.contains(&id));
 
     displace_instances(&mut meshes, &mut instances, &instance_meshes, &programs, &textures, cache);
@@ -765,7 +770,23 @@ pub fn snapshot_with(
     }
 
     mapping.lights = light_nodes;
+    let origins = {
+        let mut keys = vec![None; materials.len()];
+        for (key, id) in &material_ids {
+            keys[id.index()] = Some(key.0);
+        }
+        let mut hidden: Vec<u64> = hidden.iter().map(|node| node.id.0).collect();
+        hidden.sort_unstable();
+        Origins {
+            instances: (0..instances.len() as u32)
+                .map(|i| mapping.node_of(InstanceId(i)).map(|node| Origin { part: node.0, fibres: mapping.is_grown(InstanceId(i)) }))
+                .collect(),
+            materials: keys,
+            hidden,
+        }
+    };
     let scene = SceneSnapshot::new(meshes, instances, materials, environment)
+        .with_origins(origins)
         .with_programs(programs, Arc::new(textures))
         .with_densities(densities)
         .with_lights(Arc::new(LightSet::new(lights)))
@@ -1552,6 +1573,37 @@ mod tests {
         assert!(mapping.instance_of(ids[2]).is_some());
     }
 
+    /// A snapshot says which part each instance is and which are hidden, by
+    /// numbers that hold from one snapshot to the next: it is what tells a
+    /// part hidden from one deleted, whose places in the scene both leave
+    /// to the parts after them.
+    #[test]
+    fn a_snapshot_says_what_its_instances_are() {
+        let (mut document, mut bus, ids) = assembly(3);
+        document.environment.ground.shadows = true;
+        let mut cache = MeshCache::new();
+        let parts = |scene: &SceneSnapshot| -> Vec<Option<u64>> { scene.origins().expect("made from a document").instances.iter().map(|o| o.map(|o| o.part)).collect() };
+        let [a, b, c] = [ids[1].0, ids[2].0, ids[3].0];
+
+        let before = snapshot(&document, environment(), &mut cache).0;
+        assert_eq!(parts(&before), [Some(a), Some(b), Some(c), None], "the parts, and the ground");
+        assert_eq!(before.origins().unwrap().hidden, []);
+
+        bus.apply(&mut document, Command::set_visibility(ids[1], false)).unwrap();
+        let hidden = snapshot(&document, environment(), &mut cache).0;
+        assert_eq!(parts(&hidden), [Some(b), Some(c), None]);
+        assert_eq!(hidden.origins().unwrap().hidden, [a]);
+        let shell = document.tree.get(ids[2]).and_then(|n| n.material).unwrap();
+        for scene in [&before, &hidden] {
+            assert_eq!(scene.origins().unwrap().materials[scene.instances[0].material.index()], Some(shell.0));
+        }
+
+        bus.apply(&mut document, Command::DeleteNodes { nodes: vec![ids[1], ids[2]] }).unwrap();
+        let deleted = snapshot(&document, environment(), &mut cache).0;
+        assert_eq!(parts(&deleted), [Some(c), None]);
+        assert_eq!(deleted.origins().unwrap().hidden, [], "a deleted part is taken for a hidden one");
+    }
+
     /// Hiding a group hides everything under it.
     #[test]
     fn hiding_a_group_hides_its_children() {
@@ -2094,8 +2146,23 @@ mod tests {
         assert!(cache.textures.is_empty(), "the map no material uses is still kept");
 
         bus.undo(&mut document).unwrap();
-        snapshot(&document, environment, &mut cache);
+        snapshot(&document, environment.clone(), &mut cache);
         assert_eq!(cache.textures.len(), 1, "undone, the map is read again");
+
+        // A hidden part's stays, the very picture, for when it is shown.
+        let read = cache.textures.values().next().unwrap().clone().expect("read");
+        let is_kept = |cache: &MeshCache| cache.textures.values().next().is_some_and(|t| t.as_ref().is_some_and(|t| Arc::ptr_eq(t, &read)));
+        bus.apply(&mut document, Command::set_visibility(ids[1], false)).unwrap();
+        for _ in 0..2 {
+            snapshot(&document, environment.clone(), &mut cache);
+            assert!(is_kept(&cache), "the hidden part's map was let go");
+        }
+        bus.apply(&mut document, Command::set_visibility(ids[1], true)).unwrap();
+        snapshot(&document, environment.clone(), &mut cache);
+        assert!(is_kept(&cache), "shown again, the part's map was read again");
+        bus.apply(&mut document, Command::DeleteNodes { nodes: vec![ids[1]] }).unwrap();
+        snapshot(&document, environment, &mut cache);
+        assert!(cache.textures.is_empty(), "the deleted part's map is still kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
