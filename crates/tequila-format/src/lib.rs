@@ -40,6 +40,7 @@ pub mod json;
 pub mod json_write;
 pub mod zip;
 
+use rayon::prelude::*;
 use tequila_color::{DisplayTransform, ImageStyle, ToneMode};
 use tequila_core::math::{Mat4, Transform, Vec3};
 use tequila_core::spectrum::{spectrum, Spectrum};
@@ -369,11 +370,11 @@ fn archive(document: &SceneDocument, preserved: &Preserved, preview: Option<&[u8
         }
         archive.add(format!("materials/{}.json", material_id(key)), json_write::to_string(&value).into_bytes());
     }
-    for (key, mesh) in document.geometry.iter() {
-        archive.add(
-            format!("geometry/{}.fsmesh", mesh_id(key)),
-            fsmesh::write(mesh),
-        );
+    // Laid out side by side, and added in the order of their keys.
+    let meshes: Vec<_> = document.geometry.iter().collect();
+    let written: Vec<Vec<u8>> = meshes.par_iter().map(|(_, mesh)| fsmesh::write(mesh)).collect();
+    for ((key, _), bytes) in meshes.iter().zip(written) {
+        archive.add(format!("geometry/{}.fsmesh", mesh_id(*key)), bytes);
     }
     // CAD sources some model still refers to, and only those: one removed
     // from the scene is not carried in the file for ever.
@@ -3394,18 +3395,19 @@ fn read_geometry(
     document: &mut SceneDocument,
     _preserved: &mut Preserved,
 ) -> Result<(), FormatError> {
-    for name in archive.names() {
-        let Some(stem) = name
-            .strip_prefix("geometry/")
-            .and_then(|n| n.strip_suffix(".fsmesh"))
-        else {
-            continue;
+    let read = |name: &String| {
+        let stem = name.strip_prefix("geometry/")?.strip_suffix(".fsmesh")?;
+        let Some(key) = parse_id("m_", stem) else {
+            return Some(Err(FormatError::Invalid(format!("`{name}` is not a mesh identifier"))));
         };
-        let key = parse_id("m_", stem)
-            .ok_or_else(|| FormatError::Invalid(format!("`{name}` is not a mesh identifier")))?;
         let bytes = archive.get(name).unwrap_or_default();
-        let mesh = fsmesh::read(bytes).map_err(|e| FormatError::Mesh(format!("{name}: {e}")))?;
-        document.geometry.insert_with_key(MeshKey(key), mesh);
+        Some(fsmesh::read(bytes).map(|mesh| (MeshKey(key), mesh)).map_err(|e| FormatError::Mesh(format!("{name}: {e}"))))
+    };
+    // Side by side, and stored in the order they come in.
+    let meshes: Vec<Result<_, FormatError>> = archive.names().par_iter().filter_map(read).collect();
+    for mesh in meshes {
+        let (key, mesh) = mesh?;
+        document.geometry.insert_with_key(key, mesh);
     }
     Ok(())
 }

@@ -170,12 +170,17 @@ impl ZipWriter {
     }
 
     pub fn finish(self) -> Vec<u8> {
-        let mut out = Vec::new();
+        use rayon::prelude::*;
+        let sums: Vec<u32> = self.entries.par_iter().map(|(_, data)| crc32(data)).collect();
+        // Room for all of it at once: grown as it was filled, a big archive
+        // was copied over and over, and held twice at the last.
+        let size = |(name, data): &(String, Vec<u8>)| LOCAL_HEADER_SIZE + name.len() + data.len() + 2 * self.alignment;
+        let listed = |(name, _): &(String, Vec<u8>)| CENTRAL_HEADER_SIZE + name.len();
+        let mut out = Vec::with_capacity(self.entries.iter().map(|entry| size(entry) + listed(entry)).sum::<usize>() + 22);
         let mut directory = Vec::new();
 
-        for (name, data) in &self.entries {
+        for ((name, data), &crc) in self.entries.iter().zip(&sums) {
             let offset = out.len() as u32;
-            let crc = crc32(data);
             let name_bytes = name.as_bytes();
             let flags = name_flags(name);
             // The padding that puts the data on the alignment: an extra
@@ -257,6 +262,48 @@ pub struct ZipArchive {
     order: Vec<String>,
 }
 
+/// A member as the directory places it, before its data is read.
+struct Found<'a> {
+    name: String,
+    /// As it is in the archive.
+    data: &'a [u8],
+    stored: bool,
+    uncompressed: usize,
+    crc: u32,
+}
+
+impl Found<'_> {
+    /// The member's data, checked against its checksum.
+    fn read(&self) -> Result<Vec<u8>, ZipError> {
+        let data = if self.stored {
+            self.data.to_vec()
+        } else {
+            // Inflated to no more than the size the directory states, so
+            // a member that claims a little and inflates to a lot is
+            // refused rather than filling memory.
+            use std::io::Read;
+            let mut data = Vec::with_capacity(self.uncompressed.min(1 << 26));
+            flate2::read::DeflateDecoder::new(self.data)
+                .take(self.uncompressed as u64 + 1)
+                .read_to_end(&mut data)
+                .map_err(|_| ZipError::Corrupt { name: self.name.clone() })?;
+            if data.len() != self.uncompressed {
+                return Err(ZipError::Malformed(format!(
+                    "`{}` inflates to {} bytes, not the {} its directory says",
+                    self.name,
+                    data.len(),
+                    self.uncompressed
+                )));
+            }
+            data
+        };
+        if crc32(&data) != self.crc {
+            return Err(ZipError::Corrupt { name: self.name.clone() });
+        }
+        Ok(data)
+    }
+}
+
 impl ZipArchive {
     pub fn read(bytes: &[u8]) -> Result<ZipArchive, ZipError> {
         let end = find_end_of_central_directory(bytes)?;
@@ -270,8 +317,7 @@ impl ZipArchive {
             ));
         }
 
-        let mut members = BTreeMap::new();
-        let mut order = Vec::new();
+        let mut found = Vec::new();
         let mut at = directory_offset;
 
         for _ in 0..count {
@@ -348,40 +394,21 @@ impl ZipArchive {
                     "`{name}` runs past the end of the file"
                 )));
             }
-            let data = if method == STORED {
-                if compressed != uncompressed {
-                    return Err(ZipError::Malformed(format!(
-                        "`{name}` is stored but its sizes disagree"
-                    )));
-                }
-                bytes[start..finish].to_vec()
-            } else {
-                // Inflated to no more than the size the directory states, so
-                // a member that claims a little and inflates to a lot is
-                // refused rather than filling memory.
-                use std::io::Read;
-                let mut data = Vec::with_capacity(uncompressed.min(1 << 26));
-                flate2::read::DeflateDecoder::new(&bytes[start..finish])
-                    .take(uncompressed as u64 + 1)
-                    .read_to_end(&mut data)
-                    .map_err(|_| ZipError::Corrupt { name: name.clone() })?;
-                if data.len() != uncompressed {
-                    return Err(ZipError::Malformed(format!(
-                        "`{name}` inflates to {} bytes, not the {uncompressed} its directory says",
-                        data.len()
-                    )));
-                }
-                data
-            };
-            if crc32(&data) != crc {
-                return Err(ZipError::Corrupt { name });
+            if method == STORED && compressed != uncompressed {
+                return Err(ZipError::Malformed(format!("`{name}` is stored but its sizes disagree")));
             }
-
-            order.push(name.clone());
-            members.insert(name, data);
+            found.push(Found { name, data: &bytes[start..finish], stored: method == STORED, uncompressed, crc });
             at += 46 + name_length + extra_length + comment_length;
         }
 
+        // The members copied out and checked side by side: a model of
+        // thousands of parts is a member each. Of several that are damaged
+        // the first is the one named, whichever was reached first.
+        use rayon::prelude::*;
+        let read: Vec<Result<Vec<u8>, ZipError>> = found.par_iter().map(Found::read).collect();
+        let read = read.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let order = found.iter().map(|member| member.name.clone()).collect();
+        let members = found.into_iter().map(|member| member.name).zip(read).collect();
         Ok(ZipArchive { members, order })
     }
 
@@ -523,18 +550,12 @@ fn find_end_of_central_directory(bytes: &[u8]) -> Result<usize, ZipError> {
 
 /// CRC-32, the ZIP variant (reflected, polynomial 0xEDB88320).
 pub fn crc32(bytes: &[u8]) -> u32 {
-    // Built once per call rather than kept in a table: the archives here have
-    // a handful of members, and a static table is a lock or a lazy cell for no
-    // measurable gain.
-    let mut crc = 0xffff_ffffu32;
-    for &byte in bytes {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
+    // The processor's own instructions for it, where it has them. A bit at a
+    // time, as this was, it went through 100 MB a second, which was most of
+    // the time a big project took to save and to open.
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    crc.sum()
 }
 
 #[cfg(test)]
@@ -595,6 +616,33 @@ mod tests {
             read.names(),
             ["manifest.json", "geometry/m_1.fsmesh", "empty"]
         );
+    }
+
+    /// Thousands of members, read side by side: each under its own name with
+    /// its own data, in the order they were written, and one damaged among
+    /// them is still caught and named.
+    #[test]
+    fn many_members_come_back_in_order() {
+        let data = |i: usize| vec![(i % 251) as u8; 1 + i % 97];
+        let mut writer = ZipWriter::new();
+        for i in 0..3000 {
+            writer.add(format!("geometry/m_{i}.fsmesh"), data(i));
+        }
+        let mut bytes = writer.finish();
+        let archive = ZipArchive::read(&bytes).unwrap();
+        assert_eq!(archive.len(), 3000);
+        for (i, name) in archive.names().iter().enumerate() {
+            assert_eq!(name, &format!("geometry/m_{i}.fsmesh"));
+            assert_eq!(archive.get(name), Some(&data(i)[..]));
+        }
+        // The first of the damaged ones is named, every time.
+        for damaged in ["geometry/m_2718.fsmesh", "geometry/m_1234.fsmesh"] {
+            let at = bytes.windows(damaged.len()).position(|w| w == damaged.as_bytes()).unwrap() + damaged.len();
+            bytes[at] ^= 1;
+            for _ in 0..20 {
+                assert!(matches!(ZipArchive::read(&bytes), Err(ZipError::Corrupt { name }) if name == damaged));
+            }
+        }
     }
 
     /// The exit criterion is a byte-identical round trip, so two writes of the
@@ -671,6 +719,19 @@ mod tests {
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         assert_eq!(crc32(b"a"), 0xe8b7_be43);
+        // And what the definition gives, a bit at a time, at every length
+        // the quicker ways split a run of bytes at.
+        let bytes: Vec<u8> = (0..700u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for length in 0..bytes.len() {
+            let mut crc = u32::MAX;
+            for &byte in &bytes[..length] {
+                crc ^= byte as u32;
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            assert_eq!(crc32(&bytes[..length]), !crc, "{length} bytes");
+        }
     }
 
     /// A damaged member must be reported, not returned. Silently handing back
