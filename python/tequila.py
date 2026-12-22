@@ -251,7 +251,6 @@ class Client:
         'My Blue', category='Plastic')`, `fs.library.import_('shared.fsmat')`."""
         return Library(self)
 
-    @property
     def help(self, command=None):
         """One command, for someone about to send it: its fields, an example
         exactly as apply() takes it, and what the example does not say -
@@ -286,6 +285,7 @@ class Client:
         sizes = {key: value for key, value in (('width', width), ('depth', depth), ('height', height), ('radius', radius)) if value is not None}
         return self.request('add_shape', shape=shape, **sizes)
 
+    @property
     def studios(self):
         """Studio presets - complete studios for a kind of product, by family
         and size: `fs.studios.apply('product-studio-medium')`,
