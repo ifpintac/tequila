@@ -2,9 +2,10 @@
 #
 # Cycles is built from the standalone repository at v5.0.0, with its engine
 # sources brought to Blender 5.0.1's, so that the GPU kernels shipped with
-# Blender 5.0.1 (kernel_sm_*.cubin, kernel_optix*.ptx) match it exactly and no
-# CUDA toolkit is needed to try the GPU. A release build will compile its own
-# kernels instead.
+# Blender 5.0.1 (kernel_sm_*.cubin and kernel_optix*.ptx for NVIDIA cards,
+# kernel_gfx*.fatbin for AMD ones) match it exactly and no CUDA or HIP toolkit
+# is needed to try the GPU. A release build will compile its own kernels
+# instead.
 #
 # Usage:  .\native\cycles\build-cycles.ps1 [-Work C:\path\to\work]
 # Needs:  Git with LFS, Python 3, Visual Studio Build Tools (with CMake).
@@ -136,11 +137,12 @@ foreach ($d in 'OpenImageIO', 'opencolorio', 'openexr', 'imath') {
 Copy-Item (Join-Path $repo 'third_party\embree-4.4.1.x64.windows\bin\embree4.dll'), (Join-Path $repo 'third_party\embree-4.4.1.x64.windows\bin\tbb12.dll') $bin -Force
 Copy-Item (Join-Path $repo 'third_party\oidn-2.5.1.x64.windows\bin\OpenImageDenoise*.dll') $bin -Force
 
-# 7. GPU kernels from Blender 5.0.1, if it is installed.
+# 7. GPU kernels from Blender 5.0.1, if it is installed: all but AMD's
+#    ray-tracing ones (kernel_rt_*), which only a build with HIP RT loads.
 $kernels = Join-Path $Work 'kernels\lib'
 $source = Join-Path $Blender '5.0\scripts\addons_core\cycles\lib'
 if (Test-Path $source) {
     New-Item -ItemType Directory -Force $kernels | Out-Null
-    Copy-Item (Join-Path $source 'kernel_sm_*.cubin.zst'), (Join-Path $source 'kernel_compute_*.ptx.zst'), (Join-Path $source 'kernel_optix*.ptx.zst') $kernels
+    Get-ChildItem -LiteralPath $source -Filter 'kernel_*' | Where-Object { $_.Name -notlike 'kernel_rt_*' } | Copy-Item -Destination $kernels
 }
 Write-Host "Built: $bin\tequila_cycles.dll"
