@@ -5,9 +5,10 @@
 //! light it gave - gone with it and back with it.
 //!
 //! Skipped where Cycles is not installed (`TEQUILA_CYCLES`). On the processor
-//! unless `TEQUILA_TEST_CYCLES_GPU` says there is a card to test with: a card
-//! hides a part its own way (OptiX and MetalRT each build their own list of
-//! objects), so a change to how is worth a run on one.
+//! unless `TEQUILA_TEST_CYCLES_GPU` says there is a card to test with, or names
+//! the kind to test ("CUDA", "OPTIX"): a card hides a part its own way (OptiX
+//! and MetalRT each build their own list of objects), so a change to how is
+//! worth a run on one.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,9 +62,12 @@ fn document() -> SceneDocument {
 }
 
 fn device() -> String {
-    match std::env::var_os("TEQUILA_TEST_CYCLES_GPU") {
-        Some(_) => tequila_render_cycles::best_gpu().expect("a graphics card").to_string(),
-        None => "CPU".to_string(),
+    match std::env::var("TEQUILA_TEST_CYCLES_GPU") {
+        // CUDA stands in for OptiX while its programs are built, on the same
+        // card, and hides a part its own way.
+        Ok(kind) if ["CUDA", "OPTIX", "HIP", "METAL"].contains(&kind.as_str()) => kind,
+        Ok(_) => tequila_render_cycles::best_gpu().expect("a graphics card").to_string(),
+        Err(_) => "CPU".to_string(),
     }
 }
 

@@ -937,6 +937,13 @@ fn render_loop(shared: Arc<Shared>) {
             }
             let view = cycles.as_mut().expect("made above");
             view.set_paused(false);
+            // What it renders on, said again when the viewport comes back from
+            // something else, which took the note down: the view was kept,
+            // and with no first picture to come it said "graphics card" while
+            // CUDA still stood in for one getting ready.
+            if cycles_frames > 0 && !cycles_noted {
+                say(resting.clone());
+            }
             match crate::profile::time("render: sync cycles", || view.sync(&state.request)) {
                 Ok(true) => cycles_clean = false,
                 Ok(false) => {}
@@ -2982,6 +2989,20 @@ mod tests {
         renderer.submit(req.clone());
         let (standing_in, _) = pictures_until(&renderer, 120, |i| i.width == 64 && i.samples >= 256);
         assert!(matches!(renderer.engine_note(), Some(EngineNote::StandingIn(_))), "the view does not stand in: {:?}", renderer.engine_note());
+        // Away to Solid and back, it still stands in, and still says so.
+        let until = |what: &str, enough: &dyn Fn(Option<EngineNote>) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !enough(renderer.engine_note()) {
+                assert!(Instant::now() < deadline, "{what}: the note is {:?}", renderer.engine_note());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        renderer.submit(RenderRequest { shading: Shading::Fast, ..req.clone() });
+        until("in Solid", &|note| note.is_none());
+        renderer.submit(req.clone());
+        until("back in Rendered", &|note| matches!(note, Some(EngineNote::StandingIn(_))));
+        // Its picture up again, over the preview's.
+        let (standing_in, _) = pictures_until(&renderer, 120, |i| i.width == 64 && i.samples >= standing_in.samples);
         // The kernels ready: every picture from here has at least the
         // samples of the one before, the card's first among them.
         renderer.kernels_building(false);

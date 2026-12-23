@@ -18,8 +18,9 @@
 //! takes, beside whatever renders meanwhile. Until they are ready the
 //! Rendered view renders on a stand-in that needs no building
 //! ([`stand_in`]) - the same NVIDIA cards through CUDA, or a Mac's
-//! processor - and moves to the card once they are. A final render waits
-//! for them rather than compiling them a second time ([`wait`]).
+//! processor - and moves to the card once they are. A final render goes to
+//! the same stand-in and is finished there, unless that is the processor:
+//! then it waits for them ([`ready_or_stand_in`]).
 //!
 //! A library from before `fsc_prepare_kernels` builds them as it always
 //! did, at the first render that needs them: every device is ready for it.
@@ -67,12 +68,14 @@ pub fn stand_in_plan(plan: &crate::devices::Plan) -> crate::devices::Plan {
 
 struct Builds {
     states: Mutex<HashMap<String, Readiness>>,
+    /// When each build began.
+    began: Mutex<HashMap<String, std::time::Instant>>,
     changed: Condvar,
 }
 
 fn builds() -> &'static Builds {
     static BUILDS: OnceLock<Builds> = OnceLock::new();
-    BUILDS.get_or_init(|| Builds { states: Mutex::new(HashMap::new()), changed: Condvar::new() })
+    BUILDS.get_or_init(|| Builds { states: Mutex::new(HashMap::new()), began: Mutex::new(HashMap::new()), changed: Condvar::new() })
 }
 
 /// Whether the installed library can build kernels ahead
@@ -94,6 +97,7 @@ pub fn readiness(device: &str) -> Readiness {
         return state.clone();
     }
     states.insert(device.to_string(), Readiness::Building);
+    shared.began.lock().unwrap().insert(device.to_string(), std::time::Instant::now());
     drop(states);
     let owned = device.to_string();
     let spawned = std::thread::Builder::new().name("tequila-cycles-kernels".to_string()).spawn(move || {
@@ -140,6 +144,42 @@ pub fn wait(device: &str, stop: impl Fn() -> bool) -> Option<Readiness> {
             let _ = builds.changed.wait_timeout(states, std::time::Duration::from_millis(200)).unwrap();
         }
     }
+}
+
+/// How long a card's kernels are given, from when their build began, before a
+/// final render goes to the card through others: built once, they come out of
+/// the driver's cache in about a second, or up to 3 s (an RTX 4070 Laptop
+/// GPU). A build older than this is one from nothing, and no render waits.
+const KEPT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a final render on `plan` renders on: `plan` if its kernels are ready,
+/// or are before long; otherwise the same cards through [`stand_in`]'s, for
+/// all of the render. A person's first render after an update began only when
+/// the kernels were built, a minute and a half later. CUDA makes the picture
+/// OptiX does in the same time or up to a tenth more (four scenes), so
+/// beginning again on OptiX partway would save nothing. Where only the
+/// processor could stand in (a Mac), many times slower than its card, `plan`
+/// is waited for. `None` when `stop` says to give up.
+pub fn ready_or_stand_in(plan: crate::devices::Plan, stop: impl Fn() -> bool) -> Option<crate::devices::Plan> {
+    let _ = readiness(&plan.device);
+    let building_for = builds().began.lock().unwrap().get(&plan.device).map_or(std::time::Duration::ZERO, |began| began.elapsed());
+    ready_or(plan, KEPT.saturating_sub(building_for), stop, |device, stop| wait(device, stop).is_some())
+}
+
+/// [`ready_or_stand_in`], waiting at most `kept` with `wait`, which says
+/// whether the device came to be ready before it was told to stop.
+fn ready_or(
+    plan: crate::devices::Plan,
+    kept: std::time::Duration,
+    stop: impl Fn() -> bool,
+    wait: impl Fn(&str, &dyn Fn() -> bool) -> bool,
+) -> Option<crate::devices::Plan> {
+    let stand_in = Some(stand_in_plan(&plan)).filter(|other| other.on_card());
+    let asked = std::time::Instant::now();
+    if wait(&plan.device, &|| stop() || (stand_in.is_some() && asked.elapsed() >= kept)) {
+        return Some(plan);
+    }
+    stand_in.filter(|_| !stop())
 }
 
 fn build(device: &str) -> Result<(), String> {
@@ -189,6 +229,45 @@ mod tests {
         );
         assert_eq!(stand_in("METAL"), "CPU");
         assert_eq!(stand_in("METAL_Apple M3 Max (GPU - 40 cores)"), "CPU");
+    }
+
+    /// A final render goes to the card itself when its kernels are ready or
+    /// soon are, and otherwise to the same card through CUDA rather than
+    /// waiting for them; a Mac's waits, since only its processor could stand
+    /// in. Here each look at the kernels takes a tenth of what a render waits.
+    #[test]
+    fn a_final_render_waits_a_moment_for_its_card_and_no_longer() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let plan = |device: &str, kind: &str| crate::devices::Plan { device: device.into(), keys: vec!["card".into()], kind: Some(kind.into()), notes: vec!["a note".into()] };
+        let kept = Duration::from_millis(100);
+        // Ready at the look given, if ever; how many looks it took.
+        let render = |plan: crate::devices::Plan, ready_at: usize, stop_at: usize| {
+            let looks = Cell::new(0);
+            let chosen = ready_or(plan, kept, || looks.get() >= stop_at, |_, stop| loop {
+                if looks.get() >= ready_at {
+                    return true;
+                }
+                if stop() {
+                    return false;
+                }
+                looks.set(looks.get() + 1);
+                std::thread::sleep(kept / 10);
+            });
+            (chosen, looks.get())
+        };
+        const NEVER: usize = usize::MAX;
+        let (optix, metal) = (plan("OPTIX", "OPTIX"), plan("METAL", "METAL"));
+        assert_eq!(render(optix.clone(), 0, NEVER).0.as_ref(), Some(&optix), "ready, and not used");
+        assert_eq!(render(optix.clone(), 2, NEVER).0.as_ref(), Some(&optix), "ready in a moment, and not used");
+        let (instead, looks) = render(optix.clone(), 1000, NEVER);
+        assert_eq!(instead, Some(plan("CUDA", "CUDA")), "the same card through CUDA, its notes kept");
+        assert!(looks <= 10, "waited {looks} looks, each a tenth of the wait");
+        assert_eq!(ready_or(optix.clone(), Duration::ZERO, || false, |_, stop| !stop()), Some(plan("CUDA", "CUDA")), "a build from nothing is waited for again by each render");
+        let (waited, looks) = render(metal.clone(), 30, NEVER);
+        assert_eq!((waited.as_ref(), looks), (Some(&metal), 30), "a Mac's render left its card for the processor");
+        assert_eq!(render(optix, NEVER, 1).0, None, "stopped, and rendered all the same");
+        assert_eq!(render(metal, NEVER, 1).0, None, "stopped, and rendered all the same");
     }
 
     /// The library builds a card's kernels, those for rounded edges
