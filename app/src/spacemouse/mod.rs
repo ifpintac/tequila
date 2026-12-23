@@ -429,7 +429,7 @@ fn read(running: &AtomicBool, shared: &Mutex<Shared>, ctx: &egui::Context) {
 
 // ---- The settings, kept beside the person's library --------------------------
 
-fn settings_path() -> std::path::PathBuf {
+pub(crate) fn settings_path() -> std::path::PathBuf {
     crate::library_tab::user_library_path()
         .parent()
         .map(|p| p.join("3d-mouse.txt"))

@@ -1356,6 +1356,12 @@ fn paint_star(painter: &egui::Painter, centre: egui::Pos2, size: f32, starred: b
 /// and a library that vanished when the application was updated would be the
 /// worst possible failure for the one part of it a person built themselves.
 pub fn user_library_path() -> std::path::PathBuf {
+    // A test's is a folder of its own: what the tests applied went onto the
+    // Recent shelf of whoever ran them, and restoring the default settings
+    // restored their 3D mouse's.
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("tequila-tests-{}", std::process::id())).join("library");
+    #[cfg(not(test))]
     library::user_directory()
 }
 
@@ -1549,6 +1555,18 @@ pub(crate) fn standard_library_path() -> std::path::PathBuf {
 mod tests {
     use super::*;
     use tequila_render_cpu::render_thumbnail_textured;
+
+    /// The tests keep out of the settings of the person running them: the
+    /// shelves, the 3D mouse's settings and the library of their own
+    /// materials are all beside this path.
+    #[test]
+    fn the_tests_keep_out_of_the_persons_settings() {
+        let theirs = library::settings_directory();
+        let files = ShelfFiles::beside_library();
+        for path in [user_library_path(), files.favorites, files.recent, crate::spacemouse::settings_path()] {
+            assert!(!path.starts_with(&theirs), "a test would write into {}", path.display());
+        }
+    }
 
     /// Frames, with entry `index` on screen as the shelf would have it each
     /// frame, until the worker has nothing left and `key` has a preview, or
