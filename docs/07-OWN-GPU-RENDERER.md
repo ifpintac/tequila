@@ -189,7 +189,18 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - `renew_on_new_parts` is still there for what cannot be done in place.
 
 16. **Lamps and the environment, in place** (`lights-change-in-place`, 2026-12-23, on the Windows laptop). Every step of a lamp's or the environment's slider sent the whole scene to Cycles again. Now a lamp there already is given its new settings, and the environment's shader is built again on its own (`translate/lamps.rs`, `Held::light`).
-   - FIGURES
+   - Until the first picture of the change is up, OptiX, medians of four, two rounds taking turns:
+
+     | | Headphones | 308 parts | 2,000 parts |
+     |---|---|---|---|
+     | Add a lamp, or undo it | 0.24-0.32 → 0.06-0.09 s | 0.67-0.70 → 0.06-0.08 s | 1.44-1.49 → 0.06-0.08 s |
+     | Move a lamp, or dim it | 0.24-0.32 → 0.08 s | 0.65-0.69 → 0.07-0.08 s | 1.46-1.53 → 0.07-0.09 s |
+     | Delete a lamp | 0.24-0.31 → 0.08 s | 0.66-0.69 → 0.08-0.09 s | 1.53-1.79 → 0.07-0.08 s |
+     | Turn the environment | 0.25-0.31 → 0.23-0.28 s | 0.67-0.70 → 0.23 s | 1.50-1.53 → 0.23 s |
+     | Its brightness | 0.24-0.31 → 0.21-0.22 s | 0.66-0.68 → 0.21-0.22 s | 1.46-1.49 → 0.21-0.23 s |
+
+   - 5,325 random edits of parts, lamps and the environment in the application, a few a second, on OptiX, CUDA and the processor: no error and no fall back.
+   - Of the environment's 0.2 s, 0.15 is the map Cycles samples it by, which it always makes 4096 × 2048 or more.
    - A lamp deleted stays as a light of no strength, which Cycles leaves out of all it works out, and is the next one of its kind added, or itself again when the delete is undone.
    - Cycles chooses among the lights by their order, so a sun added in place, which comes after the environment where a translation has it before, gives the same picture in another grain. With the two in one order the pictures are the same to 1e-7; as they are, they come together as samples are added, 6 to 8 times nearer at 32 times the samples. `tests/hidden_parts.rs` asks one or the other of every step.
    - A floor fitted again is the one sent, scaled (#265), and its points are a millionth of a metre from a new floor's. Under a lamp, one sample in 25,000 then falls on the other side of a shadow's edge: 3e-6 of the picture, which nobody can see. The older test had missed it, because its lamp hung upside down and lit nothing.

@@ -275,12 +275,17 @@ fn only_grain(live: &mut Live, whole: &mut Live, in_place: &FrameBuffers, after:
         return Err("there is no lamp to give it another grain".into());
     }
     let few = seen_apart(in_place, after);
-    let many = seen_apart(&live.again(SAMPLES * 32), &whole.again(SAMPLES * 32));
-    eprintln!("  another grain: {few:.2e} apart to the eye at {SAMPLES} samples, {many:.2e} at {}", SAMPLES * 32);
-    if many > 1e-5 && many * 4.0 > few {
-        return Err(format!("no nearer with more samples: {few:.2e} apart to the eye, then {many:.2e}"));
+    let mut many = few;
+    // The second only where the first has not settled it: a sun's edge in a
+    // mirror is slow to.
+    for samples in [SAMPLES * 32, SAMPLES * 256] {
+        many = seen_apart(&live.again(samples), &whole.again(samples));
+        eprintln!("  another grain: {few:.2e} apart to the eye at {SAMPLES} samples, {many:.2e} at {samples}");
+        if many <= 1e-5 || many * 4.0 <= few {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(format!("no nearer with more samples: {few:.2e} apart to the eye, then {many:.2e}"))
 }
 
 type Step = (&'static str, fn(&mut Edited));
