@@ -57,7 +57,7 @@ fn document_with_everything() -> SceneDocument {
         &mut document,
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: vec![(meshes[0], mesh)],
+                meshes: vec![(meshes[0], mesh.into())],
                 textures: Vec::new(),
                 materials: vec![(materials[0], textured_material())],
                 nodes: vec![root, part],

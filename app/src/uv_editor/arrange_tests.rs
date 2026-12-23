@@ -55,7 +55,7 @@ fn part_with(mesh: tequila_scene::Mesh) -> (Project, NodeId, MaterialKey) {
     let mut node = SceneNode::new(ids[0], "Box", NodeKind::Part { mesh: meshes[0] });
     node.material = Some(materials[0]);
     let payload = ImportPayload {
-        meshes: vec![(meshes[0], mesh)],
+        meshes: vec![(meshes[0], mesh.into())],
         textures: Vec::new(),
         materials: vec![(materials[0], tequila_scene::MaterialDefinition::plastic("Shell"))],
         nodes: vec![node],

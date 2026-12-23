@@ -7177,7 +7177,7 @@ mod tests {
         for command in [
             Command::Import {
                 payload: Box::new(ImportPayload {
-                    meshes: vec![(meshes[0], Mesh::new(positions, indices).with_normals(normals))],
+                    meshes: vec![(meshes[0], Mesh::new(positions, indices).with_normals(normals).into())],
                     textures: Vec::new(),
                     materials: vec![(materials[0], material.clone())],
                     nodes: vec![node],

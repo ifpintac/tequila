@@ -1,4 +1,4 @@
-//! The command bus, undo/redo, and the journal.
+//! The command bus, and undo and redo.
 //!
 //! `TEQUILA_SPEC.md` §2.2 rule 1: "Nothing mutates the Scene Document except
 //! the Command Bus. The UI and the Python API are peers, both issuing
@@ -41,6 +41,7 @@ use tequila_core::units::LengthUnit;
 use tequila_materials::material_type::{MaterialType, Param, ParamValue};
 use tequila_render_core::scheduler::{Dirty, SceneChange};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Why a command was refused.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,7 +110,8 @@ impl std::error::Error for CommandError {}
 /// what it added, and redoing it restores the same keys.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportPayload {
-    pub meshes: Vec<(MeshKey, Mesh)>,
+    /// Shared with the document once imported, not copied into it.
+    pub meshes: Vec<(MeshKey, Arc<Mesh>)>,
     /// The image files the materials refer to, with the ids their graphs were
     /// built against.
     ///
@@ -1593,7 +1595,7 @@ enum Undo {
     /// the change took it out of the store, no other part using it.
     /// Undoing drops whatever mesh the part has by then - edits merged into
     /// one step replace it several times over - unless another uses it.
-    Shape { node: NodeId, previous: MeshKey, spec: Option<crate::shapes::ShapeSpec>, removed: Option<Box<crate::geometry::Mesh>> },
+    Shape { node: NodeId, previous: MeshKey, spec: Option<crate::shapes::ShapeSpec>, removed: Option<Arc<Mesh>> },
     /// A part given a mesh with its UV layout edited, as `Unwrapped`; and
     /// the materials whose mappings followed its sets, as they were.
     UvEdited {
@@ -1723,8 +1725,6 @@ pub struct CommandBus {
     /// Number of entries in `history` that are currently applied. Redo lives
     /// above it.
     depth: usize,
-    /// Every command ever applied, in order, for crash recovery (§8.4).
-    journal: Vec<Command>,
     /// Commands applied since the last save, used to decide whether the
     /// document is dirty on disk.
     unsaved: usize,
@@ -1780,16 +1780,15 @@ impl CommandBus {
             // before the whole drag — and the later command, which describes
             // where the drag ended.
             let entry = self.history.last_mut().expect("merged implies non-empty");
-            entry.command = command.clone();
+            entry.command = command;
         } else {
             self.history.push(Applied {
-                command: command.clone(),
+                command,
                 undo,
                 group: self.open_group,
             });
             self.depth = self.history.len();
         }
-        self.journal.push(command);
         self.unsaved += 1;
         self.changes += 1;
         Ok(dirty)
@@ -1994,11 +1993,6 @@ impl CommandBus {
         Ok(Some(dirty))
     }
 
-    /// The journal, for writing to disk alongside the document.
-    pub fn journal(&self) -> &[Command] {
-        &self.journal
-    }
-
     pub fn has_unsaved_changes(&self) -> bool {
         self.unsaved > 0
     }
@@ -2024,7 +2018,6 @@ impl CommandBus {
     pub fn reset(&mut self) {
         self.changes += 1;
         self.history.clear();
-        self.journal.clear();
         self.depth = 0;
         self.unsaved = 0;
         self.barrier = false;
@@ -2606,7 +2599,7 @@ fn execute(
             part.kind = NodeKind::Part { mesh: *mesh };
             part.shape = Some(*shape);
             let removed = if *mesh != previous && !mesh_in_use(document, previous) {
-                let old = document.geometry.get(previous).cloned().map(Box::new);
+                let old = document.geometry.shared(previous);
                 document.geometry.retain_keys(&|key| key != previous);
                 old
             } else {
@@ -3784,7 +3777,7 @@ fn revert(document: &mut SceneDocument, undo: &Undo) -> Result<(), CommandError>
                 return Err(CommandError::InconsistentHistory("only a part has a shape"));
             };
             if let Some(mesh) = removed {
-                document.geometry.insert_with_key(*previous, (**mesh).clone());
+                document.geometry.insert_with_key(*previous, mesh.clone());
             }
             let part = document.tree.get_mut(*node)?;
             part.kind = NodeKind::Part { mesh: *previous };
@@ -4918,7 +4911,7 @@ mod unit_tests {
             &mut document,
             Command::Import {
                 payload: Box::new(ImportPayload {
-                    meshes: vec![(meshes[0], mesh)],
+                    meshes: vec![(meshes[0], mesh.into())],
                     textures: Vec::new(),
                     materials: vec![(materials[0], definition)],
                     nodes: vec![node],
@@ -5311,7 +5304,7 @@ mod label_placement_tests {
             &mut document,
             Command::Import {
                 payload: Box::new(ImportPayload {
-                    meshes: vec![(meshes[0], mesh)],
+                    meshes: vec![(meshes[0], mesh.into())],
                     textures: Vec::new(),
                     materials: Vec::new(),
                     nodes: vec![node],

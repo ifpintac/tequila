@@ -1,12 +1,13 @@
 //! What an auto-save costs on a big scene: copying the document (which stays
 //! on the window's thread) against writing it (which can go elsewhere).
-//! `cargo run --release -p tequila-format --example autosave_cost`
+//! `cargo run --release -p tequila-format --example autosave_cost [project.tequila]`
 
 use tequila_core::math::{Vec2, Vec3};
 use tequila_scene::geometry::Mesh;
 use std::time::Instant;
 
-fn main() {
+/// The demo scene with a mesh of 717,602 triangles in it.
+fn made() -> tequila_scene::SceneDocument {
     let side = 600usize;
     let mut positions = Vec::with_capacity(side * side);
     let mut normals = Vec::with_capacity(side * side);
@@ -27,9 +28,17 @@ fn main() {
             indices.extend_from_slice(&[i, i + s, i + 1, i + 1, i + s, i + s + 1]);
         }
     }
-    let triangles = indices.len() / 3;
     let mut document = tequila_scene::demo::demo_document(tequila_scene::demo::DemoMaterial::Plastic, 0.3);
     document.geometry.insert_deduplicated(Mesh::new(positions, indices).with_normals(normals).with_uvs(uvs));
+    document
+}
+
+fn main() {
+    let document = match std::env::args_os().nth(1) {
+        Some(project) => tequila_format::load(project.as_ref()).unwrap().document,
+        None => made(),
+    };
+    let triangles: usize = document.geometry.iter().map(|(_, mesh)| mesh.indices.len() / 3).sum();
 
     let path = std::env::temp_dir().join(format!("tequila-autosave-cost-{}.tequila", std::process::id()));
     for round in 0..3 {

@@ -67,7 +67,7 @@ pub(crate) fn imported() -> (SceneDocument, CommandBus, Vec<NodeId>, MaterialKey
         &mut document,
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: vec![(meshes[0], mesh)],
+                meshes: vec![(meshes[0], mesh.into())],
                 textures: Vec::new(),
                 materials: vec![(materials[0], MaterialDefinition::plastic("Shell"))],
                 nodes,
@@ -88,7 +88,7 @@ pub fn commands() -> Vec<Command> {
         Command::SetDecals { material, decals: vec![tequila_materials::decal::Decal::new("Logo", tequila_materials::graph::TextureId(1))] },
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: vec![(mesh, document.geometry.get(mesh).unwrap().clone())],
+                meshes: vec![(mesh, document.geometry.shared(mesh).unwrap())],
                 // A picture, so a journal that drops them is caught.
                 textures: vec![(tequila_materials::graph::TextureId(7), TextureSource::new("maps/Leather037_Color.jpg", MapRole::Color))],
                 materials: vec![(material, MaterialDefinition::plastic("Shell"))],
@@ -99,7 +99,7 @@ pub fn commands() -> Vec<Command> {
         Command::Reimport {
             payload: Box::new(tequila_scene::reimport::ReimportPayload {
                 added: ImportPayload {
-                    meshes: vec![(mesh, document.geometry.get(mesh).unwrap().clone())],
+                    meshes: vec![(mesh, document.geometry.shared(mesh).unwrap())],
                     textures: Vec::new(),
                     materials: Vec::new(),
                     nodes: vec![{

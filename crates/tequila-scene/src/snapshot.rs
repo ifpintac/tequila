@@ -1502,7 +1502,7 @@ mod tests {
             &mut document,
             Command::Import {
                 payload: Box::new(ImportPayload {
-                    meshes: vec![(meshes[0], mesh)],
+                    meshes: vec![(meshes[0], mesh.into())],
                     textures: Vec::new(),
                     materials: vec![(materials[0], MaterialDefinition::plastic("Shell"))],
                     nodes,
@@ -1823,7 +1823,7 @@ mod tests {
             &mut document,
             Command::Import {
                 payload: Box::new(ImportPayload {
-                    meshes: vec![(meshes[0], mesh)],
+                    meshes: vec![(meshes[0], mesh.into())],
                     textures: Vec::new(),
                     materials: vec![(materials[0], MaterialDefinition::plastic("Shell"))],
                     nodes,

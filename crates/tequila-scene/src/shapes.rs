@@ -208,7 +208,7 @@ pub fn add(document: &SceneDocument, shape: Shape, parent: Option<NodeId>) -> (I
     let spec = ShapeSpec::of(shape, size);
     node.shape = Some(spec);
     let payload = ImportPayload {
-        meshes: vec![(meshes[0], spec.mesh())],
+        meshes: vec![(meshes[0], spec.mesh().into())],
         textures: Vec::new(),
         materials: vec![(materials[0], MaterialDefinition::plastic(format!("{} material", shape.label())))],
         nodes: vec![node],

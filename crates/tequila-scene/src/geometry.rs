@@ -13,6 +13,7 @@
 use crate::tree::MeshKey;
 use tequila_core::math::{vec3, vec4, Aabb, Onb, Vec2, Vec3, Vec4};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A face group with its own material slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -754,6 +755,10 @@ fn bits(x: f32) -> u32 {
 /// for the renderer - can be kept with the stamp it was worked out from,
 /// and holds for exactly as long as the stamp does, whatever undo and redo
 /// have done to the document in between.
+///
+/// The meshes are shared with the history: an import's command keeps what it
+/// brought for its redo, and with a copy of its own there every import took
+/// its size in memory twice, for as long as the project was open.
 #[derive(Clone, Debug, Default)]
 pub struct GeometryStore {
     meshes: BTreeMap<MeshKey, Stored>,
@@ -762,12 +767,12 @@ pub struct GeometryStore {
 
 #[derive(Clone, Debug)]
 struct Stored {
-    mesh: Mesh,
+    mesh: Arc<Mesh>,
     stamp: u64,
 }
 
 impl Stored {
-    fn new(mesh: Mesh) -> Stored {
+    fn new(mesh: Arc<Mesh>) -> Stored {
         // One count for every store there is: a document's copy keeps its
         // meshes' stamps, and what either is given after that differs.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -800,16 +805,21 @@ impl GeometryStore {
     }
 
     pub fn get(&self, key: MeshKey) -> Option<&Mesh> {
-        self.meshes.get(&key).map(|stored| &stored.mesh)
+        self.meshes.get(&key).map(|stored| &*stored.mesh)
+    }
+
+    /// The mesh under `key`, to keep: the store's own, not a copy of it.
+    pub fn shared(&self, key: MeshKey) -> Option<Arc<Mesh>> {
+        self.meshes.get(&key).map(|stored| stored.mesh.clone())
     }
 
     /// The mesh under `key` with its stamp, which no other mesh has had.
     pub fn stamped(&self, key: MeshKey) -> Option<(&Mesh, u64)> {
-        self.meshes.get(&key).map(|stored| (&stored.mesh, stored.stamp))
+        self.meshes.get(&key).map(|stored| (&*stored.mesh, stored.stamp))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (MeshKey, &Mesh)> {
-        self.meshes.iter().map(|(k, stored)| (*k, &stored.mesh))
+        self.meshes.iter().map(|(k, stored)| (*k, &*stored.mesh))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = MeshKey> + '_ {
@@ -826,9 +836,9 @@ impl GeometryStore {
 
     /// Store a mesh without deduplicating. Used by the loader, which is
     /// restoring keys that already exist in the file.
-    pub fn insert_with_key(&mut self, key: MeshKey, mesh: Mesh) {
+    pub fn insert_with_key(&mut self, key: MeshKey, mesh: impl Into<Arc<Mesh>>) {
         self.next_key = self.next_key.max(key.0 + 1);
-        self.meshes.insert(key, Stored::new(mesh));
+        self.meshes.insert(key, Stored::new(mesh.into()));
     }
 
     /// Store a mesh, returning an existing key if an identical shape is
@@ -846,7 +856,7 @@ impl GeometryStore {
         }
         let key = MeshKey(self.next_key);
         self.next_key += 1;
-        self.meshes.insert(key, Stored::new(mesh));
+        self.meshes.insert(key, Stored::new(Arc::new(mesh)));
         (key, false)
     }
 
