@@ -492,6 +492,10 @@ pub struct Translation {
     /// Each material's Cycles shader, by material index, for
     /// [`update_materials`] to build again in place.
     pub shaders: Vec<Node>,
+    /// Each instance's Cycles mesh, where another instance of the same mesh
+    /// in the same material is shown with it too: not the floor's, nor one
+    /// made for what its part stands in or is a piece of.
+    pub meshes: Vec<Option<Node>>,
 }
 
 impl Translation {
@@ -737,75 +741,7 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
                 m
             }
         };
-        let mut visibility = ffi::VISIBLE_ALL;
-        if !instance.visible_to_camera {
-            visibility &= !ffi::VISIBLE_CAMERA;
-        }
-        if !instance.casts_shadows {
-            visibility &= !ffi::VISIBLE_SHADOW;
-        }
-        if !instance.seen_by_diffuse {
-            visibility &= !(ffi::VISIBLE_DIFFUSE | ffi::VISIBLE_SCATTER);
-        }
-        if !instance.seen_by_glossy {
-            visibility &= !ffi::VISIBLE_GLOSSY;
-        }
-        if !instance.seen_by_transmission {
-            visibility &= !ffi::VISIBLE_TRANSMISSION;
-        }
-        // A shadow-catching floor is no surface to anything but the camera,
-        // unless the ground is meant to light the product: Cycles' floor
-        // would otherwise show in every reflection and through every glass,
-        // and the edge of a floor fitted to the product drew a line across
-        // a light bulb. It still stops light from below, as Tequila's does.
-        if instance.shadow_catcher.is_some() && !view.ground_illumination {
-            visibility &= ffi::VISIBLE_CAMERA | ffi::VISIBLE_SHADOW;
-        }
-        // A floor that catches no shadow, there only for the reflection the
-        // caller lays over the image, is no catcher and nothing the camera
-        // sees; it still stops light from below, as one that catches does.
-        // As a catcher, the shadow switched off showed under the reflection.
-        let shadowless = instance.shadow_catcher.is_some_and(|c| !c.shadows);
-        if shadowless {
-            visibility &= !ffi::VISIBLE_CAMERA;
-        }
-        // An occlusion-only floor is no catcher to Cycles but a picture laid
-        // over the background, and only the camera sees it.
-        let occlusion = instance.shadow_catcher.is_some_and(|c| c.shadows && c.occlusion_only);
-        if occlusion {
-            visibility = ffi::VISIBLE_CAMERA;
-        }
-        // A bouncing floor is a surface to what the product sends out - its
-        // reflections, the light it bounces, what passes through its glass -
-        // which see the glow; the camera's view of it is left as above.
-        if instance.shadow_catcher.is_some_and(|c| c.bounce.is_some()) {
-            visibility |= ffi::VISIBLE_DIFFUSE | ffi::VISIBLE_GLOSSY | ffi::VISIBLE_TRANSMISSION;
-        }
-        let matrix = Y_UP_TO_Z_UP * instance.transform.matrix;
-        let catches = instance.shadow_catcher.is_some_and(|c| c.shadows) && !occlusion;
-        let object = builder.session.object(cycles_mesh, &rows(&matrix), visibility, catches)?;
-        number(builder.session, object, instance)?;
-        // Its scale, for a texture of a real-world size (`Builder::position`):
-        // scene units per unit of the part's own space.
-        builder.session.set_float3(object, "color", object_colour(instance))?;
-        // The number the part says of itself (Object Info's Number), in the
-        // object's alpha, which nothing else reads.
-        builder.session.set_float(object, "alpha", instance.number)?;
-        if instance.holdout {
-            builder.session.set_bool(object, "use_holdout", true)?;
-        }
-        // Manifold caustics: the glass that bends light casts them, as
-        // Tequila's renderer solves through it (`Pane::bends`), on a mesh
-        // with the vertex normals Cycles' walk needs too; everything else
-        // receives them, the floor included.
-        if view.manifold_caustics {
-            let bends = scene.pane(instance.material).is_some_and(|pane| pane.bends());
-            let caster = bends && instance.shadow_catcher.is_none() && mesh.normals.len() == mesh.positions.len();
-            let socket = if caster { "is_caustics_caster" } else { "is_caustics_receiver" };
-            if builder.session.set_bool(object, socket, true).is_err() {
-                builder.out.warn("this Cycles library has no manifold caustics: lamps' light through glass is left out");
-            }
-        }
+        let object = builder.object(instance, mesh, cycles_mesh, view.ground_illumination)?;
         if let Some(name) = names.and_then(|n| n.objects.get(builder.out.objects.len())) {
             builder.session.set_name(object, name)?;
         }
@@ -820,6 +756,10 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
                 builder.session.set_string(object, "lightgroup", "Emissive")?;
             }
         }
+        // As long as the objects before it, whose own were left out.
+        let shared = (material < usize::MAX - 2 && parts.is_none() && !media.contains_key(&instance_index)).then_some(cycles_mesh);
+        builder.out.meshes.resize(builder.out.objects.len(), None);
+        builder.out.meshes.push(shared);
         builder.out.objects.push(Some(object));
 
         // A reflecting floor reflects nothing here: the caller lays
@@ -831,6 +771,7 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
             builder.out.floor_reflection = true;
         }
     }
+    builder.out.meshes.resize(builder.out.objects.len(), None);
     let catcher = scene.instances.iter().any(|i| i.shadow_catcher.is_some_and(|c| c.shadows && !c.occlusion_only));
     if catcher {
         // The catcher's shadow in the image's alpha, as Blender has it
@@ -1829,6 +1770,80 @@ impl Builder<'_> {
             self.session.mesh_attribute(node, SHAPE_ATTRIBUTE, &rgba)?;
         }
         Ok(node)
+    }
+
+    /// `instance`, whose Cycles mesh is `cycles_mesh`, in the scene.
+    fn object(&mut self, instance: &tequila_render_core::scene::Instance, mesh: &tequila_render_core::scene::Mesh, cycles_mesh: Node, ground_illumination: bool) -> Result<Node, String> {
+        let mut visibility = ffi::VISIBLE_ALL;
+        if !instance.visible_to_camera {
+            visibility &= !ffi::VISIBLE_CAMERA;
+        }
+        if !instance.casts_shadows {
+            visibility &= !ffi::VISIBLE_SHADOW;
+        }
+        if !instance.seen_by_diffuse {
+            visibility &= !(ffi::VISIBLE_DIFFUSE | ffi::VISIBLE_SCATTER);
+        }
+        if !instance.seen_by_glossy {
+            visibility &= !ffi::VISIBLE_GLOSSY;
+        }
+        if !instance.seen_by_transmission {
+            visibility &= !ffi::VISIBLE_TRANSMISSION;
+        }
+        // A shadow-catching floor is no surface to anything but the camera,
+        // unless the ground is meant to light the product: Cycles' floor
+        // would otherwise show in every reflection and through every glass,
+        // and the edge of a floor fitted to the product drew a line across
+        // a light bulb. It still stops light from below, as Tequila's does.
+        if instance.shadow_catcher.is_some() && !ground_illumination {
+            visibility &= ffi::VISIBLE_CAMERA | ffi::VISIBLE_SHADOW;
+        }
+        // A floor that catches no shadow, there only for the reflection the
+        // caller lays over the image, is no catcher and nothing the camera
+        // sees; it still stops light from below, as one that catches does.
+        // As a catcher, the shadow switched off showed under the reflection.
+        let shadowless = instance.shadow_catcher.is_some_and(|c| !c.shadows);
+        if shadowless {
+            visibility &= !ffi::VISIBLE_CAMERA;
+        }
+        // An occlusion-only floor is no catcher to Cycles but a picture laid
+        // over the background, and only the camera sees it.
+        let occlusion = instance.shadow_catcher.is_some_and(|c| c.shadows && c.occlusion_only);
+        if occlusion {
+            visibility = ffi::VISIBLE_CAMERA;
+        }
+        // A bouncing floor is a surface to what the product sends out - its
+        // reflections, the light it bounces, what passes through its glass -
+        // which see the glow; the camera's view of it is left as above.
+        if instance.shadow_catcher.is_some_and(|c| c.bounce.is_some()) {
+            visibility |= ffi::VISIBLE_DIFFUSE | ffi::VISIBLE_GLOSSY | ffi::VISIBLE_TRANSMISSION;
+        }
+        let matrix = Y_UP_TO_Z_UP * instance.transform.matrix;
+        let catches = instance.shadow_catcher.is_some_and(|c| c.shadows) && !occlusion;
+        let object = self.session.object(cycles_mesh, &rows(&matrix), visibility, catches)?;
+        number(self.session, object, instance)?;
+        // Its scale, for a texture of a real-world size (`Builder::position`):
+        // scene units per unit of the part's own space.
+        self.session.set_float3(object, "color", object_colour(instance))?;
+        // The number the part says of itself (Object Info's Number), in the
+        // object's alpha, which nothing else reads.
+        self.session.set_float(object, "alpha", instance.number)?;
+        if instance.holdout {
+            self.session.set_bool(object, "use_holdout", true)?;
+        }
+        // Manifold caustics: the glass that bends light casts them, as
+        // Tequila's renderer solves through it (`Pane::bends`), on a mesh
+        // with the vertex normals Cycles' walk needs too; everything else
+        // receives them, the floor included.
+        if self.manifold_caustics {
+            let bends = self.scene.pane(instance.material).is_some_and(|pane| pane.bends());
+            let caster = bends && instance.shadow_catcher.is_none() && mesh.normals.len() == mesh.positions.len();
+            let socket = if caster { "is_caustics_caster" } else { "is_caustics_receiver" };
+            if self.session.set_bool(object, socket, true).is_err() {
+                self.out.warn("this Cycles library has no manifold caustics: lamps' light through glass is left out");
+            }
+        }
+        Ok(object)
     }
 
     /// `texture` on the device; `label` for a label's, a copy of its own

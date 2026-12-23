@@ -3735,15 +3735,16 @@ mod tests {
         assert_eq!(view.renewals(), 2, "the delete went into the running session");
     }
 
-    /// Hiding a part, showing it and undoing either change Cycles' scene in
-    /// place, on the session there is: the scene translated again took most
-    /// of a second on 2,000 parts, and a card with memory of its own had a
-    /// new session made for it first. What the session still holds of the
-    /// hidden parts is let go as a deleted part's is, by a session made
-    /// afresh when the scene is next translated. Skipped where Cycles is not
-    /// installed (`TEQUILA_CYCLES`).
+    /// Hiding a part, showing it, deleting it, importing one, giving one
+    /// another material and undoing any of it change Cycles' scene in place,
+    /// on the session there is: the scene translated again took a second and
+    /// a half on 2,000 parts, and a card with memory of its own had a new
+    /// session made for it first. What the session still holds of the hidden
+    /// and deleted parts is let go by a session made afresh when the scene is
+    /// next translated. Skipped where Cycles is not installed
+    /// (`TEQUILA_CYCLES`).
     #[test]
-    fn parts_hidden_and_shown_stay_in_the_running_cycles_session() {
+    fn parts_that_come_go_or_change_stay_in_the_running_cycles_session() {
         if let Err(why) = tequila_render_cycles::available() {
             eprintln!("skipped: {why}");
             return;
@@ -3824,10 +3825,29 @@ mod tests {
         project.apply(Command::set_transform(lamp, Transform::translation(vec3(0.0, 3.0, 0.0)))).expect("moved");
         shown(&mut view, &project);
         assert_eq!((view.translations(), view.renewals()), (made.0 + 2, made.1 + 1), "a lamp moved made a new session");
-        // Deleted, a part is let go at once.
+        // Deleted, imported or given another material, a part comes and goes
+        // in place as well.
+        let made = (view.translations(), view.renewals());
+        project.undo();
+        project.redo();
+        let before = shown(&mut view, &project);
         project.apply(Command::DeleteNodes { nodes: vec![parts[1]] }).expect("deleted");
+        let deleted = shown(&mut view, &project);
+        assert_eq!((deleted[1], deleted[2]), (0, before[2]), "the deleted ball is still there, or took another with it");
+        project.undo();
+        assert_eq!(shown(&mut view, &project), before, "undone, the picture is not the one before");
+        let import = tequila_scene::demo::import_of(project.document(), vec![plastic("Green", 0.1, 0.1)], &[ball(-1.2, 0)]);
+        project.apply(import).expect("imported");
+        let imported = shown(&mut view, &project);
+        assert_eq!(imported[1..], before[1..], "the others moved, or are called each other");
+        let blue = project.document().tree.get(parts[1]).and_then(|n| n.material).expect("a material");
+        project.apply(Command::AssignMaterial { nodes: vec![parts[2]], material: blue }).expect("in another material");
+        assert_eq!(shown(&mut view, &project), imported, "a part in another material is another part, or elsewhere");
+        assert_eq!((view.translations(), view.renewals()), made, "a part that came, went or changed translated the scene again");
+        // The lamp moved again, and what is left of them is let go.
+        project.apply(Command::set_transform(lamp, Transform::translation(vec3(0.0, 4.0, 0.0)))).expect("moved");
         shown(&mut view, &project);
-        assert_eq!((view.translations(), view.renewals()), (made.0 + 3, made.1 + 2), "the delete went into the running session");
+        assert_eq!((view.translations(), view.renewals()), (made.0 + 1, made.1 + 1), "what is left of a part went into the running session");
     }
 
     /// Orbiting a Cycles viewport shows Cycles' pictures as it goes, each a
