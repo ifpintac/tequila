@@ -321,9 +321,15 @@ impl Held {
                 }
             }
         }
+        // A part that casts no shadow is left out of what blocks each lamp as
+        // the lamps are linked (`Builder::link_sets`), which a part made here
+        // is not.
         if make.iter().any(|&index| {
             let instance = &new.instances[index];
-            instance.shadow_catcher.is_some() || instance.light_proxy || instance.material.index() >= new.materials.len()
+            instance.shadow_catcher.is_some()
+                || instance.light_proxy
+                || instance.material.index() >= new.materials.len()
+                || (!lights.is_empty() && !instance.casts_shadows)
         }) {
             return None;
         }
@@ -947,6 +953,27 @@ mod tests {
             assert_eq!(bench.reach().is_some(), stays, "a part deleted, {left} left behind");
         }
         assert_eq!(Held::may_leave(8_000_000), 2_000_000);
+    }
+
+    /// Where there are lamps, a part that casts none of their shadows is left
+    /// out of what blocks each, which only a translation sees to. With no lamp
+    /// there is nothing to leave it out of.
+    #[test]
+    fn a_new_part_without_a_shadow_is_a_new_scene_where_there_are_lamps() {
+        for lamp in [false, true] {
+            let mut bench = Bench::new();
+            if lamp {
+                bench.run(Command::AddLight { parent: None, name: "Lamp".into(), settings: Box::default() });
+            }
+            let shadowless = tequila_scene::tree::Rays { shadow: false, ..Default::default() };
+            bench.run(Command::SetRays { states: vec![(bench.parts[RED], shadowless)] });
+            bench.shown = bench.scene();
+            bench.translated();
+            bench.see(&[FAR], false);
+            assert!(bench.reach().is_some(), "a part hidden beside one without a shadow, with a lamp: {lamp}");
+            bench.run(Command::SetRays { states: vec![(bench.parts[GOLD], shadowless)] });
+            assert_eq!(bench.reach().is_some(), !lamp, "another part without a shadow, with a lamp: {lamp}");
+        }
     }
 
     /// What is more than parts is a new scene, as it was: a lamp changed in
