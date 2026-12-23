@@ -469,6 +469,10 @@ impl CyclesView {
             };
             placed.and_then(|()| translate::set_camera(&mut self.session, &request.scene, &view).map(|_| ()))
         };
+        // The environment turned or dimmed is a slider at the speed of the
+        // hand, so Cycles looks it over quickly until the hand is still.
+        let environment_changed = rearranged.as_ref().is_some_and(|(_, plan)| plan.changes_the_environment());
+        let result = result.and_then(|()| self.held.sample_environment(&mut self.session, environment_changed, navigating));
         // A moving picture is not denoised, so its guides stay behind.
         self.session.set_moving(size != full);
         // Ended whatever happened, so the scene lock is never left held.

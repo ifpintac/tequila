@@ -200,11 +200,24 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
      | Its brightness | 0.24-0.31 → 0.21-0.22 s | 0.66-0.68 → 0.21-0.22 s | 1.46-1.49 → 0.21-0.23 s |
 
    - 5,325 random edits of parts, lamps and the environment in the application, a few a second, on OptiX, CUDA and the processor: no error and no fall back.
-   - Of the environment's 0.2 s, 0.15 is the map Cycles samples it by, which it always makes 4096 × 2048 or more.
+   - Of the environment's 0.2 s, 0.15 is the map Cycles samples it by, which it always makes 4096 × 2048 or more (item 17).
    - A lamp deleted stays as a light of no strength, which Cycles leaves out of all it works out, and is the next one of its kind added, or itself again when the delete is undone.
    - Cycles chooses among the lights by their order, so a sun added in place, which comes after the environment where a translation has it before, gives the same picture in another grain. With the two in one order the pictures are the same to 1e-7; as they are, they come together as samples are added, 6 to 8 times nearer at 32 times the samples. `tests/hidden_parts.rs` asks one or the other of every step.
    - A floor fitted again is the one sent, scaled (#265), and its points are a millionth of a metre from a new floor's. Under a lamp, one sample in 25,000 then falls on the other side of a shadow's edge: 3e-6 of the picture, which nobody can see. The older test had missed it, because its lamp hung upside down and lit nothing.
    - Lamps linked to parts, and lamps changed beside a part that casts no shadow, still send the whole scene: Cycles is told of those part by part as the scene is translated.
+17. **The environment turned at the speed of the hand** (`environment-turns-quicker`, 2026-12-23, on the Windows laptop). While the environment is dragged, Cycles samples it by a map 1024 across; once the view is still, by its own again (`Held::sample_environment`). Final renders are as they were.
+   - A step of its rotation until its first picture is up, OptiX, medians of four, two rounds taking turns: 0.23-0.27 → 0.09-0.10 s, and of its brightness 0.20-0.22 → 0.09-0.10 s, alike on Headphones, 308 and 2,000 parts. In three seconds of dragging it on Headphones, 17 maps became 76, and each is a new picture.
+   - The still picture afterwards, at 1,008 samples in the application: at most 5 levels of 255 from the old build's, whose own two runs were up to 8 apart.
+   - Why 1024, and only while it moves. Distance from a reference of 16,384 samples to the eye, at 64 samples, and the time of a turn and 32 samples, by the map's width:
+
+     | Environment | 512 | 1024 | 2048 | Cycles' own |
+     |---|---|---|---|---|
+     | The studio, 1024 | 2.35e-3, 45 ms | 2.35e-3, 52 ms | 2.35e-3, 75 ms | 2.35e-3, 168 ms |
+     | A sky and sun, 512 | 3.94e-3, 46 ms | 1.76e-3, 53 ms | 1.64e-3, 75 ms | 1.57e-3, 171 ms |
+     | The same, 4096 | 1.92e-3, 46 ms | 2.13e-3, 52 ms | 1.95e-3, 76 ms | 1.82e-3, 170 ms |
+     | The same, 8192 | 1.80e-3, 48 ms | 2.18e-3, 53 ms | 1.80e-3, 80 ms | 1.71e-3, 696 ms |
+
+     A studio's soft panels need no more than 256. A sun half a degree across costs up to a quarter more grain at 1024, and at 512 now and then two and a half times as much, by where it falls between the map's points.
 
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.

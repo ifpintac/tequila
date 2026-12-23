@@ -507,8 +507,15 @@ pub struct Translation {
     pub meshes: Vec<Option<Node>>,
     /// The lamps, for [`Held`] to change in place.
     lamps: lamps::Lamps,
-    /// The world's shader, likewise.
-    world: Option<Node>,
+    /// The world, likewise.
+    world: Option<World>,
+}
+
+/// The world in the session: its shader, and the light Cycles samples it by.
+#[derive(Clone, Copy, Debug)]
+struct World {
+    shader: Node,
+    light: Node,
 }
 
 impl Translation {
@@ -4904,7 +4911,7 @@ impl Builder<'_> {
     /// under a dome of a size - which Cycles' world, knowing a ray's direction
     /// but not where it started, cannot draw - it does, and the image is left
     /// clear where the floor is and wherever the camera sees past the scene.
-    fn surroundings(&mut self, view: &View, reuse: Option<Node>) -> Result<(), String> {
+    fn surroundings(&mut self, view: &View, reuse: Option<World>) -> Result<(), String> {
         let scene = self.scene;
         let behind = !scene.background.is_environment();
         let dome = !scene.environment.dome().is_infinite();
@@ -4933,9 +4940,9 @@ impl Builder<'_> {
 
     /// The environment, and what the camera sees behind the scene: a shader
     /// of its own, or `reuse` built again.
-    fn world(&mut self, transparent: bool, reuse: Option<Node>) -> Result<(), String> {
+    fn world(&mut self, transparent: bool, reuse: Option<World>) -> Result<(), String> {
         let environment = &self.scene.environment;
-        let shader = self.open("world", reuse)?;
+        let shader = self.open("world", reuse.map(|world| world.shader))?;
         let output = self.session.node(shader, "output")?;
 
         // Tequila looks the image up at u = atan2(x, -z) / 2pi + 1/2 in its
@@ -4976,11 +4983,11 @@ impl Builder<'_> {
         }
         self.session.connect(shader, background, "Background", output, "Surface")?;
         let world = self.session.commit(shader)?;
-        self.out.world = Some(world);
         self.session.set_world(world);
         let film = self.session.scene_node("background")?;
         self.session.set_bool(film, "transparent", transparent)?;
-        if reuse.is_some() {
+        if let Some(World { light, .. }) = reuse {
+            self.out.world = Some(World { shader: world, light });
             return Ok(());
         }
         // Importance sampling for the world, as Blender sets up for every
@@ -4989,6 +4996,7 @@ impl Builder<'_> {
         let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         let light = self.session.light("background", world, &identity, ffi::VISIBLE_ALL & !ffi::VISIBLE_CAMERA)?;
         self.session.set_bool(light, "use_mis", true)?;
+        self.out.world = Some(World { shader: world, light });
         // The environment's light group: what the camera and every bounce
         // see of the world, and the lamp it is sampled through.
         if self.light_groups {
