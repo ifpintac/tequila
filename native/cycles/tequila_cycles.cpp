@@ -49,6 +49,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef FSC_WITH_OCIO
@@ -331,6 +332,7 @@ class CaptureDriver : public OutputDriver {
 class LiveDriver : public OutputDriver {
  public:
   std::mutex mutex;
+  /* `albedo` and `normal` are empty for a picture that came without them. */
   std::vector<float> pixels, albedo, normal, object;
   int width = 0, height = 0, samples = 0;
   unsigned long long generation = 0;
@@ -351,18 +353,50 @@ class LiveDriver : public OutputDriver {
    * cost more in waking it again than it saved.) */
   std::atomic<bool> moving{false};
 
+  /* Cycles hands its last sample over twice, one straight after the other: as
+   * the finished tile and then as the display's picture, out of the same
+   * buffers (`PathTrace::render_pipeline`). A moving picture has one sample,
+   * so every one of them came twice, and the next camera waited for the
+   * second: 10 ms of the 38 a picture took. The first is kept and the second
+   * let go by. */
   void write_render_tile(const Tile &tile) override
   {
-    keep(tile);
+    keep(tile, true);
   }
 
   bool update_render_tile(const Tile &tile) override
   {
-    keep(tile);
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      if (std::exchange(written, false)) {
+        return true;
+      }
+    }
+    keep(tile, false);
     return true;
   }
 
+  /* A change is asked for: the picture from before it is not this view, so
+   * nothing new is shown until the restarted render has something, and the
+   * next one handed over is another picture whichever way it comes. */
+  void ask()
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    width = 0;
+    requested = time_dt();
+    written = false;
+  }
+
  private:
+  /* Whether the picture kept last came as a finished tile, so that the
+   * display's, which follows it, is the same one again. */
+  bool written = false;
+
+  /* A moving picture's passes as Cycles writes them, kept from one to the
+   * next: memory asked for anew has to be given page by page, which took
+   * longer than filling it. Only the session's own thread is here. A still
+   * view's are let go of, being a few hundred megabytes on a large screen. */
+  std::vector<float> count, rows, object_rows, albedo_rows, normal_rows;
   /* When trace output last told of a kept frame. */
   double last_kept = 0.0;
 
@@ -403,7 +437,7 @@ class LiveDriver : public OutputDriver {
     }
   }
 
-  void keep(const Tile &tile)
+  void keep(const Tile &tile, const bool finished)
   {
     const int w = tile.size.x, h = tile.size.y;
     if (w <= 0 || h <= 0) {
@@ -411,12 +445,13 @@ class LiveDriver : public OutputDriver {
     }
     static const bool trace = getenv("TEQUILA_CYCLES_TRACE") != nullptr;
     const double begun = time_dt();
+    double started = begun;
     if (progress) {
       /* The session stamps its start time as it applies a reset, so a render
        * that started before the change was asked for is the old view. */
       double total = 0.0, render = 0.0;
       progress->get_time(total, render);
-      const double started = time_dt() - total;
+      started = time_dt() - total;
       const std::lock_guard<std::mutex> lock(mutex);
       if (started < requested) {
         if (trace) {
@@ -430,7 +465,7 @@ class LiveDriver : public OutputDriver {
      * its samples too: Cycles counts them after showing them, and judged by
      * that count it was dropped as empty, so a view moving faster than
      * Cycles shows its second picture (a tenth of a second) showed none. */
-    std::vector<float> count(size_t(w) * h, 0.0f);
+    count.resize(size_t(w) * h);
     int fw = w, fh = h;
     if (tile.get_pass_pixels("sample count", 1, count.data()) && !rendered_size(count, w, h, fw, fh)) {
       if (trace) {
@@ -439,25 +474,34 @@ class LiveDriver : public OutputDriver {
       return;
     }
     const double read = time_dt();
-    std::vector<float> rows(size_t(w) * h * 4);
+    rows.resize(size_t(w) * h * 4);
     if (!tile.get_pass_pixels("combined", 4, rows.data())) {
       return;
     }
     tint_shadow(tile, tint, rows, fw, fh);
-    std::vector<float> albedo_rows(size_t(w) * h * 3), normal_rows(size_t(w) * h * 3);
-    const bool guides = !moving.load() && tile.get_pass_pixels("albedo", 3, albedo_rows.data()) &&
+    const bool is_moving = moving.load();
+    if (!is_moving) {
+      albedo_rows.resize(size_t(w) * h * 3);
+      normal_rows.resize(size_t(w) * h * 3);
+    }
+    const bool guides = !is_moving && tile.get_pass_pixels("albedo", 3, albedo_rows.data()) &&
                         tile.get_pass_pixels("normal", 3, normal_rows.data());
-    std::vector<float> object_rows(size_t(w) * h, 0.0f);
+    object_rows.resize(size_t(w) * h);
     const bool objects = tile.get_pass_pixels("object", 1, object_rows.data());
     const std::lock_guard<std::mutex> lock(mutex);
+    if (started < requested) {
+      /* A change was asked for while the picture was being copied. */
+      return;
+    }
+    written = finished;
     flip(rows, pixels, fw, fh, 4);
     if (guides) {
       flip(albedo_rows, albedo, fw, fh, 3);
       flip(normal_rows, normal, fw, fh, 3);
     }
     else {
-      albedo.assign(size_t(fw) * fh * 3, 0.0f);
-      normal.assign(size_t(fw) * fh * 3, 0.0f);
+      albedo.clear();
+      normal.clear();
     }
     if (objects) {
       flip(object_rows, object, fw, fh, 1);
@@ -477,6 +521,11 @@ class LiveDriver : public OutputDriver {
               fw, fh, w, h, samples, (now - begun) * 1000.0, (read - begun) * 1000.0,
               last_kept > 0.0 ? (begun - last_kept) * 1000.0 : 0.0);
       last_kept = now;
+    }
+    if (!is_moving) {
+      for (std::vector<float> *pass : {&count, &rows, &object_rows, &albedo_rows, &normal_rows}) {
+        std::vector<float>().swap(*pass);
+      }
     }
   }
 };
@@ -1767,11 +1816,7 @@ void fsc_edit_end(FscSession *s, int width, int height, int samples)
   fit_viewplane(s, camera);
   s->session_params.samples = samples;
   if (s->live) {
-    /* The picture from before the change is not this view: show nothing new
-     * until the restarted render has something. */
-    const std::lock_guard<std::mutex> lock(s->live->mutex);
-    s->live->width = 0;
-    s->live->requested = time_dt();
+    s->live->ask();
   }
   /* Before the scene is unlocked, as Blender does. Cycles lets go of the scene
    * partway through an update to load its render kernels, and begins the
@@ -1858,12 +1903,18 @@ int fsc_live_frame(FscSession *s,
     return 0;
   }
   memcpy(rgba, s->live->pixels.data(), s->live->pixels.size() * sizeof(float));
-  if (albedo) {
-    memcpy(albedo, s->live->albedo.data(), s->live->albedo.size() * sizeof(float));
-  }
-  if (normal) {
-    memcpy(normal, s->live->normal.data(), s->live->normal.size() * sizeof(float));
-  }
+  /* Black where the picture came without them. */
+  const size_t guide = size_t(s->live->width) * s->live->height * 3 * sizeof(float);
+  const auto hand_over = [guide](const std::vector<float> &from, float *to) {
+    if (to && from.empty()) {
+      memset(to, 0, guide);
+    }
+    else if (to) {
+      memcpy(to, from.data(), guide);
+    }
+  };
+  hand_over(s->live->albedo, albedo);
+  hand_over(s->live->normal, normal);
   if (object) {
     memcpy(object, s->live->object.data(), s->live->object.size() * sizeof(float));
   }

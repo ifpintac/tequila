@@ -1016,8 +1016,9 @@ fn render_loop(shared: Arc<Shared>) {
                 }
                 Ok(_) => {}
             }
-            match crate::profile::time("render: cycles frame", || view.take_frame(&mut state.framebuffer)) {
-                Some(frame) => {
+            match crate::profile::time("render: cycles frame", || view.fetch()) {
+                Some(fetched) => {
+                    let frame = fetched.frame;
                     if cycles_frames == 0 || cycles_noted {
                         say(resting.clone());
                         cycles_noted = false;
@@ -1030,9 +1031,10 @@ fn render_loop(shared: Arc<Shared>) {
                     // The change Cycles was held from while it made this
                     // picture goes in now - the newest camera, if the mouse
                     // has moved on since - so Cycles renders the next picture
-                    // while this one gets Tequila's floor reflection and is
-                    // put up, rather than after. That took 15 ms of a moving
-                    // picture's 50 on the Headphones, with Cycles idle. A
+                    // while this one is laid out, gets Tequila's floor
+                    // reflection and is put up, rather than after. That took
+                    // 15 ms of a moving picture's 50 on the Headphones, with
+                    // Cycles idle, and laying it out first 6 more. A
                     // newer camera alone; anything else goes through the
                     // rebuild at the top of the loop first. Synced again
                     // there, it is already in, and an error here is that
@@ -1053,6 +1055,7 @@ fn render_loop(shared: Arc<Shared>) {
                             continue;
                         }
                     }
+                    crate::profile::time("render: lay out", || view.lay_out(fetched, &mut state.framebuffer));
                     // The stand-in's picture stays up until the card's has
                     // as many samples - as many as the view takes, at most -
                     // while nothing changes.
@@ -1187,7 +1190,11 @@ fn render_loop(shared: Arc<Shared>) {
                             floors.prepare(state.intersector.as_ref(), key, &state.request.config, !still, &given_up);
                         }
                     }
-                    wait_for_news(&shared, seen_request, seen_style, Duration::from_millis(if view.awaiting_frame() { 3 } else { 15 }));
+                    if view.awaiting_frame() {
+                        a_moment();
+                    } else {
+                        wait_for_news(&shared, seen_request, seen_style, Duration::from_millis(15));
+                    }
                 }
             }
             continue;
@@ -1545,6 +1552,10 @@ const CARD_VIEW_SAMPLES: u32 = 4096;
 /// used to — leaves a gap: a request landing between the check and the wait
 /// sends its wake-up to nobody, and the renderer sleeps the full timeout with
 /// work queued.
+///
+/// `timeout` is the least it waits, and on Windows it can be 16 ms more: a wait
+/// for something ends with the system's clock tick there. Not for a picture
+/// the hand is waiting for ([`a_moment`]).
 fn wait_for_news(shared: &Shared, seen_request: u64, seen_style: u64, timeout: Duration) {
     let guard = shared.wakeup_lock.lock().unwrap();
     let news = shared.request_generation.load(Ordering::Acquire) != seen_request
@@ -1553,6 +1564,13 @@ fn wait_for_news(shared: &Shared, seen_request: u64, seen_style: u64, timeout: D
     if !news {
         let _ = shared.wakeup.wait_timeout(guard, timeout).unwrap();
     }
+}
+
+/// A millisecond, and at most two: what to let go by before looking again for
+/// a picture that is due. A sleep, which Windows ends on time, rather than a
+/// wait: one of 3 ms took 8 there, and one in ten took 16.
+fn a_moment() {
+    std::thread::sleep(Duration::from_millis(1));
 }
 
 /// Whether the render thread has been asked for something since it took
@@ -1858,15 +1876,16 @@ impl Finisher {
             return Ok(None);
         }
         loop {
-            match self.done.recv_timeout(Duration::from_millis(2)) {
+            match self.done.try_recv() {
                 Ok((done, image)) if done == id => return Ok(image),
                 Ok(_) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
                     if abandon() {
                         return Err(());
                     }
+                    a_moment();
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(None),
             }
         }
     }
@@ -3757,15 +3776,15 @@ mod tests {
     }
 
     /// Hiding a part, showing it, deleting it, importing one, giving one
-    /// another material and undoing any of it change Cycles' scene in place,
-    /// on the session there is: the scene translated again took a second and
-    /// a half on 2,000 parts, and a card with memory of its own had a new
-    /// session made for it first. What the session still holds of the hidden
+    /// another material, adding a lamp, moving it and undoing any of it change
+    /// Cycles' scene in place, on the session there is: the scene translated
+    /// again took a second and a half on 2,000 parts, and a card with memory
+    /// of its own had a new session made for it first. What the session still holds of the hidden
     /// and deleted parts is let go by a session made afresh when the scene is
     /// next translated. Skipped where Cycles is not installed
     /// (`TEQUILA_CYCLES`).
     #[test]
-    fn parts_that_come_go_or_change_stay_in_the_running_cycles_session() {
+    fn parts_and_lamps_that_come_go_or_change_stay_in_the_running_cycles_session() {
         if let Err(why) = tequila_render_cycles::available() {
             eprintln!("skipped: {why}");
             return;
@@ -3834,18 +3853,39 @@ mod tests {
         assert_eq!(shown(&mut view, &project), all, "shown again, the picture is not the one before");
         assert_eq!((view.translations(), view.renewals()), made, "a part hidden or shown translated the scene again");
 
-        // New light while a part is hidden: the scene is translated again,
-        // and as the session holds a part it no longer has, in a new one.
+        // A lamp added while a part is hidden, moved, and gone again.
         project.apply(Command::set_visibility(parts[0], false)).expect("hidden");
         shown(&mut view, &project);
         project.apply(Command::AddLight { parent: None, name: "Lamp".into(), settings: Box::default() }).expect("a lamp");
+        assert_eq!(shown(&mut view, &project), hidden, "a lamp moved the balls, or stands for one");
+        let lamp = project.document().tree.iter().find(|n| n.light().is_some()).expect("the lamp").id;
+        project.apply(Command::set_transform(lamp, Transform::translation(vec3(0.0, 3.0, 0.0)))).expect("moved");
+        assert_eq!(shown(&mut view, &project), hidden, "a lamp moved the balls, or stands for one");
+        project.undo();
+        project.undo();
+        shown(&mut view, &project);
+        project.redo();
+        project.redo();
+        shown(&mut view, &project);
+        assert_eq!((view.translations(), view.renewals()), made, "a lamp added or moved translated the scene again");
+
+        // The lamp kept to one part, which Cycles is told as the scene is
+        // translated: it is again, and as the session holds a part it no
+        // longer has, in a new one.
+        let to = |project: &crate::project::Project, nodes: Vec<tequila_scene::tree::NodeId>| {
+            let mut settings = project.document().tree.get(lamp).and_then(|n| n.light()).expect("the lamp").clone();
+            settings.links = (!nodes.is_empty()).then(|| tequila_scene::lighting::LightLinking { nodes, ..Default::default() });
+            Command::SetLight { node: lamp, settings: Box::new(settings) }
+        };
+        let linked = to(&project, vec![parts[1]]);
+        project.apply(linked).expect("linked");
         shown(&mut view, &project);
         assert_eq!((view.translations(), view.renewals()), (made.0 + 1, made.1 + 1), "the hidden ball went in the running session");
         // And with none hidden since, in the one there is.
-        let lamp = project.document().tree.iter().find(|n| n.light().is_some()).expect("the lamp").id;
-        project.apply(Command::set_transform(lamp, Transform::translation(vec3(0.0, 3.0, 0.0)))).expect("moved");
+        let free = to(&project, Vec::new());
+        project.apply(free).expect("not linked");
         shown(&mut view, &project);
-        assert_eq!((view.translations(), view.renewals()), (made.0 + 2, made.1 + 1), "a lamp moved made a new session");
+        assert_eq!((view.translations(), view.renewals()), (made.0 + 2, made.1 + 1), "a lamp no longer linked made a new session");
         // Deleted, imported or given another material, a part comes and goes
         // in place as well.
         let made = (view.translations(), view.renewals());
@@ -3866,8 +3906,9 @@ mod tests {
         project.apply(Command::AssignMaterial { nodes: vec![parts[2]], material: blue }).expect("in another material");
         assert_eq!(shown(&mut view, &project), imported, "a part in another material is another part, or elsewhere");
         assert_eq!((view.translations(), view.renewals()), made, "a part that came, went or changed translated the scene again");
-        // The lamp moved again, and what is left of them is let go.
-        project.apply(Command::set_transform(lamp, Transform::translation(vec3(0.0, 4.0, 0.0)))).expect("moved");
+        // The lamp linked again, and what is left of them is let go.
+        let linked = to(&project, vec![parts[2]]);
+        project.apply(linked).expect("linked");
         shown(&mut view, &project);
         assert_eq!((view.translations(), view.renewals()), (made.0 + 1, made.1 + 1), "what is left of a part went into the running session");
     }

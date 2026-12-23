@@ -17,10 +17,12 @@ use tequila_core::spectrum::Spectrum;
 use tequila_materials::material_type::MaterialType;
 use tequila_materials::openpbr::Material;
 use tequila_render_core::camera::Camera;
+use tequila_render_core::environment::Background;
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_cycles::{translate, FrameBuffers, Session};
 use tequila_scene::command::Command;
 use tequila_scene::demo::{document_of, studio_environment, uv_sphere};
+use tequila_scene::lighting::{Intensity, LightSettings, LightShape};
 use tequila_scene::material::MaterialDefinition;
 use tequila_scene::snapshot::{snapshot, MeshCache};
 use tequila_scene::tree::NodeId;
@@ -108,8 +110,8 @@ impl Live {
         self.session.clear_scene();
         let made = translate::build_with(&mut self.session, scene, &view(), &mut self.images).expect("the scene translates");
         translate::keep_raytrace_kernels(&mut self.session).expect("the kernels are kept");
-        translate::configure(&mut self.session, &translate::Quality::with_lighting(true, false, None, &lighting())).expect("the settings take");
-        self.held = translate::Held::of(scene, made.objects, made.meshes, made.shaders);
+        self.stop_early(true);
+        self.held = translate::Held::of(scene, &made);
         self.picture()
     }
 
@@ -124,7 +126,27 @@ impl Live {
     }
 
     fn picture(&mut self) -> FrameBuffers {
-        self.session.end_edit(WIDTH, HEIGHT, SAMPLES);
+        self.picture_of(SAMPLES)
+    }
+
+    /// The scene as it is, with this many samples in every pixel.
+    fn again(&mut self, samples: u32) -> FrameBuffers {
+        self.session.begin_edit();
+        self.stop_early(false);
+        let picture = self.picture_of(samples);
+        self.session.begin_edit();
+        self.stop_early(true);
+        self.picture();
+        picture
+    }
+
+    /// Whether Cycles leaves a pixel once it looks clean, as in the view.
+    fn stop_early(&mut self, stop: bool) {
+        translate::configure(&mut self.session, &translate::Quality::with_lighting(stop, false, None, &lighting())).expect("the settings take");
+    }
+
+    fn picture_of(&mut self, samples: u32) -> FrameBuffers {
+        self.session.end_edit(WIDTH, HEIGHT, samples);
         let (mut frame, mut shown) = (FrameBuffers::default(), false);
         // Long enough for a card's kernels, built the first time it is used.
         let deadline = Instant::now() + Duration::from_secs(900);
@@ -151,6 +173,13 @@ fn apart(a: &FrameBuffers, b: &FrameBuffers) -> (f64, usize) {
     (sum / a.rgba.len() as f64, a.object.iter().zip(&b.object).filter(|(a, b)| a.round() != b.round()).count())
 }
 
+/// How far apart two pictures look: a sun mirrored in a ball is 30,000 times
+/// as bright as white, and what its edge differs by would be all there is.
+fn seen_apart(a: &FrameBuffers, b: &FrameBuffers) -> f64 {
+    let seen = |v: f32| f64::from(v / (1.0 + v.max(0.0)));
+    a.rgba.iter().zip(&b.rgba).map(|(&a, &b)| (seen(a) - seen(b)).abs()).sum::<f64>() / a.rgba.len() as f64
+}
+
 /// A document edited step by step, and its scenes as the application makes
 /// them: one cache, so an unchanged mesh is the same mesh.
 struct Edited {
@@ -158,18 +187,22 @@ struct Edited {
     bus: CommandBus,
     cache: MeshCache,
     environment: Arc<tequila_render_core::environment::Environment>,
+    /// What is behind the scene, which the application gives a snapshot.
+    background: Background,
     parts: Vec<NodeId>,
 }
 
 impl Edited {
     fn new(document: SceneDocument) -> Edited {
         let parts = document.tree.iter().filter(|n| n.mesh().is_some()).map(|n| n.id).collect();
-        Edited { document, bus: CommandBus::new(), cache: MeshCache::new(), environment: Arc::new(studio_environment()), parts }
+        Edited { document, bus: CommandBus::new(), cache: MeshCache::new(), environment: Arc::new(studio_environment()), background: Background::Environment, parts }
     }
 
     fn scene(&mut self) -> SceneSnapshot {
         self.cache.refit();
-        snapshot(&self.document, self.environment.clone(), &mut self.cache).0
+        let mut scene = snapshot(&self.document, self.environment.clone(), &mut self.cache).0;
+        scene.background = self.background.clone();
+        scene
     }
 
     fn see(&mut self, parts: &[usize], shown: bool) {
@@ -189,6 +222,37 @@ impl Edited {
         assert!(self.bus.redo(&mut self.document).expect("done again").is_some());
     }
 
+    fn lamps(&self) -> Vec<NodeId> {
+        self.document.tree.iter().filter(|n| n.light().is_some()).map(|n| n.id).collect()
+    }
+
+    /// A lamp above the parts, aimed down at them.
+    fn lamp(&mut self, shape: LightShape, lumens: f32, change: fn(&mut LightSettings)) {
+        let intensity = if matches!(shape, LightShape::Sun { .. }) { Intensity::Lux(lumens) } else { Intensity::Lumens(lumens) };
+        let mut settings = LightSettings { shape, intensity, ..Default::default() };
+        change(&mut settings);
+        self.run(Command::AddLight { parent: None, name: "Lamp".into(), settings: Box::new(settings) });
+        let last = self.lamps().len() - 1;
+        self.move_lamp(last, vec3(1.0 - last as f32 * 0.7, 2.2, 0.6));
+    }
+
+    fn move_lamp(&mut self, lamp: usize, to: Vec3) {
+        let id = self.lamps()[lamp];
+        // Turned down on the parts: a panel shines along its +Z, any other
+        // lamp along its -Z.
+        let panel = matches!(self.document.tree.get(id).and_then(|n| n.light()).expect("a lamp").shape, LightShape::Area { .. });
+        let turn = if panel { 1.2 } else { -1.2 };
+        let place = tequila_core::math::Mat4::translation(to) * tequila_core::math::Mat4::rotation(Vec3::X, turn);
+        self.run(Command::set_transform(id, Transform::from_matrix(place).expect("it inverts")));
+    }
+
+    fn change_lamp(&mut self, lamp: usize, change: fn(&mut LightSettings)) {
+        let id = self.lamps()[lamp];
+        let mut settings = self.document.tree.get(id).and_then(|n| n.light()).expect("a lamp").clone();
+        change(&mut settings);
+        self.run(Command::SetLight { node: id, settings: Box::new(settings) });
+    }
+
     fn material_of(&self, part: usize) -> tequila_scene::tree::MaterialKey {
         self.document.tree.get(self.parts[part]).and_then(|n| n.material).expect("a material")
     }
@@ -201,10 +265,39 @@ impl Edited {
     }
 }
 
+/// Whether two pictures that are not the same differ in their grain alone, or
+/// in what rounding does under a lamp: a floor fitted again is the one sent
+/// scaled, its points a millionth of a metre from a new one's, and one sample
+/// in 25,000 falls on the other side of a shadow's edge. Too few to a pixel
+/// to average out, they are 3e-6 of the picture whatever the samples.
+fn only_grain(live: &mut Live, whole: &mut Live, in_place: &FrameBuffers, after: &FrameBuffers, may: bool) -> Result<(), String> {
+    if !may {
+        return Err("there is no lamp to give it another grain".into());
+    }
+    let few = seen_apart(in_place, after);
+    let mut many = few;
+    // The second only where the first has not settled it: a sun's edge in a
+    // mirror is slow to.
+    for samples in [SAMPLES * 32, SAMPLES * 256] {
+        many = seen_apart(&live.again(samples), &whole.again(samples));
+        eprintln!("  another grain: {few:.2e} apart to the eye at {SAMPLES} samples, {many:.2e} at {samples}");
+        if many <= 1e-5 || many * 4.0 <= few {
+            return Ok(());
+        }
+    }
+    Err(format!("no nearer with more samples: {few:.2e} apart to the eye, then {many:.2e}"))
+}
+
 type Step = (&'static str, fn(&mut Edited));
 
 /// Take each step in place in one session, and whole in another, and compare
 /// the pictures.
+///
+/// Cycles chooses among the lamps by their order, and a lamp added in place
+/// comes after the world's light and any lamp there was, where a translation
+/// has them as the document does: the same picture in another grain. So where
+/// two are not the same, they must come together as samples are added, which
+/// a picture that is wrong does not.
 fn walk(edited: &mut Edited, steps: &[Step]) {
     let (mut live, mut whole) = (Live::new(), Live::new());
     let mut old = edited.scene();
@@ -215,6 +308,7 @@ fn walk(edited: &mut Edited, steps: &[Step]) {
     let (noise, _) = apart(&first, &again);
     eprintln!("on {}: two translations of one scene differ by {noise:.2e}", device());
     let most = 1e-5 + noise * 2.0;
+    let mut wrong = Vec::new();
     for (what, step) in steps {
         step(edited);
         let new = edited.scene();
@@ -225,10 +319,17 @@ fn walk(edited: &mut Edited, steps: &[Step]) {
         let in_place = live.rearranged(&old, &new).unwrap_or_else(|| panic!("{what}: the whole scene would be translated again"));
         let (off, objects) = apart(&in_place, &after);
         eprintln!("{what}: the picture changed by {changed:.2e}, and in place is {off:.2e} off, {objects} pixels of another object");
-        assert!(off <= most, "{what}: in place the picture is not the translated one ({off:.2e} off, {objects} pixels of another object)");
-        assert!(objects <= WIDTH * HEIGHT / 1000, "{what}: {objects} pixels say they show another object");
+        if objects > WIDTH * HEIGHT / 1000 {
+            wrong.push(format!("{what}: {objects} pixels of another object"));
+        }
+        if off > most {
+            if let Err(why) = only_grain(&mut live, &mut whole, &in_place, &after, !new.lights.lights().is_empty()) {
+                wrong.push(format!("{what}: {off:.2e} off, and {why}"));
+            }
+        }
         old = new;
     }
+    assert!(wrong.is_empty(), "in place the picture is not the translated one: {wrong:#?}");
 }
 
 #[test]
@@ -246,7 +347,7 @@ fn a_part_hidden_or_shown_in_place_gives_the_picture_a_translation_does() {
     };
     edited.bus.apply(&mut edited.document, Command::AddLight { parent: None, name: "Lamp".into(), settings: Box::new(lamp) }).expect("a lamp");
     let light = edited.document.tree.iter().find(|n| n.light().is_some()).expect("the lamp").id;
-    let above = Transform::from_matrix(tequila_core::math::Mat4::translation(vec3(-0.6, 2.6, 0.4)) * tequila_core::math::Mat4::rotation(Vec3::X, -1.4)).expect("a place");
+    let above = Transform::from_matrix(tequila_core::math::Mat4::translation(vec3(-0.6, 2.6, 0.4)) * tequila_core::math::Mat4::rotation(Vec3::X, 1.4)).expect("a place");
     edited.bus.apply(&mut edited.document, Command::set_transform(light, above)).expect("the lamp hung");
 
     walk(&mut edited, &[
@@ -303,6 +404,115 @@ fn a_part_imported_deleted_or_in_another_material_in_place_gives_the_picture_a_t
     ]);
 }
 
+/// Lamps of each kind added, changed and taken away, and the environment.
+#[test]
+fn a_lamp_or_the_environment_changed_in_place_gives_the_picture_a_translation_does() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let mut edited = Edited::new(document());
+    walk(&mut edited, &[
+        ("a softbox added", |e| e.lamp(LightShape::Area { width: 1.0, height: 0.6, disc: false, two_sided: false }, 900.0, |_| {})),
+        ("it moved", |e| e.move_lamp(0, vec3(-1.4, 1.6, 1.0))),
+        ("it dimmed", |e| e.change_lamp(0, |s| s.intensity = Intensity::Lumens(200.0))),
+        ("it coloured, faded and gridded", |e| {
+            e.change_lamp(0, |s| (s.intensity, s.color, s.fade, s.edge_falloff, s.spread_degrees) = (Intensity::Lumens(1500.0), Spectrum { r: 1.0, g: 0.4, b: 0.1 }, 0.8, 0.5, 90.0))
+        }),
+        ("its fade the other way", |e| e.change_lamp(0, |s| s.fade = -0.8)),
+        ("it seen by the camera", |e| e.change_lamp(0, |s| (s.visibility.camera, s.spread_degrees) = (true, 180.0))),
+        ("it moved, seen by the camera", |e| e.move_lamp(0, vec3(-0.9, 1.3, 0.4))),
+        ("a part hidden and it shining both ways", |e| {
+            e.see(&[MIRROR], false);
+            e.change_lamp(0, |s| s.shape = LightShape::Area { width: 0.8, height: 0.8, disc: true, two_sided: true });
+        }),
+        ("that undone", |e| {
+            e.undo();
+            e.undo();
+        }),
+        ("a spot", |e| e.lamp(LightShape::Spot { inner_degrees: 20.0, outer_degrees: 40.0, falloff: 1.0 }, 900.0, |_| {})),
+        ("a point", |e| e.lamp(LightShape::Point { radius: 0.1 }, 300.0, |s| s.visibility.shadow = false)),
+        ("the softbox deleted", |e| {
+            let id = e.lamps()[0];
+            e.run(Command::DeleteNodes { nodes: vec![id] })
+        }),
+        ("that undone", |e| e.undo()),
+        ("the lamps hidden", |e| {
+            let lamps = e.lamps();
+            e.run(Command::set_visibility_of(lamps, false))
+        }),
+        ("that undone", |e| e.undo()),
+        ("the environment turned", |e| Arc::make_mut(&mut e.environment).set_rotation_y(2.0)),
+        ("the environment brighter", |e| {
+            let more = e.environment.intensity() * 2.0;
+            Arc::make_mut(&mut e.environment).set_intensity(more)
+        }),
+        ("another environment, and a part imported", |e| {
+            e.environment = Arc::new(tequila_render_core::environment::Environment::uniform(Spectrum { r: 0.2, g: 0.3, b: 0.6 }));
+            e.import(MaterialDefinition::new("White", MaterialType::Plastic, Material::plastic(Spectrum::ONE * 0.8, 0.4)), 0.3, -0.3, 1.2)
+        }),
+        ("a colour behind", |e| e.background = Background::Color(Spectrum { r: 0.7, g: 0.2, b: 0.1 })),
+        ("the environment behind again", |e| e.background = Background::Environment),
+    ]);
+}
+
+/// Suns, which Cycles chooses among with the environment: in place they come
+/// after it, and in a translation before, so the grain is another.
+#[test]
+fn a_sun_changed_in_place_gives_the_picture_a_translation_does_in_another_grain() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let mut edited = Edited::new(document());
+    walk(&mut edited, &[
+        ("a sun", |e| e.lamp(LightShape::Sun { angle_degrees: 10.0 }, 3.0, |_| {})),
+        ("it brighter and wider", |e| e.change_lamp(0, |s| (s.shape, s.intensity) = (LightShape::Sun { angle_degrees: 30.0 }, Intensity::Lux(9.0)))),
+        ("the environment dimmed under it", |e| Arc::make_mut(&mut e.environment).set_intensity(0.3)),
+        ("it a softbox instead", |e| e.change_lamp(0, |s| (s.shape, s.intensity) = (LightSettings::default().shape, Intensity::Lumens(300.0)))),
+        ("that undone", |e| e.undo()),
+        ("it deleted", |e| {
+            let sun = e.lamps()[0];
+            e.run(Command::DeleteNodes { nodes: vec![sun] })
+        }),
+    ]);
+}
+
+/// While an environment is turned Cycles samples it by a quick map
+/// (`Held::sample_environment`): the same picture in another grain, and once
+/// it is still the picture it always was.
+#[test]
+fn an_environment_sampled_quickly_gives_the_same_picture_and_its_own_when_still() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let mut edited = Edited::new(document());
+    let (mut live, mut whole) = (Live::new(), Live::new());
+    let mut old = edited.scene();
+    let most = 1e-5 + apart(&live.translated(&old), &whole.translated(&old)).0 * 2.0;
+    // Turned on in steps, as a slider is, and let go of.
+    for turn in [0.4, 0.8] {
+        Arc::make_mut(&mut edited.environment).set_rotation_y(turn);
+        let new = edited.scene();
+        let plan = live.held.plan(&old, &new).expect("the environment changes in place");
+        live.session.begin_edit();
+        assert_eq!(live.held.rearrange(&mut live.session, &old, &new, &plan, &mut live.images, &view()), Ok(true));
+        live.held.sample_environment(&mut live.session, plan.changes_the_environment(), true).expect("sampled quickly");
+        let quick = live.picture();
+        let after = whole.translated(&new);
+        let (off, _) = apart(&quick, &after);
+        assert!(off > most, "the map is Cycles' own while the environment turns, which is slow ({off:.2e})");
+        only_grain(&mut live, &mut whole, &quick, &after, true).expect("the same picture");
+        old = new;
+    }
+    let after = whole.translated(&old);
+    live.session.begin_edit();
+    live.held.sample_environment(&mut live.session, false, false).expect("sampled as it was");
+    let (off, _) = apart(&live.picture(), &after);
+    assert!(off <= most, "still again, the environment is not sampled as it was: {off:.2e} off");
+}
+
 /// The same over a walk of edits in no order anyone thought of, several of
 /// them often in one step, as they are when Cycles is busy: whatever came
 /// before, the picture is the translated scene's. `TEQUILA_WALK` sets how
@@ -330,7 +540,7 @@ fn a_walk_of_edits_in_place_stays_the_scene_it_should_be() {
     // made again is drawn with other noise: that one is left as it is.
     let most = 1e-5 + apart(&first, &again).0 * 2.0;
     let glowing = edited.parts[LAMP];
-    let (mut in_place, mut translated, mut unchanged) = (0, 0, 0);
+    let (mut in_place, mut translated, mut unchanged, mut grain) = (0, 0, 0, 0);
     for step in 0..steps {
         let mut said = Vec::new();
         for _ in 0..1 + any(3) {
@@ -338,7 +548,8 @@ fn a_walk_of_edits_in_place_stays_the_scene_it_should_be() {
             let materials: Vec<_> = parts.iter().filter_map(|id| edited.document.tree.get(*id)?.material).collect();
             let part = parts.get(any(parts.len().max(1))).copied();
             let place = |any: &mut dyn FnMut(usize) -> usize| (any(400) as f32 / 100.0 - 1.5, any(250) as f32 / 100.0 - 1.0);
-            match (any(9), part) {
+            let lamps = edited.lamps();
+            match (any(14), part) {
                 (0, _) if parts.len() < 9 => {
                     let ((x, z), tint) = (place(&mut any), any(3));
                     let colour = Spectrum { r: [0.1, 0.8, 0.3][tint], g: 0.4, b: [0.8, 0.1, 0.3][tint] };
@@ -370,6 +581,43 @@ fn a_walk_of_edits_in_place_stays_the_scene_it_should_be() {
                         said.push("undo");
                     }
                 }
+                (9, _) if lamps.len() < 4 => {
+                    let shape = match any(4) {
+                        0 => LightShape::Point { radius: 0.1 },
+                        1 => LightShape::Spot { inner_degrees: 15.0, outer_degrees: 45.0, falloff: 1.0 },
+                        2 => LightShape::Sun { angle_degrees: 10.0 },
+                        _ => LightShape::Area { width: 0.8, height: 0.5, disc: any(2) == 0, two_sided: any(3) == 0 },
+                    };
+                    edited.lamp(shape, if matches!(shape, LightShape::Sun { .. }) { 3.0 } else { 200.0 }, |_| {});
+                    said.push("lamp");
+                }
+                (10 | 11, _) if !lamps.is_empty() => {
+                    let lamp = any(lamps.len());
+                    match any(6) {
+                        0 => edited.change_lamp(lamp, |s| s.color = Spectrum { r: 1.0, g: 0.5, b: 0.2 }),
+                        1 => edited.change_lamp(lamp, |s| (s.edge_falloff, s.fade) = (0.6 - s.edge_falloff, 0.4)),
+                        2 => edited.change_lamp(lamp, |s| s.visibility.camera = !s.visibility.camera),
+                        3 => edited.change_lamp(lamp, |s| s.visibility.shadow = !s.visibility.shadow),
+                        4 => edited.change_lamp(lamp, |s| s.enabled = !s.enabled),
+                        _ => {
+                            let (x, z) = place(&mut any);
+                            edited.move_lamp(lamp, vec3(x, 1.8, z))
+                        }
+                    }
+                    said.push("change lamp");
+                }
+                (12, _) if !lamps.is_empty() => {
+                    edited.run(Command::DeleteNodes { nodes: vec![lamps[any(lamps.len())]] });
+                    said.push("delete lamp");
+                }
+                (13, _) => {
+                    match any(3) {
+                        0 => Arc::make_mut(&mut edited.environment).set_rotation_y(any(6) as f32),
+                        1 => Arc::make_mut(&mut edited.environment).set_intensity(0.4 + any(3) as f32 * 0.4),
+                        _ => edited.background = if edited.background.is_environment() { Background::Color(Spectrum { r: 0.3, g: 0.1, b: 0.5 }) } else { Background::Environment },
+                    }
+                    said.push("environment");
+                }
                 _ => {
                     if edited.bus.redo(&mut edited.document).expect("done again").is_some() {
                         said.push("redo");
@@ -393,9 +641,15 @@ fn a_walk_of_edits_in_place_stays_the_scene_it_should_be() {
             live.translated(&new)
         };
         let (off, objects) = apart(&picture, &after);
-        assert!(off <= most && objects <= WIDTH * HEIGHT / 1000, "step {step}, {said:?}: {off:.2e} off the translated scene, {objects} pixels of another object");
+        assert!(objects <= WIDTH * HEIGHT / 1000, "step {step}, {said:?}: {objects} pixels of another object");
+        if off > most {
+            grain += 1;
+            if let Err(why) = only_grain(&mut live, &mut whole, &picture, &after, !new.lights.lights().is_empty()) {
+                panic!("step {step}, {said:?}: {off:.2e} off the translated scene, and {why}");
+            }
+        }
         old = new;
     }
-    eprintln!("on {}: {in_place} steps in place, {unchanged} only moved, {translated} translated whole", device());
+    eprintln!("on {}: {in_place} steps in place, {unchanged} only moved, {translated} translated whole; {grain} in another grain", device());
     assert!(in_place > translated, "most steps translated the whole scene, so this proves little");
 }

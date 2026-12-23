@@ -184,9 +184,56 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
 
    - Where the time went on 2,000 parts: 0.45 s a new session, 0.55 s describing the scene, 0.64 s OptiX's structures, 0.15 s the environment's importance map, 0.15 s loading the programs again.
    - Objects are hidden rather than deleted because Cycles keeps every mesh's triangles in one array: a mesh deleted from the middle moves all those after it, and OptiX builds each of their structures again, 0.6 s on 2,000 parts. What is left over is let go when it passes a quarter of the scene, or half a million triangles where that is more: the scene is then translated again, as it was before each time. Importing eight parts and deleting them 40 times on 308 parts, the card's memory stayed within 50 MB.
-   - What is more than parts still sends the whole scene: a light added or changed, a floor put in, clear parts that meet, lamps linked to parts.
+   - What is more than parts still sends the whole scene: a floor put in, clear parts that meet, lamps linked to parts, and a new part that casts no shadow where there are lamps. Lamps and the environment did too, until item 16.
    - `tests/hidden_parts.rs` compares each kind of change with the scene translated whole, and a walk of random edits after every step: `TEQUILA_WALK` sets how many and `TEQUILA_WALK_SEED` which. Sixteen walks of 30 to 60 steps on the processor, CUDA and OptiX. One found that a liquid moved on its own in its glass went on bending light where it had been; it is sent again now (`media::meet_otherwise`).
    - `renew_on_new_parts` is still there for what cannot be done in place.
+
+16. **Lamps and the environment, in place** (`lights-change-in-place`, 2026-12-23, on the Windows laptop). Every step of a lamp's or the environment's slider sent the whole scene to Cycles again. Now a lamp there already is given its new settings, and the environment's shader is built again on its own (`translate/lamps.rs`, `Held::light`).
+   - Until the first picture of the change is up, OptiX, medians of four, two rounds taking turns:
+
+     | | Headphones | 308 parts | 2,000 parts |
+     |---|---|---|---|
+     | Add a lamp, or undo it | 0.24-0.32 → 0.06-0.09 s | 0.67-0.70 → 0.06-0.08 s | 1.44-1.49 → 0.06-0.08 s |
+     | Move a lamp, or dim it | 0.24-0.32 → 0.08 s | 0.65-0.69 → 0.07-0.08 s | 1.46-1.53 → 0.07-0.09 s |
+     | Delete a lamp | 0.24-0.31 → 0.08 s | 0.66-0.69 → 0.08-0.09 s | 1.53-1.79 → 0.07-0.08 s |
+     | Turn the environment | 0.25-0.31 → 0.23-0.28 s | 0.67-0.70 → 0.23 s | 1.50-1.53 → 0.23 s |
+     | Its brightness | 0.24-0.31 → 0.21-0.22 s | 0.66-0.68 → 0.21-0.22 s | 1.46-1.49 → 0.21-0.23 s |
+
+   - 5,325 random edits of parts, lamps and the environment in the application, a few a second, on OptiX, CUDA and the processor: no error and no fall back.
+   - Of the environment's 0.2 s, 0.15 is the map Cycles samples it by, which it always makes 4096 × 2048 or more (item 17).
+   - A lamp deleted stays as a light of no strength, which Cycles leaves out of all it works out, and is the next one of its kind added, or itself again when the delete is undone.
+   - Cycles chooses among the lights by their order, so a sun added in place, which comes after the environment where a translation has it before, gives the same picture in another grain. With the two in one order the pictures are the same to 1e-7; as they are, they come together as samples are added, 6 to 8 times nearer at 32 times the samples. `tests/hidden_parts.rs` asks one or the other of every step.
+   - A floor fitted again is the one sent, scaled (#265), and its points are a millionth of a metre from a new floor's. Under a lamp, one sample in 25,000 then falls on the other side of a shadow's edge: 3e-6 of the picture, which nobody can see. The older test had missed it, because its lamp hung upside down and lit nothing.
+   - Lamps linked to parts, and lamps changed beside a part that casts no shadow, still send the whole scene: Cycles is told of those part by part as the scene is translated.
+17. **The environment turned at the speed of the hand** (`environment-turns-quicker`, 2026-12-23, on the Windows laptop). While the environment is dragged, Cycles samples it by a map 1024 across; once the view is still, by its own again (`Held::sample_environment`). Final renders are as they were.
+   - A step of its rotation until its first picture is up, OptiX, medians of four, two rounds taking turns: 0.23-0.27 → 0.09-0.10 s, and of its brightness 0.20-0.22 → 0.09-0.10 s, alike on Headphones, 308 and 2,000 parts. In three seconds of dragging it on Headphones, 17 maps became 76, and each is a new picture.
+   - The still picture afterwards, at 1,008 samples in the application: at most 5 levels of 255 from the old build's, whose own two runs were up to 8 apart.
+   - Why 1024, and only while it moves. Distance from a reference of 16,384 samples to the eye, at 64 samples, and the time of a turn and 32 samples, by the map's width:
+
+     | Environment | 512 | 1024 | 2048 | Cycles' own |
+     |---|---|---|---|---|
+     | The studio, 1024 | 2.35e-3, 45 ms | 2.35e-3, 52 ms | 2.35e-3, 75 ms | 2.35e-3, 168 ms |
+     | A sky and sun, 512 | 3.94e-3, 46 ms | 1.76e-3, 53 ms | 1.64e-3, 75 ms | 1.57e-3, 171 ms |
+     | The same, 4096 | 1.92e-3, 46 ms | 2.13e-3, 52 ms | 1.95e-3, 76 ms | 1.82e-3, 170 ms |
+     | The same, 8192 | 1.80e-3, 48 ms | 2.18e-3, 53 ms | 1.80e-3, 80 ms | 1.71e-3, 696 ms |
+
+     A studio's soft panels need no more than 256. A sun half a degree across costs up to a quarter more grain at 1024, and at 512 now and then two and a half times as much, by where it falls between the map's points.
+
+18. **The view turned in Rendered on Cycles** (`moving-pictures-once`, 2026-12-23, on the Windows laptop). A drag of four seconds at a 1500 × 900 window, OptiX, two rounds taking turns:
+
+     | | Headphones | 308 parts | 2,000 parts |
+     |---|---|---|---|
+     | New pictures a second | 18-21 → 28-34 | 19-20 → 34-35 | 20 → 34-35 |
+     | A picture is up after the hand moved | 60-71 → 42-48 ms | 61 → 48 ms | 55 → 48 ms |
+     | Sizes the picture went through | 66-75 → 7-10 | 65-69 → 4-6 | 64-71 → 4-6 |
+
+   - Cycles hands its last sample over twice, as the finished tile and as the display's picture (`PathTrace::render_pipeline`). A moving picture has one sample, so each was copied twice, 10 ms of the 38 it took, and the next camera waited for the second. The library takes it once (`LiveDriver`). This part comes with the next build of the Cycles library; without it a turn reaches 25 to 26 pictures a second.
+   - A wait of 3 ms takes 8.5 on Windows, and one in ten takes 16, by the system's 15.6 ms tick. A sleep of 1 ms takes 1.8. So the view sleeps while a picture is due (`a_moment`), as the denoiser does while it watches for the camera to move.
+   - The next camera goes in as soon as a picture is fetched, before it is laid out over its background: 6 to 10 ms in which Cycles had nothing to do (`CyclesView::fetch` and `lay_out`). The picture fetched owns its pixels: an import in the middle of a turn, on a card that needs a new session for it, otherwise takes them away.
+   - A moving picture keeps its size while it takes 0.7 to 1.15 of the 33 ms it is given (`steady_divider`). Fitted again every time, it was never twice the same size, and Cycles let go of its memory and asked for it again: 3 to 4 ms. The room is on the quick side: with 30% on the slow side too, the Headphones settled at 40 ms a picture and 23 to 25 a second.
+   - `tests/moving_pictures.rs` counts how often each picture is handed over, and fails with the library from before. `the_moving_picture_keeps_its_size` fails where the size goes back and forth.
+   - The still picture after a turn is the same. In a 1920 × 1080 view the new build shows one more picture on the way to the finished one, which so comes up 0.6 s later (29.7 s for 29.1), and Tequila's floor reflection, a sample a picture, ends with 19 samples instead of 18: up to 21 levels of 255 apart in 0.03% of the pixels, nearly all of them in that reflection.
+   - What is left of a picture's 24 to 30 ms, by the profile: Cycles' render and copying it back, 6.5 ms of that in memory the driver has not pinned; beside it, Tequila's floor reflection 9 ms and the background 3 to 5.
 
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
