@@ -1258,7 +1258,7 @@ fn finish_build(
     report.textures = textures.len();
 
     let payload = ImportPayload {
-        meshes: mesh_keys.iter().copied().zip(meshes).collect(),
+        meshes: mesh_keys.iter().copied().zip(meshes.into_iter().map(std::sync::Arc::new)).collect(),
         textures,
         materials: material_keys
             .iter()

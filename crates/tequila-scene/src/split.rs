@@ -410,7 +410,7 @@ pub(crate) mod tests_support {
             &mut document,
             Command::Import {
                 payload: Box::new(ImportPayload {
-                    meshes: vec![(meshes[0], mesh)],
+                    meshes: vec![(meshes[0], mesh.into())],
                     textures: Vec::new(),
                     materials: Vec::new(),
                     nodes: vec![root, part],

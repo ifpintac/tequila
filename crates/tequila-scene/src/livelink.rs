@@ -26,6 +26,7 @@ use crate::material::MaterialDefinition;
 use crate::reimport::{NodeUpdate, ReimportPayload};
 use crate::tree::{MaterialKey, MeshKey, NodeId, NodeKind, SceneNode};
 use crate::SceneDocument;
+use std::sync::Arc;
 use tequila_core::math::{vec3, Transform};
 use tequila_core::spectrum::Spectrum;
 use tequila_materials::material_type::MaterialType;
@@ -207,7 +208,7 @@ pub fn plan(document: &SceneDocument, sync: &LiveSync) -> (Command, LiveReport) 
     let mut material_keys = material_keys.into_iter();
     let mut node_ids = node_ids.into_iter();
 
-    let mut meshes: Vec<(MeshKey, Mesh)> = Vec::new();
+    let mut meshes: Vec<(MeshKey, Arc<Mesh>)> = Vec::new();
     let mut materials: Vec<(MaterialKey, MaterialDefinition)> = Vec::new();
     let mut added: Vec<SceneNode> = Vec::new();
     let mut updates = Vec::new();
@@ -239,7 +240,7 @@ pub fn plan(document: &SceneDocument, sync: &LiveSync) -> (Command, LiveReport) 
                 let k = mesh_keys.next().expect("reserved");
                 let mut mesh = mesh.clone();
                 mesh.recompute_bounds();
-                meshes.push((k, mesh));
+                meshes.push((k, mesh.into()));
                 Some(k)
             }
             _ => None,

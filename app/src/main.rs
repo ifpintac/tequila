@@ -8211,7 +8211,7 @@ mod undo_tests {
         tequila_scene::command::CommandBus::new()
             .apply(&mut document, Command::Import {
                 payload: Box::new(tequila_scene::command::ImportPayload {
-                    meshes: vec![(tequila_scene::tree::MeshKey(1), mesh)],
+                    meshes: vec![(tequila_scene::tree::MeshKey(1), mesh.into())],
                     textures: Vec::new(),
                     materials: Vec::new(),
                     nodes,

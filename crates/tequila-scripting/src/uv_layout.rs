@@ -109,7 +109,7 @@ mod tests {
         ];
         let mesh = tequila_scene::Mesh::new(positions, vec![0, 1, 2, 0, 2, 3]);
         let part = SceneNode::new(ids[0], "Label panel", NodeKind::Part { mesh: meshes[0] });
-        let payload = ImportPayload { meshes: vec![(meshes[0], mesh)], textures: Vec::new(), materials: Vec::new(), nodes: vec![part], roots: vec![ids[0]] };
+        let payload = ImportPayload { meshes: vec![(meshes[0], mesh.into())], textures: Vec::new(), materials: Vec::new(), nodes: vec![part], roots: vec![ids[0]] };
         bus.apply(&mut document, Command::Import { payload: Box::new(payload) }).unwrap();
         bus.apply(&mut document, Command::UnwrapUvs { node: ids[0], options: Default::default() }).unwrap();
         (document, ids[0])

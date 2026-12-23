@@ -1166,7 +1166,7 @@ mod tests {
             node.visible = name != "Pin";
             nodes.push(node);
         }
-        let payload = ImportPayload { meshes: vec![(meshes[0], mesh)], textures: Vec::new(), materials: Vec::new(), nodes, roots: vec![ids[0]] };
+        let payload = ImportPayload { meshes: vec![(meshes[0], mesh.into())], textures: Vec::new(), materials: Vec::new(), nodes, roots: vec![ids[0]] };
         tequila_scene::CommandBus::new().apply(&mut document, Command::Import { payload: Box::new(payload) }).unwrap();
         Project::with_document(document, std::sync::Arc::new(tequila_scene::demo::studio_environment()))
     }

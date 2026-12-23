@@ -184,7 +184,7 @@ mod tests {
         let mut part = SceneNode::new(ids[0], "Screw", NodeKind::Part { mesh: meshes[0] });
         part.transform = Transform::translation(vec3(1.0, 0.0, 0.0));
         part.material = Some(materials[0]);
-        let payload = ImportPayload { meshes: vec![(meshes[0], mesh)], textures: Vec::new(), materials: vec![(materials[0], MaterialDefinition::plastic("Steel"))], nodes: vec![part], roots: vec![ids[0]] };
+        let payload = ImportPayload { meshes: vec![(meshes[0], mesh.into())], textures: Vec::new(), materials: vec![(materials[0], MaterialDefinition::plastic("Steel"))], nodes: vec![part], roots: vec![ids[0]] };
         bus.apply(&mut document, Command::Import { payload: Box::new(payload) }).unwrap();
         bus.apply(&mut document, Command::Group { nodes: vec![ids[0]], name: "Line pattern".into() }).unwrap();
         let group = document.tree.get(ids[0]).unwrap().parent.unwrap();

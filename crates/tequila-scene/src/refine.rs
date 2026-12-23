@@ -309,7 +309,7 @@ pub fn replace_meshes(document: &SceneDocument, parts: &[NodeId], make: impl Fn(
     let mut updates = Vec::new();
     for ((old, nodes), key) in by_mesh.iter().zip(keys) {
         let geometry = document.geometry.get(*old)?;
-        meshes.push((key, make(geometry)));
+        meshes.push((key, make(geometry).into()));
         for &id in nodes {
             let node = document.tree.get(id)?;
             updates.push(NodeUpdate {

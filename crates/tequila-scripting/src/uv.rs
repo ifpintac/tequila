@@ -329,7 +329,7 @@ mod tests {
         let mesh = Mesh::new(positions, indices);
         let mut node = SceneNode::new(ids[0], "Case", NodeKind::Part { mesh: meshes[0] });
         node.transform = tequila_core::math::Transform::from_matrix(tequila_core::math::Mat4::translation(v(1.0, 0.0, 0.0))).unwrap();
-        let payload = ImportPayload { meshes: vec![(meshes[0], mesh)], textures: Vec::new(), materials: Vec::new(), nodes: vec![node], roots: vec![ids[0]] };
+        let payload = ImportPayload { meshes: vec![(meshes[0], mesh.into())], textures: Vec::new(), materials: Vec::new(), nodes: vec![node], roots: vec![ids[0]] };
         bus.apply(&mut document, Command::Import { payload: Box::new(payload) }).unwrap();
         bus.apply(&mut document, Command::UnwrapUvs { node: ids[0], options: Default::default() }).unwrap();
         (document, bus, ids[0])

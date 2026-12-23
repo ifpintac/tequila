@@ -1327,7 +1327,7 @@ fn with_cad_layers(metadata_layer: Option<&str>) -> SceneDocument {
         }
         nodes.push(node);
     }
-    let payload = ImportPayload { meshes: vec![(meshes[0], mesh)], textures: Vec::new(), materials: Vec::new(), nodes, roots: vec![ids[0]] };
+    let payload = ImportPayload { meshes: vec![(meshes[0], mesh.into())], textures: Vec::new(), materials: Vec::new(), nodes, roots: vec![ids[0]] };
     CommandBus::new().apply(&mut document, Command::Import { payload: Box::new(payload) }).unwrap();
     document
 }
@@ -1463,7 +1463,7 @@ fn uv_pins_survive_a_round_trip_and_follow_their_sets() {
     mesh.uv_sets = vec![square.clone(), square.iter().map(|p| *p * 0.5).collect()];
     let (meshes, _, ids) = reserve_keys(&document, 1, 0, 1);
     let node = SceneNode::new(ids[0], "Panel", NodeKind::Part { mesh: meshes[0] });
-    let payload = ImportPayload { meshes: vec![(meshes[0], mesh)], textures: Vec::new(), materials: Vec::new(), nodes: vec![node], roots: vec![ids[0]] };
+    let payload = ImportPayload { meshes: vec![(meshes[0], mesh.into())], textures: Vec::new(), materials: Vec::new(), nodes: vec![node], roots: vec![ids[0]] };
     let mut bus = CommandBus::new();
     bus.apply(&mut document, Command::Import { payload: Box::new(payload) }).unwrap();
     let panel = ids[0];
