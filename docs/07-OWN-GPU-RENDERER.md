@@ -245,6 +245,22 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - To see it: the committed memory before and after (`GetPerformanceInfo`), four seconds after the process ends. No process shows it, and neither does the card's own count.
    - Not tried on an AMD card.
 
+20. **The view turned on Tequila's renderer on the card** (`card-view-turns-smoothly`, 2026-12-24, on the Windows laptop). Since the window is drawn by the same card (item 12), a turn showed fewer pictures: the card draws the window 166 times a second beside them.
+   - A drag of four seconds at 1500 × 900, pictures of 356 × 200 at a sample, denoised, builds taking turns:
+
+     | | Headphones | 308 parts | 2,000 parts |
+     |---|---|---|---|
+     | Pictures a second | 54 → 73-74 | 81 → 132 | 80 → 124 |
+     | From one to the next | 18 → 12 ms | 12 → 6 ms | 12 → 6 ms |
+     | After the hand | 24 → 24 ms | 18 → 18 ms | 18 → 18 ms |
+
+     The release of 990f31a, its window on the processor's graphics, showed 65 on the Headphones. Two rounds on the Headphones, one on the others.
+   - Everything went one after the other: the card drew a picture, denoised it, and began the next once it was up. While it denoised, it drew nothing, and a card that rests runs slower: the same picture takes 7.5 ms one after another and 9.7 with 7 ms between two (`what_a_moving_picture_costs` in `tests/speed.rs`, no window).
+   - Now, where a newer camera is already asked for, the card goes on to it, and the denoising thread cleans the last picture and puts it up (`hand_over`). It takes with it what it needs of the view. Whatever else puts up a picture waits for it first (`Finisher::settle`), so none comes out of order, and so do a pause and the end.
+   - The still picture after a turn is the same to the bit.
+   - Not on a Mac (`AHEAD`): OIDN and Tequila share Metal in another way, and it has not been measured there. To try: `AHEAD` true, then a drag with `TEQUILA_VIEW_TRACE`.
+   - What is left: a card call takes 12.7 ms beside the denoiser and the window, 7.5 alone. The window is drawn at the screen's 166 Hz, though only every second or third time with a new picture.
+
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
 - Nothing is released until the owner asks.
