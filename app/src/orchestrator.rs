@@ -3852,6 +3852,7 @@ mod tests {
         project.undo();
         project.redo();
         let before = shown(&mut view, &project);
+        assert_eq!((view.translations(), view.renewals()), made, "a step undone and done again translated the scene again");
         project.apply(Command::DeleteNodes { nodes: vec![parts[1]] }).expect("deleted");
         let deleted = shown(&mut view, &project);
         assert_eq!((deleted[1], deleted[2]), (0, before[2]), "the deleted ball is still there, or took another with it");

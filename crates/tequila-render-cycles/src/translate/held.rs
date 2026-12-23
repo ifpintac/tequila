@@ -203,9 +203,10 @@ impl Held {
 
     /// How to show `new` where `old` is shown, when all that sets them apart
     /// is parts: hidden, shown again, deleted, new, moved, or in another
-    /// material or shape. `None` when anything else does, when one of those
-    /// parts is more than its own object, or when too much would be left
-    /// behind.
+    /// material or shape. A plan of nothing when nothing does, as after a step
+    /// undone and done again, which rebuilds the snapshot. `None` when anything
+    /// else does, when one of those parts is more than its own object, or when
+    /// too much would be left behind.
     pub fn plan(&self, old: &SceneSnapshot, new: &SceneSnapshot) -> Option<Plan> {
         let (was, is) = (old.origins()?, new.origins()?);
         if self.objects.len() != old.instances.len()
@@ -339,7 +340,7 @@ impl Held {
         let moved_from = moved.iter().filter_map(|&index| if let Source::Shown(i) = parts[index] { Some(i) } else { None });
         let before: Vec<usize> = gone.iter().copied().chain(moved_from).collect();
         let after: Vec<usize> = show.iter().chain(&make).chain(&moved).copied().collect();
-        if (before.is_empty() && after.is_empty()) || !stand_alone(old, &before) || !stand_alone(new, &after) {
+        if !stand_alone(old, &before) || !stand_alone(new, &after) {
             return None;
         }
         // The rest are the solids they were, whatever went or came.
