@@ -711,6 +711,8 @@ fn render_loop(shared: Arc<Shared>) {
     // (`docs/07` R4.3, R4.4): got ready for each scene beside the processor,
     // which draws the view meanwhile. Let go as the Cycles view is.
     let mut card_view = crate::card::CardView::new();
+    // The threads the processor stands in on while the card's kernel builds.
+    let mut few: Option<rayon::ThreadPool> = None;
     let say = |note: Option<EngineNote>| {
         let mut current = shared.engine_note.lock().unwrap();
         if *current != note {
@@ -1214,9 +1216,15 @@ fn render_loop(shared: Arc<Shared>) {
         // model was deleted. A quick look at Solid and back keeps both, and
         // the picture.
         let rendered = state.request.shading == Shading::Rendered;
+        // Tequila's renderer on the card chosen for the Rendered view, and
+        // another view showing: the card got ready meanwhile, once.
+        let card_chosen = state.request.engine == tequila_scene::render::RenderEngine::TequilaGpu;
+        if card_chosen && !rendered {
+            card_view.get_ahead(&state.request.scene, &state.context, (state.request.width, state.request.height), &state.request.devices, state.started.elapsed() >= GET_AHEAD);
+        }
         // What the card holds for a Rendered view drawn there, while the
         // viewport shows anything else.
-        let card_away = card_view.holds() && !(rendered && state.request.engine == tequila_scene::render::RenderEngine::TequilaGpu);
+        let card_away = card_view.holds() && !(card_chosen && (rendered || card_view.getting_ahead()));
         if cycles.is_some() || card_away || (gpu_denoiser.is_some() && !rendered) {
             let away = *cycles_away.get_or_insert_with(Instant::now);
             if away.elapsed() >= CYCLES_KEPT {
@@ -1335,6 +1343,7 @@ fn render_loop(shared: Arc<Shared>) {
             // the processor until the card is ready for the scene, set up
             // beside it (R4.4), and where the card would draw it otherwise
             // or failed, which the view says.
+            let mut building = false;
             let on_card = state.request.engine == tequila_scene::render::RenderEngine::TequilaGpu && {
                 let size = (state.framebuffer.width, state.framebuffer.height);
                 match crate::profile::time("card: state", || card_view.state(&state.request.scene, &state.context, size, &state.request.devices)) {
@@ -1345,7 +1354,8 @@ fn render_loop(shared: Arc<Shared>) {
                     // Said once it takes over a second: the first time on a
                     // machine, the card builds its kernel.
                     crate::card::ViewCard::Preparing(waited) => {
-                        say((waited >= Duration::from_secs(1)).then(|| EngineNote::Preparing("Getting the graphics card ready".to_string())));
+                        building = waited >= Duration::from_secs(1);
+                        say(building.then(|| EngineNote::Preparing("Getting the graphics card ready".to_string())));
                         false
                     }
                     crate::card::ViewCard::Refused(why) => {
@@ -1419,14 +1429,20 @@ fn render_loop(shared: Arc<Shared>) {
             } else {
                 state.card = false;
                 state.card_kept = false;
-                crate::profile::time("render: trace", || render_pass_until(
-                    state.intersector.as_ref(),
-                    &mut state.framebuffer,
-                    &state.context,
-                    &state.schedule,
-                    samples,
-                    &given_up,
-                ))
+                // While the driver builds the card's kernel, on a quarter of
+                // the processor's threads: on all of them, the picture that
+                // stands in for the card's doubled the wait for it (21 s for
+                // 11 on a laptop, whose cores share their power). And a
+                // sample at a time, so the card takes over once it is ready.
+                let samples = if building { 1 } else { samples };
+                let mut trace = || render_pass_until(state.intersector.as_ref(), &mut state.framebuffer, &state.context, &state.schedule, samples, &given_up);
+                if building && few.is_none() {
+                    few = rayon::ThreadPoolBuilder::new().num_threads((rayon::current_num_threads() / 4).max(1)).thread_name(|_| "tequila-stand-in".into()).build().ok();
+                }
+                crate::profile::time("render: trace", || match few.as_ref().filter(|_| building) {
+                    Some(few) => few.install(trace),
+                    None => trace(),
+                })
             };
             if !whole {
                 continue;
@@ -1533,6 +1549,10 @@ impl Shared {
 /// starting Cycles again: its kernels are cached, and the scene is sent again
 /// (three seconds for a model of a million triangles on an M-series Mac).
 const CYCLES_KEPT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(10) };
+
+/// How long a scene stands still in another view before Tequila's renderer on
+/// the card is got ready for it (`CardView::get_ahead`).
+const GET_AHEAD: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
 
 /// How often a still Rendered view drawn on the graphics card brings its
 /// sums back for a picture, over its first 32 samples and after, as the
@@ -2601,7 +2621,9 @@ mod tests {
     /// it, at 1920 x 1079, on each engine `TEQUILA_TIMED` names (`card`,
     /// `cycles`; both by default): the samples its full-size pictures show
     /// and how much has settled, each second for `TEQUILA_SECONDS` (20) after
-    /// it is asked for. Run by hand.
+    /// it is asked for. `TEQUILA_SOLID_FIRST` has Solid show for that many
+    /// seconds first; `TEQUILA_GPU_COLD=<a new number>` has the card meet
+    /// its kernels for the first time. Run by hand.
     #[test]
     #[ignore = "times the Headphones sample's Rendered view, for a person to read"]
     fn the_headphones_view_timed() {
@@ -2616,7 +2638,12 @@ mod tests {
                 other => panic!("TEQUILA_TIMED: no run {other}"),
             };
             let renderer = Orchestrator::new();
-            let req = RenderRequest { engine, ..headphones_request(1920, 1079) };
+            let mut req = RenderRequest { engine, ..headphones_request(1920, 1079) };
+            if let Some(solid) = std::env::var("TEQUILA_SOLID_FIRST").ok().and_then(|s| s.parse().ok()) {
+                renderer.submit(RenderRequest { shading: Shading::Fast, ..req.clone() });
+                std::thread::sleep(Duration::from_secs_f64(solid));
+                req.submitted = Instant::now();
+            }
             let asked = Instant::now();
             renderer.submit(req);
             let mut seen = 0u64;
@@ -2858,6 +2885,34 @@ mod tests {
         );
         assert_eq!(card.width, 96);
         assert!(card.samples > last.samples, "the card started the picture again: {} samples after the processor's {}", card.samples, last.samples);
+    }
+
+    /// The card is got ready while Solid shows, where Tequila's renderer on
+    /// it is what the Rendered view would use, so the first Rendered view of
+    /// a session waits for neither the card nor its kernel; once, however
+    /// long Solid stays, and not where another engine is chosen.
+    #[test]
+    fn the_card_is_got_ready_while_solid_shows() {
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        let got = || crate::card::VIEW_GOT_AHEAD.load(Ordering::Acquire);
+        let before = got();
+        let others = Orchestrator::new();
+        others.submit(RenderRequest { shading: Shading::Fast, engine: tequila_scene::render::RenderEngine::Tequila, ..card_request() });
+        let renderer = Orchestrator::new();
+        let solid = RenderRequest { shading: Shading::Fast, ..card_request() };
+        renderer.submit(solid.clone());
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while got() == before {
+            assert!(Instant::now() < deadline, "Solid showed for five minutes and the card was not got ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(CYCLES_KEPT + Duration::from_millis(300));
+        assert_eq!(got(), before + 1, "once a session, and only for its own engine");
+        renderer.submit(RenderRequest { shading: Shading::Rendered, submitted: Instant::now(), ..solid });
+        pictures_until(&renderer, 120, |i| i.engine == tequila_scene::render::RenderEngine::TequilaGpu && i.width == 96);
     }
 
     /// A card lost while it draws the view - a reset, a driver that fails -

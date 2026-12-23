@@ -237,6 +237,8 @@ pub struct CardView {
     /// The view's pixels' sums, kept on the card between calls (`docs/07`
     /// R4.6).
     kept: KeptPixels,
+    /// The card has been got ready once ([`CardView::get_ahead`]).
+    ahead: bool,
 }
 
 struct Preparing {
@@ -271,7 +273,7 @@ fn same(kept: &Weak<SceneSnapshot>, scene: &Arc<SceneSnapshot>) -> bool {
 
 impl CardView {
     pub fn new() -> CardView {
-        CardView { ready: None, preparing: None, refused: None, card: String::new(), batch: 1, kept: KeptPixels::new() }
+        CardView { ready: None, preparing: None, refused: None, card: String::new(), batch: 1, kept: KeptPixels::new(), ahead: false }
     }
 
     /// The card drawing the view, by name, while it does.
@@ -282,6 +284,31 @@ impl CardView {
     /// Whether anything is held on the card, or being set up there.
     pub fn holds(&self) -> bool {
         self.ready.is_some() || self.preparing.is_some()
+    }
+
+    /// Whether the card is being got ready ahead of a Rendered view
+    /// ([`CardView::get_ahead`]).
+    pub fn getting_ahead(&self) -> bool {
+        !self.ahead && self.preparing.is_some()
+    }
+
+    /// Get the card ready for the view while something else shows, once a
+    /// session: Tequila's engine there is the one chosen, and `scene` has
+    /// stood still a moment (`still`). The first time a machine meets a
+    /// version of Tequila the driver takes 8 s over the kernel on an idle
+    /// laptop, and later the first of a session took seconds to find the
+    /// card and the kernel again; this way they pass while the person looks
+    /// around in Solid. The scene goes from the card a while after, as when
+    /// the view is left; the card and its kernels stay.
+    pub fn get_ahead(&mut self, scene: &Arc<SceneSnapshot>, context: &RenderContext, size: (usize, usize), devices: &Choice, still: bool) {
+        if self.ahead || scene.instances.is_empty() || !(still || self.preparing.is_some()) {
+            return;
+        }
+        self.state(scene, context, size, devices);
+        #[cfg(test)]
+        if self.ready.is_some() {
+            VIEW_GOT_AHEAD.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 
     /// Let go of what the view holds on the card: a final render is
@@ -339,11 +366,13 @@ impl CardView {
             if ours {
                 match done {
                     Ok((renderer, card)) => {
+                        self.ahead = true;
                         self.ready = Some((preparing.scene, renderer));
                         self.card = card;
                         return self.state(scene, context, (width, height), devices);
                     }
                     Err(why) => {
+                        self.ahead = true;
                         self.refused = Some((preparing.scene, why.clone()));
                         return ViewCard::Refused(why);
                     }
@@ -477,6 +506,11 @@ pub static VIEW_SETUP_DELAY: Mutex<Option<Duration>> = Mutex::new(None);
 /// the test to say when the card takes over.
 #[cfg(test)]
 pub static VIEW_SETUP_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A test's: how many times the card has been got ready while something else
+/// than the Rendered view showed.
+#[cfg(test)]
+pub static VIEW_GOT_AHEAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A test's: the view's next call to the card fails as a lost card does.
 #[cfg(test)]

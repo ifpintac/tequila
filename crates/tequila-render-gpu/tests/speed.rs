@@ -232,6 +232,41 @@ fn what_a_call_costs() {
     }
 }
 
+/// What a call of the Rendered view costs beyond its samples (`docs/07`
+/// R4.6): the scene at 1920 x 1079, its sums kept on the card and its pixels
+/// settling, brought to `TEQUILA_FROM` (64) samples and then on in calls of
+/// 1, 2, 4, 8, 16 and 32 taking turns, `TEQUILA_ROUNDS` (6) times: the
+/// milliseconds a call, none bringing the picture back.
+#[test]
+#[ignore]
+fn what_a_view_call_costs() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let (scene, mut settings, label) = shot(2);
+    settings.config.adaptive_sampling_threshold = 0.01;
+    let from = env_or("TEQUILA_FROM", 64u32);
+    let renderer = GpuRenderer::new(gpu, &scene);
+    let mut kept = tequila_render_gpu::transport::KeptPixels::new();
+    let mut framebuffer = Framebuffer::new(1920, 1079);
+    for samples in [1, 1, 2, 4, 8, from.saturating_sub(16)] {
+        renderer.render_pass_kept(&mut kept, &mut framebuffer, &settings, samples, false, true);
+    }
+    let sizes = [1u32, 2, 4, 8, 16, 32];
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); sizes.len()];
+    for round in 0..env_or("TEQUILA_ROUNDS", 6usize) {
+        for i in 0..sizes.len() {
+            let which = (i + round) % sizes.len();
+            let started = std::time::Instant::now();
+            renderer.render_pass_kept(&mut kept, &mut framebuffer, &settings, sizes[which], false, true);
+            times[which].push(started.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    let settled = kept.settled().unwrap_or(0.0) * 100.0;
+    eprintln!("{label} at 1920 x 1079 from {from} samples to {}, {settled:.1}% settled:", kept.samples().unwrap_or(0));
+    for (samples, times) in sizes.iter().zip(&times) {
+        eprintln!("  {samples:2} samples: {:6.1} ms, {:5.1} ms a sample, {:.0?}", median(times), median(times) / *samples as f64, times);
+    }
+}
+
 /// What settling pixels saves on the card (`docs/07` R4,
 /// `GpuRenderer::render_pass_settling`): the scene at `TEQUILA_WIDTH` x
 /// `TEQUILA_HEIGHT` (1920 x 1080), `TEQUILA_SAMPLES` (256) samples in calls
