@@ -86,6 +86,7 @@ mod render_frame;
 mod render_view;
 mod render_window;
 mod scene_tab;
+mod screen;
 mod sections;
 mod self_test;
 mod shape_panel;
@@ -103,6 +104,8 @@ mod configurator_panel;
 mod templates_panel;
 mod substance;
 mod texture_pack;
+#[cfg(windows)]
+mod fast_card;
 mod field;
 mod fallback_fonts;
 mod icons;
@@ -301,6 +304,7 @@ fn main() -> eframe::Result<()> {
                 // window's next look for one, up to 16 ms later.
                 let waking = cc.egui_ctx.clone();
                 app.orchestrator.set_waker(move || waking.request_repaint());
+                screen::watch(&cc.egui_ctx);
                 if let Some(gl) = &cc.gl {
                     use eframe::glow::HasContext;
                     // SAFETY: plain queries on the window's own context.
@@ -1617,6 +1621,7 @@ impl eframe::App for TequilaApp {
             }
             ctx.request_repaint();
         }
+        screen::before_frame(!raw_input.events.is_empty());
         let Some((pos, pressed)) = self.menu_click else { return };
         let modifiers = egui::Modifiers::default();
         if pressed {
