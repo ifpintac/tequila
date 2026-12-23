@@ -42,6 +42,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -638,6 +639,12 @@ void limit_live_states(DeviceInfo &info)
 struct FscSession {
   SessionParams session_params;
   SceneParams scene_params;
+  /* The points and triangles of meshes cleared from a live scene, by
+   * `fsc_clear_scene`, that Cycles may still be tracing. Before the session,
+   * so that they outlive its thread, and in deques, which never move what they
+   * hold: a vector copies these as it grows, and frees the ones traced. */
+  std::deque<array<float3>> traced_points;
+  std::deque<array<int>> traced_triangles;
   unique_ptr<Session> session;
   CaptureDriver *capture = nullptr;
   LiveDriver *live = nullptr;
@@ -735,9 +742,16 @@ static bool start_session(FscSession *s)
       LiveDriver *driver = s->live;
       Progress *progress = &s->session->progress;
       static const bool trace = getenv("TEQUILA_CYCLES_TRACE") != nullptr;
-      progress->set_update_callback([driver, progress] {
+      progress->set_update_callback([s, driver, progress] {
         string status, substatus;
         progress->get_status(status, substatus);
+        if (status == "Updating Scene") {
+          /* Said by Cycles' own thread as it takes up a changed scene, which
+           * it holds: the last picture is done, and nothing traces the
+           * meshes that were cleared since. */
+          s->traced_points.clear();
+          s->traced_triangles.clear();
+        }
         double requested;
         {
           const std::lock_guard<std::mutex> lock(driver->mutex);
@@ -1703,7 +1717,10 @@ void fsc_edit_begin(FscSession *s)
 
 void fsc_edit_end(FscSession *s, int width, int height, int samples)
 {
-  if (s->editing) {
+  if (!s->editing) {
+    s->scene()->mutex.lock();
+  }
+  else {
     /* Setting a socket marks a node modified but tells no manager; Blender's
      * sync tags each changed object and light itself, and so must this, or a
      * moved object stays where it was. */
@@ -1738,21 +1755,16 @@ void fsc_edit_end(FscSession *s, int width, int height, int samples)
     /* Only the lights there are now: a deleted light's address may be
      * another's later, which a scene's new node tags anyway. */
     s->light_digests = std::move(lights);
-    s->editing = false;
-    s->scene()->mutex.unlock();
   }
   BufferParams buffer;
   buffer.width = width;
   buffer.height = height;
   buffer.full_width = width;
   buffer.full_height = height;
-  {
-    const thread_scoped_lock lock(s->scene()->mutex);
-    Camera *camera = s->scene()->camera;
-    camera->set_full_width(width);
-    camera->set_full_height(height);
-    fit_viewplane(s, camera);
-  }
+  Camera *camera = s->scene()->camera;
+  camera->set_full_width(width);
+  camera->set_full_height(height);
+  fit_viewplane(s, camera);
   s->session_params.samples = samples;
   if (s->live) {
     /* The picture from before the change is not this view: show nothing new
@@ -1761,7 +1773,18 @@ void fsc_edit_end(FscSession *s, int width, int height, int samples)
     s->live->width = 0;
     s->live->requested = time_dt();
   }
+  /* Before the scene is unlocked, as Blender does. Cycles lets go of the scene
+   * partway through an update to load its render kernels, and begins the
+   * update again if the scene changed meanwhile, which it knows by the reset.
+   * Unlocked first, the scene could go back to that update before the reset:
+   * it went on with shaders it had not numbered, wrote them outside their
+   * table, and Tequila closed or the card stopped at an illegal address
+   * (tests/rebuilt_while_rendering.rs). Nothing here can wait for the render
+   * thread's lock in turn: that thread takes the scene's lock only between
+   * pictures, and the reset waits only for the picture it is making. */
   s->session->reset(s->session_params, buffer);
+  s->editing = false;
+  s->scene()->mutex.unlock();
   s->session->start();
 }
 
@@ -1782,6 +1805,20 @@ void fsc_clear_scene(FscSession *s)
   }
   std::set<Object *> objects(scene->objects.begin(), scene->objects.end());
   scene->delete_nodes(objects);
+  /* On the processor the ray-tracing structure is Embree's, which reads a
+   * mesh's points and triangles where the mesh keeps them, and the scene is
+   * cleared while Cycles is at a picture of it: freed here, they were read
+   * after, and Tequila closed at an import, a delete or a new light in the
+   * Rendered view. They are let go of when Cycles comes for the new scene. */
+  if (s->live) {
+    for (Geometry *geom : scene->geometry) {
+      if (geom->is_mesh()) {
+        Mesh *mesh = static_cast<Mesh *>(geom);
+        s->traced_points.emplace_back().steal_data(mesh->get_verts());
+        s->traced_triangles.emplace_back().steal_data(mesh->get_triangles());
+      }
+    }
+  }
   std::set<Geometry *> geometry(scene->geometry.begin(), scene->geometry.end());
   scene->delete_nodes(geometry);
   std::set<Shader *> shaders;

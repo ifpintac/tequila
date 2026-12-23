@@ -1146,21 +1146,24 @@ fn render_cycles(
     let settings = &job.settings;
     let started = Clock::start(begun.hold);
 
-    // Watched: it hands over its picture so far every second or two, for
-    // the Render window. A library from before that renders without.
     // On the devices chosen for final renders (`render_devices`).
-    let plan = crate::render_devices::cycles_plan(engine, &job.devices, tequila_render_core::devices::Use::Final);
+    let mut plan = crate::render_devices::cycles_plan(engine, &job.devices, tequila_render_core::devices::Use::Final);
     for note in &plan.notes {
         eprintln!("Tequila: {note}");
     }
-    // The card's kernels, if they are being built (`prepare`): waited for,
-    // rather than compiled a second time beside that build.
-    if tequila_render_cycles::prepare::readiness(&plan.device) == tequila_render_cycles::prepare::Readiness::Building {
+    // The card's kernels, if they are being built (`prepare`): the same card
+    // renders through others meanwhile, or they are waited for, rather than
+    // compiled a second time beside that build.
+    if tequila_render_cycles::prepare::standing_in(&plan.device) {
         let _ = events.send(BatchEvent::Stage { id: job.id, label: "Getting the graphics card ready (once after an update)" });
-        if tequila_render_cycles::prepare::wait(&plan.device, || cancel.load(Ordering::Acquire)).is_none() {
-            return Err("Stopped while the graphics card was got ready".to_string());
+        plan = tequila_render_cycles::prepare::ready_or_stand_in(plan, || cancel.load(Ordering::Acquire))
+            .ok_or_else(|| "Stopped while the graphics card was got ready".to_string())?;
+        if tracing() {
+            eprintln!("Tequila: the final render goes to {}", plan.device);
         }
     }
+    // Watched: it hands over its picture so far every second or two, for
+    // the Render window. A library from before that renders without.
     let mut session = Session::watched(&plan.device, 0, None)
         .map_err(|e| format!("Cycles could not start on {}: {e}", engine.label()))?;
     // Passes and light groups, named as Tequila's renderer names them.
