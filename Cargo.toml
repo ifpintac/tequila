@@ -71,7 +71,10 @@ debug = 1
 # vdb-rs with a fix for half-float grids; see vendor/vdb-rs/TEQUILA-PATCH.md.
 # truck-stepio with a fix for placements that leave out their reference
 # direction; see vendor/truck-stepio/TEQUILA-PATCH.md.
+# eframe with a switch for putting no picture up while the screen is off; see
+# vendor/eframe/TEQUILA-PATCH.md.
 [patch.crates-io]
 vdb-rs = { path = "vendor/vdb-rs" }
 truck-stepio = { path = "vendor/truck-stepio" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
+eframe = { path = "vendor/eframe" }
