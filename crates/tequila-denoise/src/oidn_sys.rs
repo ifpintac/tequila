@@ -25,6 +25,10 @@ pub const OIDN_DEVICE_TYPE_METAL: i32 = 5;
 
 pub const OIDN_FORMAT_FLOAT3: i32 = 3;
 
+/// A buffer in the card's own memory, reached by `oidnWriteBuffer` and
+/// `oidnReadBuffer` alone.
+pub const OIDN_STORAGE_DEVICE: i32 = 2;
+
 pub const OIDN_ERROR_NONE: i32 = 0;
 
 /// Quality presets. `Balanced` is the interactive default; `High` is for final
@@ -43,6 +47,9 @@ extern "C" {
     pub fn oidnGetDeviceError(device: OIDNDevice, out_message: *mut *const c_char) -> i32;
 
     pub fn oidnNewBuffer(device: OIDNDevice, byte_size: usize) -> OIDNBuffer;
+    pub fn oidnNewBufferWithStorage(device: OIDNDevice, byte_size: usize, storage: i32) -> OIDNBuffer;
+    #[cfg(test)]
+    pub fn oidnGetBufferStorage(buffer: OIDNBuffer) -> i32;
     pub fn oidnReleaseBuffer(buffer: OIDNBuffer);
     pub fn oidnReadBuffer(buffer: OIDNBuffer, byte_offset: usize, byte_size: usize, dst_host_ptr: *mut c_void);
     pub fn oidnWriteBuffer(buffer: OIDNBuffer, byte_offset: usize, byte_size: usize, src_host_ptr: *const c_void);

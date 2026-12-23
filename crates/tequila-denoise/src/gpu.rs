@@ -78,7 +78,7 @@ struct Bound {
 
 impl Drop for Bound {
     fn drop(&mut self) {
-        // SAFETY: each came from `oidnNewFilter` or `oidnNewBuffer` and is
+        // SAFETY: each came from `oidnNewFilter` or `new_buffer` and is
         // released once.
         unsafe {
             sys::oidnReleaseFilter(self.beauty);
@@ -88,6 +88,34 @@ impl Drop for Bound {
             sys::oidnReleaseBuffer(self.albedo);
             sys::oidnReleaseBuffer(self.normal);
             sys::oidnReleaseBuffer(self.output);
+        }
+    }
+}
+
+/// A buffer for a picture, in the card's own memory.
+///
+/// `oidnNewBuffer` leaves the place to OIDN, which on CUDA takes managed
+/// memory, the kind the driver moves between the card and the computer. A
+/// process that ends still holding some does not get it back on Windows
+/// (driver 621.40): the four of a 1920x1080 view, 100 MB, stayed taken after
+/// every session of Tequila until the computer was started again, 15 GB
+/// after a day of tests. And one always does end so, the view's denoiser
+/// being kept to the end ([`GpuDenoiser::shared`]). The card's own memory is
+/// given back however a process ends, and a frame takes as long and comes
+/// out the same to the bit.
+///
+/// Not on Metal: there the two memories are one, and what OIDN takes unasked
+/// is right.
+///
+/// # Safety
+///
+/// `device` is a live device of `kind`.
+unsafe fn new_buffer(device: sys::OIDNDevice, kind: &str, bytes: usize) -> sys::OIDNBuffer {
+    // SAFETY: as the caller promises.
+    unsafe {
+        match kind {
+            "Metal" => sys::oidnNewBuffer(device, bytes),
+            _ => sys::oidnNewBufferWithStorage(device, bytes, sys::OIDN_STORAGE_DEVICE),
         }
     }
 }
@@ -136,6 +164,28 @@ mod tests {
         assert_eq!(keeps(&[full, full]), vec![false, true], "one set a size");
         assert_eq!(keeps(&[(64, 64)]), vec![true]);
         assert!(keeps(&[]).is_empty());
+    }
+
+    /// The view's buffers are in the card's own memory, which Windows takes
+    /// back when Tequila ends; managed memory it did not
+    /// ([`super::new_buffer`]). Skipped with no card denoiser, and on a Mac,
+    /// whose card has no memory of its own.
+    #[test]
+    fn the_buffers_are_in_the_cards_own_memory() {
+        use super::{sys, GpuDenoiser};
+        let gpu = match GpuDenoiser::create() {
+            Ok(gpu) if gpu.kind() != "Metal" => gpu,
+            Ok(_) => return eprintln!("skipped: Metal"),
+            Err(why) => return eprintln!("skipped: {why}"),
+        };
+        let guide = vec![0.5f32; 64 * 48 * 3];
+        gpu.denoise(64, 48, &guide, &guide, &guide, crate::DenoiseSettings::default()).expect("a frame");
+        let state = gpu.state.lock().unwrap();
+        let bound = state.bound.last().expect("kept");
+        for (name, buffer) in [("color", bound.color), ("albedo", bound.albedo), ("normal", bound.normal), ("output", bound.output)] {
+            // SAFETY: a live buffer, under the state's lock.
+            assert_eq!(unsafe { sys::oidnGetBufferStorage(buffer) }, sys::OIDN_STORAGE_DEVICE, "{name}");
+        }
     }
 
     /// A frame denoised once - a final render's - comes out as the kept
@@ -387,10 +437,10 @@ impl GpuDenoiser {
                 beauty: sys::oidnNewFilter(device, rt.as_ptr()),
                 albedo_filter: sys::oidnNewFilter(device, rt.as_ptr()),
                 normal_filter: sys::oidnNewFilter(device, rt.as_ptr()),
-                color: sys::oidnNewBuffer(device, bytes),
-                albedo: sys::oidnNewBuffer(device, bytes),
-                normal: sys::oidnNewBuffer(device, bytes),
-                output: sys::oidnNewBuffer(device, bytes),
+                color: new_buffer(device, self.kind, bytes),
+                albedo: new_buffer(device, self.kind, bytes),
+                normal: new_buffer(device, self.kind, bytes),
+                output: new_buffer(device, self.kind, bytes),
             };
             check_error(device)?;
             let image = |filter, name: &str, buffer| {
