@@ -170,6 +170,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
           $package = Get-ChildItem dist -Directory -Filter 'Tequila-Windows-*' | Where-Object { $_.Name -notlike '*-symbols' } | Sort-Object Name | Select-Object -Last 1
           "PACKAGE=$($package.FullName)" >> $env:GITHUB_ENV
+          # Every card's kernels made it into the package: one that misses
+          # its own cannot run Cycles at all, and no machine here has a card
+          # to find out on. AMD's were left out of every release up to
+          # 2026.12.19.1813. (kernel_rt_* is for HIP RT, which is left off.)
+          $wanted = Get-ChildItem (Join-Path $env:CYCLES_WORK 'blender-5.0.1\5.0\scripts\addons_core\cycles\lib') -Filter 'kernel_*' | Where-Object { $_.Name -notlike 'kernel_rt_*' }
+          foreach ($family in 'kernel_sm_*', 'kernel_compute_*', 'kernel_optix*', 'kernel_gfx*') {
+            if (-not ($wanted.Name -like $family)) { throw "Blender's kernels have no $family" }
+          }
+          $missing = $wanted | Where-Object { -not (Test-Path -LiteralPath (Join-Path $package.FullName "cycles\lib\$($_.Name)")) }
+          if ($missing) { throw "The package misses graphics card kernels: $($missing.Name -join ', ')" }
+          Write-Host "$(@($wanted).Count) graphics card kernels in the package, $(@($wanted.Name -like 'kernel_gfx*').Count) of them for AMD cards"
           # The portable zip the packaging made beside it.
           $portable = Get-ChildItem dist -File -Filter 'Tequila-Portable-*-windows.zip' | Sort-Object Name | Select-Object -Last 1
           if (-not $portable) { throw 'The portable zip was not made' }
