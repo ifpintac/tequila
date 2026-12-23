@@ -165,6 +165,12 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - The second fault was not met in the app: a change waits for the picture of the one before (`HELD_AT_MOST`, 3 s), so only a load longer than that leaves room for it. No crash in 64 tries at a change just after a delete, nor in 50 rounds of imports, deletes, undos, lights and tinted glass on the old library with `renew_on_new_parts` off.
    - Whether it is the crash of 2026-11-09, for which imports and deletes were given a session made afresh, is not known. It gives the same message, and "CUDA queue" in it is what OptiX says too; but that day's app and library, from before the workaround, did not crash on this laptop in 70 rounds.
 
+14. **Cycles' first final render after an install or an update** (`first-cycles-render`, 2026-12-23, on the Windows laptop). It waited for the driver to build OptiX's programs from nothing, a minute and a half, before it drew anything. It now renders on the same card through CUDA, whose kernels ship built, as the Rendered view already did (`prepare::ready_or_stand_in`).
+   - The Headphones sample at 1920 × 1080, 256 samples, denoised, asked for as soon as a new copy of Tequila had opened it: 104.2, 106.5 and 105.8 s before, 20.2 and 20.4 s after. 5 s of what is left is the wait that tells programs built before (about 1 s, up to 3) from ones built from nothing; it counts from when the build began, a few seconds after Tequila starts, so a render asked for later does not wait.
+   - The picture is the same: 0.005 of 255 apart on average and 8 at most, between CUDA's and OptiX's.
+   - Leaving CUDA for OptiX partway, once OptiX is ready, was built, measured and dropped. For the same 256 samples CUDA took 16.0-16.6 s against OptiX's 15.6-15.8 s on the Headphones, 18.8-18.9 against 18.6-18.7 s on 308 parts, 19.0 against 19.4-19.8 s on 2,000 parts, and 20.1-20.2 against 18.4-18.5 s on a 301-part STEP file of 178 MB: a tenth at most, which beginning again would not win back.
+   - A Mac still waits, since only its processor could stand in. AMD cards never built anything here.
+
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
 - Nothing is released until the owner asks.
