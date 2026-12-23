@@ -257,6 +257,10 @@ fn main() -> eframe::Result<()> {
     // The application was called Freeshot before: on a computer that had
     // it, its things come across the first time.
     let adopted = tequila_format::library::adopt_older_name();
+    // Read while the window opens, which waits for its graphics card to
+    // wake: 1.8 s on a laptop that lets it sleep, and the library is 0.4.
+    // Not before the line above, which may bring the person's own across.
+    let library = std::thread::spawn(read_library);
     // Maximized, as a workspace opens: the picture is the point. Not for a
     // capture or a test that asked for a width.
     let maximized = std::env::var_os("TEQUILA_UI_WIDTH").is_none() && std::env::var_os("TEQUILA_UI_CAPTURE").is_none();
@@ -292,7 +296,8 @@ fn main() -> eframe::Result<()> {
             mac::wake_on_open(&cc.egui_ctx);
             mac::add_menus(&cc.egui_ctx);
             {
-                let mut app = TequilaApp::new();
+                let library = library.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                let mut app = TequilaApp::new(library);
                 // Maximized once the window is fitted to its screen, not here
                 // (`fit_to_screen`).
                 app.maximize_on_fit = maximized;
@@ -1055,8 +1060,15 @@ fn session_id() -> String {
     format!("{}-{now}", std::process::id())
 }
 
+/// The materials the library shows, read from their files. Its thumbnails
+/// have a studio of their own, lit to tell materials apart at ninety pixels
+/// rather than to light a product.
+fn read_library() -> LibraryTab {
+    LibraryTab::new(Arc::new(tequila_scene::demo::preview_environment()))
+}
+
 impl TequilaApp {
-    fn new() -> Self {
+    fn new(library: LibraryTab) -> Self {
         let environment = Arc::new(tequila_scene::demo::studio_environment());
         let mut project = Project::with_document(starter_document(), environment);
 
@@ -1071,7 +1083,7 @@ impl TequilaApp {
         let recoverable = tequila_format::journal::recoverable(&directory, &id);
         project.begin_session(&directory, &id);
 
-        let mut app = TequilaApp::assemble(project, recoverable);
+        let mut app = TequilaApp::assemble(project, recoverable, library);
         let recent_file = recent::file();
         app.recent = recent::read(&recent_file);
         app.recent_file = Some(recent_file);
@@ -1122,10 +1134,10 @@ impl TequilaApp {
             tequila_scene::demo::demo_document(tequila_scene::demo::DemoMaterial::Plastic, 0.18),
             Arc::new(tequila_scene::demo::studio_environment()),
         );
-        TequilaApp::assemble(project, Vec::new())
+        TequilaApp::assemble(project, Vec::new(), read_library())
     }
 
-    fn assemble(project: Project, recoverable: Vec<tequila_format::journal::Recoverable>) -> Self {
+    fn assemble(project: Project, recoverable: Vec<tequila_format::journal::Recoverable>, library: LibraryTab) -> Self {
         let mut app = TequilaApp {
             orchestrator: Orchestrator::new(),
             camera: OrbitCamera::framing(
@@ -1141,11 +1153,7 @@ impl TequilaApp {
             material_tab: MaterialTab::default(),
             // A test application finds none of the person's tools.
             substance: if cfg!(test) { substance::Renders::default() } else { substance::Renders::for_this_computer() },
-            // Thumbnails have a studio of their own, lit to tell materials
-            // apart at ninety pixels rather than to light a product.
-            library: LibraryTab::new(std::sync::Arc::new(
-                tequila_scene::demo::preview_environment(),
-            )),
+            library,
             // A test application has no plugins of the person's.
             plugins: if cfg!(test) {
                 plugins::Plugins::load_from(Vec::new(), std::env::temp_dir().join(format!("tequila-test-plugins-{}.json", std::process::id())))
@@ -7949,7 +7957,7 @@ mod frame_tests {
     fn an_exploded_views_frames_queue_and_leave_the_parts_where_they_were() {
         use tequila_scene::animation::{parts_to_explode, plan_moves, Animation, Direction};
         let project = Project::with_document(tequila_scene::demo::small_assembly(), Arc::new(tequila_scene::demo::studio_environment()));
-        let mut app = TequilaApp::assemble(project, Vec::new());
+        let mut app = TequilaApp::assemble(project, Vec::new(), read_library());
         let directory = std::env::temp_dir().join(format!("tequila-queue-exploded-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let mut settings = app.project.render_settings().clone();
