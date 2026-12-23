@@ -184,9 +184,16 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
 
    - Where the time went on 2,000 parts: 0.45 s a new session, 0.55 s describing the scene, 0.64 s OptiX's structures, 0.15 s the environment's importance map, 0.15 s loading the programs again.
    - Objects are hidden rather than deleted because Cycles keeps every mesh's triangles in one array: a mesh deleted from the middle moves all those after it, and OptiX builds each of their structures again, 0.6 s on 2,000 parts. What is left over is let go when it passes a quarter of the scene, or half a million triangles where that is more: the scene is then translated again, as it was before each time. Importing eight parts and deleting them 40 times on 308 parts, the card's memory stayed within 50 MB.
-   - What is more than parts still sends the whole scene: a light added or changed, a floor put in, clear parts that meet, lamps linked to parts.
+   - What is more than parts still sends the whole scene: a floor put in, clear parts that meet, lamps linked to parts, and a new part that casts no shadow where there are lamps. Lamps and the environment did too, until item 16.
    - `tests/hidden_parts.rs` compares each kind of change with the scene translated whole, and a walk of random edits after every step: `TEQUILA_WALK` sets how many and `TEQUILA_WALK_SEED` which. Sixteen walks of 30 to 60 steps on the processor, CUDA and OptiX. One found that a liquid moved on its own in its glass went on bending light where it had been; it is sent again now (`media::meet_otherwise`).
    - `renew_on_new_parts` is still there for what cannot be done in place.
+
+16. **Lamps and the environment, in place** (`lights-change-in-place`, 2026-12-23, on the Windows laptop). Every step of a lamp's or the environment's slider sent the whole scene to Cycles again. Now a lamp there already is given its new settings, and the environment's shader is built again on its own (`translate/lamps.rs`, `Held::light`).
+   - FIGURES
+   - A lamp deleted stays as a light of no strength, which Cycles leaves out of all it works out, and is the next one of its kind added, or itself again when the delete is undone.
+   - Cycles chooses among the lights by their order, so a sun added in place, which comes after the environment where a translation has it before, gives the same picture in another grain. With the two in one order the pictures are the same to 1e-7; as they are, they come together as samples are added, 6 to 8 times nearer at 32 times the samples. `tests/hidden_parts.rs` asks one or the other of every step.
+   - A floor fitted again is the one sent, scaled (#265), and its points are a millionth of a metre from a new floor's. Under a lamp, one sample in 25,000 then falls on the other side of a shadow's edge: 3e-6 of the picture, which nobody can see. The older test had missed it, because its lamp hung upside down and lit nothing.
+   - Lamps linked to parts, and lamps changed beside a part that casts no shadow, still send the whole scene: Cycles is told of those part by part as the scene is translated.
 
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.

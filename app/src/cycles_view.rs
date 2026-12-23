@@ -166,9 +166,6 @@ pub struct CyclesView {
     /// bounce limits, and the glass shadows pass (which follows from how
     /// caustics are found).
     lighting: (bool, u32, u32, tequila_render_core::settings::ShadowGlass),
-    /// Whether frames come with the background left out, for Tequila's to
-    /// go under them (`Translation::background_under`).
-    background_under: bool,
     /// That background, at the size of the frame it last went under.
     under: Vec<Spectrum>,
     under_size: (usize, usize),
@@ -251,7 +248,6 @@ impl CyclesView {
             images: translate::Images::default(),
             held: translate::Held::default(),
             lighting: (false, 0, 0, tequila_render_core::settings::ShadowGlass::Clear),
-            background_under: false,
             under: Vec::new(),
             under_size: (0, 0),
             floor_reflection: false,
@@ -332,8 +328,8 @@ impl CyclesView {
         let lighting = (config.ground_illumination, config.max_bounces, config.max_transmission_bounces, config.shadow_glass());
         let relit = lighting != self.lighting;
         // Parts hidden, shown, imported, deleted, in another material or
-        // shape, or any of it undone: their objects come and go in place, and
-        // nothing else is touched.
+        // shape, a lamp or the environment changed, or any of it undone: what
+        // changed is changed in place, and nothing else is touched.
         let rearranged = (!same && !moved && repainted.is_none() && !relit)
             .then(|| self.scene.as_ref().and_then(|scene| Some((scene.clone(), self.held.plan(scene, &request.scene)?))))
             .flatten()
@@ -429,7 +425,7 @@ impl CyclesView {
         if let Some((shown, plan)) = &rearranged {
             let done = self.held.rearrange(&mut self.session, shown, &request.scene, plan, &mut self.images, &view);
             if done != Ok(true) {
-                eprintln!("Cycles: changing the parts in place failed ({}); translating the scene again", done.err().unwrap_or_default());
+                eprintln!("Cycles: changing the scene in place failed ({}); translating the scene again", done.err().unwrap_or_default());
                 rescene = true;
                 if self.renew_on_new_parts {
                     self.session.end_edit(size.0, size.1, samples);
@@ -453,8 +449,7 @@ impl CyclesView {
                 for warning in &translation.warnings {
                     eprintln!("Cycles: {warning}");
                 }
-                self.held = translate::Held::of(&request.scene, translation.objects, translation.meshes, translation.shaders);
-                self.background_under = translation.background_under;
+                self.held = translate::Held::of(&request.scene, &translation);
                 self.floor_reflection = translation.floor_reflection;
                 translate::configure(
                     &mut self.session,
@@ -504,7 +499,7 @@ impl CyclesView {
     /// size. Measured as Cycles restarted, it held up the picture before,
     /// which went up only after.
     pub fn prepare(&mut self) {
-        if self.background_under && self.under_size != self.size {
+        if self.held.background_under && self.under_size != self.size {
             if let (Some(scene), Some(camera)) = (&self.scene, &self.camera) {
                 let quick = self.samples == MOVING_SAMPLES;
                 self.under = crate::profile::time("render: background under", || under(scene, camera, self.size, quick));
@@ -532,14 +527,14 @@ impl CyclesView {
         let scale = n as f32;
         // At the frame's own size: it is smaller than the view while Cycles
         // refines it after a change.
-        if self.background_under && self.under_size != (frame.width, frame.height) {
+        if self.held.background_under && self.under_size != (frame.width, frame.height) {
             if let (Some(scene), Some(camera)) = (&self.scene, &self.camera) {
                 let quick = self.samples == MOVING_SAMPLES;
                 self.under = crate::profile::time("render: background under", || under(scene, camera, (frame.width, frame.height), quick));
                 self.under_size = (frame.width, frame.height);
             }
         }
-        let under = (self.background_under && self.under.len() == frame.width * frame.height).then_some(&self.under);
+        let under = (self.held.background_under && self.under.len() == frame.width * frame.height).then_some(&self.under);
         let buffers = &self.frame;
         // A row per task for a full-size frame, a million pixels and more;
         // a moving picture's on this thread, as a loop shared out waits for

@@ -1,6 +1,7 @@
-//! What a live session holds of a scene, and changing its parts in place:
-//! hiding and showing them, deleting and importing them, and giving one
-//! another material or another shape.
+//! What a live session holds of a scene, and changing it in place: parts
+//! hidden and shown, deleted and imported, or given another material or
+//! another shape; lamps added, moved, dimmed and taken away; and the
+//! environment turned, dimmed or changed for another.
 //!
 //! A snapshot leaves a hidden part out, so by its lists alone a scene with
 //! one part hidden is another scene: every later instance, mesh and material
@@ -29,10 +30,14 @@
 //! it ([`Held::may_leave`]). Past it there is no plan, and translating the
 //! scene again lets go of it.
 //!
+//! The lamps are Cycles lights given other settings ([`lamps`]), and the
+//! world is its shader built again. A lamp the camera sees has a stand-in
+//! among the instances, which Cycles is never sent: it draws the light.
+//!
 //! Where a part that comes, goes or moves is more than its own object - a
 //! floor, a piece of a clear solid modelled as several parts, a liquid in its
-//! glass - and where anything else changed with it, a lamp or the world,
-//! there is no plan, and the scene is translated again as before.
+//! glass - and where lamps light or shadow only some of the parts, there is
+//! no plan, and the scene is translated again as before.
 
 use super::*;
 use std::sync::Arc;
@@ -60,6 +65,12 @@ pub struct Held {
     /// The ground as it was sent. It is fitted to what is shown, and a
     /// ground of another size is this one scaled.
     ground: Option<Arc<Mesh>>,
+    lamps: lamps::Lamps,
+    /// The world's shader.
+    world: Option<Node>,
+    /// Whether frames of the scene shown come with the background left out,
+    /// for Tequila's to go under them ([`Translation::background_under`]).
+    pub background_under: bool,
 }
 
 /// A hidden or deleted part's object, and what it was made from.
@@ -147,6 +158,8 @@ enum Source<K> {
     Shown(usize),
     Hidden(K),
     New,
+    /// Nothing of Cycles': a lamp's stand-in, and what it wears.
+    StandIn,
 }
 
 /// How to get from the scene a session shows to one with other parts
@@ -175,6 +188,9 @@ pub struct Plan {
     outdated: Vec<Origin>,
     /// [`Held::left`] afterwards.
     left: usize,
+    /// Whether the lamps are others, and whether the world is.
+    lamps: bool,
+    world: bool,
 }
 
 impl Plan {
@@ -185,15 +201,23 @@ impl Plan {
 
     /// Whether shaders are built again, which needs [`Session::can_reopen`].
     pub fn repaints(&self) -> bool {
-        !self.changed.is_empty()
+        !self.changed.is_empty() || self.world
     }
 }
 
 impl Held {
     /// What a translation of `scene` made.
-    pub fn of(scene: &SceneSnapshot, objects: Vec<Option<Node>>, meshes: Vec<Option<Node>>, shaders: Vec<Node>) -> Held {
-        let ground = scene.instances.iter().find(|i| is_ground(i)).and_then(|i| scene.meshes.get(i.mesh.index())).cloned();
-        Held { objects, meshes, shaders, ground, ..Held::default() }
+    pub fn of(scene: &SceneSnapshot, made: &Translation) -> Held {
+        Held {
+            objects: made.objects.clone(),
+            meshes: made.meshes.clone(),
+            shaders: made.shaders.clone(),
+            ground: scene.instances.iter().find(|i| is_ground(i)).and_then(|i| scene.meshes.get(i.mesh.index())).cloned(),
+            lamps: made.lamps.clone(),
+            world: made.world,
+            background_under: made.background_under,
+            ..Held::default()
+        }
     }
 
     /// Whether the session holds parts the scene it shows does not have.
@@ -202,8 +226,9 @@ impl Held {
     }
 
     /// How to show `new` where `old` is shown, when all that sets them apart
-    /// is parts: hidden, shown again, deleted, new, moved, or in another
-    /// material or shape. A plan of nothing when nothing does, as after a step
+    /// is parts - hidden, shown again, deleted, new, moved, or in another
+    /// material or shape - and lamps, and the world and the background round
+    /// them. A plan of nothing when nothing does, as after a step
     /// undone and done again, which rebuilds the snapshot. `None` when anything
     /// else does, when one of those parts is more than its own object, or when
     /// too much would be left behind.
@@ -212,26 +237,35 @@ impl Held {
         if self.objects.len() != old.instances.len()
             || self.meshes.len() != old.instances.len()
             || self.shaders.len() != old.materials.len()
-            || !same_surroundings(old, new)
         {
+            return None;
+        }
+        let (relit, world) = (!same_lamps(old, new), !same_world(old, new));
+        if world && self.world.is_none() {
             return None;
         }
         // Which parts a lamp lights, and casts the shadows of, is told to
         // Cycles by part as the scene is translated (`Builder::link_lights`).
         let lights = new.lights.lights();
-        if lights.iter().any(|l| !l.links.is_all() || !l.shadow_links.is_all()) || (!lights.is_empty() && old.has_shadowless_parts() != new.has_shadowless_parts()) {
+        let linked = |scene: &SceneSnapshot| scene.lights.lights().iter().any(|l| !l.links.is_all() || !l.shadow_links.is_all());
+        if linked(old) || linked(new) || (!lights.is_empty() && (old.has_shadowless_parts() != new.has_shadowless_parts() || relit && new.has_shadowless_parts())) {
             return None;
         }
 
         // The materials, by their keys, and those the snapshot made up in
-        // the order it did.
+        // the order it did, but for the lamps' stand-ins'.
+        let stand_ins = |scene: &SceneSnapshot| -> std::collections::HashSet<usize> {
+            scene.instances.iter().filter(|i| i.light_proxy).map(|i| i.material.index()).collect()
+        };
+        let (were_stand_ins, are_stand_ins) = (stand_ins(old), stand_ins(new));
         let keyed: HashMap<u64, usize> = was.materials.iter().enumerate().filter_map(|(i, key)| Some(((*key)?, i))).collect();
-        let mut made_up = (0..was.materials.len()).filter(|&i| was.materials[i].is_none());
+        let mut made_up = (0..was.materials.len()).filter(|&i| was.materials[i].is_none() && !were_stand_ins.contains(&i));
         let mut material_at: Vec<Option<usize>> = vec![None; old.materials.len()];
         let mut materials = Vec::with_capacity(new.materials.len());
         let mut changed = Vec::new();
         for (index, key) in is.materials.iter().enumerate() {
             let source = match key {
+                None if are_stand_ins.contains(&index) => Source::StandIn,
                 Some(key) => match keyed.get(key) {
                     Some(&i) => Source::Shown(i),
                     None if self.spare.contains_key(key) => Source::Hidden(*key),
@@ -246,7 +280,7 @@ impl Held {
                     LookOf::of(old, i)?.same(&look)
                 }
                 Source::Hidden(key) => self.spare.get(&key)?.look().same(&look),
-                Source::New => true,
+                Source::New | Source::StandIn => true,
             };
             if !same {
                 changed.push(index);
@@ -259,12 +293,12 @@ impl Held {
         let shader = |material: usize| match materials.get(material)? {
             Source::Shown(i) => self.shaders.get(*i).copied(),
             Source::Hidden(key) => self.spare.get(key).map(|spare| spare.shader),
-            Source::New => None,
+            Source::New | Source::StandIn => None,
         };
 
         // The parts, by what they are, and what is no part in its order.
         let places: HashMap<Origin, usize> = was.instances.iter().enumerate().filter_map(|(i, origin)| Some(((*origin)?, i))).collect();
-        let mut others = (0..was.instances.len()).filter(|&i| was.instances[i].is_none());
+        let mut others = (0..was.instances.len()).filter(|&i| was.instances[i].is_none() && !old.instances[i].light_proxy);
         let mut place_of: Vec<Option<usize>> = vec![None; old.instances.len()];
         let mut parts = Vec::with_capacity(new.instances.len());
         // By instance of the new scene: hidden parts shown, parts made, and
@@ -274,6 +308,10 @@ impl Held {
         let (mut replace, mut given_up) = (Vec::new(), Vec::new());
         let mut ground = None;
         for (index, (instance, origin)) in new.instances.iter().zip(&is.instances).enumerate() {
+            if instance.light_proxy {
+                parts.push(Source::StandIn);
+                continue;
+            }
             let mesh = new.meshes.get(instance.mesh.index())?;
             let place = match origin {
                 Some(origin) => places.get(origin).copied(),
@@ -327,7 +365,6 @@ impl Held {
         if make.iter().any(|&index| {
             let instance = &new.instances[index];
             instance.shadow_catcher.is_some()
-                || instance.light_proxy
                 || instance.material.index() >= new.materials.len()
                 || (!lights.is_empty() && !instance.casts_shadows)
         }) {
@@ -336,7 +373,7 @@ impl Held {
         if others.next().is_some() {
             return None;
         }
-        let gone: Vec<usize> = (0..place_of.len()).filter(|&i| place_of[i].is_none()).collect();
+        let gone: Vec<usize> = (0..place_of.len()).filter(|&i| place_of[i].is_none() && !old.instances[i].light_proxy).collect();
         // Each with an object of its own to hide.
         if gone.iter().any(|&i| was.instances[i].is_none() || old.instances[i].shadow_catcher.is_some() || self.objects[i].is_none()) {
             return None;
@@ -378,7 +415,7 @@ impl Held {
             return None;
         }
         let outdated = given_up.into_iter().map(|(origin, _)| origin).collect();
-        Some(Plan { parts, materials, hide, delete, replace, moved, changed, ground, outdated, left })
+        Some(Plan { parts, materials, hide, delete, replace, moved, changed, ground, outdated, left, lamps: relit, world })
     }
 
     /// How much of what is no longer in the scene ([`weight`]) a session keeps
@@ -399,7 +436,10 @@ impl Held {
         }
         let made = if plan.makes() { self.make(session, old, new, plan, images, view)? } else { Made::default() };
         let after = self.after(old, plan, &made).ok_or_else(gone)?;
-        if plan.repaints() && !update_materials(session, new, &after.shaders, &plan.changed, images, view.light_materials, view.shadow_glass)? {
+        if plan.lamps || plan.world {
+            self.light(session, old, new, plan, images, view)?;
+        }
+        if !plan.changed.is_empty() && !update_materials(session, new, &after.shaders, &plan.changed, images, view.light_materials, view.shadow_glass)? {
             return Err("a material could not be built again in place".to_string());
         }
         for ((instance, source), object) in new.instances.iter().zip(&plan.parts).zip(&after.objects) {
@@ -411,7 +451,7 @@ impl Held {
                     true
                 }
                 // Made where it is, with its number.
-                Source::New => false,
+                Source::New | Source::StandIn => false,
             };
             // Its number, which the picture's objects and Object Info's
             // Random go by, is its place among the parts shown.
@@ -440,24 +480,35 @@ impl Held {
         Ok(true)
     }
 
+    /// The lamps and the world of `new`, as `plan` finds them to be others.
+    fn light(&mut self, session: &mut Session, old: &SceneSnapshot, new: &SceneSnapshot, plan: &Plan, images: &mut Images, view: &View) -> Result<(), String> {
+        let mut out = Translation::default();
+        let mut builder = Builder::changing(session, new, view, images, &mut out);
+        if plan.lamps {
+            self.lamps.change(&mut builder)?;
+        }
+        if plan.world {
+            builder.surroundings(view, self.world)?;
+            self.background_under = builder.out.background_under;
+            // An environment's pictures are its own: each step of its contrast
+            // is another, as large as the first.
+            let pictures = |scene: &SceneSnapshot| [Some(scene.environment.image()), scene.environment.camera_image()].map(|image| image.map(|image| Arc::as_ptr(image) as usize));
+            let still = pictures(new);
+            for picture in pictures(old).into_iter().flatten().filter(|&picture| !still.contains(&Some(picture))) {
+                images.forget(session, picture);
+            }
+        }
+        for warning in &out.warnings {
+            eprintln!("Cycles: {warning}");
+        }
+        Ok(())
+    }
+
     /// The shaders and objects `plan` needs that the session does not have,
     /// each as a translation of `new` makes it.
     fn make(&self, session: &mut Session, old: &SceneSnapshot, new: &SceneSnapshot, plan: &Plan, images: &mut Images, view: &View) -> Result<Made, String> {
         let mut out = Translation::default();
-        let mut builder = Builder {
-            session,
-            scene: new,
-            out: &mut out,
-            images,
-            nodes: HashMap::new(),
-            points: HashMap::new(),
-            turned: HashMap::new(),
-            light_materials: view.light_materials,
-            light_groups: false,
-            shadow_glass: view.shadow_glass,
-            manifold_caustics: view.manifold_caustics,
-            placement: None,
-        };
+        let mut builder = Builder::changing(session, new, view, images, &mut out);
         let mut made = Made::default();
         for (index, _) in plan.materials.iter().enumerate().filter(|(_, source)| **source == Source::New) {
             made.shaders.insert(index, builder.material(index, None)?);
@@ -476,7 +527,7 @@ impl Held {
                 Some(Source::Shown(i)) => self.shaders.get(*i).copied(),
                 Some(Source::Hidden(key)) => self.spare.get(key).map(|spare| spare.shader),
                 Some(Source::New) => made.shaders.get(&material).copied(),
-                None => None,
+                Some(Source::StandIn) | None => None,
             }
             .ok_or("a new part wears a material that is not in the scene")?;
             let mesh = new.meshes.get(instance.mesh.index()).ok_or("a new part has no mesh")?;
@@ -510,6 +561,7 @@ impl Held {
             Source::Shown(i) => Some((self.objects[*i], self.meshes[*i])),
             Source::Hidden(origin) => self.hidden.get(origin).map(|part| (Some(part.object), part.cycles_mesh)),
             Source::New => made.parts.get(&index).copied(),
+            Source::StandIn => Some((None, None)),
         });
         let (objects, meshes) = parts.collect::<Option<Vec<_>>>()?.into_iter().unzip();
         Some(Shown {
@@ -523,6 +575,8 @@ impl Held {
                     Source::Shown(i) => Some(self.shaders[*i]),
                     Source::Hidden(key) => self.spare.get(key).map(|spare| spare.shader),
                     Source::New => made.shaders.get(&index).copied(),
+                    // Worn by nothing Cycles has, and asked for by nothing.
+                    Source::StandIn => Some(Node(std::ptr::null_mut())),
                 })
                 .collect::<Option<_>>()?,
         })
@@ -552,8 +606,12 @@ impl Held {
                 Source::Hidden(key) => {
                     self.spare.remove(key);
                 }
-                Source::New => {}
+                Source::New | Source::StandIn => {}
             }
+        }
+        // A stand-in's is a shader Cycles puts on nothing.
+        for i in old.instances.iter().filter(|i| i.light_proxy) {
+            worn[i.material.index()] = true;
         }
         for i in (0..worn.len()).filter(|&i| !worn[i]) {
             let (key, look) = (was.materials[i]?, LookOf::of(old, i)?.held());
@@ -734,7 +792,7 @@ mod tests {
             let objects = self.shown.instances.iter().enumerate().map(|(i, instance)| (!instance.light_proxy).then(|| node(i + 1))).collect();
             let meshes = self.shown.instances.iter().enumerate().map(|(i, instance)| instance.shadow_catcher.is_none().then(|| node(500 + i))).collect();
             let shaders = (0..self.shown.materials.len()).map(|i| node(1000 + i)).collect();
-            self.held = Held::of(&self.shown, objects, meshes, shaders);
+            self.held = Held::of(&self.shown, &Translation { objects, meshes, shaders, world: Some(node(900)), ..Translation::default() });
         }
 
         /// What `plan` has made, as nodes no other has.
@@ -976,21 +1034,67 @@ mod tests {
         }
     }
 
-    /// What is more than parts is a new scene, as it was: a lamp changed in
-    /// the same step, or a scene that does not say what its parts are.
+    /// A lamp added, one the camera sees with its stand-in among the
+    /// instances, moved and deleted again: every part is the object it was,
+    /// whatever else the step did, and the stand-in is nothing Cycles has.
     #[test]
-    fn more_than_parts_changed_is_a_new_scene() {
-        let mut bench = Bench::new();
-        bench.see(&[RED], false);
-        bench.run(Command::AddLight { parent: None, name: "Lamp".into(), settings: Box::default() });
-        assert_eq!(bench.reach(), None, "a new lamp was left out");
+    fn a_lamp_comes_and_goes_and_the_parts_stay() {
+        for camera in [false, true] {
+            let mut bench = Bench::new();
+            let objects: Vec<_> = (0..4).map(|part| bench.object(part)).collect();
+            let count = bench.shown.instances.len();
+            let mut settings = LightSettings::default();
+            settings.visibility.camera = camera;
+            bench.run(Command::AddLight { parent: None, name: "Lamp".into(), settings: Box::new(settings) });
+            bench.see(&[RED], false);
+            let plan = bench.reach().expect("a lamp added as a part is hidden translates the scene again");
+            assert!(plan.lamps && !plan.world && !plan.repaints() && !plan.makes(), "{plan:?}");
+            assert_eq!(bench.shown.instances.len(), count - 1 + usize::from(camera), "the stand-in, less the hidden part");
+            bench.see(&[RED], true);
+            bench.reach().expect("shown");
+            let lamp = bench.document.tree.iter().find(|n| n.light().is_some()).expect("the lamp").id;
+            bench.run(Command::set_transform(lamp, tequila_core::math::Transform::translation(vec3(0.0, 3.0, 0.0))));
+            assert!(bench.reach().expect("a lamp moved translates the scene again").lamps);
+            assert_eq!((0..4).map(|part| bench.object(part)).collect::<Vec<_>>(), objects, "seen by the camera: {camera}");
+            bench.run(Command::DeleteNodes { nodes: vec![lamp] });
+            assert!(bench.reach().expect("a lamp deleted translates the scene again").lamps);
+            assert_eq!((0..4).map(|part| bench.object(part)).collect::<Vec<_>>(), objects, "seen by the camera: {camera}");
+            assert!(!bench.held.hides_parts());
+        }
+    }
 
-        // A scene made by hand says nothing of what its parts are.
+    /// The environment turned is its shader built again, which needs a
+    /// library that can, and nothing else.
+    #[test]
+    fn the_environment_turned_is_only_its_shader() {
+        let mut bench = Bench::new();
+        let objects: Vec<_> = (0..4).map(|part| bench.object(part)).collect();
+        Arc::make_mut(&mut bench.environment).set_rotation_y(1.0);
+        let plan = bench.reach().expect("the environment turned translates the scene again");
+        assert!(plan.world && plan.repaints() && !plan.lamps && !plan.makes(), "{plan:?}");
+        assert_eq!((0..4).map(|part| bench.object(part)).collect::<Vec<_>>(), objects);
+    }
+
+    /// A lamp that is told of its blockers, a part being without a shadow, is
+    /// told of them as the scene is translated.
+    #[test]
+    fn a_lamp_changed_beside_a_part_without_a_shadow_is_a_new_scene() {
+        let mut bench = Bench::new();
+        let shadowless = tequila_scene::tree::Rays { shadow: false, ..Default::default() };
+        bench.run(Command::SetRays { states: vec![(bench.parts[RED], shadowless)] });
+        bench.reach().expect("without a lamp there is nothing to tell");
+        bench.run(Command::AddLight { parent: None, name: "Lamp".into(), settings: Box::default() });
+        assert_eq!(bench.reach(), None);
+    }
+
+    /// A scene made by hand says nothing of what its parts are.
+    #[test]
+    fn a_scene_that_does_not_say_what_its_parts_are_is_a_new_scene() {
         let scene = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.2);
         let mut fewer = scene.clone();
         fewer.instances.pop();
         let none = vec![None; scene.instances.len()];
-        let held = Held::of(&scene, none.clone(), none, vec![Node(std::ptr::null_mut()); scene.materials.len()]);
+        let held = Held::of(&scene, &Translation { objects: none.clone(), meshes: none, shaders: vec![Node(std::ptr::null_mut()); scene.materials.len()], ..Translation::default() });
         assert_eq!(held.plan(&scene, &fewer), None);
     }
 
