@@ -14,6 +14,7 @@
 //! and the one orbiting takes sixty times a second.
 
 use crate::orchestrator::RenderRequest;
+use std::sync::Arc;
 use tequila_core::spectrum::Spectrum;
 use tequila_render_core::camera::Camera;
 use tequila_render_core::framebuffer::{Framebuffer, Pixel};
@@ -118,6 +119,28 @@ pub fn adjusted_divider(divider: f32, took: std::time::Duration, long_side: usiz
     (divider * 0.5 + wanted * 0.5).clamp(1.0, most)
 }
 
+/// How long a moving picture may take, in [`NAVIGATION_TARGET`]s, before the
+/// next one is another size. Pictures of one size take 12% more or less from
+/// one to the next, so within 15% either way a turn went on going back and
+/// forth between two sizes. The room is on the quick side: with 30% on the
+/// slow one too, the Headphones settled on pictures that took 40 ms.
+const STEADY: std::ops::RangeInclusive<f32> = 0.7..=1.15;
+
+/// The divider for the next moving picture after one at `divider` took
+/// `took`: the same one while that is within [`STEADY`] of how long a
+/// picture should take, and [`adjusted_divider`]'s otherwise. Fitted again
+/// after every picture, each was a few pixels larger or smaller than the
+/// last, and Cycles let go of its memory for the one and asked for the
+/// other's every time: 3 to 4 ms of each picture on an RTX 4070.
+pub fn steady_divider(divider: f32, took: std::time::Duration, long_side: usize) -> f32 {
+    let ratio = took.as_secs_f32() / navigation_target().as_secs_f32();
+    if STEADY.contains(&ratio) {
+        divider
+    } else {
+        adjusted_divider(divider, took, long_side)
+    }
+}
+
 /// `full` divided by `divider` on each side, the long side never under
 /// [`NAVIGATION_SMALLEST`]: a view smaller than that is not divided at all.
 /// The divider is held to that only once a moving picture has come back
@@ -167,7 +190,7 @@ pub struct CyclesView {
     /// caustics are found).
     lighting: (bool, u32, u32, tequila_render_core::settings::ShadowGlass),
     /// That background, at the size of the frame it last went under.
-    under: Vec<Spectrum>,
+    under: Arc<Vec<Spectrum>>,
     under_size: (usize, usize),
     /// The scene's floor reflects, and Cycles draws none: the viewport lays
     /// Tequila's reflection over the frames (`tequila_render_cpu::floor`).
@@ -248,7 +271,7 @@ impl CyclesView {
             images: translate::Images::default(),
             held: translate::Held::default(),
             lighting: (false, 0, 0, tequila_render_core::settings::ShadowGlass::Clear),
-            under: Vec::new(),
+            under: Arc::default(),
             under_size: (0, 0),
             floor_reflection: false,
             answered: true,
@@ -506,40 +529,56 @@ impl CyclesView {
         if self.held.background_under && self.under_size != self.size {
             if let (Some(scene), Some(camera)) = (&self.scene, &self.camera) {
                 let quick = self.samples == MOVING_SAMPLES;
-                self.under = crate::profile::time("render: background under", || under(scene, camera, self.size, quick));
+                self.under = Arc::new(crate::profile::time("render: background under", || under(scene, camera, self.size, quick)));
                 self.under_size = self.size;
             }
         }
     }
 
-    /// Put the newest frame into `framebuffer`, resized to it, as pixels whose
-    /// mean is the frame and whose sample count is Cycles'. `None` when there
-    /// is nothing new.
+    /// [`fetch`](Self::fetch) and [`lay_out`](Self::lay_out) in one.
+    #[cfg(test)]
     pub fn take_frame(&mut self, framebuffer: &mut Framebuffer) -> Option<tequila_render_cycles::Frame> {
+        let fetched = self.fetch()?;
+        let frame = fetched.frame;
+        self.lay_out(fetched, framebuffer);
+        Some(frame)
+    }
+
+    /// The newest frame out of Cycles, or `None` when there is nothing new.
+    /// The next change can go in from here on ([`sync`](Self::sync)): what
+    /// is fetched is laid out as well while Cycles renders that.
+    pub fn fetch(&mut self) -> Option<Fetched> {
         let frame = self.session.latest_frame(&mut self.frame, self.size, &mut self.seen)?;
         // The first picture of a smaller restart: how long it took decides
         // the next one's size.
         if !self.answered && self.size != self.full {
             let long_side = self.full.0.max(self.full.1);
-            self.navigation.divider = adjusted_divider(self.navigation.divider, self.restarted.elapsed(), long_side);
+            self.navigation.divider = steady_divider(self.navigation.divider, self.restarted.elapsed(), long_side);
         }
         self.answered = true;
-        if framebuffer.width != frame.width || framebuffer.height != frame.height {
-            framebuffer.resize(frame.width, frame.height);
-        }
-        let n = frame.samples.max(1);
-        let scale = n as f32;
         // At the frame's own size: it is smaller than the view while Cycles
         // refines it after a change.
         if self.held.background_under && self.under_size != (frame.width, frame.height) {
             if let (Some(scene), Some(camera)) = (&self.scene, &self.camera) {
                 let quick = self.samples == MOVING_SAMPLES;
-                self.under = crate::profile::time("render: background under", || under(scene, camera, (frame.width, frame.height), quick));
+                self.under = Arc::new(crate::profile::time("render: background under", || under(scene, camera, (frame.width, frame.height), quick)));
                 self.under_size = (frame.width, frame.height);
             }
         }
-        let under = (self.held.background_under && self.under.len() == frame.width * frame.height).then_some(&self.under);
-        let buffers = &self.frame;
+        let under = (self.held.background_under && self.under.len() == frame.width * frame.height).then(|| self.under.clone());
+        Some(Fetched { frame, buffers: std::mem::take(&mut self.frame), under })
+    }
+
+    /// Put `fetched` into `framebuffer`, resized to it, as pixels whose mean
+    /// is the frame and whose sample count is Cycles'.
+    pub fn lay_out(&mut self, fetched: Fetched, framebuffer: &mut Framebuffer) {
+        let Fetched { frame, buffers, under } = fetched;
+        if framebuffer.width != frame.width || framebuffer.height != frame.height {
+            framebuffer.resize(frame.width, frame.height);
+        }
+        let n = frame.samples.max(1);
+        let scale = n as f32;
+        let under = under.as_deref();
         // A row per task for a full-size frame, a million pixels and more;
         // a moving picture's on this thread, as a loop shared out waits for
         // its slowest share, and with the computer busy that was tens of
@@ -582,7 +621,8 @@ impl CyclesView {
         } else {
             framebuffer.pixels_mut().iter_mut().enumerate().for_each(fill);
         }
-        Some(frame)
+        // Their memory for the next one.
+        self.frame = buffers;
     }
 
     /// The camera Cycles renders from now.
@@ -663,9 +703,19 @@ fn under(scene: &tequila_render_core::scene::SceneSnapshot, camera: &Camera, siz
     }
 }
 
+/// A frame out of Cycles, and the background that goes under it: its own
+/// camera's, whichever camera went in since. Its pixels are its own too. Left
+/// with the view, they went with the session where the change that went in
+/// after them needed a new one.
+pub struct Fetched {
+    pub frame: tequila_render_cycles::Frame,
+    buffers: tequila_render_cycles::FrameBuffers,
+    under: Option<Arc<Vec<Spectrum>>>,
+}
+
 /// A picture this many pixels or more is worked on by every core; a
 /// smaller one, a moving picture, by the render thread alone
-/// (`CyclesView::take_frame`).
+/// (`CyclesView::lay_out`).
 pub const PARALLEL_PIXELS: usize = 512 * 1024;
 
 /// What a floor reflection layer is of: the scene (by pointer), the camera
@@ -1008,6 +1058,31 @@ mod navigation_tests {
         assert_eq!(divided((1920, 1080), 8.0), (480, 270), "never under 480 pixels across");
         assert_eq!(divided((64, 48), 2.0), (64, 48), "a view smaller than that is not divided");
     }
+
+    /// A turn of the view keeps to one size once its pictures take about as
+    /// long as they should, whatever each of them takes more or less than the
+    /// last: another size is other memory on the graphics card. A time well
+    /// off the target still finds its way back.
+    #[test]
+    fn the_moving_picture_keeps_its_size() {
+        // 132 ms at full size and 4 more or less from one to the next.
+        let turn = |mut divider: f32| {
+            let mut sizes = Vec::new();
+            for k in 0..60 {
+                let wobble = [0.0, 0.004, -0.003, 0.002, -0.004][k % 5];
+                divider = steady_divider(divider, Duration::from_secs_f32(0.132 / (divider * divider) + wobble), 1920);
+                sizes.push(divided((1920, 1080), divider));
+            }
+            (divider, sizes)
+        };
+        for start in [1.0, 2.0, 4.0] {
+            let (settled, sizes) = turn(start);
+            let took = 0.132 / (settled * settled);
+            assert!((0.024..0.034).contains(&took), "from {start}, settled where a picture takes {:.0} ms", took * 1000.0);
+            let changes = sizes[20..].windows(2).filter(|pair| pair[0] != pair[1]).count();
+            assert_eq!(changes, 0, "from {start}, the size went on changing: {:?}", &sizes[20..]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1265,19 +1340,10 @@ mod floor_tests {
         assert!(!view.sync(&req).expect("synced"), "the next waits for the moving picture");
     }
 
-    /// A drag let go of puts the view back to its full size at once; a
-    /// wheel's notch, a moment's drag, waits for the camera to settle.
-    /// Skipped where Cycles is not installed (`TEQUILA_CYCLES`).
-    #[test]
-    fn letting_go_of_a_drag_goes_back_to_full_size_at_once() {
-        if let Err(why) = tequila_render_cycles::available() {
-            eprintln!("skipped: {why}");
-            return;
-        }
-        let mut view = CyclesView::new(RenderEngine::CyclesCpu).expect("a Cycles session");
-        let at = |a: f32| Camera::look_at(Vec3 { x: 4.0 * a.cos(), y: 4.0, z: 4.0 * a.sin() }, Vec3::ZERO, Vec3::Y);
-        let mut req = RenderRequest {
-            camera: at(0.0),
+    /// The demo scene in the Rendered view at 1000 by 750, nobody at the mouse.
+    fn request(camera: Camera) -> RenderRequest {
+        RenderRequest {
+            camera,
             width: 1000,
             height: 750,
             config: tequila_render_core::settings::IntegratorConfig::product(),
@@ -1298,7 +1364,53 @@ mod floor_tests {
             pixels_per_point: 1.0,
             checker: None,
             submitted: std::time::Instant::now(),
+        }
+    }
+
+    /// A picture fetched is laid out whole whatever goes in before it is: an
+    /// import in the middle of a turn, on a card that needs a new session
+    /// for it, took the picture's pixels with the session it ended, and the
+    /// thread the view is drawn on ended with them.
+    /// Skipped where Cycles is not installed (`TEQUILA_CYCLES`).
+    #[test]
+    fn a_picture_fetched_outlives_its_session() {
+        if let Err(why) = tequila_render_cycles::available() {
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let mut view = CyclesView::new(RenderEngine::CyclesCpu).expect("a Cycles session");
+        let mut req = request(Camera::look_at(Vec3 { x: 4.0, y: 4.0, z: 0.0 }, Vec3::ZERO, Vec3::Y));
+        (req.width, req.height) = (200, 150);
+        view.sync(&req).expect("synced");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let fetched = loop {
+            if let Some(fetched) = view.fetch() {
+                break fetched;
+            }
+            assert!(std::time::Instant::now() < deadline, "Cycles never drew the scene");
+            std::thread::sleep(std::time::Duration::from_millis(2));
         };
+        let size = (fetched.frame.width, fetched.frame.height);
+        view.renew().expect("a new session");
+        let mut shown = Framebuffer::new(1, 1);
+        view.lay_out(fetched, &mut shown);
+        assert_eq!((shown.width, shown.height), size);
+        assert!(shown.pixels().iter().all(|p| p.samples > 0), "part of the picture was not laid out");
+        assert!(shown.pixels().iter().any(|p| p.first_instance != u32::MAX && p.sum.r > 0.0), "nothing of the scene is in it");
+    }
+
+    /// A drag let go of puts the view back to its full size at once; a
+    /// wheel's notch, a moment's drag, waits for the camera to settle.
+    /// Skipped where Cycles is not installed (`TEQUILA_CYCLES`).
+    #[test]
+    fn letting_go_of_a_drag_goes_back_to_full_size_at_once() {
+        if let Err(why) = tequila_render_cycles::available() {
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let mut view = CyclesView::new(RenderEngine::CyclesCpu).expect("a Cycles session");
+        let at = |a: f32| Camera::look_at(Vec3 { x: 4.0 * a.cos(), y: 4.0, z: 4.0 * a.sin() }, Vec3::ZERO, Vec3::Y);
+        let mut req = request(at(0.0));
         let mut framebuffer = Framebuffer::new(1, 1);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut settle = |view: &mut CyclesView, req: &RenderRequest| {
