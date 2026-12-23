@@ -219,6 +219,21 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
 
      A studio's soft panels need no more than 256. A sun half a degree across costs up to a quarter more grain at 1024, and at 512 now and then two and a half times as much, by where it falls between the map's points.
 
+18. **The view turned in Rendered on Cycles** (`moving-pictures-once`, 2026-12-23, on the Windows laptop). A drag of four seconds at a 1500 × 900 window, OptiX, two rounds taking turns:
+
+     | | Headphones | 308 parts | 2,000 parts |
+     |---|---|---|---|
+     | New pictures a second | 18-21 → 28-34 | 19-20 → 34-35 | 20 → 34-35 |
+     | A picture is up after the hand moved | 60-71 → 42-48 ms | 61 → 48 ms | 55 → 48 ms |
+     | Sizes the picture went through | 66-75 → 7-10 | 65-69 → 4-6 | 64-71 → 4-6 |
+
+   - Cycles hands its last sample over twice, as the finished tile and as the display's picture (`PathTrace::render_pipeline`). A moving picture has one sample, so each was copied twice, 10 ms of the 38 it took, and the next camera waited for the second. The library takes it once (`LiveDriver`). This part comes with the next build of the Cycles library.
+   - A wait of 3 ms takes 8.5 on Windows, and one in ten takes 16, by the system's 15.6 ms tick. A sleep of 1 ms takes 1.8. So the view sleeps while a picture is due (`a_moment`), as the denoiser does while it watches for the camera to move.
+   - The next camera goes in as soon as a picture is fetched, before it is laid out over its background: 6 to 10 ms in which Cycles had nothing to do (`CyclesView::fetch` and `lay_out`).
+   - A moving picture keeps its size while it takes 0.7 to 1.15 of the 33 ms it is given (`steady_divider`). Fitted again every time, it was never twice the same size, and Cycles let go of its memory and asked for it again: 3 to 4 ms. The room is on the quick side: with 30% on the slow side too, the Headphones settled at 40 ms a picture and 23 to 25 a second.
+   - `tests/moving_pictures.rs` counts how often each picture is handed over, and fails with the library from before. `the_moving_picture_keeps_its_size` fails where the size goes back and forth.
+   - What is left of a picture's 24 to 30 ms, by the profile: Cycles' render and copying it back, 6.5 ms of that in memory the driver has not pinned; beside it, Tequila's floor reflection 9 ms and the background 3 to 5.
+
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
 - Nothing is released until the owner asks.
