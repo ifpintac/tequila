@@ -35,6 +35,7 @@ use tequila_texture::projection::{Mapping, Projection as TextureProjection};
 use crate::{ffi, Node, Session, Shader};
 
 mod held;
+mod lamps;
 mod wear;
 
 pub use held::{Held, Plan};
@@ -358,6 +359,14 @@ impl Images {
             keep
         });
     }
+
+    /// Forget one image, by the address of its picture, if it is here.
+    fn forget(&mut self, session: &mut Session, key: usize) {
+        if let Some((_, id)) = self.entries.remove(&key) {
+            session.forget_image(id);
+        }
+        self.used.remove(&key);
+    }
 }
 
 /// A linear value in [0, 1] as an sRGB-encoded byte.
@@ -496,6 +505,17 @@ pub struct Translation {
     /// in the same material is shown with it too: not the floor's, nor one
     /// made for what its part stands in or is a piece of.
     pub meshes: Vec<Option<Node>>,
+    /// The lamps, for [`Held`] to change in place.
+    lamps: lamps::Lamps,
+    /// The world, likewise.
+    world: Option<World>,
+}
+
+/// The world in the session: its shader, and the light Cycles samples it by.
+#[derive(Clone, Copy, Debug)]
+struct World {
+    shader: Node,
+    light: Node,
 }
 
 impl Translation {
@@ -779,27 +799,8 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
         let film = builder.session.scene_node("film")?;
         builder.session.set_bool(film, "use_approximate_shadow_catcher", true)?;
     }
-    // Under a catcher of either kind, behind a backplate or a colour, and
-    // under a dome of a size - which Cycles' world, knowing a ray's direction
-    // but not where it started, cannot draw - Tequila's own background goes
-    // beneath the image, which leaves it clear where the floor is and
-    // wherever the camera sees past the scene.
-    let behind = !scene.background.is_environment();
-    let dome = !scene.environment.dome().is_infinite();
-    builder.out.background_under =
-        (behind || dome || scene.instances.iter().any(|i| i.shadow_catcher.is_some())) && !view.transparent;
     builder.lights()?;
-
-    builder.world(view.transparent || builder.out.background_under)?;
-    if behind && builder.out.background_under {
-        // Tequila's renderer shows a backplate or a colour along the whole
-        // of a camera ray's run through smooth glass, not the environment
-        // the glass would refract: Cycles' transparent glass, which counts
-        // such a run as seeing through, to what goes under the image.
-        let background = builder.session.scene_node("background")?;
-        builder.session.set_bool(background, "transparent_glass", true)?;
-        builder.session.set_float(background, "transparent_roughness_threshold", 0.02)?;
-    }
+    builder.surroundings(view, None)?;
     builder.camera(view)?;
     builder.images.sweep(builder.session);
     Ok(out)
@@ -1035,8 +1036,15 @@ fn same_surroundings(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
     // and a comparison by pointer took every edit for new lighting - a
     // dragged part, and every step of a label being resized, translated the
     // whole scene again, meshes and all.
-    (std::sync::Arc::ptr_eq(&old.lights, &new.lights) || old.lights.lights() == new.lights.lights())
-        && std::sync::Arc::ptr_eq(&old.environment, &new.environment)
+    same_lamps(old, new) && same_world(old, new)
+}
+
+fn same_lamps(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
+    std::sync::Arc::ptr_eq(&old.lights, &new.lights) || old.lights.lights() == new.lights.lights()
+}
+
+fn same_world(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
+    std::sync::Arc::ptr_eq(&old.environment, &new.environment)
         && std::mem::discriminant(&old.background) == std::mem::discriminant(&new.background)
         && match (&old.background, &new.background) {
             (Background::Color(a), Background::Color(b)) => a == b,
@@ -1390,6 +1398,26 @@ struct Builder<'a> {
     /// space goes through it while it is set ([`Builder::object_point`],
     /// [`Builder::object_normal`]). Labels are read with it unset.
     placement: Option<tequila_materials::placement::Placement>,
+}
+
+impl<'a> Builder<'a> {
+    /// One to change a session's scene into `scene` with, in place.
+    fn changing(session: &'a mut Session, scene: &'a SceneSnapshot, view: &View, images: &'a mut Images, out: &'a mut Translation) -> Builder<'a> {
+        Builder {
+            session,
+            scene,
+            out,
+            images,
+            nodes: HashMap::new(),
+            points: HashMap::new(),
+            turned: HashMap::new(),
+            light_materials: view.light_materials,
+            light_groups: false,
+            shadow_glass: view.shadow_glass,
+            manifold_caustics: view.manifold_caustics,
+            placement: None,
+        }
+    }
 }
 
 /// What the camera sees of a floor whose bounce the rest of the scene sees.
@@ -4109,10 +4137,7 @@ impl Builder<'_> {
 
     /// Material `index`'s shader: a new one, or `reuse` built again.
     fn material(&mut self, index: usize, reuse: Option<Node>) -> Result<Node, String> {
-        let shader = match reuse {
-            Some(shader) => self.session.reopen(shader).ok_or("this Cycles library cannot rebuild a shader in place")??,
-            None => self.session.shader(&format!("material{index}"))?,
-        };
+        let shader = self.open(&format!("material{index}"), reuse)?;
         let output = self.session.node(shader, "output")?;
         let surface = self.surface(shader, output, index, true)?;
         self.session.connect(shader, surface.0, surface.1, output, "Surface")?;
@@ -4772,174 +4797,6 @@ impl Builder<'_> {
         Ok((wall, "BSDF"))
     }
 
-    /// Tequila's lights as Cycles lights, at the same brightness.
-    ///
-    /// Tequila states them physically and Cycles in its own "strength", so
-    /// each is converted by what Cycles' kernel does with the number: a point
-    /// or spot light's intensity is strength / 4 pi, an area light's radiance
-    /// strength / (pi x area).
-    fn lights(&mut self) -> Result<(), String> {
-        use tequila_render_core::light::LightKind;
-        let lights = self.scene.lights.lights();
-        if lights.is_empty() {
-            return Ok(());
-        }
-        // One white emitter for them all; each light's colour and power is
-        // its strength.
-        let shader = self.session.shader("light")?;
-        let emission = self.session.node(shader, "emission")?;
-        self.session.set_float3(emission, "color", [1.0, 1.0, 1.0])?;
-        self.session.set_float(emission, "strength", 1.0)?;
-        let output = self.session.node(shader, "output")?;
-        self.session.connect(shader, emission, "Emission", output, "Surface")?;
-        let shader = self.session.commit(shader)?;
-
-        let place = |p: Vec3| Y_UP_TO_Z_UP.transform_point(p);
-        let turn = |v: Vec3| Y_UP_TO_Z_UP.transform_vector(v);
-        // A frame whose -Z is `facing`, as Cycles aims spots and area lights.
-        let aimed = |position: Vec3, facing: Vec3| -> [f32; 12] {
-            let z = -turn(facing).normalize();
-            let helper = if z.z.abs() < 0.9 { vec3(0.0, 0.0, 1.0) } else { vec3(1.0, 0.0, 0.0) };
-            let x = helper.cross(z).normalize();
-            let y = z.cross(x);
-            let p = place(position);
-            [x.x, y.x, z.x, p.x, x.y, y.y, z.y, p.y, x.z, y.z, z.z, p.z]
-        };
-
-        let mut made = Vec::new();
-        for (index, light) in lights.iter().enumerate() {
-            if !light.enabled {
-                continue;
-            }
-            let v = &light.visibility;
-            let mut visibility = ffi::VISIBLE_TRANSMISSION;
-            if v.camera {
-                visibility |= ffi::VISIBLE_CAMERA;
-            }
-            // Scattering in a volume goes with diffuse light, as Blender's
-            // Volume Scatter visibility is on wherever a lamp lights: left
-            // out, Cycles' milky liquids, smoke and frosted media took no
-            // light from any lamp, only from the environment.
-            if v.diffuse {
-                visibility |= ffi::VISIBLE_DIFFUSE | ffi::VISIBLE_SCATTER;
-            }
-            if v.specular {
-                visibility |= ffi::VISIBLE_GLOSSY;
-            }
-            let four_pi = 4.0 * std::f32::consts::PI;
-            match &light.kind {
-                LightKind::Point(point) => {
-                    let p = place(point.position);
-                    let matrix = [1.0, 0.0, 0.0, p.x, 0.0, 1.0, 0.0, p.y, 0.0, 0.0, 1.0, p.z];
-                    let node = self.session.light("point", shader, &matrix, visibility)?;
-                    self.session.set_float(node, "size", point.radius)?;
-                    let s = rgb(point.intensity);
-                    self.session.set_float3(node, "strength", [s[0] * four_pi, s[1] * four_pi, s[2] * four_pi])?;
-                    self.light_flags(node, v.shadow)?;
-                    made.push((index, node));
-                }
-                LightKind::Distant(sun) => {
-                    // Cycles' sun is its distant light, aimed along its -Z, its
-                    // strength the irradiance on a surface facing it, its angle
-                    // the disc's whole width.
-                    let node = self.session.light("distant", shader, &aimed(Vec3::ZERO, sun.direction), visibility)?;
-                    self.session.set_float(node, "angle", 2.0 * sun.half_angle)?;
-                    self.session.set_float3(node, "strength", rgb(sun.irradiance))?;
-                    self.light_flags(node, v.shadow)?;
-                    made.push((index, node));
-                }
-                LightKind::Spot(spot) => {
-                    let node = self.session.light("spot", shader, &aimed(spot.position, spot.direction), visibility)?;
-                    let outer = spot.outer_angle.max(1e-3);
-                    self.session.set_float(node, "spot_angle", 2.0 * outer)?;
-                    self.session.set_float(node, "spot_smooth", spot_blend(spot))?;
-                    let s = rgb(spot.intensity);
-                    self.session.set_float3(node, "strength", [s[0] * four_pi, s[1] * four_pi, s[2] * four_pi])?;
-                    self.light_flags(node, v.shadow)?;
-                    made.push((index, node));
-                }
-                LightKind::Area(area) => {
-                    // Tequila's area light faces cross(u, v); Cycles' its -Z.
-                    // X along v and Y along u keeps the frame right-handed
-                    // with -Z on the lit side.
-                    let normal = area.half_u.cross(area.half_v).normalize();
-                    let (u, v_axis) = (turn(area.half_v), turn(area.half_u));
-                    let (len_u, len_v) = (2.0 * u.length(), 2.0 * v_axis.length());
-                    let (x, y) = (u.normalize(), v_axis.normalize());
-                    let z = -turn(normal);
-                    let p = place(area.position);
-                    let matrix = [x.x, y.x, z.x, p.x, x.y, y.y, z.y, p.y, x.z, y.z, z.z, p.z];
-                    let sides: &[f32] = if area.two_sided { &[1.0, -1.0] } else { &[1.0] };
-                    for &side in sides {
-                        let mut m = matrix;
-                        if side < 0.0 {
-                            // The back face: the same rectangle turned over.
-                            for row in 0..3 {
-                                m[row * 4] = -m[row * 4];
-                                m[row * 4 + 2] = -m[row * 4 + 2];
-                            }
-                        }
-                        // An uneven face, a softbox's falloff or a fade, by a
-                        // shader of its own; the plain white one otherwise.
-                        let face = if area.is_even() { shader } else { self.softbox_shader(area, side < 0.0)? };
-                        let node = self.session.light("area", face, &m, visibility)?;
-                        self.session.set_float(node, "size", 1.0)?;
-                        self.session.set_float(node, "sizeu", len_u)?;
-                        self.session.set_float(node, "sizev", len_v)?;
-                        self.session.set_bool(node, "ellipse", area.disc)?;
-                        // The grid's spread: Cycles' softbox, which Tequila's
-                        // renderer follows (`AreaLight::spread_attenuation`).
-                        if area.spread < std::f32::consts::PI {
-                            self.session.set_float(node, "spread", area.spread)?;
-                        }
-                        let mut a = len_u * len_v;
-                        if area.disc {
-                            a *= std::f32::consts::FRAC_PI_4;
-                        }
-                        let k = std::f32::consts::PI * a;
-                        let s = rgb(area.radiance);
-                        self.session.set_float3(node, "strength", [s[0] * k, s[1] * k, s[2] * k])?;
-                        self.light_flags(node, v.shadow)?;
-                    made.push((index, node));
-                    }
-                }
-                LightKind::Ies(ies) => {
-                    // A point light whose shader reads the profile. Cycles
-                    // measures a profile's vertical angle from the light's -Z,
-                    // as Tequila does from its aim, and its horizontal angle
-                    // as atan2(x, y) + pi where Tequila's is atan2(up, right):
-                    // the same angle when the light's X is -up and its Y
-                    // -right.
-                    let up = ies.direction.cross(ies.right);
-                    let (x, y, z) = (turn(-up).normalize(), turn(-ies.right).normalize(), turn(-ies.direction).normalize());
-                    let p = place(ies.position);
-                    let matrix = [x.x, y.x, z.x, p.x, x.y, y.y, z.y, p.y, x.z, y.z, z.z, p.z];
-                    let profiled = self.ies_shader(&ies.profile)?;
-                    let node = self.session.light("point", profiled, &matrix, visibility)?;
-                    self.session.set_float(node, "size", 0.0)?;
-                    // Cycles turns a profile's candela into watts per steradian
-                    // at 4 pi / 177.83 and a point light's strength into them
-                    // at 1 / 4 pi: so the strength that gives the profile's
-                    // own numbers, as Tequila reads them, is 177.83.
-                    let s = rgb(ies.intensity);
-                    self.session.set_float3(node, "strength", [s[0] * 177.83, s[1] * 177.83, s[2] * 177.83])?;
-                    self.light_flags(node, v.shadow)?;
-                    made.push((index, node));
-                }
-            }
-        }
-        self.link_lights(&made)?;
-        // Each light in the group of its layer, which is its object's.
-        if self.light_groups {
-            for &(index, node) in &made {
-                let layer = lights[index].layer.min(tequila_render_core::lpe::LAST_LAYER);
-                let object = self.session.object_of(node)?;
-                self.session.set_string(object, "lightgroup", &format!("LightLayer{layer}"))?;
-            }
-        }
-        Ok(())
-    }
-
     /// Light linking (`LightLinks`), as Cycles keeps it: each part receives
     /// from the set made of the linked lights that light it, and each
     /// linked light is a member of the sets it lights. Set 0 is the parts
@@ -5047,82 +4904,45 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// An emitter as bright in each direction as `profile` says.
-    fn ies_shader(&mut self, profile: &tequila_render_core::ies::IesProfile) -> Result<Node, String> {
-        let shader = self.session.shader("ies light")?;
-        let ies = self.session.node(shader, "ies_light")?;
-        self.session.set_string(ies, "ies", &ies_text(profile))?;
-        let emission = self.session.node(shader, "emission")?;
-        self.session.set_float3(emission, "color", [1.0, 1.0, 1.0])?;
-        self.session.connect(shader, ies, "Fac", emission, "Strength")?;
-        let output = self.session.node(shader, "output")?;
-        self.session.connect(shader, emission, "Emission", output, "Surface")?;
-        self.session.commit(shader)
-    }
-
-    /// An area light's face lit unevenly, a softbox's falloff to its edges
-    /// and a graduated fade: Tequila's `AreaLight::face`, as a shader the
-    /// light's strength is multiplied by.
+    /// The world, new or as `reuse` built again, and whether Tequila's own
+    /// background goes under the image.
     ///
-    /// Cycles hands a light's shader the point it is lit at as the Geometry
-    /// node's Parametric, which on an area light is `(u + 1/2, v + 1/2)`
-    /// across its own X and Y, each 0 to 1 from edge to edge (`area.h`'s
-    /// barycentrics, `1 - u - v` and `u`). [`Self::lights`] lays Cycles' X
-    /// along Tequila's `half_v` and its Y along `half_u`, and turns the back
-    /// face of a two-sided panel over about Y, so X runs the other way there.
-    fn softbox_shader(&mut self, area: &tequila_render_core::light::AreaLight, back: bool) -> Result<Node, String> {
-        let shader = self.session.shader("softbox")?;
-        let geometry = self.session.node(shader, "geometry")?;
-        let split = self.session.node(shader, "separate_xyz")?;
-        self.session.connect(shader, geometry, "Parametric", split, "Vector")?;
-        let (x, y) = (Slot::Link(split, "X"), Slot::Link(split, "Y"));
-        // Tequila's su and sv, each -1 to 1.
-        let sv = if back { self.madd(shader, x, num(-2.0), num(1.0))? } else { self.madd(shader, x, num(2.0), num(-1.0))? };
-        let su = self.madd(shader, y, num(2.0), num(-1.0))?;
-        let falloff = area.falloff.clamp(0.0, 1.0);
-        let fade = area.fade.clamp(-1.0, 1.0);
-        let (edge, edge_mean) = if area.disc {
-            let r2 = self.mul(shader, sv, sv)?;
-            let r2 = self.madd(shader, su, su, r2)?;
-            let r2 = self.float_op(shader, "minimum", r2, num(1.0))?;
-            (self.madd(shader, r2, num(-falloff), num(1.0))?, 1.0 - 0.5 * falloff)
-        } else {
-            let u2 = self.mul(shader, su, su)?;
-            let a = self.madd(shader, u2, num(-falloff), num(1.0))?;
-            let v2 = self.mul(shader, sv, sv)?;
-            let b = self.madd(shader, v2, num(-falloff), num(1.0))?;
-            let mean = 1.0 - falloff / 3.0;
-            (self.mul(shader, a, b)?, mean * mean)
-        };
-        // `1 - |g| (1 - sv sign(g)) / 2`: one at the bright end.
-        let g = fade.abs();
-        let ramp = self.madd(shader, sv, num(0.5 * g * fade.signum()), num(1.0 - 0.5 * g))?;
-        let face = self.mul(shader, edge, ramp)?;
-        let face = self.mul(shader, face, num(1.0 / (edge_mean * (1.0 - 0.5 * g)).max(1e-3)))?;
-        let face = self.float_op(shader, "maximum", face, num(0.0))?;
-        let emission = self.session.node(shader, "emission")?;
-        self.session.set_float3(emission, "color", [1.0, 1.0, 1.0])?;
-        self.feed(shader, emission, "Strength", face, false)?;
-        let output = self.session.node(shader, "output")?;
-        self.session.connect(shader, emission, "Emission", output, "Surface")?;
-        self.session.commit(shader)
-    }
-
-    fn light_flags(&mut self, node: Node, shadow: bool) -> Result<(), String> {
-        self.session.set_bool(node, "cast_shadow", shadow)?;
-        // Its light through glass by Cycles' manifold next event estimation,
-        // as Tequila's renderer finds a lamp's. One that casts no shadow
-        // passes glass already.
-        if self.manifold_caustics && shadow && self.session.set_bool(node, "use_caustics", true).is_err() {
-            self.out.warn("this Cycles library has no manifold caustics: lamps' light through glass is left out");
+    /// Under a catcher of either kind, behind a backplate or a colour, and
+    /// under a dome of a size - which Cycles' world, knowing a ray's direction
+    /// but not where it started, cannot draw - it does, and the image is left
+    /// clear where the floor is and wherever the camera sees past the scene.
+    fn surroundings(&mut self, view: &View, reuse: Option<World>) -> Result<(), String> {
+        let scene = self.scene;
+        let behind = !scene.background.is_environment();
+        let dome = !scene.environment.dome().is_infinite();
+        self.out.background_under = (behind || dome || scene.instances.iter().any(|i| i.shadow_catcher.is_some())) && !view.transparent;
+        self.world(view.transparent || self.out.background_under, reuse)?;
+        // Tequila's renderer shows a backplate or a colour along the whole
+        // of a camera ray's run through smooth glass, not the environment
+        // the glass would refract: Cycles' transparent glass, which counts
+        // such a run as seeing through, to what goes under the image.
+        let clear_glass = behind && self.out.background_under;
+        let background = self.session.scene_node("background")?;
+        self.session.set_bool(background, "transparent_glass", clear_glass)?;
+        if clear_glass {
+            self.session.set_float(background, "transparent_roughness_threshold", 0.02)?;
         }
-        // As Blender sets them: sampled both from the surface and the light.
-        self.session.set_bool(node, "use_mis", true)
+        Ok(())
     }
 
-    fn world(&mut self, transparent: bool) -> Result<(), String> {
+    /// A shader to build: a new one named `name`, or `reuse`, empty again.
+    fn open(&mut self, name: &str, reuse: Option<Node>) -> Result<Shader, String> {
+        match reuse {
+            Some(shader) => self.session.reopen(shader).ok_or("this Cycles library cannot rebuild a shader in place")?,
+            None => self.session.shader(name),
+        }
+    }
+
+    /// The environment, and what the camera sees behind the scene: a shader
+    /// of its own, or `reuse` built again.
+    fn world(&mut self, transparent: bool, reuse: Option<World>) -> Result<(), String> {
         let environment = &self.scene.environment;
-        let shader = self.session.shader("world")?;
+        let shader = self.open("world", reuse.map(|world| world.shader))?;
         let output = self.session.node(shader, "output")?;
 
         // Tequila looks the image up at u = atan2(x, -z) / 2pi + 1/2 in its
@@ -5164,15 +4984,19 @@ impl Builder<'_> {
         self.session.connect(shader, background, "Background", output, "Surface")?;
         let world = self.session.commit(shader)?;
         self.session.set_world(world);
+        let film = self.session.scene_node("background")?;
+        self.session.set_bool(film, "transparent", transparent)?;
+        if let Some(World { light, .. }) = reuse {
+            self.out.world = Some(World { shader: world, light });
+            return Ok(());
+        }
         // Importance sampling for the world, as Blender sets up for every
         // world it lights with: without it a sun in an HDRI is found only
         // by chance, and a slightly rough surface loses its highlight.
         let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         let light = self.session.light("background", world, &identity, ffi::VISIBLE_ALL & !ffi::VISIBLE_CAMERA)?;
         self.session.set_bool(light, "use_mis", true)?;
-
-        let film = self.session.scene_node("background")?;
-        self.session.set_bool(film, "transparent", transparent)?;
+        self.out.world = Some(World { shader: world, light });
         // The environment's light group: what the camera and every bounce
         // see of the world, and the lamp it is sampled through.
         if self.light_groups {

@@ -408,7 +408,7 @@ mod tests {
                 Some(size) => {
                     let key = mesh_keys[meshes.len()];
                     let s = *size;
-                    meshes.push((key, Mesh::new(vec![vec3(0.0, 0.0, 0.0), vec3(s, 0.0, 0.0), vec3(0.0, s, 0.0)], vec![0, 1, 2])));
+                    meshes.push((key, Mesh::new(vec![vec3(0.0, 0.0, 0.0), vec3(s, 0.0, 0.0), vec3(0.0, s, 0.0)], vec![0, 1, 2]).into()));
                     NodeKind::Part { mesh: key }
                 }
                 None => NodeKind::Group,
@@ -713,7 +713,7 @@ mod tests {
         let mut part = SceneNode::new(ids[0], "Housing", NodeKind::Part { mesh: meshes[0] });
         part.material = Some(materials[0]);
         let first = ImportPayload {
-            meshes: vec![(meshes[0], triangle(0.0))],
+            meshes: vec![(meshes[0], triangle(0.0).into())],
             textures: Vec::new(),
             materials: vec![(materials[0], crate::material::MaterialDefinition::plastic("Steel"))],
             nodes: vec![part],
@@ -727,7 +727,7 @@ mod tests {
         let (_, _, fresh) = reserve_keys(&document, 0, 0, 1);
         let lid = SceneNode::new(fresh[0], "Lid", NodeKind::Part { mesh: meshes[0] });
         let colliding = |payload: ImportPayload| Command::Reimport { payload: Box::new(ReimportPayload { added: payload, updates: Vec::new(), hidden: Vec::new() }) };
-        let with_mesh = ImportPayload { meshes: vec![(meshes[0], triangle(5.0))], textures: Vec::new(), materials: Vec::new(), nodes: vec![lid.clone()], roots: vec![fresh[0]] };
+        let with_mesh = ImportPayload { meshes: vec![(meshes[0], triangle(5.0).into())], textures: Vec::new(), materials: Vec::new(), nodes: vec![lid.clone()], roots: vec![fresh[0]] };
         match bus.apply(&mut document, colliding(with_mesh)) {
             Err(_) => {}
             Ok(_) => {

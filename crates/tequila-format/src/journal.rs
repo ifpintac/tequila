@@ -1775,7 +1775,7 @@ fn import_payload_from_json(value: &Value) -> Result<ImportPayload, FormatError>
             .ok_or_else(|| FormatError::Invalid("a journalled mesh has no data".into()))?;
         let mesh: Mesh =
             fsmesh::read(&data).map_err(|e| FormatError::Mesh(format!("journalled mesh: {e}")))?;
-        meshes.push((MeshKey(key as u64), mesh));
+        meshes.push((MeshKey(key as u64), mesh.into()));
     }
 
     let mut materials = Vec::new();

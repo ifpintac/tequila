@@ -403,7 +403,7 @@ mod tests {
                 &mut document,
                 crate::Command::Import {
                     payload: Box::new(crate::command::ImportPayload {
-                        meshes: vec![(meshes[0], mesh)],
+                        meshes: vec![(meshes[0], mesh.into())],
                         textures: Vec::new(),
                         materials: Vec::new(),
                         nodes: vec![product],

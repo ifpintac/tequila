@@ -69,7 +69,7 @@ fn main() {
         &mut document,
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: vec![(meshes[0], cube)],
+                meshes: vec![(meshes[0], cube.into())],
                 textures: Vec::new(),
                 materials: materials
                     .iter()

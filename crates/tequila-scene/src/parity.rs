@@ -1364,7 +1364,7 @@ fn add_parts(document: &mut SceneDocument, bus: &mut CommandBus, parts: Vec<(&'s
         node.transform = transform;
         node.material = Some(material_keys[index]);
         nodes.push(node);
-        meshes.push((mesh_keys[index], mesh));
+        meshes.push((mesh_keys[index], mesh.into()));
         materials.push((material_keys[index], MaterialDefinition::new(name, material_type, material)));
     }
     bus.apply(document, Command::Import { payload: Box::new(ImportPayload { meshes, textures: Vec::new(), materials, nodes, roots: vec![ids[0]] }) })

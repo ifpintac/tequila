@@ -338,7 +338,7 @@ pub(crate) fn simple_product_mapped(map: &dyn Fn(BenchMaterial) -> BenchMaterial
         &mut document,
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: mesh_keys.iter().copied().zip(meshes).collect(),
+                meshes: mesh_keys.iter().copied().zip(meshes.into_iter().map(Into::into)).collect(),
                 textures: Vec::new(),
                 materials: material_keys
                     .iter()
@@ -513,7 +513,7 @@ pub fn cad_assembly() -> SceneDocument {
         &mut document,
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: mesh_keys.iter().copied().zip(meshes).collect(),
+                meshes: mesh_keys.iter().copied().zip(meshes.into_iter().map(Into::into)).collect(),
                 textures: Vec::new(),
                 materials: material_keys
                     .iter()

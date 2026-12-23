@@ -159,7 +159,7 @@ pub fn add(document: &SceneDocument, piece: Piece, eye: Vec3) -> (Vec<Command>, 
                 material.specular_roughness = 0.9;
             }
             let payload = ImportPayload {
-                meshes: vec![(meshes[0], spec.mesh())],
+                meshes: vec![(meshes[0], spec.mesh().into())],
                 textures: Vec::new(),
                 materials: vec![(materials[0], black)],
                 nodes: vec![node],

@@ -1314,7 +1314,7 @@ mod tests {
         let mut node = SceneNode::new(ids[0], "Panel", NodeKind::Part { mesh: meshes[0] });
         node.material = Some(materials[0]);
         let payload = ImportPayload {
-            meshes: vec![(meshes[0], mesh)],
+            meshes: vec![(meshes[0], mesh.into())],
             textures: Vec::new(),
             materials: vec![(materials[0], tequila_scene::MaterialDefinition::plastic("Shell"))],
             nodes: vec![node],

@@ -370,7 +370,7 @@ pub fn demo_document_sized(material: DemoMaterial, roughness: f32, radius: f32) 
         &mut document,
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: vec![(meshes[0], to_document_mesh(&uv_sphere(radius, 96, 48)))],
+                meshes: vec![(meshes[0], to_document_mesh(&uv_sphere(radius, 96, 48)).into())],
                 textures: Vec::new(),
                 materials: vec![(
                     materials[0],
@@ -415,7 +415,7 @@ pub fn import_of(document: &crate::SceneDocument, materials: Vec<crate::material
         nodes.push(part);
     }
     let payload = ImportPayload {
-        meshes: parts.iter().zip(&meshes).map(|((mesh, ..), key)| (*key, to_document_mesh(mesh))).collect(),
+        meshes: parts.iter().zip(&meshes).map(|((mesh, ..), key)| (*key, to_document_mesh(mesh).into())).collect(),
         textures: Vec::new(),
         materials: keys.into_iter().zip(materials).collect(),
         nodes,
@@ -467,7 +467,7 @@ pub fn small_assembly() -> crate::SceneDocument {
         &mut document,
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: meshes.iter().zip(radii).map(|(&key, radius)| (key, to_document_mesh(&uv_sphere(radius, 24, 12)))).collect(),
+                meshes: meshes.iter().zip(radii).map(|(&key, radius)| (key, to_document_mesh(&uv_sphere(radius, 24, 12)).into())).collect(),
                 textures: Vec::new(),
                 materials: vec![(materials[0], MaterialDefinition::new(material.label(), material.material_type(), material.build(0.3)))],
                 nodes: vec![assembly, base, lid, left, knob, cap, stem],

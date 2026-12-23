@@ -21,7 +21,7 @@ fn a_project(laid_out: bool) -> (Project, NodeId, MaterialKey) {
     let mut node = SceneNode::new(ids[0], "Panel", NodeKind::Part { mesh: meshes[0] });
     node.material = Some(materials[0]);
     let payload = ImportPayload {
-        meshes: vec![(meshes[0], mesh)],
+        meshes: vec![(meshes[0], mesh.into())],
         textures: Vec::new(),
         materials: vec![(materials[0], tequila_scene::MaterialDefinition::plastic("Shell"))],
         nodes: vec![node],
@@ -209,7 +209,7 @@ fn opening_on_a_shared_label_shows_the_selected_part() {
     let mesh = tequila_scene::Mesh::new(vec![vec3(0.0, 0.0, 0.1), vec3(0.2, 0.0, 0.1), vec3(0.2, 0.2, 0.1)], vec![0, 1, 2]);
     let mut node = SceneNode::new(ids[0], "Back", NodeKind::Part { mesh: meshes[0] });
     node.material = Some(material);
-    let payload = ImportPayload { meshes: vec![(meshes[0], mesh)], textures: Vec::new(), materials: Vec::new(), nodes: vec![node], roots: vec![ids[0]] };
+    let payload = ImportPayload { meshes: vec![(meshes[0], mesh.into())], textures: Vec::new(), materials: Vec::new(), nodes: vec![node], roots: vec![ids[0]] };
     project.apply(Command::Import { payload: Box::new(payload) }).unwrap();
     add_label(&mut project, material, vec2(0.5, 0.5), 0.2);
     project.selection.clear();
@@ -318,7 +318,7 @@ fn part_with(mesh: tequila_scene::Mesh) -> (Project, NodeId, MaterialKey) {
     let mut node = SceneNode::new(ids[0], "Panel", NodeKind::Part { mesh: meshes[0] });
     node.material = Some(materials[0]);
     let payload = ImportPayload {
-        meshes: vec![(meshes[0], mesh)],
+        meshes: vec![(meshes[0], mesh.into())],
         textures: Vec::new(),
         materials: vec![(materials[0], tequila_scene::MaterialDefinition::plastic("Shell"))],
         nodes: vec![node],

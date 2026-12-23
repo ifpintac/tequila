@@ -273,7 +273,7 @@ mod tests {
             &mut document,
             Command::Import {
                 payload: Box::new(ImportPayload {
-                    meshes: vec![(mesh_key, mesh)],
+                    meshes: vec![(mesh_key, mesh.into())],
                     textures: Vec::new(),
                     materials: vec![
                         (shared, MaterialDefinition::preset("Shared", MaterialType::Plastic)),

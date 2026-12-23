@@ -14,6 +14,7 @@
 //! been spent are the same scene. That the counters *do* advance is itself
 //! asserted below, so the no-reuse guarantee stays visible.
 
+use std::sync::Arc;
 use tequila_core::math::{vec3, Transform};
 use tequila_core::units::LengthUnit;
 use tequila_render_core::settings::LightingPreset;
@@ -63,7 +64,7 @@ fn assembly() -> (SceneDocument, Vec<NodeId>, MeshKey, MaterialKey) {
         &mut doc,
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: vec![(mesh_key, mesh)],
+                meshes: vec![(mesh_key, mesh.into())],
                 textures: Vec::new(),
                 materials: vec![(material, MaterialDefinition::plastic("Base"))],
                 nodes,
@@ -251,7 +252,7 @@ fn an_import_under_a_missing_parent_changes_nothing() {
         &mut doc,
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: vec![(meshes[0], mesh)],
+                meshes: vec![(meshes[0], mesh.into())],
                 textures: Vec::new(),
                 materials: vec![(materials[0], MaterialDefinition::plastic("Stray"))],
                 nodes: vec![node],
@@ -566,12 +567,13 @@ fn a_unit_conversion_undoes_as_a_single_step() {
 }
 
 /// Every command must produce a dirty classification, and a refused command
-/// must not be journalled — replaying the journal would then diverge.
+/// must not count as a change — the history would then hold one that never
+/// happened.
 #[test]
-fn refused_commands_are_not_journalled() {
+fn refused_commands_are_not_changes() {
     let (mut doc, _, _, _) = assembly();
     let mut bus = CommandBus::new();
-    let before = bus.journal().len();
+    let before = bus.changes();
 
     assert!(bus
         .apply(
@@ -582,7 +584,43 @@ fn refused_commands_are_not_journalled() {
             }
         )
         .is_err());
-    assert_eq!(bus.journal().len(), before);
+    assert_eq!(bus.changes(), before);
+}
+
+/// An import's geometry is in memory once, whoever holds it: the document,
+/// the history for a redo, and the copy of the document an auto-save is
+/// written from. Each had its own, and a list of every command ever applied
+/// had another, for as long as the project was open: 100 MB for each import of
+/// a model of 300 parts whose meshes are 71. Undone and followed by
+/// another edit, nothing holds it and it is let go.
+#[test]
+fn an_imported_mesh_is_in_memory_once() {
+    let (mut doc, mut bus) = (SceneDocument::new(), CommandBus::new());
+    let (meshes, _, ids) = reserve_keys(&doc, 1, 0, 1);
+    let mesh = Arc::new(Mesh::new(vec![vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)], vec![0, 1, 2]));
+    let brought = Arc::downgrade(&mesh);
+    let one = |doc: &SceneDocument, when: &str| {
+        let held = doc.geometry.shared(meshes[0]).unwrap_or_else(|| panic!("{when}: the mesh is not there"));
+        assert!(std::ptr::eq(Arc::as_ptr(&held), brought.as_ptr()), "{when}: the document has a copy of its own");
+    };
+    let payload = ImportPayload {
+        meshes: vec![(meshes[0], mesh)],
+        textures: Vec::new(),
+        materials: Vec::new(),
+        nodes: vec![SceneNode::new(ids[0], "Part", NodeKind::Part { mesh: meshes[0] })],
+        roots: vec![ids[0]],
+    };
+    bus.apply(&mut doc, Command::Import { payload: Box::new(payload) }).unwrap();
+    one(&doc, "imported");
+    bus.undo(&mut doc).unwrap();
+    assert!(doc.geometry.shared(meshes[0]).is_none(), "undone, the document lets go of it");
+    bus.redo(&mut doc).unwrap();
+    one(&doc, "undone and redone");
+    one(&doc.clone(), "copied for an auto-save");
+
+    bus.undo(&mut doc).unwrap();
+    bus.apply(&mut doc, Command::AddGroup { parent: None, name: "Another".into() }).unwrap();
+    assert!(brought.upgrade().is_none(), "an import nothing can bring back is still in memory");
 }
 
 /// A command that is not sampled below cannot be checked against the
@@ -1191,7 +1229,7 @@ fn a_locked_node_refuses_the_whole_multi_node_transform() {
         .is_err());
 
     same_scene(&doc, &locked, "a refused move changed part of the document");
-    assert_eq!(bus.journal().len(), 1, "a refused command was journalled");
+    assert_eq!(bus.changes(), 1, "a refused command was counted as a change");
 }
 
 /// Isolate and Hide Others hide everything but a handful. One command, so one
