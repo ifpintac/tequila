@@ -1244,8 +1244,6 @@ fn moved_a_joined_part(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
     moved.iter().any(|&i| parts.get(&new.solid(tequila_core::ids::InstanceId(i as u32)).0).is_some_and(|&n| n > 1))
 }
 
-/// Whether `new` differs from `old` only in where its instances are. Such a
-/// change - a part dragged with the gizmo - needs only [`move_objects`].
 /// Whether parts came or went between `old` and `new`: a model imported or
 /// deleted, as against a change to the parts there are (a material, a light,
 /// a displacement tuned, a part moved).
@@ -1253,8 +1251,17 @@ pub fn parts_came_or_went(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
     old.instances.len() != new.instances.len() || old.meshes.len() != new.meshes.len()
 }
 
+/// Whether `new` differs from `old` only in where its instances are. Such a
+/// change - a part dragged with the gizmo - needs only [`move_objects`].
+///
+/// Not where a clear part moved against another it meets, a liquid in its
+/// glass: each goes to Cycles with where it meets the other
+/// ([`crate::media`]), and moved alone, bent light where the other had been.
 pub fn only_moved(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
-    same_stage(old, new, true) && changed_materials_of(old, new).is_some_and(|changed| changed.is_empty()) && !moved_a_joined_part(old, new)
+    same_stage(old, new, true)
+        && changed_materials_of(old, new).is_some_and(|changed| changed.is_empty())
+        && !moved_a_joined_part(old, new)
+        && !crate::media::meet_otherwise(old, new)
 }
 
 /// The materials `new` changed from `old`, when nothing else differs - a
