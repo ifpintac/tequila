@@ -171,6 +171,23 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - Leaving CUDA for OptiX partway, once OptiX is ready, was built, measured and dropped. For the same 256 samples CUDA took 16.0-16.6 s against OptiX's 15.6-15.8 s on the Headphones, 18.8-18.9 against 18.6-18.7 s on 308 parts, 19.0 against 19.4-19.8 s on 2,000 parts, and 20.1-20.2 against 18.4-18.5 s on a 301-part STEP file of 178 MB: a tenth at most, which beginning again would not win back.
    - A Mac still waits, since only its processor could stand in. AMD cards never built anything here.
 
+15. **Parts imported, deleted or given another material, in place** (`parts-change-in-place`, 2026-12-23, on the Windows laptop). In the Rendered view on Cycles these sent the whole scene again, and on a card with memory of its own made a new session for it first. They change the scene there is now, as hiding a part has since #265 (`translate::Held`): a deleted part's object is shrunk to nothing and comes back if the delete is undone, a new part or material is added, and a part in another material or shape is made again beside its old object.
+   - Until 32 samples are on the screen, OptiX, medians of four, two rounds taking turns:
+
+     | | Headphones | 308 parts | 2,000 parts |
+     |---|---|---|---|
+     | Import eight parts | 0.87-0.95 → 0.15 s | 1.42-1.52 → 0.18 s | 2.34-2.38 → 0.20-0.25 s |
+     | Undo it | 0.82-0.86 → 0.08-0.09 s | 1.45-1.47 → 0.07-0.08 s | 2.33-2.35 → 0.07-0.08 s |
+     | Delete a part | 0.83-0.92 → 0.09 s | 1.43-1.44 → 0.09 s | 2.30-2.36 → 0.12 s |
+     | Undo it | 0.82-0.93 → 0.09 s | 1.46-1.48 → 0.09 s | 2.32-2.39 → 0.09 s |
+     | Another material on a part | 0.06-0.07 → 0.08-0.09 s | 0.74-0.75 → 0.11-0.12 s | 1.61-1.66 → 0.14-0.15 s |
+
+   - Where the time went on 2,000 parts: 0.45 s a new session, 0.55 s describing the scene, 0.64 s OptiX's structures, 0.15 s the environment's importance map, 0.15 s loading the programs again.
+   - Objects are hidden rather than deleted because Cycles keeps every mesh's triangles in one array: a mesh deleted from the middle moves all those after it, and OptiX builds each of their structures again, 0.6 s on 2,000 parts. What is left over is let go when it passes a quarter of the scene, or half a million triangles where that is more: the scene is then translated again, as it was before each time. Importing eight parts and deleting them 40 times on 308 parts, the card's memory stayed within 50 MB.
+   - What is more than parts still sends the whole scene: a light added or changed, a floor put in, clear parts that meet, lamps linked to parts.
+   - `tests/hidden_parts.rs` compares each kind of change with the scene translated whole, and a walk of random edits after every step: `TEQUILA_WALK` sets how many and `TEQUILA_WALK_SEED` which. Sixteen walks of 30 to 60 steps on the processor, CUDA and OptiX. One found that a liquid moved on its own in its glass went on bending light where it had been; it is sent again now (`media::meet_otherwise`).
+   - `renew_on_new_parts` is still there for what cannot be done in place.
+
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
 - Nothing is released until the owner asks.

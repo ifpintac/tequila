@@ -331,8 +331,9 @@ impl CyclesView {
         let config = &request.config;
         let lighting = (config.ground_illumination, config.max_bounces, config.max_transmission_bounces, config.shadow_glass());
         let relit = lighting != self.lighting;
-        // Parts hidden, shown, or either undone: their objects go and come
-        // back in place, and nothing else is touched.
+        // Parts hidden, shown, imported, deleted, in another material or
+        // shape, or any of it undone: their objects come and go in place, and
+        // nothing else is touched.
         let rearranged = (!same && !moved && repainted.is_none() && !relit)
             .then(|| self.scene.as_ref().and_then(|scene| Some((scene.clone(), self.held.plan(scene, &request.scene)?))))
             .flatten()
@@ -387,16 +388,16 @@ impl CyclesView {
             return Ok(false);
         }
         self.navigation.dragging_since = dragging_since;
-        // Parts imported or deleted, on a graphics card with memory of its
+        // Parts imported or deleted with something else changed, so that they
+        // cannot come and go in place, on a graphics card with memory of its
         // own (NVIDIA's CUDA and OptiX, AMD's HIP): a session made afresh,
         // the old one ended first, rather than the scene cleared and built
         // again inside the running one. On CUDA that rebuild, done while the
         // view rendered, ended in an illegal-address error and the view fell
         // back to the processor; a fresh session is what entering the
         // Rendered view makes, which works. A Mac's Metal keeps the rebuild
-        // in place, which works there and is quicker. Parts hidden in place
-        // are still in the session, and clearing it lets go of them as
-        // deleting them would.
+        // in place, which works there and is quicker. Parts hidden or deleted
+        // in place are still in the session, and this lets go of them.
         let comes_or_goes = self.held.hides_parts() || self.scene.as_ref().is_some_and(|scene| translate::parts_came_or_went(scene, &request.scene));
         if rescene && self.renew_on_new_parts && comes_or_goes {
             self.renew()?;
@@ -426,10 +427,9 @@ impl CyclesView {
             }
         }
         if let Some((shown, plan)) = &rearranged {
-            let config = &request.config;
-            let done = self.held.rearrange(&mut self.session, shown, &request.scene, plan, &mut self.images, config.light_source_materials, config.shadow_glass());
+            let done = self.held.rearrange(&mut self.session, shown, &request.scene, plan, &mut self.images, &view);
             if done != Ok(true) {
-                eprintln!("Cycles: hiding or showing a part in place failed ({}); translating the scene again", done.err().unwrap_or_default());
+                eprintln!("Cycles: changing the parts in place failed ({}); translating the scene again", done.err().unwrap_or_default());
                 rescene = true;
                 if self.renew_on_new_parts {
                     self.session.end_edit(size.0, size.1, samples);
@@ -453,7 +453,7 @@ impl CyclesView {
                 for warning in &translation.warnings {
                     eprintln!("Cycles: {warning}");
                 }
-                self.held = translate::Held::of(&request.scene, translation.objects, translation.shaders);
+                self.held = translate::Held::of(&request.scene, translation.objects, translation.meshes, translation.shaders);
                 self.background_under = translation.background_under;
                 self.floor_reflection = translation.floor_reflection;
                 translate::configure(
