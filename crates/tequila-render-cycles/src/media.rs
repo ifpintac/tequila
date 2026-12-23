@@ -148,7 +148,46 @@ fn clear(mesh: &tequila_render_core::scene::Mesh, material: &tequila_materials::
 /// it, by the boxes around them alone: hidden or shown, what the other is
 /// sent with changes.
 pub fn any_may_meet(scene: &SceneSnapshot, parts: &[usize]) -> bool {
-    let boxes: Vec<(usize, Bounds)> = scene
+    let boxes = clear_boxes(scene);
+    let parts: std::collections::HashSet<usize> = parts.iter().copied().collect();
+    boxes.iter().filter(|(index, _)| parts.contains(index)).any(|(index, a)| boxes.iter().any(|(other, b)| other != index && a.overlaps(b)))
+}
+
+/// Whether a clear part moved against another it met, or may meet now, in
+/// `new`, which has the parts of `old` in other places: what each is sent
+/// with is where it met the other. A bottle moved with what is in it meets
+/// it as it did.
+pub fn meet_otherwise(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
+    let moved = |i: usize| old.instances[i].transform != new.instances[i].transform;
+    let is_clear = |i: usize| {
+        let instance = &new.instances[i];
+        new.meshes.get(instance.mesh.index()).zip(new.materials.get(instance.material.index())).is_some_and(|(mesh, material)| clear(mesh, material))
+    };
+    if old.instances.len() != new.instances.len() || !(0..new.instances.len()).any(|i| moved(i) && is_clear(i)) {
+        return false;
+    }
+    // Whether the first's move, given to the second, puts it where it is, to
+    // within what the sums are rounded by.
+    let together = |a: usize, b: usize| {
+        let Some(mesh) = new.meshes.get(new.instances[b].mesh.index()) else { return false };
+        let motion = new.instances[a].transform.matrix * old.instances[a].transform.inverse;
+        let bounds = mesh.bounds();
+        (0..8).all(|corner| {
+            let pick = |bit: usize, lo: f32, hi: f32| if corner & bit == 0 { lo } else { hi };
+            let at = tequila_core::math::vec3(pick(1, bounds.min.x, bounds.max.x), pick(2, bounds.min.y, bounds.max.y), pick(4, bounds.min.z, bounds.max.z));
+            let (was, is) = (old.instances[b].transform.matrix.transform_point(at), new.instances[b].transform.matrix.transform_point(at));
+            (motion.transform_point(was) - is).length() <= 4e-6 * (was.length() + is.length())
+        })
+    };
+    [old, new].iter().any(|scene| {
+        let boxes = clear_boxes(scene);
+        boxes.iter().filter(|(a, _)| moved(*a)).any(|(a, at)| boxes.iter().any(|(b, other)| a != b && at.overlaps(other) && !together(*a, *b)))
+    })
+}
+
+/// The clear parts of `scene`, by instance, and the boxes around them.
+fn clear_boxes(scene: &SceneSnapshot) -> Vec<(usize, Bounds)> {
+    scene
         .instances
         .iter()
         .enumerate()
@@ -160,9 +199,7 @@ pub fn any_may_meet(scene: &SceneSnapshot, parts: &[usize]) -> bool {
                 (index, Bounds { lo: bounds.min, hi: bounds.max })
             })
         })
-        .collect();
-    let parts: std::collections::HashSet<usize> = parts.iter().copied().collect();
-    boxes.iter().filter(|(index, _)| parts.contains(index)).any(|(index, a)| boxes.iter().any(|(other, b)| other != index && a.overlaps(b)))
+        .collect()
 }
 
 /// `mesh` with every edge longer than `longest` split at its middle,
@@ -483,12 +520,9 @@ mod tests {
         assert!(refined(&mesh, 0.0001, 5_000).indices.len() / 3 < 20_000, "the budget was not kept");
     }
 
-    /// A box of glass, hollow, and a liquid in it modelled a millimetre into
-    /// its walls and floor and filled two thirds up: the liquid's side
-    /// against the wall meets the glass, its surface the air; the glass's
-    /// wall under the liquid is no boundary, above it glass meeting air.
-    #[test]
-    fn a_liquid_meets_its_glass_and_the_glass_wall_under_it_is_no_boundary() {
+    /// A hollow box of glass and a liquid in it, and beside them a block of
+    /// glass and one of plastic.
+    fn liquid_in_glass() -> SceneSnapshot {
         use std::sync::Arc;
         use tequila_core::ids::{InstanceId, MaterialId, MeshId};
         use tequila_materials::material_type::MaterialType;
@@ -499,12 +533,64 @@ mod tests {
         glass_positions.extend(cavity);
         glass_indices.extend(cavity_indices.iter().map(|i| i + 8));
         let (liquid_positions, liquid_indices) = boxed(vec3(-0.028, 0.002, -0.028), vec3(0.028, 0.05, 0.028), false);
-        let scene = SceneSnapshot::new(
-            vec![Arc::new(Mesh::new(glass_positions, glass_indices)), Arc::new(Mesh::new(liquid_positions, liquid_indices))],
-            vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0)), Instance::new(InstanceId(1), MeshId(1), MaterialId(1))],
-            vec![MaterialType::GlassSolid.defaults(), MaterialType::Liquid.defaults()],
+        let block = |x: f32| {
+            let (positions, indices) = boxed(vec3(x, 0.0, -0.02), vec3(x + 0.04, 0.04, 0.02), false);
+            Arc::new(Mesh::new(positions, indices))
+        };
+        SceneSnapshot::new(
+            vec![Arc::new(Mesh::new(glass_positions, glass_indices)), Arc::new(Mesh::new(liquid_positions, liquid_indices)), block(0.2), block(0.3)],
+            (0..4).map(|i| Instance::new(InstanceId(i), MeshId(i), MaterialId([0, 1, 0, 2][i as usize]))).collect(),
+            vec![MaterialType::GlassSolid.defaults(), MaterialType::Liquid.defaults(), MaterialType::Plastic.defaults()],
             Arc::new(Environment::uniform(tequila_core::spectrum::Spectrum::splat(0.5))),
-        );
+        )
+    }
+
+    /// A liquid moved in its glass, or a clear part into or out of another,
+    /// is more than a move: where they meet is in what each is sent with. The
+    /// two moved together, however far, are only moved, as are parts that
+    /// meet no clear one.
+    #[test]
+    fn a_clear_part_moved_against_one_it_meets_is_more_than_a_move() {
+        use crate::translate::only_moved;
+        use tequila_core::math::{Mat4, Transform};
+        let old = liquid_in_glass();
+        let moved = |scene: &SceneSnapshot, parts: &[usize], by: Transform| {
+            let mut new = scene.clone();
+            for &part in parts {
+                new.instances[part].transform = Transform::from_matrix(by.matrix * scene.instances[part].transform.matrix).expect("it inverts");
+            }
+            new
+        };
+        let up = Transform::translation(vec3(0.0, 0.0002, 0.0));
+        let lifted = moved(&old, &[1], up);
+        assert!(!only_moved(&old, &lifted), "the liquid moved in its glass");
+        assert!(!only_moved(&lifted, &old), "and back");
+        assert!(!only_moved(&old, &moved(&old, &[0], up)), "the glass moved round its liquid");
+        let away = moved(&old, &[1], Transform::translation(vec3(0.0, 0.5, 0.0)));
+        assert!(!only_moved(&old, &away) && !only_moved(&away, &old), "the liquid out of its glass, and into it");
+        assert!(only_moved(&away, &moved(&away, &[1], up)), "a liquid that met nothing, and does not now");
+        assert!(!only_moved(&old, &moved(&old, &[2], Transform::translation(vec3(-0.2, 0.0, 0.0)))), "another clear part into the glass");
+
+        // Turned and carried off in steps, as a hand does it, together.
+        let step = Transform::from_matrix(Mat4::translation(vec3(0.013, 0.002, -0.007)) * Mat4::rotation(vec3(0.3, 0.8, 0.1).normalize(), 0.11)).expect("it inverts");
+        let mut at = old.clone();
+        for number in 0..50 {
+            let next = moved(&at, &[0, 1], step);
+            assert!(only_moved(&at, &next), "the glass carried off with its liquid, step {number}");
+            at = next;
+        }
+        assert!(only_moved(&old, &moved(&old, &[2], up)), "a clear part by itself");
+        assert!(only_moved(&old, &moved(&old, &[3], Transform::translation(vec3(-0.3, 0.0, 0.0)))), "plastic into the glass");
+    }
+
+    /// A box of glass, hollow, and a liquid in it modelled a millimetre into
+    /// its walls and floor and filled two thirds up: the liquid's side
+    /// against the wall meets the glass, its surface the air; the glass's
+    /// wall under the liquid is no boundary, above it glass meeting air.
+    #[test]
+    fn a_liquid_meets_its_glass_and_the_glass_wall_under_it_is_no_boundary() {
+        use tequila_materials::material_type::MaterialType;
+        let scene = liquid_in_glass();
         let found = attributes(&scene);
         let at = |outside: &Outside, p: Vec3| {
             let nearest = outside.mesh.positions.iter().enumerate().min_by(|a, b| (*a.1 - p).length().total_cmp(&(*b.1 - p).length())).unwrap();
