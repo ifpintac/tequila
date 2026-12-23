@@ -3757,15 +3757,15 @@ mod tests {
     }
 
     /// Hiding a part, showing it, deleting it, importing one, giving one
-    /// another material and undoing any of it change Cycles' scene in place,
-    /// on the session there is: the scene translated again took a second and
-    /// a half on 2,000 parts, and a card with memory of its own had a new
-    /// session made for it first. What the session still holds of the hidden
+    /// another material, adding a lamp, moving it and undoing any of it change
+    /// Cycles' scene in place, on the session there is: the scene translated
+    /// again took a second and a half on 2,000 parts, and a card with memory
+    /// of its own had a new session made for it first. What the session still holds of the hidden
     /// and deleted parts is let go by a session made afresh when the scene is
     /// next translated. Skipped where Cycles is not installed
     /// (`TEQUILA_CYCLES`).
     #[test]
-    fn parts_that_come_go_or_change_stay_in_the_running_cycles_session() {
+    fn parts_and_lamps_that_come_go_or_change_stay_in_the_running_cycles_session() {
         if let Err(why) = tequila_render_cycles::available() {
             eprintln!("skipped: {why}");
             return;
@@ -3834,18 +3834,39 @@ mod tests {
         assert_eq!(shown(&mut view, &project), all, "shown again, the picture is not the one before");
         assert_eq!((view.translations(), view.renewals()), made, "a part hidden or shown translated the scene again");
 
-        // New light while a part is hidden: the scene is translated again,
-        // and as the session holds a part it no longer has, in a new one.
+        // A lamp added while a part is hidden, moved, and gone again.
         project.apply(Command::set_visibility(parts[0], false)).expect("hidden");
         shown(&mut view, &project);
         project.apply(Command::AddLight { parent: None, name: "Lamp".into(), settings: Box::default() }).expect("a lamp");
+        assert_eq!(shown(&mut view, &project), hidden, "a lamp moved the balls, or stands for one");
+        let lamp = project.document().tree.iter().find(|n| n.light().is_some()).expect("the lamp").id;
+        project.apply(Command::set_transform(lamp, Transform::translation(vec3(0.0, 3.0, 0.0)))).expect("moved");
+        assert_eq!(shown(&mut view, &project), hidden, "a lamp moved the balls, or stands for one");
+        project.undo();
+        project.undo();
+        shown(&mut view, &project);
+        project.redo();
+        project.redo();
+        shown(&mut view, &project);
+        assert_eq!((view.translations(), view.renewals()), made, "a lamp added or moved translated the scene again");
+
+        // The lamp kept to one part, which Cycles is told as the scene is
+        // translated: it is again, and as the session holds a part it no
+        // longer has, in a new one.
+        let to = |project: &crate::project::Project, nodes: Vec<tequila_scene::tree::NodeId>| {
+            let mut settings = project.document().tree.get(lamp).and_then(|n| n.light()).expect("the lamp").clone();
+            settings.links = (!nodes.is_empty()).then(|| tequila_scene::lighting::LightLinking { nodes, ..Default::default() });
+            Command::SetLight { node: lamp, settings: Box::new(settings) }
+        };
+        let linked = to(&project, vec![parts[1]]);
+        project.apply(linked).expect("linked");
         shown(&mut view, &project);
         assert_eq!((view.translations(), view.renewals()), (made.0 + 1, made.1 + 1), "the hidden ball went in the running session");
         // And with none hidden since, in the one there is.
-        let lamp = project.document().tree.iter().find(|n| n.light().is_some()).expect("the lamp").id;
-        project.apply(Command::set_transform(lamp, Transform::translation(vec3(0.0, 3.0, 0.0)))).expect("moved");
+        let free = to(&project, Vec::new());
+        project.apply(free).expect("not linked");
         shown(&mut view, &project);
-        assert_eq!((view.translations(), view.renewals()), (made.0 + 2, made.1 + 1), "a lamp moved made a new session");
+        assert_eq!((view.translations(), view.renewals()), (made.0 + 2, made.1 + 1), "a lamp no longer linked made a new session");
         // Deleted, imported or given another material, a part comes and goes
         // in place as well.
         let made = (view.translations(), view.renewals());
@@ -3866,8 +3887,9 @@ mod tests {
         project.apply(Command::AssignMaterial { nodes: vec![parts[2]], material: blue }).expect("in another material");
         assert_eq!(shown(&mut view, &project), imported, "a part in another material is another part, or elsewhere");
         assert_eq!((view.translations(), view.renewals()), made, "a part that came, went or changed translated the scene again");
-        // The lamp moved again, and what is left of them is let go.
-        project.apply(Command::set_transform(lamp, Transform::translation(vec3(0.0, 4.0, 0.0)))).expect("moved");
+        // The lamp linked again, and what is left of them is let go.
+        let linked = to(&project, vec![parts[2]]);
+        project.apply(linked).expect("linked");
         shown(&mut view, &project);
         assert_eq!((view.translations(), view.renewals()), (made.0 + 1, made.1 + 1), "what is left of a part went into the running session");
     }
