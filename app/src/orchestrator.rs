@@ -1055,7 +1055,7 @@ fn render_loop(shared: Arc<Shared>) {
                             continue;
                         }
                     }
-                    crate::profile::time("render: lay out", || view.lay_out(&fetched, &mut state.framebuffer));
+                    crate::profile::time("render: lay out", || view.lay_out(fetched, &mut state.framebuffer));
                     // The stand-in's picture stays up until the card's has
                     // as many samples - as many as the view takes, at most -
                     // while nothing changes.
