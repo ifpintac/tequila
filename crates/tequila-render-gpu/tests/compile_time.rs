@@ -484,6 +484,71 @@ fn what_the_variants_cost_to_compile() {
     }
 }
 
+/// What a busy computer costs a scene's first kernel (`docs/07` G1.6): its
+/// variant compiled cold with the processor idle, and with it at work as the
+/// Rendered view has it while the card gets ready: on every core, on every
+/// core below the compiler's priority (Windows), and on some of them; taking
+/// turns `TEQUILA_ROUNDS` (1) times. Run by hand: `cargo test --test
+/// compile_time -- --ignored --nocapture what_a_busy`; `TEQUILA_SCENES`
+/// names the scene (headphones).
+#[test]
+#[ignore]
+fn what_a_busy_computer_costs_a_cold_build() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(windows)]
+    fn step_back() {
+        extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+        }
+        // Safe to call with the pseudo-handle of the thread it runs on;
+        // -1 is THREAD_PRIORITY_BELOW_NORMAL.
+        unsafe { SetThreadPriority(GetCurrentThread(), -1) };
+    }
+    #[cfg(not(windows))]
+    fn step_back() {}
+    let rounds: usize = std::env::var("TEQUILA_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let name = std::env::var("TEQUILA_SCENES").unwrap_or_else(|_| "headphones".to_string());
+    let Some(renderer) = renderer_for(&name) else { return };
+    let salt = salt();
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let cases = [
+        ("nothing else running", 0, false),
+        ("every core busy", cores, false),
+        ("every core busy, below normal", cores, true),
+        ("all but four busy", cores.saturating_sub(4), false),
+        ("half busy", cores / 2, false),
+        ("half busy, below normal", cores / 2, true),
+        ("a quarter busy", cores / 4, false),
+    ];
+    for round in 0..rounds {
+        for i in 0..cases.len() {
+            let (what, threads, below) = cases[(i + round) % cases.len()];
+            let stop = AtomicBool::new(false);
+            let took = std::thread::scope(|scope| {
+                for i in 0..threads {
+                    let stop = &stop;
+                    scope.spawn(move || {
+                        if below {
+                            step_back();
+                        }
+                        let mut x = i as f64 + 1.5;
+                        while !stop.load(Ordering::Relaxed) {
+                            for _ in 0..10_000 {
+                                x = std::hint::black_box((x * 1.000_1).sin() + 1.5);
+                            }
+                        }
+                    });
+                }
+                let took = cold_compile_time_of(&renderer, salt.wrapping_add((round * cases.len() + i) as u32 * 7919), renderer.features);
+                stop.store(true, Ordering::Relaxed);
+                took
+            });
+            eprintln!("{name}, {what} ({threads} threads): {:.2} s", took.as_secs_f64());
+        }
+    }
+}
+
 /// What the parts every variant keeps cost the cold compile: the kernel
 /// with no part (a grey product's), and that with one more piece left out
 /// by editing its source. Run by hand: `cargo test --test compile_time --

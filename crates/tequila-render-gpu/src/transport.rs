@@ -837,7 +837,7 @@ impl Aside {
         let thread = std::thread::Builder::new()
             .name("transport kernel, split".into())
             .spawn(move || {
-                let _split = split_pipelines_kept(&device, &layout, None, &crate::shader::split_source("transport"), kernel, Some(&cache));
+                let _split = split_pipelines_kept(&device, &layout, crate::variants::cold_salt(), &crate::shader::split_source("transport"), kernel, Some(&cache));
             })
             .ok();
         Aside { kernel, take_up: false, ready: std::sync::Arc::new(std::sync::OnceLock::new()), thread: std::sync::Mutex::new(thread) }
@@ -988,7 +988,7 @@ fn kept_pipeline(kept: &CardKept, device: &wgpu::Device, layout: &wgpu::Pipeline
         return pipeline;
     }
     let pipeline_cache = cache.pipeline_cache(device, kernel);
-    let pipeline = build_pipeline(device, layout, None, crate::shader::source("transport"), kernel, pipeline_cache.as_ref());
+    let pipeline = build_pipeline(device, layout, crate::variants::cold_salt(), crate::shader::source("transport"), kernel, pipeline_cache.as_ref());
     cache.keep(kernel, pipeline_cache.as_ref());
     kept.keep(kernel, &pipeline);
     pipeline
@@ -1017,7 +1017,7 @@ fn kept_kernel(kept: &std::sync::Arc<CardKept>, device: &wgpu::Device, layout: &
         let pipeline = kept_pipeline(kept, device, layout, cache, all);
         return (all, Some(pipeline), None, Some(Aside::spawn(kept, device, layout, cache, features, true)));
     }
-    let whole = split_pipelines_kept(device, split_layout, None, &crate::shader::split_source("transport"), all, Some(cache));
+    let whole = split_pipelines_kept(device, split_layout, crate::variants::cold_salt(), &crate::shader::split_source("transport"), all, Some(cache));
     (all, None, Some((all, whole)), Some(Aside::spawn(kept, device, layout, cache, features, true)))
 }
 

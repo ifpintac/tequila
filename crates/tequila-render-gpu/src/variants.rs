@@ -470,6 +470,16 @@ pub struct KernelCache {
     prefix: String,
 }
 
+/// For trying what a machine that has never built the kernels does, without
+/// emptying the driver's cache, which is not Tequila's to empty: with
+/// `TEQUILA_GPU_COLD` set to a number, the kernels built through a
+/// [`KernelCache`] are others, that number in them, and render the same. A
+/// number not used before is a first launch; the same again, the second.
+pub(crate) fn cold_salt() -> Option<u32> {
+    static SALT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *SALT.get_or_init(|| std::env::var("TEQUILA_GPU_COLD").ok().and_then(|n| n.trim().parse().ok()))
+}
+
 impl KernelCache {
     /// The cache in `dir` (made when first written) for the kernels the
     /// device `info` describes builds from this crate's source.
@@ -485,6 +495,9 @@ impl KernelCache {
         let card = hash.0;
         let mut hash = Fnv::default();
         hash.write(crate::shader::split_source("transport").as_bytes());
+        if let Some(salt) = cold_salt() {
+            hash.write(&salt.to_le_bytes());
+        }
         KernelCache { dir: dir.into(), prefix: format!("transport-{card:016x}-{:016x}", hash.0) }
     }
 
