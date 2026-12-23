@@ -1016,8 +1016,9 @@ fn render_loop(shared: Arc<Shared>) {
                 }
                 Ok(_) => {}
             }
-            match crate::profile::time("render: cycles frame", || view.take_frame(&mut state.framebuffer)) {
-                Some(frame) => {
+            match crate::profile::time("render: cycles frame", || view.fetch()) {
+                Some(fetched) => {
+                    let frame = fetched.frame;
                     if cycles_frames == 0 || cycles_noted {
                         say(resting.clone());
                         cycles_noted = false;
@@ -1030,9 +1031,10 @@ fn render_loop(shared: Arc<Shared>) {
                     // The change Cycles was held from while it made this
                     // picture goes in now - the newest camera, if the mouse
                     // has moved on since - so Cycles renders the next picture
-                    // while this one gets Tequila's floor reflection and is
-                    // put up, rather than after. That took 15 ms of a moving
-                    // picture's 50 on the Headphones, with Cycles idle. A
+                    // while this one is laid out, gets Tequila's floor
+                    // reflection and is put up, rather than after. That took
+                    // 15 ms of a moving picture's 50 on the Headphones, with
+                    // Cycles idle, and laying it out first 6 more. A
                     // newer camera alone; anything else goes through the
                     // rebuild at the top of the loop first. Synced again
                     // there, it is already in, and an error here is that
@@ -1053,6 +1055,7 @@ fn render_loop(shared: Arc<Shared>) {
                             continue;
                         }
                     }
+                    crate::profile::time("render: lay out", || view.lay_out(&fetched, &mut state.framebuffer));
                     // The stand-in's picture stays up until the card's has
                     // as many samples - as many as the view takes, at most -
                     // while nothing changes.
@@ -1187,7 +1190,11 @@ fn render_loop(shared: Arc<Shared>) {
                             floors.prepare(state.intersector.as_ref(), key, &state.request.config, !still, &given_up);
                         }
                     }
-                    wait_for_news(&shared, seen_request, seen_style, Duration::from_millis(if view.awaiting_frame() { 3 } else { 15 }));
+                    if view.awaiting_frame() {
+                        a_moment();
+                    } else {
+                        wait_for_news(&shared, seen_request, seen_style, Duration::from_millis(15));
+                    }
                 }
             }
             continue;
@@ -1545,6 +1552,10 @@ const CARD_VIEW_SAMPLES: u32 = 4096;
 /// used to — leaves a gap: a request landing between the check and the wait
 /// sends its wake-up to nobody, and the renderer sleeps the full timeout with
 /// work queued.
+///
+/// `timeout` is the least it waits, and on Windows it can be 16 ms more: a wait
+/// for something ends with the system's clock tick there. Not for a picture
+/// the hand is waiting for ([`a_moment`]).
 fn wait_for_news(shared: &Shared, seen_request: u64, seen_style: u64, timeout: Duration) {
     let guard = shared.wakeup_lock.lock().unwrap();
     let news = shared.request_generation.load(Ordering::Acquire) != seen_request
@@ -1553,6 +1564,13 @@ fn wait_for_news(shared: &Shared, seen_request: u64, seen_style: u64, timeout: D
     if !news {
         let _ = shared.wakeup.wait_timeout(guard, timeout).unwrap();
     }
+}
+
+/// A millisecond, and at most two: what to let go by before looking again for
+/// a picture that is due. A sleep, which Windows ends on time, rather than a
+/// wait: one of 3 ms took 8 there, and one in ten took 16.
+fn a_moment() {
+    std::thread::sleep(Duration::from_millis(1));
 }
 
 /// Whether the render thread has been asked for something since it took
@@ -1858,15 +1876,16 @@ impl Finisher {
             return Ok(None);
         }
         loop {
-            match self.done.recv_timeout(Duration::from_millis(2)) {
+            match self.done.try_recv() {
                 Ok((done, image)) if done == id => return Ok(image),
                 Ok(_) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
                     if abandon() {
                         return Err(());
                     }
+                    a_moment();
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(None),
             }
         }
     }
