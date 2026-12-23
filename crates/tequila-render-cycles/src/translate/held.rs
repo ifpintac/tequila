@@ -45,6 +45,10 @@ use tequila_core::ids::InstanceId;
 use tequila_render_core::scene::{Instance, Mesh, Origin};
 use tequila_render_core::shade::TextureTable;
 
+/// How wide a map Cycles samples a changing environment by: a sun half a
+/// degree across still has a point of it to itself.
+const QUICK_MAP: i32 = 1024;
+
 /// The Cycles objects and shaders of a live session.
 #[derive(Default)]
 pub struct Held {
@@ -66,8 +70,10 @@ pub struct Held {
     /// ground of another size is this one scaled.
     ground: Option<Arc<Mesh>>,
     lamps: lamps::Lamps,
-    /// The world's shader.
-    world: Option<Node>,
+    world: Option<World>,
+    /// Whether the environment is sampled by the quick map
+    /// ([`Held::sample_environment`]).
+    quick: bool,
     /// Whether frames of the scene shown come with the background left out,
     /// for Tequila's to go under them ([`Translation::background_under`]).
     pub background_under: bool,
@@ -203,6 +209,11 @@ impl Plan {
     pub fn repaints(&self) -> bool {
         !self.changed.is_empty() || self.world
     }
+
+    /// Whether the environment, or what is behind the scene, is another.
+    pub fn changes_the_environment(&self) -> bool {
+        self.world
+    }
 }
 
 impl Held {
@@ -218,6 +229,25 @@ impl Held {
             background_under: made.background_under,
             ..Held::default()
         }
+    }
+
+    /// Have the environment sampled by a quick map while it is being
+    /// changed, and by Cycles' own again once the view is not `moving`.
+    ///
+    /// Cycles looks for the environment's bright places in a map of it, made
+    /// again at every change: 4096 across, or as wide as the environment's
+    /// picture where that is wider, which took 0.12 s of each step of a
+    /// slider, and 0.65 s for a picture 8192 across. One 1024 across takes
+    /// 0.01 s. It finds the same light, in up to a quarter more grain for a
+    /// picture with the sun in it, which a moving picture has more of anyway
+    /// and a still one should not.
+    pub fn sample_environment(&mut self, session: &mut Session, changed: bool, moving: bool) -> Result<(), String> {
+        let quick = moving && (changed || self.quick);
+        if let Some(world) = self.world.filter(|_| quick != self.quick) {
+            session.set_int(world.light, "map_resolution", if quick { QUICK_MAP } else { 0 })?;
+            self.quick = quick;
+        }
+        Ok(())
     }
 
     /// Whether the session holds parts the scene it shows does not have.
@@ -792,7 +822,7 @@ mod tests {
             let objects = self.shown.instances.iter().enumerate().map(|(i, instance)| (!instance.light_proxy).then(|| node(i + 1))).collect();
             let meshes = self.shown.instances.iter().enumerate().map(|(i, instance)| instance.shadow_catcher.is_none().then(|| node(500 + i))).collect();
             let shaders = (0..self.shown.materials.len()).map(|i| node(1000 + i)).collect();
-            self.held = Held::of(&self.shown, &Translation { objects, meshes, shaders, world: Some(node(900)), ..Translation::default() });
+            self.held = Held::of(&self.shown, &Translation { objects, meshes, shaders, world: Some(World { shader: node(900), light: node(901) }), ..Translation::default() });
         }
 
         /// What `plan` has made, as nodes no other has.

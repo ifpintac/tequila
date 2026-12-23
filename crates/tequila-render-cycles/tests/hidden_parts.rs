@@ -270,8 +270,8 @@ impl Edited {
 /// scaled, its points a millionth of a metre from a new one's, and one sample
 /// in 25,000 falls on the other side of a shadow's edge. Too few to a pixel
 /// to average out, they are 3e-6 of the picture whatever the samples.
-fn only_grain(live: &mut Live, whole: &mut Live, in_place: &FrameBuffers, after: &FrameBuffers, lamps: usize) -> Result<(), String> {
-    if lamps == 0 {
+fn only_grain(live: &mut Live, whole: &mut Live, in_place: &FrameBuffers, after: &FrameBuffers, may: bool) -> Result<(), String> {
+    if !may {
         return Err("there is no lamp to give it another grain".into());
     }
     let few = seen_apart(in_place, after);
@@ -323,7 +323,7 @@ fn walk(edited: &mut Edited, steps: &[Step]) {
             wrong.push(format!("{what}: {objects} pixels of another object"));
         }
         if off > most {
-            if let Err(why) = only_grain(&mut live, &mut whole, &in_place, &after, new.lights.lights().len()) {
+            if let Err(why) = only_grain(&mut live, &mut whole, &in_place, &after, !new.lights.lights().is_empty()) {
                 wrong.push(format!("{what}: {off:.2e} off, and {why}"));
             }
         }
@@ -478,6 +478,41 @@ fn a_sun_changed_in_place_gives_the_picture_a_translation_does_in_another_grain(
     ]);
 }
 
+/// While an environment is turned Cycles samples it by a quick map
+/// (`Held::sample_environment`): the same picture in another grain, and once
+/// it is still the picture it always was.
+#[test]
+fn an_environment_sampled_quickly_gives_the_same_picture_and_its_own_when_still() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let mut edited = Edited::new(document());
+    let (mut live, mut whole) = (Live::new(), Live::new());
+    let mut old = edited.scene();
+    let most = 1e-5 + apart(&live.translated(&old), &whole.translated(&old)).0 * 2.0;
+    // Turned on in steps, as a slider is, and let go of.
+    for turn in [0.4, 0.8] {
+        Arc::make_mut(&mut edited.environment).set_rotation_y(turn);
+        let new = edited.scene();
+        let plan = live.held.plan(&old, &new).expect("the environment changes in place");
+        live.session.begin_edit();
+        assert_eq!(live.held.rearrange(&mut live.session, &old, &new, &plan, &mut live.images, &view()), Ok(true));
+        live.held.sample_environment(&mut live.session, plan.changes_the_environment(), true).expect("sampled quickly");
+        let quick = live.picture();
+        let after = whole.translated(&new);
+        let (off, _) = apart(&quick, &after);
+        assert!(off > most, "the map is Cycles' own while the environment turns, which is slow ({off:.2e})");
+        only_grain(&mut live, &mut whole, &quick, &after, true).expect("the same picture");
+        old = new;
+    }
+    let after = whole.translated(&old);
+    live.session.begin_edit();
+    live.held.sample_environment(&mut live.session, false, false).expect("sampled as it was");
+    let (off, _) = apart(&live.picture(), &after);
+    assert!(off <= most, "still again, the environment is not sampled as it was: {off:.2e} off");
+}
+
 /// The same over a walk of edits in no order anyone thought of, several of
 /// them often in one step, as they are when Cycles is busy: whatever came
 /// before, the picture is the translated scene's. `TEQUILA_WALK` sets how
@@ -609,7 +644,7 @@ fn a_walk_of_edits_in_place_stays_the_scene_it_should_be() {
         assert!(objects <= WIDTH * HEIGHT / 1000, "step {step}, {said:?}: {objects} pixels of another object");
         if off > most {
             grain += 1;
-            if let Err(why) = only_grain(&mut live, &mut whole, &picture, &after, new.lights.lights().len()) {
+            if let Err(why) = only_grain(&mut live, &mut whole, &picture, &after, !new.lights.lights().is_empty()) {
                 panic!("step {step}, {said:?}: {off:.2e} off the translated scene, and {why}");
             }
         }
