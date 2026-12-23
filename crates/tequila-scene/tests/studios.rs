@@ -606,7 +606,7 @@ fn a_distance_node_measures_how_near_the_other_parts_are() {
         &mut document,
         Command::Import {
             payload: Box::new(ImportPayload {
-                meshes: vec![(meshes[0], tequila_scene::geometry::Mesh::new(ball.positions.clone(), ball.indices.clone()))],
+                meshes: vec![(meshes[0], tequila_scene::geometry::Mesh::new(ball.positions.clone(), ball.indices.clone()).into())],
                 textures: Vec::new(),
                 materials: vec![(materials[0], MaterialDefinition::new("Other", plain.material_type, plain.material().clone()))],
                 nodes: vec![other],

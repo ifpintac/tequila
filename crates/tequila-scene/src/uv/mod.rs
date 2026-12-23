@@ -398,7 +398,7 @@ mod command_tests {
             part.material = Some(if shared_material { keys[0] } else { keys[i] });
             nodes.push(part);
         }
-        let payload = ImportPayload { meshes: vec![(meshes[0], mesh)], textures: Vec::new(), materials, nodes, roots: vec![ids[0]] };
+        let payload = ImportPayload { meshes: vec![(meshes[0], mesh.into())], textures: Vec::new(), materials, nodes, roots: vec![ids[0]] };
         bus.apply(&mut document, Command::Import { payload: Box::new(payload) }).expect("import");
         bus.mark_saved();
         (document, bus, [ids[1], ids[2]], [keys[0], keys[1]])

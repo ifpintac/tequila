@@ -402,7 +402,7 @@ mod tests {
         let sheet = tequila_scene::Mesh::new(vec![vec3(-1.0, -1.0, 1.0), vec3(0.0, -1.0, 1.0), vec3(0.0, 1.0, 1.0), vec3(-1.0, 1.0, 1.0)], vec![0, 1, 2, 0, 2, 3]);
         let (meshes, _, ids) = reserve_keys(&document, 2, 0, 2);
         let payload = ImportPayload {
-            meshes: vec![(meshes[0], cube), (meshes[1], sheet)],
+            meshes: vec![(meshes[0], cube.into()), (meshes[1], sheet.into())],
             textures: Vec::new(),
             materials: Vec::new(),
             nodes: vec![SceneNode::new(ids[0], "Box", NodeKind::Part { mesh: meshes[0] }), SceneNode::new(ids[1], "Sheet", NodeKind::Part { mesh: meshes[1] })],

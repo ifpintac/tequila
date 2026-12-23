@@ -312,7 +312,7 @@ fn shared_meshes_are_instanced() {
             &mut document,
             Command::Import {
                 payload: Box::new(ImportPayload {
-                    meshes: vec![(meshes[0], cube)],
+                    meshes: vec![(meshes[0], cube.into())],
                     textures: Vec::new(),
                     materials: vec![
                         (materials[0], MaterialDefinition::preset("Red", MaterialType::Plastic)),
