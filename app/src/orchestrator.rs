@@ -361,6 +361,10 @@ struct Shared {
     /// put up (see the render thread's loop).
     #[cfg(test)]
     handed_early: AtomicU64,
+    /// How many of a moving view's pictures were denoised as the card drew
+    /// the next ([`hand_over`]).
+    #[cfg(test)]
+    handed_over: AtomicU64,
     /// A test's: the card's Cycles kernels are taken to be still being
     /// built, so the view stands in (`tequila_render_cycles::prepare`).
     #[cfg(test)]
@@ -404,6 +408,8 @@ impl Orchestrator {
             let_go: AtomicBool::new(false),
             #[cfg(test)]
             handed_early: AtomicU64::new(0),
+            #[cfg(test)]
+            handed_over: AtomicU64::new(0),
             #[cfg(test)]
             kernels_building: AtomicBool::new(false),
         });
@@ -758,6 +764,7 @@ fn render_loop(shared: Arc<Shared>) {
                 let engine = made_by(&built.request, cycles.is_some(), built.card);
                 publish(
                     &shared,
+                    &mut finisher,
                     built,
                     style,
                     &display,
@@ -782,6 +789,7 @@ fn render_loop(shared: Arc<Shared>) {
         // a card with memory of its own, two sessions may not fit at all.
         // Showing the Rendered view again starts Cycles again.
         if shared.let_go.swap(false, Ordering::AcqRel) {
+            finisher.settle();
             if cycles.take().is_some() {
                 shared.keeps_cycles.store(false, Ordering::Release);
                 cycles_frames = 0;
@@ -796,6 +804,7 @@ fn render_loop(shared: Arc<Shared>) {
             cycles_away = None;
         }
         if shared.paused.load(Ordering::Acquire) {
+            finisher.settle();
             if let Some(view) = cycles.as_mut() {
                 view.set_paused(true);
             }
@@ -836,7 +845,7 @@ fn render_loop(shared: Arc<Shared>) {
                     (Some(gpu), tequila_scene::render::RenderEngine::CyclesGpu) if on_cycles => Some(gpu.as_ref() as &dyn tequila_denoise::Denoise),
                     _ => cpu_denoiser,
                 };
-                publish(&shared, state, style, &display, &selection, view_denoiser, denoise, made_by(&state.request, on_cycles, state.card));
+                publish(&shared, &mut finisher, state, style, &display, &selection, view_denoiser, denoise, made_by(&state.request, on_cycles, state.card));
                 cycles_clean = denoise && on_cycles;
                 if denoise {
                     cycles_denoised_at = Instant::now();
@@ -974,7 +983,7 @@ fn render_loop(shared: Arc<Shared>) {
                         (Some(gpu), tequila_scene::render::RenderEngine::CyclesGpu) => Some(gpu.as_ref() as &dyn tequila_denoise::Denoise),
                         _ => cpu_denoiser,
                     };
-                    publish(&shared, state, style, &display, &selection, view_denoiser, true, engine);
+                    publish(&shared, &mut finisher, state, style, &display, &selection, view_denoiser, true, engine);
                     cycles_denoised_at = Instant::now();
                 }
             }
@@ -1169,7 +1178,7 @@ fn render_loop(shared: Arc<Shared>) {
                         None => None,
                     };
                     let clean = denoised.is_some();
-                    publish_denoised(&shared, state, style, &display, &selection, denoised, engine, began);
+                    publish_denoised(&shared, &mut finisher, state, style, &display, &selection, denoised, engine, began);
                     cycles_shown = Some((frame.samples, seen_request));
                     if clean {
                         cycles_denoised_at = Instant::now();
@@ -1319,6 +1328,7 @@ fn render_loop(shared: Arc<Shared>) {
             let _publish = Timer::start("render: solid publish");
             publish(
                 &shared,
+                &mut finisher,
                 state,
                 style,
                 &display,
@@ -1472,7 +1482,7 @@ fn render_loop(shared: Arc<Shared>) {
                     continue;
                 };
                 state.clean = denoised.is_some();
-                crate::profile::time("publish: picture", || publish_denoised(&shared, state, style, &display, &selection, denoised, tequila, began));
+                crate::profile::time("publish: picture", || publish_denoised(&shared, &mut finisher, state, style, &display, &selection, denoised, tequila, began));
                 state.card_read = Instant::now();
                 // The smaller sizes the next move and stop will want, made
                 // ready now while the view is still: committing a size's
@@ -1490,6 +1500,23 @@ fn render_loop(shared: Arc<Shared>) {
                     finisher.warm(gpu.clone(), &sizes, settings);
                 }
             } else {
+                // The camera already elsewhere, the card goes on to its next
+                // picture while this one is denoised and put up beside it.
+                // One after the other, the card rested a third of the time,
+                // and ran the slower for it.
+                finisher.settle();
+                let moved_on = shared.request_generation.load(Ordering::Acquire) != seen_request;
+                if AHEAD && denoise && state.card && state.schedule.is_interactive() && moved_on && finisher.idle() {
+                    if let Some(gpu) = gpu_denoiser.as_ref().filter(|gpu| !gpu.is_busy()) {
+                        if hand_over(&shared, &mut finisher, state, style, &display, &selection, gpu.clone(), tequila) {
+                            #[cfg(test)]
+                            shared.handed_over.fetch_add(1, Ordering::AcqRel);
+                            state.card_read = Instant::now();
+                            advance_schedule(state);
+                            continue;
+                        }
+                    }
+                }
                 // On the graphics card where it can: at a Retina viewport's size
                 // 71 ms a frame against 311 ms on the processor (Balanced, an M3
                 // Max), and the processor's cores left to the path tracer. On
@@ -1499,7 +1526,7 @@ fn render_loop(shared: Arc<Shared>) {
                     Some(gpu) if state.request.shading == Shading::Rendered && !gpu.is_busy() => Some(gpu.as_ref() as &dyn tequila_denoise::Denoise),
                     _ => cpu_denoiser,
                 };
-                publish(&shared, state, style, &display, &selection, view_denoiser, denoise, tequila);
+                publish(&shared, &mut finisher, state, style, &display, &selection, view_denoiser, denoise, tequila);
                 state.clean = denoise && view_denoiser.is_some();
                 state.card_read = Instant::now();
             }
@@ -1507,6 +1534,8 @@ fn render_loop(shared: Arc<Shared>) {
 
         advance_schedule(state);
     }
+    // Nothing still denoises on the graphics card as Tequila ends.
+    finisher.settle();
 }
 
 /// Advance the progressive schedule. While the user is interacting the
@@ -1560,6 +1589,11 @@ const GET_AHEAD: Duration = if cfg!(test) { Duration::from_millis(50) } else { D
 /// card at 1920 x 1080, and a denoise.
 const CARD_VIEW_EARLY: Duration = Duration::from_millis(150);
 const CARD_VIEW_LATE: Duration = Duration::from_secs(1);
+
+/// Whether the card draws a moving view's next picture while the last is
+/// denoised ([`hand_over`]). Not on a Mac, where the two share the one card
+/// in another way and it has not been measured.
+const AHEAD: bool = cfg!(not(target_os = "macos"));
 
 /// The most samples the graphics card adds to a still Rendered view: it
 /// rests here, or once every pixel has settled.
@@ -1724,6 +1758,18 @@ fn outline_selection(
     density: f32,
     selected: &[u32],
 ) -> Vec<(u32, [u8; 3])> {
+    outline_parts(pixels, &|i| fb.pixels()[i].first_instance, width, height, density, selected)
+}
+
+/// [`outline_selection`], `part` the instance each pixel shows.
+fn outline_parts(
+    pixels: &mut [u8],
+    part: &dyn Fn(usize) -> u32,
+    width: usize,
+    height: usize,
+    density: f32,
+    selected: &[u32],
+) -> Vec<(u32, [u8; 3])> {
     let mut under = Vec::new();
     if selected.is_empty() || width == 0 || height == 0 {
         return under;
@@ -1736,7 +1782,7 @@ fn outline_selection(
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
     for y in 0..height {
         for x in 0..width {
-            let id = fb.pixel(x, y).first_instance;
+            let id = part(y * width + x);
             if id != u32::MAX && selected.binary_search(&id).is_ok() {
                 mask[y * width + x] = true;
                 x0 = x0.min(x);
@@ -1839,13 +1885,23 @@ struct Finisher {
     jobs: std::sync::mpsc::Sender<FinisherJob>,
     done: std::sync::mpsc::Receiver<(u64, Option<tequila_denoise::DenoisedImage>)>,
     next: u64,
+    /// The last job heard to be done, and the last picture handed over
+    /// ([`Finisher::hand_over`]).
+    heard: u64,
+    handed: u64,
 }
+
+/// What is done with a picture handed over once it is denoised, or as it
+/// was given where the denoiser failed.
+type PutUp = Box<dyn FnOnce(tequila_render_core::framebuffer::DenoiserBuffers, Option<tequila_denoise::DenoisedImage>) + Send>;
 
 struct FinisherJob {
     id: u64,
     denoiser: Arc<dyn tequila_denoise::Denoise>,
     buffers: tequila_render_core::framebuffer::DenoiserBuffers,
     settings: DenoiseSettings,
+    /// Put up by the denoising thread itself, rather than given back.
+    put_up: Option<PutUp>,
 }
 
 impl Finisher {
@@ -1857,14 +1913,56 @@ impl Finisher {
             .spawn(move || {
                 for job in inbox {
                     let b = &job.buffers;
-                    let image = job.denoiser.denoise(b.width, b.height, &b.color, &b.albedo, &b.normal, job.settings).ok();
+                    let denoise = || job.denoiser.denoise(b.width, b.height, &b.color, &b.albedo, &b.normal, job.settings).ok();
+                    let image = match job.put_up {
+                        Some(put_up) => {
+                            let image = crate::profile::time("publish: denoise", denoise);
+                            put_up(job.buffers, image);
+                            None
+                        }
+                        None => denoise(),
+                    };
                     if outbox.send((job.id, image)).is_err() {
                         break;
                     }
                 }
             })
             .expect("failed to spawn the denoising thread");
-        Finisher { jobs, done, next: 0 }
+        Finisher { jobs, done, next: 0, heard: 0, handed: 0 }
+    }
+
+    /// Whether nothing is being denoised, nor waits to be.
+    fn idle(&mut self) -> bool {
+        while let Ok((done, _)) = self.done.try_recv() {
+            self.heard = done;
+        }
+        self.heard == self.next
+    }
+
+    /// `buffers` denoised and then put up by `put_up`, on the denoising
+    /// thread, while this one goes on: a moving view's picture, as the
+    /// graphics card draws the next. Only with nothing before it
+    /// ([`Finisher::idle`]), and whatever puts up another picture, or lets
+    /// go of what this one uses, waits for it first ([`Finisher::settle`]).
+    /// Says whether it was taken: not where the thread is gone.
+    fn hand_over(&mut self, denoiser: Arc<dyn tequila_denoise::Denoise>, buffers: tequila_render_core::framebuffer::DenoiserBuffers, settings: DenoiseSettings, put_up: PutUp) -> bool {
+        self.next += 1;
+        let taken = self.jobs.send(FinisherJob { id: self.next, denoiser, buffers, settings, put_up: Some(put_up) }).is_ok();
+        if taken {
+            self.handed = self.next;
+        }
+        taken
+    }
+
+    /// Wait for the picture handed over last to be up.
+    fn settle(&mut self) {
+        while self.heard < self.handed {
+            match self.done.recv() {
+                Ok((done, _)) => self.heard = done,
+                // The thread is gone: nothing more will come.
+                Err(_) => self.heard = self.handed,
+            }
+        }
     }
 
     /// Have `denoiser` make its filters for these sizes, at `settings`'
@@ -1876,7 +1974,7 @@ impl Finisher {
             let n = width * height * 3;
             let buffers = tequila_render_core::framebuffer::DenoiserBuffers { width, height, color: vec![0.0; n], albedo: vec![0.0; n], normal: vec![0.0; n] };
             let settings = DenoiseSettings { quality: Quality::Fast, ..settings };
-            let _ = self.jobs.send(FinisherJob { id: self.next, denoiser: denoiser.clone(), buffers, settings });
+            let _ = self.jobs.send(FinisherJob { id: self.next, denoiser: denoiser.clone(), buffers, settings, put_up: None });
         }
     }
 
@@ -1892,13 +1990,17 @@ impl Finisher {
     ) -> Result<Option<tequila_denoise::DenoisedImage>, ()> {
         self.next += 1;
         let id = self.next;
-        if self.jobs.send(FinisherJob { id, denoiser, buffers, settings }).is_err() {
+        if self.jobs.send(FinisherJob { id, denoiser, buffers, settings, put_up: None }).is_err() {
             return Ok(None);
         }
         loop {
             match self.done.try_recv() {
-                Ok((done, image)) if done == id => return Ok(image),
-                Ok(_) => {}
+                Ok((done, image)) => {
+                    self.heard = done;
+                    if done == id {
+                        return Ok(image);
+                    }
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     if abandon() {
                         return Err(());
@@ -1914,6 +2016,7 @@ impl Finisher {
 #[allow(clippy::too_many_arguments)]
 fn publish(
     shared: &Arc<Shared>,
+    finisher: &mut Finisher,
     state: &mut Built,
     style: ImageStyle,
     display: &DisplayPipeline,
@@ -1923,6 +2026,8 @@ fn publish(
     engine: tequila_scene::render::RenderEngine,
 ) {
     let began = Instant::now();
+    // The denoiser is free again, and the picture before this one up.
+    finisher.settle();
     // Denoise for display only. §13: "Denoising is applied for display and for
     // output, never into the accumulation buffer." Accumulating a denoised
     // result would poison convergence, and the API here makes that impossible
@@ -1933,13 +2038,14 @@ fn publish(
             denoiser.denoise(buffers.width, buffers.height, &buffers.color, &buffers.albedo, &buffers.normal, settings).ok()
         })
     });
-    publish_denoised(shared, state, style, display, selection, denoised, engine, began);
+    publish_denoised(shared, finisher, state, style, display, selection, denoised, engine, began);
 }
 
 /// [`publish`] with the picture already denoised, or not to be.
 #[allow(clippy::too_many_arguments)]
 fn publish_denoised(
     shared: &Arc<Shared>,
+    finisher: &mut Finisher,
     state: &mut Built,
     style: ImageStyle,
     display: &DisplayPipeline,
@@ -1958,6 +2064,8 @@ fn publish_denoised(
     if width == 0 || height == 0 || state.request.traces_nothing() {
         return;
     }
+    // Never before a picture asked for earlier.
+    finisher.settle();
     let denoised = denoised.filter(|image| image.width == width && image.height == height);
 
     // Gathered first, then developed as one image. The photographic style's
@@ -1988,35 +2096,97 @@ fn publish_denoised(
             *out = color.sanitized();
         }
     });
+    let parts = |i: usize| fb.pixels()[i].first_instance;
+    let picture = Picture::of(state, engine, began);
+    let first = put_up(shared, &picture, style, display, &scene_linear, denoised.is_some(), &parts, selection);
+    state.first_pixel_ms.get_or_insert(first);
+}
+
+/// What goes up with a picture besides its colours, taken from the view it
+/// is of: the view can go on to its next while this one is made ready.
+struct Picture {
+    width: usize,
+    height: usize,
+    samples: u32,
+    converged_fraction: f32,
+    shading: Shading,
+    /// The image's own pixels per point: a Retina screen's for a full-size
+    /// Cycles frame, and one for Tequila's, which traces the points.
+    density: f32,
+    triangles: usize,
+    instances: usize,
+    resolution_divisor: u32,
+    started: Instant,
+    first_pixel_ms: Option<f64>,
+    asked: Instant,
+    engine: tequila_scene::render::RenderEngine,
+    began: Instant,
+}
+
+impl Picture {
+    fn of(state: &Built, engine: tequila_scene::render::RenderEngine, began: Instant) -> Picture {
+        let fb = &state.framebuffer;
+        Picture {
+            width: fb.width,
+            height: fb.height,
+            samples: fb.min_samples(),
+            // Another walk over every pixel, and a question only a progressive
+            // render asks.
+            converged_fraction: match state.request.shading {
+                Shading::Fast => 1.0,
+                Shading::Rendered => fb.converged_fraction(),
+            },
+            shading: state.request.shading,
+            density: (fb.width as f32 * state.request.pixels_per_point / state.request.width.max(1) as f32).max(1.0),
+            triangles: state.intersector.scene().triangle_count(),
+            instances: state.intersector.scene().instances.len(),
+            resolution_divisor: state.schedule.resolution_divisor,
+            started: state.started,
+            first_pixel_ms: state.first_pixel_ms,
+            asked: state.asked,
+            engine,
+            began,
+        }
+    }
+}
+
+/// Develop `scene_linear` and put it up as `picture`'s, `part` the instance
+/// each pixel shows. Gives how long the view's first picture took.
+#[allow(clippy::too_many_arguments)]
+fn put_up(
+    shared: &Shared,
+    picture: &Picture,
+    style: ImageStyle,
+    display: &DisplayPipeline,
+    scene_linear: &[tequila_core::spectrum::Spectrum],
+    denoised: bool,
+    part: &dyn Fn(usize) -> u32,
+    selection: &[u32],
+) -> f64 {
+    let &Picture { width, height, samples, .. } = picture;
     // A fast frame is display-referred already and carries no physical
     // radiance, so it is published through a plain sRGB transform with the
     // grade left at neutral. Running the user's exposure and their filmic
     // curve over it would be applying a photographic look to something that is
     // not a photograph — which is what turned the first version of this mode
     // into flat grey mush.
-    let (style, display) = match state.request.shading {
+    let (style, display) = match picture.shading {
         Shading::Fast => (
             ImageStyle::default(),
             &DisplayPipeline::Builtin(tequila_color::DisplayTransform::Srgb),
         ),
         Shading::Rendered => (style, display),
     };
-    let mut pixels = crate::profile::time("publish: develop", || style.develop_through(width, height, &scene_linear, display));
-    // The image's own pixels per point: a Retina screen's for a full-size
-    // Cycles frame, and one for Tequila's, which traces the points.
-    let density = (width as f32 * state.request.pixels_per_point / state.request.width.max(1) as f32).max(1.0);
-    let under_outline = crate::profile::time("publish: outline", || outline_selection(&mut pixels, fb, width, height, density, selection));
+    let mut pixels = crate::profile::time("publish: develop", || style.develop_through(width, height, scene_linear, display));
+    let under_outline = crate::profile::time("publish: outline", || outline_parts(&mut pixels, part, width, height, picture.density, selection));
 
     crate::view_timing::trace(format_args!(
         "published {width}x{height}{} in {:.1} ms",
-        if denoised.is_some() { " denoised" } else { "" },
-        began.elapsed().as_secs_f64() * 1000.0
+        if denoised { " denoised" } else { "" },
+        picture.began.elapsed().as_secs_f64() * 1000.0
     ));
-    let elapsed = state.started.elapsed().as_secs_f64();
-    if state.first_pixel_ms.is_none() {
-        state.first_pixel_ms = Some(elapsed * 1000.0);
-    }
-    let samples = fb.min_samples();
+    let elapsed = picture.started.elapsed().as_secs_f64();
+    let first = picture.first_pixel_ms.unwrap_or(elapsed * 1000.0);
 
     let mut slot = shared.image.lock().unwrap();
     *slot = DisplayImage {
@@ -2024,27 +2194,22 @@ fn publish_denoised(
         height,
         pixels,
         samples,
-        // Another walk over every pixel, and a question only a progressive
-        // render asks.
-        converged_fraction: match state.request.shading {
-            Shading::Fast => 1.0,
-            Shading::Rendered => fb.converged_fraction(),
-        },
+        converged_fraction: picture.converged_fraction,
         samples_per_second: if elapsed > 0.0 {
             (samples as f64 * (width * height) as f64) / elapsed
         } else {
             0.0
         },
-        triangles: state.intersector.scene().triangle_count(),
-        instances: state.intersector.scene().instances.len(),
-        milliseconds_to_first_pixel: state.first_pixel_ms.unwrap_or(0.0),
-        denoised: denoised.is_some(),
+        triangles: picture.triangles,
+        instances: picture.instances,
+        milliseconds_to_first_pixel: first,
+        denoised,
         elapsed_seconds: elapsed,
-        resolution_divisor: state.schedule.resolution_divisor,
-        shading: state.request.shading,
-        engine,
+        resolution_divisor: picture.resolution_divisor,
+        shading: picture.shading,
+        engine: picture.engine,
         under_outline,
-        asked: Some(state.asked),
+        asked: Some(picture.asked),
     };
     drop(slot);
     shared.image_generation.fetch_add(1, Ordering::Release);
@@ -2052,6 +2217,40 @@ fn publish_denoised(
     if let Some(wake) = waker {
         wake();
     }
+    first
+}
+
+/// Hand `state`'s picture to the denoising thread, to be denoised and put
+/// up there. It takes what it needs with it. Says whether it was taken.
+#[allow(clippy::too_many_arguments)]
+fn hand_over(
+    shared: &Arc<Shared>,
+    finisher: &mut Finisher,
+    state: &Built,
+    style: ImageStyle,
+    display: &DisplayPipeline,
+    selection: &[u32],
+    denoiser: Arc<dyn tequila_denoise::Denoise>,
+    engine: tequila_scene::render::RenderEngine,
+) -> bool {
+    let began = Instant::now();
+    let (buffers, settings) = denoise_input(state);
+    let picture = Picture::of(state, engine, began);
+    let parts: Vec<u32> = if selection.is_empty() { Vec::new() } else { state.framebuffer.pixels().iter().map(|p| p.first_instance).collect() };
+    let (shared, display, selection) = (shared.clone(), display.clone(), selection.to_vec());
+    finisher.hand_over(
+        denoiser,
+        buffers,
+        settings,
+        Box::new(move |given, image| {
+            let colours = image.as_ref().map_or(&given.color, |image| &image.data);
+            let scene_linear: Vec<_> = colours
+                .chunks_exact(3)
+                .map(|c| tequila_core::spectrum::Spectrum::from_rendering_rgb(Vec3 { x: c[0], y: c[1], z: c[2] }).sanitized())
+                .collect();
+            put_up(&shared, &picture, style, &display, &scene_linear, image.is_some(), &|i| parts[i], &selection);
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -2576,6 +2775,65 @@ mod tests {
         assert_eq!(next.data[0], 2.0, "the picture asked for, not the one given up");
     }
 
+    /// A picture handed over to the denoising thread is put up there, while
+    /// the one who handed it over goes on; waited for, it is up. One the
+    /// denoiser fails on goes up as it was given.
+    #[test]
+    fn a_picture_handed_over_is_up_once_waited_for() {
+        struct Slow;
+        impl tequila_denoise::Denoise for Slow {
+            fn denoise(&self, width: usize, height: usize, color: &[f32], _: &[f32], _: &[f32], _: DenoiseSettings) -> Result<tequila_denoise::DenoisedImage, String> {
+                std::thread::sleep(Duration::from_millis(200));
+                if color[0] == 3.0 {
+                    return Err("a test's".into());
+                }
+                Ok(tequila_denoise::DenoisedImage { width, height, data: color.iter().map(|c| c + 10.0).collect() })
+            }
+        }
+        let buffers = |value: f32| tequila_render_core::framebuffer::DenoiserBuffers { width: 2, height: 1, color: vec![value; 6], albedo: vec![0.0; 6], normal: vec![0.0; 6] };
+        let up: Arc<Mutex<Vec<(f32, bool)>>> = Arc::default();
+        let put_up = || -> PutUp {
+            let up = up.clone();
+            Box::new(move |given, image| up.lock().unwrap().push((image.as_ref().map_or(given.color[0], |i| i.data[0]), image.is_some())))
+        };
+        let mut finisher = Finisher::new();
+        assert!(finisher.idle(), "nothing asked of it yet");
+        finisher.settle();
+        let started = Instant::now();
+        finisher.hand_over(Arc::new(Slow), buffers(1.0), DenoiseSettings::default(), put_up());
+        assert!(started.elapsed() < Duration::from_millis(100), "handing over took {:?}", started.elapsed());
+        assert!(!finisher.idle(), "a picture is being denoised");
+        finisher.settle();
+        assert_eq!(*up.lock().unwrap(), [(11.0, true)]);
+        assert!(finisher.idle());
+        // Pictures stay in the order they were asked for, whichever way.
+        finisher.hand_over(Arc::new(Slow), buffers(3.0), DenoiseSettings::default(), put_up());
+        let after = finisher.denoise(Arc::new(Slow), buffers(2.0), DenoiseSettings::default(), &|| false).expect("finished").expect("denoised");
+        assert_eq!(after.data[0], 12.0);
+        assert_eq!(*up.lock().unwrap(), [(11.0, true), (3.0, false)], "the picture handed over first is up first");
+        assert!(finisher.idle());
+        // One given up on is still being denoised: not idle, though no
+        // picture handed over is waited for.
+        assert!(finisher.denoise(Arc::new(Slow), buffers(4.0), DenoiseSettings::default(), &|| true).is_err());
+        assert!(!finisher.idle());
+        let started = Instant::now();
+        finisher.settle();
+        assert!(started.elapsed() < Duration::from_millis(100), "waited {:?} for a picture nobody wants", started.elapsed());
+
+        // The thread gone, with a denoiser that panicked: a picture is not
+        // taken, for whoever has it to put up another way, and nothing waits.
+        struct Broken;
+        impl tequila_denoise::Denoise for Broken {
+            fn denoise(&self, _: usize, _: usize, _: &[f32], _: &[f32], _: &[f32], _: DenoiseSettings) -> Result<tequila_denoise::DenoisedImage, String> {
+                panic!("a test's denoiser")
+            }
+        }
+        assert!(finisher.hand_over(Arc::new(Broken), buffers(5.0), DenoiseSettings::default(), put_up()));
+        finisher.settle();
+        assert!(!finisher.hand_over(Arc::new(Slow), buffers(6.0), DenoiseSettings::default(), put_up()), "taken by a thread that is gone");
+        finisher.settle();
+    }
+
     /// A still Rendered view on Tequila's renderer on the processor keeps
     /// adding samples past 16, where adaptive sampling begins: each picture
     /// it puts up has more than the one before.
@@ -2823,6 +3081,81 @@ mod tests {
         let (a, b) = (mean_level(&card), mean_level(&on_processor));
         println!("the card's view {a:.2} at {} samples, the processor's {b:.2} at {}", card.samples, on_processor.samples);
         assert!((a - b).abs() < 1.5, "the card's view is not the processor's picture: {a:.2} against {b:.2}");
+    }
+
+    /// While the camera moves, the card draws the next picture as the last
+    /// is denoised (`hand_over`): the pictures come in the order their
+    /// cameras were asked for, each denoised, with the selection ringed; the
+    /// camera stopped, the view settles on the picture it has without a
+    /// move before it; and paused, no late picture comes in.
+    #[test]
+    fn a_moving_views_pictures_come_in_order_beside_the_next() {
+        if no_card() || tequila_denoise::GpuDenoiser::shared().is_err() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        let on_card = tequila_scene::render::RenderEngine::TequilaGpu;
+        let mut req = card_request();
+        (req.width, req.height, req.denoise) = (640, 400, true);
+        req.config.adaptive_sampling_threshold = 0.0;
+        let turned = |a: f32| Camera::look_at(Vec3 { x: 4.0 * a.cos(), y: 2.0, z: 4.0 * a.sin() }, Vec3::ZERO, Vec3::Y);
+        let renderer = Orchestrator::new();
+        renderer.set_selection(vec![0]);
+        renderer.submit(req.clone());
+        // The denoiser's filters are made for the moving size too by the
+        // time a still picture has been up a while.
+        pictures_until(&renderer, 120, |i| i.engine == on_card && i.width == 640 && i.samples >= 16);
+        std::thread::sleep(Duration::from_millis(1500));
+        let (started, mut seen, mut moves, mut shown) = (Instant::now(), 0, 0u32, Vec::new());
+        renderer.take_image(&mut seen);
+        req.interacting = true;
+        while shown.len() < 30 {
+            assert!(started.elapsed() < Duration::from_secs(60), "{} pictures of a moving camera in a minute", shown.len());
+            moves += 1;
+            req.camera = turned(moves as f32 * 0.002);
+            req.submitted = Instant::now();
+            renderer.submit(req.clone());
+            shown.extend(renderer.take_image(&mut seen).filter(|i| i.asked.is_some_and(|asked| asked >= started)));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let beside = renderer.shared.handed_over.load(Ordering::Acquire);
+        println!("{} pictures in {:.2} s, {beside} denoised beside the next", shown.len(), started.elapsed().as_secs_f64());
+        assert!(!AHEAD || beside >= 15, "only {beside} of {} pictures were denoised beside the next", shown.len());
+        assert!(shown.windows(2).all(|two| two[0].asked <= two[1].asked), "a picture came in after a later camera's");
+        assert!(shown.iter().all(|i| i.engine == on_card && i.denoised), "a picture of the move was not the card's, denoised");
+        assert!(shown.iter().filter(|i| i.width > 100).all(|i| !i.under_outline.is_empty()), "the selection was not ringed");
+
+        // Paused as it moves: once parked, nothing more comes in.
+        req.camera = turned(1.0);
+        renderer.submit(req.clone());
+        renderer.set_paused(true);
+        while !renderer.shared.parked.load(Ordering::Acquire) {
+            assert!(started.elapsed() < Duration::from_secs(90), "the renderer did not pause");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let up = renderer.shared.image_generation.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(renderer.shared.image_generation.load(Ordering::Acquire), up, "a picture came in after the pause");
+        renderer.set_paused(false);
+
+        // Still again: the same picture as a view that never moved. Kept
+        // from settling at the same moment, both are looked at once their
+        // samples are all in.
+        (req.interacting, req.denoise) = (false, false);
+        req.submitted = Instant::now();
+        renderer.submit(req.clone());
+        let last = req.submitted;
+        let full = |i: &DisplayImage| i.engine == on_card && i.width == 640 && i.samples >= 256;
+        let (moved, _) = pictures_until(&renderer, 120, |i| full(i) && i.asked >= Some(last));
+        drop(renderer);
+        let fresh = Orchestrator::new();
+        fresh.set_selection(vec![0]);
+        fresh.submit(req);
+        let (still, _) = pictures_until(&fresh, 120, full);
+        let (a, b) = (mean_level(&moved), mean_level(&still));
+        println!("after the move {a:.3} at {} samples, without one {b:.3} at {}", moved.samples, still.samples);
+        assert!((a - b).abs() < 0.2, "a move before it changed the still picture: {a:.3} against {b:.3}");
+        assert_eq!(moved.under_outline.len(), still.under_outline.len());
     }
 
     /// Never a silent wait (`docs/07` R4.4): with the card a long while

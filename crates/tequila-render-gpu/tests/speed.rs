@@ -267,6 +267,42 @@ fn what_a_view_call_costs() {
     }
 }
 
+/// What a picture of a turning Rendered view costs (`docs/07` R4.6): one
+/// sample of the scene from a camera a little further round each time, its
+/// sums kept on the card and brought back, `TEQUILA_ROUNDS` (100) times at
+/// each size - 356 x 200 is a window's of 1500 x 900, a quarter each way -
+/// with `TEQUILA_PAUSE` (0) milliseconds between two, as the denoiser takes
+/// them in the application: the milliseconds a call.
+#[test]
+#[ignore]
+fn what_a_moving_picture_costs() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let (scene, mut settings, label) = shot(2);
+    let still = settings.camera.camera_to_world;
+    let rounds = env_or("TEQUILA_ROUNDS", 100usize);
+    let pause = std::time::Duration::from_secs_f64(env_or("TEQUILA_PAUSE", 0.0f64) / 1e3);
+    let renderer = GpuRenderer::new(gpu, &scene);
+    renderer.render_pass(&mut Framebuffer::new(512, 288), &settings, 2);
+    for (width, height) in [(8usize, 8usize), (178, 100), (356, 200), (712, 400)] {
+        let mut kept = tequila_render_gpu::transport::KeptPixels::new();
+        let mut framebuffer = Framebuffer::new(width, height);
+        let mut times = Vec::new();
+        for round in 0..rounds + 10 {
+            settings.camera.camera_to_world = tequila_core::math::Mat4::rotation(tequila_core::math::vec3(0.0, 1.0, 0.0), round as f32 * 0.01) * still;
+            framebuffer.clear();
+            kept.forget();
+            let started = std::time::Instant::now();
+            renderer.render_pass_kept(&mut kept, &mut framebuffer, &settings, 1, true, false);
+            times.push(started.elapsed().as_secs_f64() * 1e3);
+            std::thread::sleep(pause);
+        }
+        // The first few find the card's pace and wake it.
+        let mut times = times.split_off(10);
+        times.sort_by(f64::total_cmp);
+        eprintln!("{label} at {width} x {height}: {:.2} ms a picture, {:.2} for the quickest tenth and {:.2} for the slowest", median(&times), times[times.len() / 10], times[times.len() * 9 / 10]);
+    }
+}
+
 /// What settling pixels saves on the card (`docs/07` R4,
 /// `GpuRenderer::render_pass_settling`): the scene at `TEQUILA_WIDTH` x
 /// `TEQUILA_HEIGHT` (1920 x 1080), `TEQUILA_SAMPLES` (256) samples in calls
