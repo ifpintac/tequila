@@ -238,6 +238,13 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - The still picture after a turn is the same. In a 1920 × 1080 view the new build shows one more picture on the way to the finished one, which so comes up 0.6 s later (29.7 s for 29.1), and Tequila's floor reflection, a sample a picture, ends with 19 samples instead of 18: up to 21 levels of 255 apart in 0.03% of the pixels, nearly all of them in that reflection.
    - What is left of a picture's 24 to 30 ms, by the profile: Cycles' render and copying it back, 6.5 ms of that in memory the driver has not pinned; beside it, Tequila's floor reflection 9 ms and the background 3 to 5.
 
+19. **Memory given back when Tequila closes** (`denoiser-memory-is-given-back`, 2026-12-24, on the Windows laptop). Each session that had shown the Rendered view denoised left about 100 MB taken in Windows, by no process, until the computer was started again. Found when a day of tests had taken 15 GB so. It is as old as the view's denoiser on the card.
+   - OIDN's buffers were made without saying where (`oidnNewBuffer`), and on CUDA it takes managed memory. NVIDIA's driver (621.40) does not give that back when a process ends still holding it, and the view's denoiser is held to the end. Four buffers of a 1920 × 1080 picture are 100 MB. They are in the card's own memory now (`new_buffer` in `tequila-denoise/src/gpu.rs`), on CUDA and HIP.
+   - Left behind by a session of five seconds in Rendered on the Headphones, taking turns: 84 and 102 MB before, -24 to 9 after on Cycles; 104 and 137 before, -3 to 14 after on Tequila's renderer on the card. Windows' own count moves by some 30 MB between two looks.
+   - OIDN alone, without Tequila, does the same: 105 and 113 MB left with managed buffers never released, none with them released or in the card's memory. A frame takes the same 21 ms at 1920 × 1080 and comes out the same to the bit. In the computer's memory (`OIDN_STORAGE_HOST`) it takes 209 ms.
+   - To see it: the committed memory before and after (`GetPerformanceInfo`), four seconds after the process ends. No process shows it, and neither does the card's own count.
+   - Not tried on an AMD card.
+
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
 - Nothing is released until the owner asks.
