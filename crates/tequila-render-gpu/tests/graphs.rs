@@ -803,6 +803,48 @@ fn harness_main(@builtin(global_invocation_id) id: vec3<u32>) {{
     assert_eq!(apart, 0, "the walk in three dimensions is not the general walk's to the bit");
 }
 
+/// Perlin's noise in three dimensions as a pattern in space reads it
+/// (`cy_perlin3`, for speed) is the general one's to the bit, over points
+/// within a cell, on its walls and corners, and as far out as it is used.
+#[test]
+fn the_noise_in_three_dimensions_is_the_general_one() {
+    let Some(h) = harness() else { return };
+    let count = 200_000u32;
+    let kernel = format!(
+        "//#include nodes
+@group(0) @binding(0) var<storage, read> harness_input: array<u32>;
+@group(0) @binding(1) var<storage, read_write> harness_output: array<u32>;
+@compute @workgroup_size(64)
+fn harness_main(@builtin(global_invocation_id) id: vec3<u32>) {{
+    let i = id.x;
+    if (i >= {count}u) {{ return; }}
+    let at = i * 4u;
+    cy_zero = harness_input[at + 3u];
+    let p = vec3<f32>(bitcast<f32>(harness_input[at]), bitcast<f32>(harness_input[at + 1u]), bitcast<f32>(harness_input[at + 2u]));
+    harness_output[i * 2u] = bitcast<u32>(cy_perlin(vec4<f32>(p, 0.0), 3u));
+    harness_output[i * 2u + 1u] = bitcast<u32>(cy_perlin3(p));
+}}
+"
+    );
+    let mut rng = Pcg32::new(13, 5);
+    let mut inputs = Vec::new();
+    for i in 0..count as usize {
+        let reach = [2.0f32, 40.0, 3000.0, 100_000.0][i % 4];
+        for _ in 0..3 {
+            let v = uniform(&mut rng, -reach, reach);
+            // One lane in eight on a wall between two cells.
+            inputs.push(if rng.next_f32() < 0.125 { v.round() } else { v }.to_bits());
+        }
+        inputs.push(0);
+    }
+    let out = h.run_kernel(&tequila_render_gpu::shader::with_includes(&kernel), "harness_main", &inputs, count as usize * 2, (count.div_ceil(64), 1));
+    let apart = out.chunks(2).filter(|v| v[0] != v[1]).count();
+    let lively = out.chunks(2).filter(|v| f32::from_bits(v[0]).abs() > 0.1).count();
+    println!("the noise in three dimensions against the general one: {apart} of {count} apart, {lively} past a tenth");
+    assert!(lively > count as usize / 2, "the noise is noise");
+    assert_eq!(apart, 0, "the noise in three dimensions is not the general one's to the bit");
+}
+
 /// Every point input, through Texture Coordinate, Geometry, Object Info and
 /// Light Path.
 #[test]

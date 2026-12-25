@@ -512,10 +512,73 @@ fn cy_perlin(p: vec4<f32>, dims: u32) -> f32 {
     return v[0];
 }
 
+// hash_uint3, cy_hash_words' of three.
+fn cy_hash_words3(k: vec3<u32>) -> u32 {
+    let init = 0xdeadbeefu + (3u << 2u) + 13u;
+    var a = init + k.x;
+    var b = init + k.y;
+    var c = init + k.z;
+    c ^= b; c -= cy_rot(b, 14u);
+    a ^= c; a -= cy_rot(c, 11u);
+    b ^= a; b -= cy_rot(a, 25u);
+    c ^= b; c -= cy_rot(b, 16u);
+    a ^= c; a -= cy_rot(c, 4u);
+    b ^= a; b -= cy_rot(a, 14u);
+    c ^= b; c -= cy_rot(b, 24u);
+    return c;
+}
+
+// The gradient at the corner `d` of the cell, towards the point.
+fn cy_corner3(cell: vec3<i32>, f: vec3<f32>, d: vec3<i32>) -> f32 {
+    let hash = cy_hash_words3(bitcast<vec3<u32>>(cell + d));
+    let e = f - vec3<f32>(d);
+    let h = hash & 15u;
+    let u = select(e.y, e.x, h < 8u);
+    let v = select(select(e.z, e.x, h == 12u || h == 14u), e.y, h < 4u);
+    return bitcast<f32>(bitcast<u32>(u) ^ ((hash & 1u) << 31u)) + bitcast<f32>(bitcast<u32>(v) ^ ((hash & 2u) << 30u));
+}
+
+// (1 - s) a + s b, as cy_perlin mixes an axis of three dimensions.
+fn cy_mix3(a: f32, b: f32, s: f32) -> f32 {
+    return cy_exact((1.0 - s) * a) + cy_exact(s * b);
+}
+
+// cy_perlin's of three dimensions, to the bit (tests/graphs.rs): what a
+// pattern in space reads, its lanes and corners by constant places and no
+// array kept for the corners, a sixth of the Headphones' render time
+// (docs/07 2.6 item 21).
+fn cy_perlin3(p: vec3<f32>) -> f32 {
+    let fl = floor(p);
+    let f = p - fl;
+    let cell = vec3<i32>(cy_to_i32(fl.x), cy_to_i32(fl.y), cy_to_i32(fl.z));
+    let t = vec3<f32>(cy_fade(f.x), cy_fade(f.y), cy_fade(f.z));
+    var held_y = 0.0;
+    var held_z = 0.0;
+    var v = 0.0;
+    for (var c = 0; c < 4; c++) {
+        let y = c & 1;
+        let z = c >> 1u;
+        v = cy_mix3(cy_corner3(cell, f, vec3<i32>(0, y, z)), cy_corner3(cell, f, vec3<i32>(1, y, z)), t.x);
+        if (y == 0) {
+            held_y = v;
+            continue;
+        }
+        v = cy_mix3(held_y, v, t.y);
+        if (z == 0) {
+            held_z = v;
+        }
+    }
+    return cy_mix3(held_z, v, t.z);
+}
+
 // Signed noise in about [-1, 1] (snoise_1d .. snoise_4d): every lane
 // repeated every 100000, half a cell over from a million out, as Cycles
 // keeps far coordinates precise.
 fn cy_snoise(p: vec4<f32>, dims: u32) -> f32 {
+    // In three dimensions, nearer than where it repeats.
+    if (dims == 3u && all(abs(p.xyz) < vec3<f32>(100000.0))) {
+        return cy_exact(0.9820 * cy_perlin3(p.xyz + vec3<f32>(0.0)));
+    }
     var w = p;
     for (var i = 0u; i < 4u; i++) {
         let x = p[i];
