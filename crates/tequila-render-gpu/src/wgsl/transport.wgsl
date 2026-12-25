@@ -2868,7 +2868,7 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
         if (!medium && (wi.z == 0.0 || (wi.z < 0.0 && !transmissive))) {
             continue;
         }
-        let value = openpbr_eval_selective(bsdf, wo, wi, diffuse, specular);
+        let value = openpbr_eval_selective_given(bsdf, wo, wi, bsdf.into, diffuse, specular);
         if (!medium && all(value == vec3<f32>(0.0))) {
             continue;
         }
@@ -3709,7 +3709,7 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         }
     } else {
         // The bounce (ic:2316-2433).
-        chosen = openpbr_sample_seen(bsdf, wo, sampler_bsdf_direction(s), sampler_bsdf_lobe(s), SEEN_UP_TO, PASSED_FROM);
+        chosen = openpbr_sample_seen(bsdf, wo, bsdf.into, sampler_bsdf_direction(s), sampler_bsdf_lobe(s), SEEN_UP_TO, PASSED_FROM);
         sample = chosen.sample;
     }
     if (!sample.ok || !(sample.pdf > 0.0) || all(sample.f == vec3<f32>(0.0))) {

@@ -241,6 +241,9 @@ struct OpenPbr {
     // Whether `probabilities` holds a choice of lobes: not yet when built
     // for openpbr_aim to choose them.
     chosen: bool,
+    // openpbr_crossing of the `wo` openpbr_aim chose them for, for the
+    // evaluations that follow it.
+    into: vec3<f32>,
 };
 
 // Spectrum::luminance, ACEScg.
@@ -397,7 +400,15 @@ fn openpbr_lobe_albedo(b: OpenPbr, slot: u32, wo: vec3<f32>) -> vec3<f32> {
 
 // A lobe's albedo seen from `wo` where it lives (aim_choosing's and
 // albedo's `seen`): a flake's in its own frame, nought where it faces away.
-fn openpbr_seen_albedo(b: OpenPbr, slot: u32, wo: vec3<f32>) -> vec3<f32> {
+// The coat's and the interface's are in `crossing`, `wo`'s openpbr_crossing
+// with every layer's.
+fn openpbr_seen_albedo(b: OpenPbr, slot: u32, wo: vec3<f32>, crossing: vec3<f32>) -> vec3<f32> {
+    if (slot == LOBE_COAT) {
+        return b.coat.tint * crossing.y;
+    }
+    if (slot == LOBE_SPECULAR) {
+        return b.specular.tint * crossing.z;
+    }
     if (FEATURE_FLAKES && slot == LOBE_FLAKE) {
         let local = to_local(b.flake_frame, wo);
         if (local.z > 0.0) {
@@ -617,10 +628,14 @@ fn openpbr_build(m: GpuMaterial, roughness_floor: f32, to_aim: bool, from_inside
 
     // --- coat
     b.has_coat = m.coat_weight > 1e-4;
+    // The coat's albedo over all directions, and the interface's.
+    var coat_average = 0.0;
+    var specular_average = 0.0;
     if (b.has_coat) {
         b.coat = specular_new(openpbr_rough(m.coat_roughness, roughness_floor), m.coat_ior);
         b.coat.tint = m.coat_color.xyz;
         openpbr_push(&b, LOBE_COAT, vec3<f32>(1.0), m.coat_weight, occlusion);
+        coat_average = specular_hemispherical_albedo(b.coat);
     }
 
     // --- base. Where the point is on a flake, the flake is what the light
@@ -675,6 +690,7 @@ fn openpbr_build(m: GpuMaterial, roughness_floor: f32, to_aim: bool, from_inside
                 b.specular.film = film;
                 b.has_specular = true;
                 specular_scale = specular_weight;
+                specular_average = specular_hemispherical_albedo(b.specular);
                 openpbr_push(&b, LOBE_SPECULAR, base_scale, dielectric * specular_weight, occlusion);
             }
             if (FEATURE_GLASS && transmission_weight > 1e-4) {
@@ -703,7 +719,7 @@ fn openpbr_build(m: GpuMaterial, roughness_floor: f32, to_aim: bool, from_inside
                 let transmission = clamp(m.transmission_color.w, 0.0, 1.0);
                 var reflected = 0.0;
                 if (b.has_specular) {
-                    reflected = specular_hemispherical_albedo(b.specular) * specular_scale;
+                    reflected = specular_average * specular_scale;
                 }
                 let metallic = clamp(metalness, 0.0, 1.0);
                 let under = cy_exact3(substrate * (1.0 - transmission)) + cy_exact3(m.transmission_color.xyz * transmission);
@@ -711,7 +727,7 @@ fn openpbr_build(m: GpuMaterial, roughness_floor: f32, to_aim: bool, from_inside
                 let base = cy_exact3(m.base_color.xyz * metallic) + cy_exact3(returned * (1.0 - metallic));
                 let sits_on = cy_exact3(base * (1.0 - flake)) + cy_exact3(m.flake_color.xyz * flake);
                 let n = max(m.coat_ior, 1.0);
-                let escapes = clamp(cy_div(1.0 - specular_hemispherical_albedo(b.coat), cy_exact(n * n)), 0.0, 1.0);
+                let escapes = clamp(cy_div(1.0 - coat_average, cy_exact(n * n)), 0.0, 1.0);
                 under_coat = openpbr_coat_darkening(escapes, m.coat_weight * m.coat_darkening, sits_on);
             }
             let diffuse_weight = remainder * (1.0 - subsurface);
@@ -750,14 +766,6 @@ fn openpbr_build(m: GpuMaterial, roughness_floor: f32, to_aim: bool, from_inside
     // carries away where the base transmits (its colour, not the tint).
     let transmission = clamp(m.transmission_color.w, 0.0, 1.0);
     let under_interface = clamp(diffuse_albedo * (1.0 - transmission) + spectrum_luminance(m.transmission_color.xyz) * transmission, 0.0, 1.0);
-    var specular_average = 0.0;
-    if (b.has_specular) {
-        specular_average = specular_hemispherical_albedo(b.specular);
-    }
-    var coat_average = 0.0;
-    if (b.has_coat) {
-        coat_average = specular_hemispherical_albedo(b.coat);
-    }
     let interface_albedo = select(0.0, specular_average * specular_scale, b.has_specular);
     let dielectric_response = openpbr_layer_response(interface_albedo, under_interface);
     let metal_response = clamp(spectrum_luminance(m.base_color.xyz), 0.0, 1.0);
@@ -826,16 +834,37 @@ fn openpbr_trapped(down_in: f32, up_in: f32, internal_in: f32, substrate_in: f32
     return down * up / max(1.0 - substrate * internal, 1e-3);
 }
 
+// What each layer over the base does to light crossing it along `w`: the
+// fuzz's transmittance, the coat's albedo and the interface's, each looked
+// up in tables. It is the same for every lobe under the layer, so a
+// direction's is worked out once and handed to every lobe's attenuation
+// (docs/07 2.6 item 21). `every` asks for the layers with none of the
+// stack's lobes under them too, whose own albedos openpbr_aim_choosing reads.
+fn openpbr_crossing(b: OpenPbr, w: vec3<f32>, every: bool) -> vec3<f32> {
+    var c = vec3<f32>(0.0);
+    if (b.has_fuzz && (every || (b.present & ~(1u << LOBE_FUZZ)) != 0u)) {
+        c.x = sheen_transmittance(b.fuzz, w.z);
+    }
+    if (b.has_coat && (every || (b.present & ~((1u << LOBE_FUZZ) | (1u << LOBE_COAT))) != 0u)) {
+        c.y = specular_directional_albedo(b.coat, w);
+    }
+    if (b.has_specular && (every || (b.present & ((1u << LOBE_DIFFUSE) | (1u << LOBE_SUBSURFACE))) != 0u)) {
+        c.z = specular_directional_albedo(b.specular, w);
+    }
+    return c;
+}
+
 // attenuation: how much of the light travelling `wo` in and `wi` out
 // survives the layers above `depth`, each crossed twice. Off the interface
 // each layer sums its own trapped-light series against what is beneath it;
-// off the substrate there is one series for the whole stack.
-fn openpbr_attenuation(b: OpenPbr, depth: u32, wo: vec3<f32>, wi: vec3<f32>) -> f32 {
+// off the substrate there is one series for the whole stack. `into` and
+// `out_of` are the two directions' openpbr_crossing.
+fn openpbr_attenuation(b: OpenPbr, depth: u32, into: vec3<f32>, out_of: vec3<f32>) -> f32 {
     let spreads = depth > DEPTH_BASE;
     var through = 1.0;
     if (depth > DEPTH_FUZZ && b.has_fuzz) {
-        let down = sheen_transmittance(b.fuzz, wo.z);
-        let up = sheen_transmittance(b.fuzz, wi.z);
+        let down = into.x;
+        let up = out_of.x;
         if (spreads) {
             through *= down * up;
         } else {
@@ -843,8 +872,8 @@ fn openpbr_attenuation(b: OpenPbr, depth: u32, wo: vec3<f32>, wi: vec3<f32>) -> 
         }
     }
     if (depth > DEPTH_COAT && b.has_coat) {
-        let down = 1.0 - specular_directional_albedo(b.coat, wo) * b.coat_weight;
-        let up = 1.0 - specular_directional_albedo(b.coat, wi) * b.coat_weight;
+        let down = 1.0 - into.y * b.coat_weight;
+        let up = 1.0 - out_of.y * b.coat_weight;
         if (spreads) {
             // In at `wo`, out at `wi`, shaped by the two crossings; how much
             // gets out at all, after the light the coat turns back, is the
@@ -860,8 +889,8 @@ fn openpbr_attenuation(b: OpenPbr, depth: u32, wo: vec3<f32>, wi: vec3<f32>) -> 
     if (spreads) {
         if (b.has_specular) {
             let scale = b.specular_scale;
-            let down = 1.0 - specular_directional_albedo(b.specular, wo) * scale;
-            let up = 1.0 - specular_directional_albedo(b.specular, wi) * scale;
+            let down = 1.0 - into.z * scale;
+            let up = 1.0 - out_of.z * scale;
             through *= clamp(down, 0.0, 1.0) * clamp(up, 0.0, 1.0);
         }
         // The one series, for the whole stack at once.
@@ -871,12 +900,14 @@ fn openpbr_attenuation(b: OpenPbr, depth: u32, wo: vec3<f32>, wi: vec3<f32>) -> 
 }
 
 fn openpbr_eval(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+    let into = openpbr_crossing(b, wo, false);
+    let out_of = openpbr_crossing(b, wi, false);
     var total = vec3<f32>(0.0);
     for (var slot = 0u; slot < OPENPBR_LOBES; slot++) {
         if (!openpbr_has(b, slot)) {
             continue;
         }
-        let through = openpbr_attenuation(b, openpbr_depth(slot), wo, wi);
+        let through = openpbr_attenuation(b, openpbr_depth(slot), into, out_of);
         total += openpbr_lobe_eval(b, slot, wo, wi) * (b.scales[slot] * (b.weights[slot] * through));
     }
     return total;
@@ -899,6 +930,12 @@ fn openpbr_pdf(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>) -> f32 {
 // still attenuated by every layer over it, whether that layer's own lobe
 // is in or not.
 fn openpbr_eval_selective(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>, diffuse: bool, specular: bool) -> vec3<f32> {
+    return openpbr_eval_selective_given(b, wo, wi, openpbr_crossing(b, wo, false), diffuse, specular);
+}
+
+// openpbr_eval_selective with `wo`'s openpbr_crossing given.
+fn openpbr_eval_selective_given(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>, into: vec3<f32>, diffuse: bool, specular: bool) -> vec3<f32> {
+    let out_of = openpbr_crossing(b, wi, false);
     var total = vec3<f32>(0.0);
     for (var slot = 0u; slot < OPENPBR_LOBES; slot++) {
         if (!openpbr_has(b, slot)) {
@@ -910,7 +947,7 @@ fn openpbr_eval_selective(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>, diffuse: boo
         if ((is_diffuse && !diffuse) || (!is_diffuse && !specular)) {
             continue;
         }
-        let through = openpbr_attenuation(b, openpbr_depth(slot), wo, wi);
+        let through = openpbr_attenuation(b, openpbr_depth(slot), into, out_of);
         total += openpbr_lobe_eval(b, slot, wo, wi) * (b.scales[slot] * (b.weights[slot] * through));
     }
     return total;
@@ -987,12 +1024,14 @@ struct StackValue {
 };
 
 fn openpbr_values(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>) -> StackValue {
+    let into = openpbr_crossing(b, wo, false);
+    let out_of = openpbr_crossing(b, wi, false);
     var v = StackValue(vec3<f32>(0.0), vec3<f32>(0.0));
     for (var slot = 0u; slot < OPENPBR_LOBES; slot++) {
         if (!openpbr_has(b, slot)) {
             continue;
         }
-        let through = openpbr_attenuation(b, openpbr_depth(slot), wo, wi);
+        let through = openpbr_attenuation(b, openpbr_depth(slot), into, out_of);
         let term = openpbr_lobe_eval(b, slot, wo, wi) * (b.scales[slot] * (b.weights[slot] * through));
         v.total += term;
         if (slot != LOBE_DIFFUSE && slot != LOBE_SUBSURFACE) {
@@ -1021,13 +1060,14 @@ struct ReflectionSample {
 // in that direction - or, for a delta lobe, its value through the layers
 // over it divided by the chance of having chosen it.
 fn openpbr_sample_reflection(b: OpenPbr, wo: vec3<f32>, u: vec2<f32>, uc: f32) -> ReflectionSample {
-    return openpbr_sample_seen(b, wo, u, uc, 0.5, 0.8);
+    return openpbr_sample_seen(b, wo, openpbr_crossing(b, wo, false), u, uc, 0.5, 0.8);
 }
 
 // openpbr_sample_reflection, with what the integrator asks of a bounce off a
 // reflection (ReflectionSample's seen and glossy, the density by
-// openpbr_seeing_share's thresholds) from the same evaluation.
-fn openpbr_sample_seen(b: OpenPbr, wo: vec3<f32>, u: vec2<f32>, uc: f32, up_to: f32, passed_from: f32) -> ReflectionSample {
+// openpbr_seeing_share's thresholds) from the same evaluation. `into` is
+// `wo`'s openpbr_crossing.
+fn openpbr_sample_seen(b: OpenPbr, wo: vec3<f32>, into: vec3<f32>, u: vec2<f32>, uc: f32, up_to: f32, passed_from: f32) -> ReflectionSample {
     var none: ReflectionSample;
     none.sample = no_sample();
     none.roughness = -1.0;
@@ -1060,8 +1100,9 @@ fn openpbr_sample_seen(b: OpenPbr, wo: vec3<f32>, u: vec2<f32>, uc: f32, up_to: 
         return none;
     }
     let probability = max(b.probabilities[chosen], 1e-6);
+    let out_of = openpbr_crossing(b, s.wi, false);
     if (s.is_delta) {
-        let through = openpbr_attenuation(b, openpbr_depth(chosen), wo, s.wi);
+        let through = openpbr_attenuation(b, openpbr_depth(chosen), into, out_of);
         let f = s.f * (b.scales[chosen] * (b.weights[chosen] * through / probability));
         return ReflectionSample(LobeSample(true, s.wi, f, 1.0, true, s.is_transmission, s.eta), roughness, 0.0, f, chosen);
     }
@@ -1095,7 +1136,7 @@ fn openpbr_sample_seen(b: OpenPbr, wo: vec3<f32>, u: vec2<f32>, uc: f32, up_to: 
                 }
             }
         }
-        let through = openpbr_attenuation(b, openpbr_depth(slot), wo, s.wi);
+        let through = openpbr_attenuation(b, openpbr_depth(slot), into, out_of);
         let term = raw * (b.scales[slot] * (b.weights[slot] * through));
         value.total += term;
         if (slot != LOBE_DIFFUSE && slot != LOBE_SUBSURFACE) {
@@ -1119,13 +1160,14 @@ fn openpbr_sample(b: OpenPbr, wo: vec3<f32>, u: vec2<f32>, uc: f32) -> LobeSampl
 }
 
 fn openpbr_albedo(b: OpenPbr, wo: vec3<f32>) -> vec3<f32> {
+    let crossing = openpbr_crossing(b, wo, true);
     var total = vec3<f32>(0.0);
     for (var slot = 0u; slot < OPENPBR_LOBES; slot++) {
         if (!openpbr_has(b, slot)) {
             continue;
         }
-        let through = openpbr_attenuation(b, openpbr_depth(slot), wo, wo);
-        total += openpbr_seen_albedo(b, slot, wo) * (b.scales[slot] * (b.weights[slot] * through));
+        let through = openpbr_attenuation(b, openpbr_depth(slot), crossing, crossing);
+        total += openpbr_seen_albedo(b, slot, wo, crossing) * (b.scales[slot] * (b.weights[slot] * through));
     }
     return clamp(total, vec3<f32>(0.0), vec3<f32>(1.0));
 }
@@ -1138,7 +1180,7 @@ struct AimChoice {
 // aim_choosing: each lobe by its albedo towards `wo` through the layers
 // over it, with the same floors; declined seen from behind, with one lobe,
 // or when the estimates come to nothing usable.
-fn openpbr_aim_choosing(b: OpenPbr, wo: vec3<f32>) -> AimChoice {
+fn openpbr_aim_choosing(b: OpenPbr, wo: vec3<f32>, crossing: vec3<f32>) -> AimChoice {
     var choice: AimChoice;
     if (wo.z <= 0.0 || b.count < 2u) {
         return choice;
@@ -1148,8 +1190,8 @@ fn openpbr_aim_choosing(b: OpenPbr, wo: vec3<f32>) -> AimChoice {
         if (!openpbr_has(b, slot)) {
             continue;
         }
-        let through = openpbr_attenuation(b, openpbr_depth(slot), wo, wo);
-        let seen = spectrum_luminance(openpbr_seen_albedo(b, slot, wo));
+        let through = openpbr_attenuation(b, openpbr_depth(slot), crossing, crossing);
+        let seen = spectrum_luminance(openpbr_seen_albedo(b, slot, wo, crossing));
         let least = select(0.0, 0.05, slot == LOBE_COAT || slot == LOBE_SPECULAR || slot == LOBE_SUBSURFACE);
         let p = max(max(seen, least) * through * spectrum_luminance(b.scales[slot]) * b.weights[slot], 1e-4);
         choice.probabilities[slot] = p;
@@ -1170,7 +1212,8 @@ fn openpbr_aim_choosing(b: OpenPbr, wo: vec3<f32>) -> AimChoice {
 // choice after all.
 fn openpbr_aim(b_in: OpenPbr, wo: vec3<f32>) -> OpenPbr {
     var b = b_in;
-    let choice = openpbr_aim_choosing(b, wo);
+    b.into = openpbr_crossing(b, wo, true);
+    let choice = openpbr_aim_choosing(b, wo, b.into);
     if (choice.ok) {
         b.probabilities = choice.probabilities;
     } else if (!b.chosen) {
