@@ -456,6 +456,33 @@ fn a_lamp_or_the_environment_changed_in_place_gives_the_picture_a_translation_do
     ]);
 }
 
+/// A part hidden or deleted while something new comes in is there again once
+/// shown. What is new has the scene's ray-tracing structure built again, and
+/// a Mac's, built without the part and then refitted, never had it back: it
+/// stayed out of the picture (`native/cycles/metal-shown-again.patch`).
+#[test]
+fn a_part_hidden_as_something_new_came_in_is_there_once_shown() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let mut edited = Edited::new(document());
+    walk(&mut edited, &[
+        ("the mirror hidden", |e| e.see(&[MIRROR], false)),
+        ("a softbox added", |e| e.lamp(LightShape::Area { width: 1.0, height: 0.6, disc: false, two_sided: false }, 900.0, |_| {})),
+        ("the mirror shown", |e| e.see(&[MIRROR], true)),
+        ("the body deleted", |e| {
+            let body = e.parts[BODY];
+            e.run(Command::DeleteNodes { nodes: vec![body] })
+        }),
+        ("a part imported", |e| e.import(MaterialDefinition::new("White", MaterialType::Plastic, Material::plastic(Spectrum::ONE * 0.8, 0.4)), 0.3, -0.3, 1.2)),
+        ("that undone, and the delete", |e| {
+            e.undo();
+            e.undo();
+        }),
+    ]);
+}
+
 /// Suns, which Cycles chooses among with the environment: in place they come
 /// after it, and in a translation before, so the grain is another.
 #[test]
