@@ -436,49 +436,111 @@ struct Medium {
 // MediumStack (ic:563): at most four, in the order entered.
 const MAX_MEDIA: u32 = 4u;
 
+// A field of the four entries to a vector, an entry a lane of each, not an
+// array of Medium: what is read by a place found at run time in an array
+// the driver keeps in the thread's memory, and it copied the whole array
+// there wherever the stack is handed on, a sixth of the palma's render time
+// (docs/07 2.6 item 21).
 struct Media {
-    media: array<Medium, 4>,
+    solid: vec4<u32>,
+    material: vec4<u32>,
+    priority: vec4<f32>,
+    ior: vec4<f32>,
+    doorway: vec4<bool>,
+    albedo_r: vec4<f32>,
+    albedo_g: vec4<f32>,
+    albedo_b: vec4<f32>,
     len: u32,
 };
 
-fn media_position(m: Media, solid: u32) -> u32 {
-    for (var i = 0u; i < m.len; i++) {
-        if (m.media[i].solid == solid) {
-            return i;
-        }
+// The lanes in order; and the one lane `at`.
+const MEDIA_LANES: vec4<u32> = vec4<u32>(0u, 1u, 2u, 3u);
+
+fn media_lane(at: u32) -> vec4<bool> {
+    return MEDIA_LANES == vec4<u32>(at);
+}
+
+fn media_pick(v: vec4<f32>, at: u32) -> f32 {
+    return select(select(v.x, v.y, at == 1u), select(v.z, v.w, at == 3u), at >= 2u);
+}
+
+fn media_pick_u(v: vec4<u32>, at: u32) -> u32 {
+    return select(select(v.x, v.y, at == 1u), select(v.z, v.w, at == 3u), at >= 2u);
+}
+
+// The entry at `at`. Its doorway and its walk's albedo are a subsurface
+// walk's alone.
+fn media_at(m: Media, at: u32) -> Medium {
+    var out: Medium;
+    out.solid = media_pick_u(m.solid, at);
+    out.material = media_pick_u(m.material, at);
+    out.priority = media_pick(m.priority, at);
+    out.ior = media_pick(m.ior, at);
+    if (FEATURE_SUBSURFACE) {
+        out.doorway = any(m.doorway & media_lane(at));
+        out.albedo = vec3<f32>(media_pick(m.albedo_r, at), media_pick(m.albedo_g, at), media_pick(m.albedo_b, at));
     }
-    return NO_MEDIUM;
+    return out;
+}
+
+// One more, on top; the caller sees that there is room.
+fn media_push(m: ptr<function, Media>, medium: Medium) {
+    let lane = media_lane((*m).len);
+    (*m).solid = select((*m).solid, vec4<u32>(medium.solid), lane);
+    (*m).material = select((*m).material, vec4<u32>(medium.material), lane);
+    (*m).priority = select((*m).priority, vec4<f32>(medium.priority), lane);
+    (*m).ior = select((*m).ior, vec4<f32>(medium.ior), lane);
+    if (FEATURE_SUBSURFACE) {
+        (*m).doorway = select((*m).doorway, vec4<bool>(medium.doorway), lane);
+        (*m).albedo_r = select((*m).albedo_r, vec4<f32>(medium.albedo.x), lane);
+        (*m).albedo_g = select((*m).albedo_g, vec4<f32>(medium.albedo.y), lane);
+        (*m).albedo_b = select((*m).albedo_b, vec4<f32>(medium.albedo.z), lane);
+    }
+    (*m).len += 1u;
+}
+
+// The entry of `solid`, the first of them.
+fn media_position(m: Media, solid: u32) -> u32 {
+    let held = (m.solid == vec4<u32>(solid)) & (MEDIA_LANES < vec4<u32>(m.len));
+    return select(select(select(select(NO_MEDIUM, 3u, held.w), 2u, held.z), 1u, held.y), 0u, held.x);
 }
 
 // MediumStack::top: the medium present, the highest priority, ties to the
 // later entry; leaving out the entry at `skip`.
 fn media_top(m: Media, skip: u32) -> u32 {
-    var best = NO_MEDIUM;
-    for (var i = 0u; i < m.len; i++) {
-        if (i != skip && (best == NO_MEDIUM || m.media[i].priority >= m.media[best].priority)) {
-            best = i;
-        }
+    let there = (MEDIA_LANES < vec4<u32>(m.len)) & (MEDIA_LANES != vec4<u32>(skip));
+    var best = select(NO_MEDIUM, 0u, there.x);
+    var most = m.priority.x;
+    if (there.y && (best == NO_MEDIUM || m.priority.y >= most)) {
+        best = 1u;
+        most = m.priority.y;
+    }
+    if (there.z && (best == NO_MEDIUM || m.priority.z >= most)) {
+        best = 2u;
+        most = m.priority.z;
+    }
+    if (there.w && (best == NO_MEDIUM || m.priority.w >= most)) {
+        best = 3u;
     }
     return best;
 }
 
 fn media_solid(m: Media, at: u32) -> u32 {
-    if (at == NO_MEDIUM) {
-        return NO_SOLID;
-    }
-    return m.media[at].solid;
+    return select(media_pick_u(m.solid, at), NO_SOLID, at == NO_MEDIUM);
 }
 
 // MediumStack::beyond: the medium present on the far side of a surface of
 // `solid`, whose priority is `priority`.
 fn media_beyond(m: Media, solid: u32, priority: f32) -> u32 {
     let at = media_position(m, solid);
+    // Without that surface's own medium where the path is in it, else the
+    // medium present (`at` is then NO_MEDIUM, which leaves none out).
+    let top = media_top(m, at);
     if (at != NO_MEDIUM) {
-        return media_solid(m, media_top(m, at));
+        return media_solid(m, top);
     }
-    let top = media_top(m, NO_MEDIUM);
-    if (top != NO_MEDIUM && m.media[top].priority > priority) {
-        return m.media[top].solid;
+    if (top != NO_MEDIUM && media_pick(m.priority, top) > priority) {
+        return media_pick_u(m.solid, top);
     }
     return solid;
 }
@@ -490,10 +552,7 @@ fn media_ior_of(m: Media, solid: u32, entering: f32) -> f32 {
         return 1.0;
     }
     let at = media_position(m, solid);
-    if (at != NO_MEDIUM) {
-        return m.media[at].ior;
-    }
-    return entering;
+    return select(entering, media_pick(m.ior, at), at != NO_MEDIUM);
 }
 
 // MediumStack::cross_with: crossing a surface of `solid` leaves it if the
@@ -510,13 +569,21 @@ fn media_cross(m: ptr<function, Media>, solid: u32, priority: f32, ior: f32, mat
 fn media_cross_walk(m: ptr<function, Media>, solid: u32, priority: f32, ior: f32, material: u32, doorway: bool, albedo: vec3<f32>) {
     let at = media_position(*m, solid);
     if (at != NO_MEDIUM) {
-        for (var j = at; j + 1u < (*m).len; j++) {
-            (*m).media[j] = (*m).media[j + 1u];
+        // Those above it moved down one.
+        let stay = MEDIA_LANES < vec4<u32>(at);
+        (*m).solid = select((*m).solid.yzww, (*m).solid, stay);
+        (*m).material = select((*m).material.yzww, (*m).material, stay);
+        (*m).priority = select((*m).priority.yzww, (*m).priority, stay);
+        (*m).ior = select((*m).ior.yzww, (*m).ior, stay);
+        if (FEATURE_SUBSURFACE) {
+            (*m).doorway = select((*m).doorway.yzww, (*m).doorway, stay);
+            (*m).albedo_r = select((*m).albedo_r.yzww, (*m).albedo_r, stay);
+            (*m).albedo_g = select((*m).albedo_g.yzww, (*m).albedo_g, stay);
+            (*m).albedo_b = select((*m).albedo_b.yzww, (*m).albedo_b, stay);
         }
         (*m).len -= 1u;
     } else if ((*m).len < MAX_MEDIA) {
-        (*m).media[(*m).len] = Medium(solid, priority, ior, material, doorway, albedo);
-        (*m).len += 1u;
+        media_push(m, Medium(solid, priority, ior, material, doorway, albedo));
     }
 }
 
@@ -524,7 +591,7 @@ fn media_cross_walk(m: ptr<function, Media>, solid: u32, priority: f32, ior: f32
 // surface, the medium present.
 fn media_walking_in(m: Media, solid: u32) -> bool {
     let top = media_top(m, NO_MEDIUM);
-    return top != NO_MEDIUM && m.media[top].doorway && m.media[top].solid == solid;
+    return top != NO_MEDIUM && any(m.doorway & media_lane(top)) && media_pick_u(m.solid, top) == solid;
 }
 
 // ---- Media that scatter (ic:338-512, 967-1256, 4112-4273) -----------------
@@ -1621,13 +1688,16 @@ fn walk_ray(w: Walk) -> WalkEnd {
     } else if (FEATURE_PASSES_PARTS && mode == WALK_NEARNESS) {
         out.through = vec3<f32>(1.0 - through.x);
     } else if (FEATURE_GLASS && mode == WALK_MEDIA) {
+        // Through a local: naga's SPIR-V writer cannot pass a pointer to a
+        // member.
+        var inside = out.media;
         for (var j = 0u; j < used; j++) {
             if ((counts[j] & 1u) == 1u) {
                 let m = scene_materials[materials[j]];
-                out.media.media[out.media.len] = Medium(solids[j], m.medium_priority, m.base_ior, materials[j], false, vec3<f32>(0.0));
-                out.media.len += 1u;
+                media_push(&inside, Medium(solids[j], m.medium_priority, m.base_ior, materials[j], false, vec3<f32>(0.0)));
             }
         }
+        out.media = inside;
     }
     return out;
 }
@@ -2635,6 +2705,22 @@ struct LightSampleAt {
     u_lamp: vec2<f32>,
     u_glow_pick: f32,
     u_glow: vec2<f32>,
+};
+
+// What a collision in a medium leaves for its light sample, of the above:
+// kept over the turns to the one place it is taken, where the whole of a
+// LightSampleAt, a surface's stack in it, was kept by every path.
+struct Struck {
+    position: vec3<f32>,
+    wo: vec3<f32>,
+    instance: u32,
+    throughput: vec3<f32>,
+    ceiling: f32,
+    sigma: vec3<f32>,
+    g: f32,
+    u_sky: vec2<f32>,
+    choice: LampChoice,
+    u_lamp: vec2<f32>,
 };
 
 // The light samples' sum, and each source's apart - the sky's, the lamp's,
@@ -4123,7 +4209,8 @@ struct FloorSeen {
     bounce: u32,
     behind: vec3<f32>,
     caught: Caught,
-    catcher: GpuCatcher,
+    // The catcher's place in scene_catchers.
+    catcher: u32,
     normal: vec3<f32>,
     view: vec3<f32>,
     rise: f32,
@@ -4145,7 +4232,7 @@ struct FloorSeen {
 // strength, by nearness, fading by the height of what it met first,
 // weakened by Fresnel.
 fn reflected_share(floor: FloorSeen, escaped: bool, depth: f32) -> f32 {
-    let c = floor.catcher;
+    let c = scene_catchers[floor.catcher];
     if (escaped) {
         return -1.0;
     }
@@ -4519,9 +4606,8 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
         var seg_chance = vec3<f32>(0.0);
         var seg_depth = 0.0;
         var seg_pre_s: Sampler;
-        // The light sample of the vertex the segment ends at, or of a
-        // collision in a medium (`colliding`): direct_light's one call.
-        var light: LightSampleAt;
+        // A collision in a medium whose light is to be sampled (`colliding`).
+        var struck: Struck;
         var colliding = false;
         // The floor's mirror ray while its nearness is walked: its way, how
         // squarely it leaves the floor and the nearness.
@@ -4657,7 +4743,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 var reach = 3.0e38;
                 if (FEATURE_SCATTERING || FEATURE_SUBSURFACE) {
                     let top = media_top(st.media, NO_MEDIUM);
-                    if (top != NO_MEDIUM && medium_scatters(st.media.media[top])) {
+                    if (top != NO_MEDIUM && medium_scatters(media_at(st.media, top))) {
                         seg_short = !st.seen.valid && !(FEATURE_CUTAWAYS && frame.cutters != 0u);
                         seg_pre_s = s;
                         if (seg_short) {
@@ -4666,12 +4752,12 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                 break;
                             }
                         }
-                        let walk = medium_scattering(st.media.media[top]);
+                        let walk = medium_scattering(media_at(st.media, top));
                         // Guided, on the walk the path came in on: its
                         // flight stretched as its last turn says, and its
                         // first flight looking further, for the surface
                         // opposite the one it came in by.
-                        let guiding = FEATURE_SUBSURFACE && st.guide.solid != NO_WALK && st.guide.solid == st.media.media[top].solid;
+                        let guiding = FEATURE_SUBSURFACE && st.guide.solid != NO_WALK && st.guide.solid == media_solid(st.media, top);
                         var stretch = 1.0;
                         if (guiding) {
                             stretch = md_guide_stretch(st.guide);
@@ -4790,8 +4876,8 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     if (seg_drawn && open && !seg_short) {
                         s = seg_pre_s;
                     }
-                    if (top != NO_MEDIUM && medium_scatters(st.media.media[top]) && (!open || seg_short)) {
-                        let medium = st.media.media[top];
+                    if (top != NO_MEDIUM && medium_scatters(media_at(st.media, top)) && (!open || seg_short)) {
+                        let medium = media_at(st.media, top);
                         if (!seg_short) {
                             st.walk_steps += 1u;
                             if (st.walk_steps > MAX_WALK_STEPS) {
@@ -4861,25 +4947,23 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                 // draws them - the sky's, the lamp's choice
                                 // by power and the lamp's where it lights
                                 // the medium's part.
-                                light.wanted = true;
-                                light.u_sky = sampler_light_sample(&s);
-                                light.choice.ok = false;
+                                colliding = true;
+                                struck.u_sky = sampler_light_sample(&s);
+                                struck.choice.ok = false;
                                 if (FEATURE_LAMPS && frame.light_count > 0u) {
                                     let choice = lamps_select(frame.light_count, sampler_light_select(&s));
-                                    light.choice = choice;
+                                    struck.choice = choice;
                                     if (choice.ok && lamp_lights(scene_lights[choice.index], medium.solid)) {
-                                        light.u_lamp = sampler_light_sample(&s);
+                                        struck.u_lamp = sampler_light_sample(&s);
                                     }
                                 }
-                                light.medium = true;
-                                light.surf.position = at;
-                                light.wo = st.direction;
-                                light.instance = medium.solid;
-                                light.facing = vec3<f32>(0.0);
-                                light.throughput = st.throughput;
-                                light.ceiling = light_ceiling(st.specular_chain, st.bounce, st.roulette);
-                                light.sigma = walk.sigma;
-                                light.g = walk.g;
+                                struck.position = at;
+                                struck.wo = st.direction;
+                                struck.instance = medium.solid;
+                                struck.throughput = st.throughput;
+                                struck.ceiling = light_ceiling(st.specular_chain, st.bounce, st.roulette);
+                                struck.sigma = walk.sigma;
+                                struck.g = walk.g;
                                 st.lit_from = medium.solid;
                                 st.sky_facing = vec3<f32>(0.0);
                             }
@@ -4916,8 +5000,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                             st.through_glass = GLASS_SOLID;
                             st.seen.valid = false;
                             ended = false;
-                            if (light.wanted) {
-                                colliding = true;
+                            if (colliding) {
                                 cut_next = hit_next;
                                 at_i = 0u;
                                 at_step = 0u;
@@ -5040,7 +5123,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     if (at_step == 2u) {
                         share = clamp(share, 0.0, 1.0);
                         let caught = Caught(lerp3(floor.behind, c.shadow_color.xyz, share), share);
-                        floor = FloorSeen(st.radiance, st.throughput, st.rad4, st.tp4, st.alone, st.bounce, floor.behind, caught, c, normal, view, 0.0, 1.0, !st.reflected, st.aov_set, st.aov_albedo, st.aov_normal, raw.shading);
+                        floor = FloorSeen(st.radiance, st.throughput, st.rad4, st.tp4, st.alone, st.bounce, floor.behind, caught, inst.catcher, normal, view, 0.0, 1.0, !st.reflected, st.aov_set, st.aov_albedo, st.aov_normal, raw.shading);
                         on_floor = true;
                         at_step = 8u;
                         // What the product sends onto the floor (#171,
@@ -5187,14 +5270,14 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 // Beer-Lambert across the segment just travelled, in the medium
                 // present (ic:1527-1556): only between two surfaces.
                 let top = media_top(st.media, NO_MEDIUM);
-                if (FEATURE_GLASS && top != NO_MEDIUM && !(FEATURE_SUBSURFACE && st.media.media[top].doorway)) {
-                    let medium = scene_materials[st.media.media[top].material];
+                if (FEATURE_GLASS && top != NO_MEDIUM && !(FEATURE_SUBSURFACE && media_at(st.media, top).doorway)) {
+                    let medium = scene_materials[media_at(st.media, top).material];
                     if ((medium.glass & GLASS_VOLUME) != 0u) {
                         // What the medium gives off along the way, a lit
                         // light guide's glow, before what it absorbs of the
                         // rest; times the square of its index, as light born
                         // inside a denser medium leaves it (ic:1527-1545).
-                        let ior = st.media.media[top].ior;
+                        let ior = media_at(st.media, top).ior;
                         let glow = emitted_over(medium, hit.t) * max(ior * ior, 1.0);
                         if (any(glow != vec3<f32>(0.0)) && !(FEATURE_SPECTRAL && spectral_on)) {
                             let found_at = select(st.bounce - 1u, 0u, st.bounce == 0u);
@@ -5444,8 +5527,21 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             // shadow rays itself (walk_ray).
             var off: SplitOff;
             var shaded = SHADE_ON;
-            if (!colliding) {
-                light.wanted = false;
+            var light: LightSampleAt;
+            if (colliding) {
+                light.wanted = true;
+                light.medium = true;
+                light.surf.position = struck.position;
+                light.wo = struck.wo;
+                light.instance = struck.instance;
+                light.throughput = struck.throughput;
+                light.ceiling = struck.ceiling;
+                light.sigma = struck.sigma;
+                light.g = struck.g;
+                light.u_sky = struck.u_sky;
+                light.choice = struck.choice;
+                light.u_lamp = struck.u_lamp;
+            } else {
                 shaded = shade_vertex(&st, &s, seg_hit, seg_surf, material, &off, &light);
             }
             if (light.wanted) {

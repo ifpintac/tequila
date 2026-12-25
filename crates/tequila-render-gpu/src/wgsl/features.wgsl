@@ -49,6 +49,9 @@ override FEATURE_LAMPS: bool = true;
 override FEATURE_FLOOR: bool = true;
 // The material programs.
 override FEATURE_PROGRAMS: bool = true;
+// A program's height bump: its two runs more a step along the surface
+// (program.wgsl's prog_shade).
+override FEATURE_BUMPS: bool = true;
 // Which of the interpreter's instructions the programs hold, a bit each by
 // opcode (program.wgsl's prog_holds): an arm of prog_run that no program
 // holds is left out.

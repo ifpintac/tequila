@@ -48,7 +48,7 @@ const GROUPS: &[(u32, &str, bool)] = &[
     (4, "reflecting", true),
     (8, "FEATURE_CUT_PROGRAMS && (frame.glass_flags & SCENE_CUT_PROGRAMS) != 0u", true),
     (16, "walking", false),
-    (32, "light.wanted || colliding", false),
+    (32, "colliding", false),
     (64, "phase == PH_BEVEL", false),
     (128, "phase >= PH_HIT", false),
     (512, "seg_drawn", false),
@@ -76,11 +76,6 @@ const OPTIONAL: &[(&str, &str, &str, &str)] = &[
     // The denoiser's guides, once the path has them.
     ("PathState", "aov_albedo", "v.aov_set", "v.aov_albedo = vec3<f32>(0.0);"),
     ("PathState", "aov_normal", "v.aov_set", "v.aov_normal = vec3<f32>(0.0);"),
-    // A lane carries a light sample only of a collision in a medium (a
-    // surface's is set up and taken at its vertex, in the shade): its lobes
-    // and frame are a surface's.
-    ("LightSampleAt", "bsdf", "!v.medium", ""),
-    ("LightSampleAt", "f", "!v.medium", ""),
     // What only a cutter's cap keeps in a hit.
     ("RayIntersection", "geometry_index", "v.primitive_index == CAP_PRIMITIVE", ""),
     ("RayIntersection", "object_to_world", "v.primitive_index == CAP_PRIMITIVE", ""),
@@ -164,7 +159,9 @@ const KEPT: &[(Scope, &str, &str, u32)] = &[
     (Scope::Segment, "seg_rounded", "vec3<f32>", 0),
     (Scope::Segment, "seg_turn", "bool", 0),
     (Scope::Segment, "w", "Walk", 16),
-    (Scope::Vertex, "light", "LightSampleAt", 32),
+    // A light sample's only where a collision in a medium asked for it: a
+    // surface's is set up and taken at its vertex, in the shade.
+    (Scope::Vertex, "struck", "Struck", 32),
     (Scope::Segment, "bevel_at", "BevelAt", 64),
     (Scope::Vertex, "material", "ProgShaded", 128),
     (Scope::Segment, "seg_pre_s", "Sampler", 512),

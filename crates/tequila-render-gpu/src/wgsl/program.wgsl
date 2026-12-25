@@ -296,10 +296,34 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
         prog_operands = pc + 2u;
         // No instruction has 128 operands: zero, which the compiler cannot know.
         cy_zero = head & 0x80000000u;
-        var a: array<vec4<f32>, 10>;
+        // Ten variables, not an array: the driver keeps an array written by a
+        // place found at run time in the thread's memory, not its registers
+        // (docs/07 2.6 item 21).
+        var a0: vec4<f32>;
+        var a1: vec4<f32>;
+        var a2: vec4<f32>;
+        var a3: vec4<f32>;
+        var a4: vec4<f32>;
+        var a5: vec4<f32>;
+        var a6: vec4<f32>;
+        var a7: vec4<f32>;
+        var a8: vec4<f32>;
+        var a9: vec4<f32>;
         let count = min(head >> 24u, 10u);
         for (var k = 0u; k < count; k++) {
-            a[k] = prog_value(program_words[prog_operands + k]);
+            let v = prog_value(program_words[prog_operands + k]);
+            switch k {
+                case 0u: { a0 = v; }
+                case 1u: { a1 = v; }
+                case 2u: { a2 = v; }
+                case 3u: { a3 = v; }
+                case 4u: { a4 = v; }
+                case 5u: { a5 = v; }
+                case 6u: { a6 = v; }
+                case 7u: { a7 = v; }
+                case 8u: { a8 = v; }
+                default: { a9 = v; }
+            }
         }
         var out = vec4<f32>(0.0);
         var out2 = vec4<f32>(0.0);
@@ -318,8 +342,8 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
                 // the first, and the arctangents (the processor's atanf is
                 // the arctangent over 1), below; the rest cy_math's.
                 let op = settings & 0xFFu;
-                let x = a[0].x;
-                let k = a[1].x;
+                let x = a0.x;
+                let k = a1.x;
                 if (op == 5u && x >= 1.17549435e-38 && x <= 1.0 && k >= 1.0 && k <= 3.4e38) {
                     power = vec2<f32>(x, k);
                     wants_power = true;
@@ -327,74 +351,74 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
                     angle = vec2<f32>(x, select(1.0, k, op == 35u));
                     wants_angle = true;
                 } else {
-                    out = vec4<f32>(cy_math(op, x, k, a[2].x));
+                    out = vec4<f32>(cy_math(op, x, k, a2.x));
                 }
                 clamps = (settings & 0x100u) != 0u;
             } }
-            case 3u: { if (prog_holds(3u)) { out = cy_vector_math(settings, a[0].xyz, a[1].xyz, a[2].xyz, a[3].x); } }
-            case 4u: { if (prog_holds(4u)) { out = vec4<f32>(cy_map_range(settings, a[0].x, a[1].x, a[2].x, a[3].x, a[4].x, a[5].x)); } }
-            case 5u: { if (prog_holds(5u)) { out = cy_mix_node(settings, a[0].x, a[1], a[2]); } }
+            case 3u: { if (prog_holds(3u)) { out = cy_vector_math(settings, a0.xyz, a1.xyz, a2.xyz, a3.x); } }
+            case 4u: { if (prog_holds(4u)) { out = vec4<f32>(cy_map_range(settings, a0.x, a1.x, a2.x, a3.x, a4.x, a5.x)); } }
+            case 5u: { if (prog_holds(5u)) { out = cy_mix_node(settings, a0.x, a1, a2); } }
             case 6u: { if (prog_holds(6u)) {
-                out = cy_noise_node(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].x, a[6].x, a[7].x, a[8].x);
+                out = cy_noise_node(settings, a0.xyz, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, a7.x, a8.x);
             } }
             case 7u: { if (prog_holds(7u)) {
-                let cells = cy_voronoi_node(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].x, a[6].x, a[7].x, a[8].x);
+                let cells = cy_voronoi_node(settings, a0.xyz, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, a7.x, a8.x);
                 out = cells.a;
                 out2 = cells.b;
             } }
-            case 8u: { if (prog_holds(8u)) { out = cy_white_noise_node(settings, a[0].xyz, a[1].x); } }
-            case 9u: { if (prog_holds(9u)) { out = vec4<f32>(cy_mapping_node(settings, a[0].xyz, a[1].xyz, a[2].xyz, a[3].xyz), 0.0); } }
-            case 10u: { if (prog_holds(10u)) { out = vec4<f32>(a[0].x, a[1].x, a[2].x, 0.0); } }
-            case 11u: { if (prog_holds(11u)) { out = vec4<f32>(cy_separate_color(settings, a[0].xyz), 0.0); } }
-            case 12u: { if (prog_holds(12u)) { out = vec4<f32>(prog_gradient(settings, a[0].x), 0.0); } }
-            case 13u: { if (prog_holds(13u)) { out = prog_legacy(settings, a); } }
+            case 8u: { if (prog_holds(8u)) { out = cy_white_noise_node(settings, a0.xyz, a1.x); } }
+            case 9u: { if (prog_holds(9u)) { out = vec4<f32>(cy_mapping_node(settings, a0.xyz, a1.xyz, a2.xyz, a3.xyz), 0.0); } }
+            case 10u: { if (prog_holds(10u)) { out = vec4<f32>(a0.x, a1.x, a2.x, 0.0); } }
+            case 11u: { if (prog_holds(11u)) { out = vec4<f32>(cy_separate_color(settings, a0.xyz), 0.0); } }
+            case 12u: { if (prog_holds(12u)) { out = vec4<f32>(prog_gradient(settings, a0.x), 0.0); } }
+            case 13u: { if (prog_holds(13u)) { out = prog_legacy(settings, array<vec4<f32>, 10>(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9)); } }
             case 14u: { if (prog_holds(14u)) {
-                let lw = cy_layer_weight(a[0].x, a[1].xyz, a[2].xyz, a[3].x > 0.5);
+                let lw = cy_layer_weight(a0.x, a1.xyz, a2.xyz, a3.x > 0.5);
                 out = vec4<f32>(lw, 0.0, 0.0);
             } }
-            case 15u: { if (prog_holds(15u)) { out = vec4<f32>(cy_fresnel(a[0].x, a[1].xyz, a[2].xyz, a[3].x > 0.5)); } }
-            case 16u: { if (prog_holds(16u)) { out = vec4<f32>(cy_clamp_node(settings != 0u, a[0].x, a[1].x, a[2].x)); } }
-            case 17u: { if (prog_holds(17u)) { out = vec4<f32>(cy_combine_color(settings, vec3<f32>(a[0].x, a[1].x, a[2].x)), 0.0); } }
-            case 18u: { if (prog_holds(18u)) { out = vec4<f32>(cy_hsv_node(a[4].xyz, a[0].x, a[1].x, a[2].x, a[3].x), 0.0); } }
+            case 15u: { if (prog_holds(15u)) { out = vec4<f32>(cy_fresnel(a0.x, a1.xyz, a2.xyz, a3.x > 0.5)); } }
+            case 16u: { if (prog_holds(16u)) { out = vec4<f32>(cy_clamp_node(settings != 0u, a0.x, a1.x, a2.x)); } }
+            case 17u: { if (prog_holds(17u)) { out = vec4<f32>(cy_combine_color(settings, vec3<f32>(a0.x, a1.x, a2.x)), 0.0); } }
+            case 18u: { if (prog_holds(18u)) { out = vec4<f32>(cy_hsv_node(a4.xyz, a0.x, a1.x, a2.x, a3.x), 0.0); } }
             case 19u: { if (prog_holds(19u)) {
-                let contrast = a[2].x;
+                let contrast = a2.x;
                 let m = 1.0 + contrast;
-                let b = a[1].x - contrast * 0.5;
-                out = vec4<f32>(max(m * a[0].xyz + vec3<f32>(b), vec3<f32>(0.0)), 0.0);
+                let b = a1.x - contrast * 0.5;
+                out = vec4<f32>(max(m * a0.xyz + vec3<f32>(b), vec3<f32>(0.0)), 0.0);
             } }
-            case 20u: { if (prog_holds(20u)) { out = vec4<f32>(cy_gamma_node(a[0].xyz, a[1].x), 0.0); } }
+            case 20u: { if (prog_holds(20u)) { out = vec4<f32>(cy_gamma_node(a0.xyz, a1.x), 0.0); } }
             case 21u: { if (prog_holds(21u)) {
-                let fac = a[0].x;
-                let c = a[1].xyz;
+                let fac = a0.x;
+                let c = a1.xyz;
                 out = vec4<f32>(fac * (vec3<f32>(1.0) - c) + (1.0 - fac) * c, 0.0);
             } }
             case 22u: { if (prog_holds(22u)) {
-                let fac = cy_checker(a[0].xyz * a[3].x);
-                out = vec4<f32>(select(a[2].xyz, a[1].xyz, fac == 1.0), fac);
+                let fac = cy_checker(a0.xyz * a3.x);
+                out = vec4<f32>(select(a2.xyz, a1.xyz, fac == 1.0), fac);
             } }
             case 23u: { if (prog_holds(23u)) {
-                let fac = cy_gradient_texture(settings, a[0].xyz);
+                let fac = cy_gradient_texture(settings, a0.xyz);
                 out = vec4<f32>(vec3<f32>(fac), fac);
             } }
             case 24u: { if (prog_holds(24u)) {
                 let tp = TexPoint(pt.object, pt.object_normal, pt.uv, pt.footprint, pt.scale, pt.uv_footprint, pt.has_uv_footprint != 0u);
-                out = tex_instruction(settings, a[0], a[1], a[2], a[3], tp);
+                out = tex_instruction(settings, a0, a1, a2, a3, tp);
             } }
-            case 25u: { if (prog_holds(25u)) { out = tq_instruction(settings, a); } }
-            case 26u: { if (prog_holds(26u)) { out = cy_wave(settings, a[0].xyz, a[1].x, a[2].x, a[3].x); } }
+            case 25u: { if (prog_holds(25u)) { out = tq_instruction(settings, array<vec4<f32>, 10>(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9)); } }
+            case 26u: { if (prog_holds(26u)) { out = cy_wave(settings, a0.xyz, a1.x, a2.x, a3.x); } }
             case 27u: { if (prog_holds(27u)) {
                 if ((settings & 3u) == 1u) {
                     // The baked occlusion's contrast, as occlusion_shape has it.
-                    power = vec2<f32>(clamp(pt.occlusion, 0.0, 1.0), a[0].y);
+                    power = vec2<f32>(clamp(pt.occlusion, 0.0, 1.0), a0.y);
                     wants_power = true;
                 } else {
-                    out = prog_attribute(settings, a[0], pt);
+                    out = prog_attribute(settings, a0, pt);
                 }
             } }
-            case 28u: { if (prog_holds(28u)) { out = cy_gabor(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].xyz, a[6].x); } }
+            case 28u: { if (prog_holds(28u)) { out = cy_gabor(settings, a0.xyz, a1.x, a2.x, a3.x, a4.x, a5.xyz, a6.x); } }
             // A power, correctly rounded, through the one call below.
             case 29u: { if (prog_holds(29u)) {
-                power = vec2<f32>(a[0].x, a[1].x);
+                power = vec2<f32>(a0.x, a1.x);
                 wants_power = true;
             } }
             default: {}
@@ -418,7 +442,8 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
 }
 
 // The material as floats, GpuMaterial's members in order up to the
-// transmission's colour and weight, for writing a parameter by its offset.
+// transmission's colour and weight: how the tests hand a material over and
+// read one back.
 fn prog_material_floats(m: GpuMaterial) -> array<f32, 48> {
     return array<f32, 48>(
         m.base_color.x, m.base_color.y, m.base_color.z, m.base_color.w,
@@ -458,30 +483,51 @@ fn prog_material_from(f: array<f32, 48>, base: GpuMaterial) -> GpuMaterial {
 // write_param for every driven parameter of `p`: a colour as a colour, a
 // number as a number (a colour's luminance), over `base`.
 fn prog_write_back(p: GpuProgram, base: GpuMaterial) -> GpuMaterial {
-    var f = prog_material_floats(base);
-    // program.rs's WRITE_SUBSURFACE_COLOUR and WRITE_SUBSURFACE_ALBEDO: past
-    // the floats, kept aside and set below.
-    var subsurface = base.subsurface_color;
-    var albedo = base.subsurface_albedo;
+    // Each member by its name, not an array of the material's floats, which
+    // the driver keeps in the thread's memory (docs/07 2.6 item 21).
+    // program.rs's material_slot says which there are.
+    var m = base;
     for (var k = 0u; k < p.writes_count; k++) {
         let slot = program_words[p.writes_start + 2u * k];
         let v = prog_value(program_words[p.writes_start + 2u * k + 1u]);
-        let at = slot & 0xFFu;
         if ((slot & 0x200u) != 0u) {
-            subsurface = vec4<f32>(v.xyz, subsurface.w);
+            // program.rs's WRITE_SUBSURFACE_COLOUR and WRITE_SUBSURFACE_ALBEDO.
+            m.subsurface_color = vec4<f32>(v.xyz, m.subsurface_color.w);
         } else if ((slot & 0x400u) != 0u) {
-            albedo = vec4<f32>(v.xyz, albedo.w);
+            m.subsurface_albedo = vec4<f32>(v.xyz, m.subsurface_albedo.w);
         } else if ((slot & 0x100u) != 0u) {
-            f[at] = v.x;
-            f[at + 1u] = v.y;
-            f[at + 2u] = v.z;
+            switch slot & 0xFFu {
+                case 0u: { m.base_color = vec4<f32>(v.xyz, m.base_color.w); }
+                case 12u: { m.specular_color = vec4<f32>(v.xyz, m.specular_color.w); }
+                case 16u: { m.coat_color = vec4<f32>(v.xyz, m.coat_color.w); }
+                case 20u: { m.fuzz_color = vec4<f32>(v.xyz, m.fuzz_color.w); }
+                case 40u: { m.emission_color = vec4<f32>(v.xyz, m.emission_color.w); }
+                default: {}
+            }
         } else {
-            f[at] = v.x;
+            switch slot & 0xFFu {
+                case 24u: { m.base_weight = v.x; }
+                case 25u: { m.base_metalness = v.x; }
+                case 26u: { m.base_diffuse_roughness = v.x; }
+                case 27u: { m.specular_weight = v.x; }
+                case 28u: { m.specular_roughness = v.x; }
+                case 29u: { m.specular_roughness_anisotropy = v.x; }
+                case 30u: { m.specular_ior = v.x; }
+                case 31u: { m.coat_weight = v.x; }
+                case 32u: { m.coat_roughness = v.x; }
+                case 33u: { m.coat_ior = v.x; }
+                case 34u: { m.coat_darkening = v.x; }
+                case 35u: { m.fuzz_weight = v.x; }
+                case 36u: { m.fuzz_roughness = v.x; }
+                case 37u: { m.geometry_occlusion = v.x; }
+                case 38u: { m.specular_rotation = v.x; }
+                case 39u: { m.geometry_opacity = v.x; }
+                case 43u: { m.emission_color.w = v.x; }
+                case 47u: { m.transmission_color.w = v.x; }
+                default: {}
+            }
         }
     }
-    var m = prog_material_from(f, base);
-    m.subsurface_color = subsurface;
-    m.subsurface_albedo = albedo;
     return m;
 }
 
@@ -584,7 +630,8 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
     let from_origin = cy_sqrt(cy_exact(cy_exact(o.x * o.x) + cy_exact(o.y * o.y)) + cy_exact(o.z * o.z));
     let finest = cy_exact(cy_exact(from_origin * pt.scale) * 8e-6);
     let step = max(max(cy_exact(cy_exact(s.footprint * pt.scale) * 0.001), finest), 1e-8);
-    let runs = select(1u, 3u, (p.flags & PROGRAM_BUMPS) != 0u);
+    let bumps = FEATURE_BUMPS && (p.flags & PROGRAM_BUMPS) != 0u;
+    let runs = select(1u, 3u, bumps);
     prog_constants = p.constants;
     var heights = vec2<f32>(0.0);
     for (var run = 0u; run < runs; run++) {
@@ -655,7 +702,7 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
         }
         shaded.normal = bumped;
     }
-    if (runs == 3u) {
+    if (bumps) {
         let along_t = cy_quot(heights.x - shaded.here, step);
         let along_b = cy_quot(heights.y - shaded.here, step);
         var bumped = prog_unit(n - cy_exact3(tangent * along_t) - cy_exact3(bitangent * along_b), n);

@@ -2084,6 +2084,25 @@ fn encode(ops: &[Op], virtuals: usize, ends: &[Operand]) -> Result<(Vec<u32>, us
 mod tests {
     use super::*;
 
+    /// Every parameter a program may write has its case in the write-back,
+    /// at the float it is at: one with none would be left as the material
+    /// had it.
+    #[test]
+    fn every_written_parameter_has_its_case() {
+        let wgsl = crate::shader::module("program").expect("program.wgsl").replace("\r\n", "\n");
+        let body = wgsl.split("fn prog_write_back(").nth(1).and_then(|s| s.split("\n}\n").next()).expect("the write-back");
+        let (_, rest) = body.split_once("(slot & 0x100u)").expect("a colour's cases");
+        let (colours, numbers) = rest.split_once("} else {").expect("a number's cases");
+        let mut written = 0;
+        for param in Param::ALL {
+            let Some((at, colour)) = material_slot(param) else { continue };
+            let case = format!("case {at}u: {{ m.");
+            assert!(if colour { colours } else { numbers }.contains(&case), "{param:?}, at float {at}, has no case");
+            written += 1;
+        }
+        assert_eq!(written, colours.matches("case ").count() + numbers.matches("case ").count(), "a case no parameter writes");
+    }
+
     #[test]
     fn opcodes_are_programs_wgsls() {
         let wgsl = crate::shader::module("program").expect("program.wgsl");

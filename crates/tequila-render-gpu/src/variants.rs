@@ -144,9 +144,11 @@ impl KernelFeatures {
     pub const PRODUCT_LIGHT: KernelFeatures = part(32);
     /// Cutaway volumes: every walk's query past what they cut, their caps.
     pub const CUTAWAYS: KernelFeatures = part(33);
+    /// A program's height bump: its runs a step along the surface.
+    pub const BUMPS: KernelFeatures = part(34);
 
     /// Each part, with its constant's name in `features.wgsl`.
-    pub const NAMED: [(KernelFeatures, &'static str); 34] = [
+    pub const NAMED: [(KernelFeatures, &'static str); 35] = [
         (Self::GLASS, "FEATURE_GLASS"),
         (Self::PANES, "FEATURE_PANES"),
         (Self::CUTOUTS, "FEATURE_CUTOUTS"),
@@ -181,6 +183,7 @@ impl KernelFeatures {
         (Self::SUBSURFACE, "FEATURE_SUBSURFACE"),
         (Self::PRODUCT_LIGHT, "FEATURE_PRODUCT_LIGHT"),
         (Self::CUTAWAYS, "FEATURE_CUTAWAYS"),
+        (Self::BUMPS, "FEATURE_BUMPS"),
     ];
 
     /// The instructions' constant in `features.wgsl`.
@@ -227,7 +230,7 @@ impl KernelFeatures {
     /// kept wherever a record the kernel reads could send a path into it.
     pub fn of(r: &SceneRecords) -> KernelFeatures {
         use crate::material::{GLASS_BOUNDARY, GLASS_PANE, GLASS_SCATTERS};
-        use crate::program::{PROGRAM_AT_HIT, PROGRAM_CUTS, PROGRAM_NORMAL_PROJECTED, PROGRAM_NORMAL_UV, PROGRAM_RUNS};
+        use crate::program::{PROGRAM_AT_HIT, PROGRAM_BUMPS, PROGRAM_CUTS, PROGRAM_NORMAL_PROJECTED, PROGRAM_NORMAL_UV, PROGRAM_RUNS};
         use crate::transport::{SCENE_BACKGROUND_COLOUR, SCENE_BACKPLATE, SCENE_CUTOUTS, SCENE_CUT_PROGRAMS, SCENE_FINITE_DOME, SCENE_PANES, SCENE_PRODUCT_LIGHT, SCENE_TRANSMITS};
         let mut f = KernelFeatures::NONE;
         let mut keep = |on: bool, part: KernelFeatures| {
@@ -279,6 +282,8 @@ impl KernelFeatures {
         keep(any_header(PROGRAM_RUNS) || ops.seen != 0, Self::PROGRAMS);
         // An opcode past the constant's 32 bits keeps every arm.
         keep(true, KernelFeatures { parts: 0, ops: if ops.seen >> 32 != 0 { u32::MAX } else { ops.seen as u32 } });
+        // prog_shade's bump runs (a header's PROGRAM_BUMPS).
+        keep(any_header(PROGRAM_BUMPS), Self::BUMPS);
         // prog_shade's and material_at's normal maps (a header's flags).
         keep(any_header(PROGRAM_NORMAL_UV | PROGRAM_NORMAL_PROJECTED), Self::TEXTURES);
         // mesh_measures (a mesh's attribute_base).
