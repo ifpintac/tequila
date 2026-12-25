@@ -2,9 +2,11 @@
 //! run by hand, outside the render path, each against the scene's own
 //! variant at the bench's size (960 x 540), its settings as the bench reads
 //! them. `cargo test --test speed -- --ignored --nocapture NAME`, with
-//! `TEQUILA_SCENE` a bench scene's name or `headphones` (the default) and
-//! `TEQUILA_REFLECTION=0` for the Headphones with the floor's reflection
-//! turned off, the bench's like-for-like row.
+//! `TEQUILA_SCENE` a bench scene's name or a shipped sample's ("palma P8";
+//! the Headphones by default) and `TEQUILA_REFLECTION=0` for the Headphones with the floor's reflection
+//! turned off, the bench's like-for-like row. `TEQUILA_ZOOM` narrows the
+//! camera's view that many times (1), to measure the product without the
+//! floor and the backdrop around it, whose pixels settle first.
 
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_core::scene::SceneSnapshot;
@@ -21,13 +23,13 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 
 /// The scene `TEQUILA_SCENE` names, as the bench sets it up, with the seed.
 fn shot(seed: u32) -> (SceneSnapshot, FrameSettings, String) {
-    let name = std::env::var("TEQUILA_SCENE").unwrap_or_else(|_| "headphones".to_string());
+    let name = std::env::var("TEQUILA_SCENE").unwrap_or_else(|_| "Headphones".to_string());
     let reflection = env_or("TEQUILA_REFLECTION", 1u32) != 0;
     let (mut document, generated) = match tequila_scene::bench::BenchScene::from_name(&name) {
         Some(scene) => (scene.build(), true),
         None => {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
-            (tequila_format::load(&path).expect("the Headphones sample loads").document, false)
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples").join(format!("{name}.tequila"));
+            (tequila_format::load(&path).unwrap_or_else(|e| panic!("no bench scene and no sample is called {name}: {e}")).document, false)
         }
     };
     if !reflection {
@@ -38,7 +40,8 @@ fn shot(seed: u32) -> (SceneSnapshot, FrameSettings, String) {
     let (mut scene, _) = snapshot(&document, environment, &mut MeshCache::new());
     scene.background = environments.background(&document.environment);
     let aspect = WIDTH as f32 / HEIGHT as f32;
-    let camera = if generated { tequila_scene::bench::product_camera(&document, aspect) } else { document.cameras.active().camera };
+    let mut camera = if generated { tequila_scene::bench::product_camera(&document, aspect) } else { document.cameras.active().camera };
+    camera.sensor_width_mm /= env_or("TEQUILA_ZOOM", 1.0f32);
     let mut config = document.lighting.config();
     config.spectral = document.render.spectral;
     config.adaptive_sampling_threshold = 0.0;
@@ -77,7 +80,7 @@ const STAND_INS: &[(&str, &str, &str)] = &[
         "var shaded = material; shaded.material.geometry_opacity = 1.0; if ({G}) { shaded = material_at(at, surf, along, ray, spread, rounded); }",
     ),
     // The bump's two runs of the program.
-    ("bump", "let runs = select(1u, 3u, (p.flags & PROGRAM_BUMPS) != 0u);", "let runs = select(1u, 3u, (p.flags & PROGRAM_BUMPS) != 0u && ({G}));"),
+    ("bump", "let bumps = FEATURE_BUMPS && (p.flags & PROGRAM_BUMPS) != 0u;", "let bumps = FEATURE_BUMPS && (p.flags & PROGRAM_BUMPS) != 0u && ({G});"),
     // The light sample: direct_light's call, no light added.
     ("light sample", "let direct = direct_light(&s, light);", "var direct: Direct; if ({G}) { direct = direct_light(&s, light); }"),
     // The light sample's shadow rays, every one unblocked.
@@ -94,32 +97,60 @@ const STAND_INS: &[(&str, &str, &str)] = &[
     ),
     // The floor's shadow where the camera sees the floor.
     ("floor shadow", "                        if (c.shadows != 0u) {", "                        if (c.shadows != 0u && ({G})) {"),
+    // The light the product sends onto the floor: a path of its own at each
+    // sample of the floor.
+    ("product light", "if (FEATURE_PRODUCT_LIGHT && c.product_light != 0u && c.shadows != 0u) {", "if (FEATURE_PRODUCT_LIGHT && c.product_light != 0u && c.shadows != 0u && ({G})) {"),
+    // A see-through body's own scattering, left clear.
+    ("scattering", "fn medium_scatters(m: Medium) -> bool {\n", "fn medium_scatters(m: Medium) -> bool {\n    if (!({G})) { return false; }\n"),
+    // The walk back from a fresh path's origin for the media it is inside.
+    (
+        "media at the start",
+        "if (FEATURE_GLASS && (frame.glass_flags & SCENE_TRANSMITS) != 0u) {\n                        w = walk_new(WALK_MEDIA",
+        "if (FEATURE_GLASS && (frame.glass_flags & SCENE_TRANSMITS) != 0u && ({G})) {\n                        w = walk_new(WALK_MEDIA",
+    ),
     // The Noise Texture's instruction: its first operand times its second.
     (
         "noise node",
-        "out = cy_noise_node(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].x, a[6].x, a[7].x, a[8].x);",
-        "out = vec4<f32>(a[0].x * a[1].x); if ({G}) { out = cy_noise_node(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].x, a[6].x, a[7].x, a[8].x); }",
+        "out = cy_noise_node(settings, a0.xyz, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, a7.x, a8.x);",
+        "out = vec4<f32>(a0.x * a1.x); if ({G}) { out = cy_noise_node(settings, a0.xyz, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, a7.x, a8.x); }",
     ),
     // The Voronoi Texture's instruction: its operands as they are.
     (
         "voronoi node",
-        "let cells = cy_voronoi_node(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].x, a[6].x, a[7].x, a[8].x);",
-        "var cells: CyVoronoiOut; cells.a = a[0]; cells.b = a[1]; if ({G}) { cells = cy_voronoi_node(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].x, a[6].x, a[7].x, a[8].x); }",
+        "let cells = cy_voronoi_node(settings, a0.xyz, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, a7.x, a8.x);",
+        "var cells: CyVoronoiOut; cells.a = a0; cells.b = a1; if ({G}) { cells = cy_voronoi_node(settings, a0.xyz, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, a7.x, a8.x); }",
     ),
     // One Perlin noise, wherever the fractals read one.
-    ("perlin", "    let v = cy_perlin(w, dims);", "    var v = w.x * 0.1; if ({G}) { v = cy_perlin(w, dims); }"),
+    ("perlin", "fn cy_snoise(p: vec4<f32>, dims: u32) -> f32 {\n", "fn cy_snoise(p: vec4<f32>, dims: u32) -> f32 {\n    if (!({G})) { return p.x * 0.1; }\n"),
+    // A picture's look-up.
+    ("picture", "scale_offset: vec4<f32>, turn: vec4<f32>, extra: vec4<f32>, pt: TexPoint) -> vec4<f32> {\n    let mode = settings & 3u;\n", "scale_offset: vec4<f32>, turn: vec4<f32>, extra: vec4<f32>, pt: TexPoint) -> vec4<f32> {\n    if (!({G})) { return vec4<f32>(0.5); }\n    let mode = settings & 3u;\n"),
+    // The light sample's parts, whose light is no part of the path: the
+    // sky's draw and the glowing triangles', the stack's value and its
+    // densities towards the light.
+    ("sky draw", "let e = env_sample_sky(select(facing, vec3<f32>(0.0), finite), here.u_sky);", "var e: EnvSample; e.ok = true; e.direction = surf.geometric; e.pdf = 1.0; e.radiance = vec3<f32>(1.0); if ({G}) { e = env_sample_sky(select(facing, vec3<f32>(0.0), finite), here.u_sky); }"),
+    ("glow draw", "if (medium || (frame.glass_flags & SCENE_EMITTERS) == 0u) {", "if (medium || (frame.glass_flags & SCENE_EMITTERS) == 0u || !({G})) {"),
+    ("light value", "let value = openpbr_eval_selective(bsdf, wo, wi, diffuse, specular);", "var value = vec3<f32>(0.1); if ({G}) { value = openpbr_eval_selective(bsdf, wo, wi, diffuse, specular); }"),
+    ("light densities", "let densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM);", "var densities = vec2<f32>(0.3, 0.1); if ({G}) { densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM); }"),
+    // The share the layers over the substrate turn back, over all angles.
+    ("stack transmittance", "coat_weight: f32, specular_average: f32, specular_scale: f32) -> f32 {\n    let has_coat = with_coat && b.has_coat;\n", "coat_weight: f32, specular_average: f32, specular_scale: f32) -> f32 {\n    if (!({G})) { return 0.9; }\n    let has_coat = with_coat && b.has_coat;\n"),
+    // What the layers over a lobe let through, wherever it is asked.
+    ("attenuation", "fn openpbr_attenuation(b: OpenPbr, depth: u32, wo: vec3<f32>, wi: vec3<f32>) -> f32 {\n", "fn openpbr_attenuation(b: OpenPbr, depth: u32, wo: vec3<f32>, wi: vec3<f32>) -> f32 {\n    if (!({G})) { return 0.9; }\n"),
 ];
 
 /// Each stand-in as an edit, dropped and kept, by name ("program",
 /// "program kept"); and the source from a file, if one is named.
 fn edits() -> Vec<(String, Box<dyn Fn(String) -> String>)> {
     let mut out: Vec<(String, Box<dyn Fn(String) -> String>)> = Vec::new();
-    // The kernel's whole source from the file `TEQUILA_SOURCE_FILE` names:
-    // an earlier revision's, joined (shader.rs's `source`), for comparing
-    // what a change costs to compile.
-    if let Ok(path) = std::env::var("TEQUILA_SOURCE_FILE") {
-        let text = std::fs::read_to_string(path).expect("the source is there").replace("\r\n", "\n");
-        out.push(("file".to_string(), Box::new(move |_: String| text.clone())));
+    // The kernel's whole source from each file `TEQUILA_SOURCE_FILE` names,
+    // a semicolon between them: an earlier revision's, joined (shader.rs's
+    // `source`), or a change being tried, for comparing what it costs to
+    // compile or to run. Each goes by its file's name.
+    if let Ok(paths) = std::env::var("TEQUILA_SOURCE_FILE") {
+        for path in paths.split(';') {
+            let text = std::fs::read_to_string(path).expect("the source is there").replace("\r\n", "\n");
+            let name = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().into_owned();
+            out.push((name, Box::new(move |_: String| text.clone())));
+        }
     }
     for &(name, from, to) in STAND_INS {
         for (suffix, guard) in [("", "false"), (" kept", "cy_zero == 7u")] {
@@ -180,7 +211,9 @@ fn what_the_parts_cost_to_render() {
     };
     let rate = |t: f64| (WIDTH * HEIGHT) as f64 * samples as f64 / t / 1e6;
     let base = median(&times[0]);
-    eprintln!("{label}, {samples} samples: the variant {base:.3} s ({:.1} M samples/s), {:?}", rate(base), times[0]);
+    // The picture's bits, folded: the same in two builds, the same picture.
+    let folded = pictures[0].as_ref().unwrap().iter().flatten().fold(0xcbf29ce484222325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3));
+    eprintln!("{label}, {samples} samples: the variant {base:.3} s ({:.1} M samples/s), {:?}; its picture {folded:016x}", rate(base), times[0]);
     for (i, (name, _)) in chosen.iter().enumerate() {
         let t = median(&times[i + 1]);
         eprintln!(
@@ -504,6 +537,151 @@ fn how_the_paths_run() {
             100.0 * busy as f64 / held as f64,
             100.0 * busy_merged as f64 / held_merged as f64
         );
+    }
+}
+
+/// How full a warp is at each of the segment loop's costly places: of the
+/// warp's 32 threads, how many are at the place in the turns any of them is
+/// - the turn itself, the material's program, the light sample, a walk -
+/// and how often a warp goes there a sample, against the most any one of its
+/// threads does, the least it could. The outer loop's turns are the warp's
+/// together: its threads wait for each other as each segment ends.
+/// `TEQUILA_SAMPLES` samples (4).
+#[test]
+#[ignore]
+fn how_full_the_warps_run() {
+    const PLACES: [&str; 4] = ["turns", "programs", "light samples", "walks"];
+    // A pass hands back 144 bits a pixel: each place, three segments, twelve
+    // turns of each; eight passes the first 24 segments.
+    const PASSES: u32 = 8;
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let (scene, mut settings, label) = shot(2);
+    settings.reject_fireflies = false;
+    settings.clamp_direct = None;
+    settings.clamp_indirect = None;
+    let samples = env_or("TEQUILA_SAMPLES", 4u32);
+    let mut renderer = GpuRenderer::new(gpu, &scene);
+    renderer.accumulate_on_card = false;
+    let variant = renderer.features;
+    renderer.set_kernel_edited(variant, &|source: String| {
+        let s = plain(source);
+        let s = swap(
+            &s,
+            "fn path(x: u32, y: u32, sample_index: u32) -> PathOut {\n    var s = sampler_new(x, y, sample_index, frame.scene_seed);",
+            "var<private> dbg: array<u32, 6>;\nvar<private> dbg_segment: u32;\nvar<private> dbg_turn: u32;\n\
+             fn dbg_mark(place: u32) {\n    if (dbg_segment / 3u != frame.scene_seed % 8u) { return; }\n    let bit = place * 36u + (dbg_segment % 3u) * 12u + min(dbg_turn, 11u);\n    dbg[bit / 24u] |= 1u << (bit % 24u);\n}\n\
+             fn path(x: u32, y: u32, sample_index: u32) -> PathOut {\n    dbg = array<u32, 6>(0u, 0u, 0u, 0u, 0u, 0u);\n    dbg_segment = 0xFFFFFFFFu;\n    var s = sampler_new(x, y, sample_index, frame.scene_seed / 8u);",
+        );
+        let s = swap(&s, "        var ended = true;\n", "        dbg_segment += 1u;\n        dbg_turn = 0xFFFFFFFFu;\n        var ended = true;\n");
+        let s = swap(&s, "            var found: WalkEnd;\n", "            var found: WalkEnd;\n            dbg_turn += 1u;\n            dbg_mark(0u);\n");
+        let s = swap(&s, "let shaded = material_at(at, surf, along, ray, spread, rounded);", "let shaded = material_at(at, surf, along, ray, spread, rounded); dbg_mark(1u);");
+        let s = swap(&s, "let direct = direct_light(&s, light);", "let direct = direct_light(&s, light); dbg_mark(2u);");
+        let s = swap(&s, "                found = walk_ray(w);\n", "                found = walk_ray(w);\n                dbg_mark(3u);\n");
+        swap(
+            &s,
+            "    return out;\n}\n\n@compute",
+            "    out.radiance = vec3<f32>(f32(dbg[0]), f32(dbg[1]), f32(dbg[2]));\n    out.background = vec3<f32>(f32(dbg[3]), f32(dbg[4]), f32(dbg[5]));\n    out.coverage = 1.0;\n    return out;\n}\n\n@compute",
+        )
+    });
+    // Warps: 8 x 4 pixels, within each 8 x 8 workgroup.
+    let warps: Vec<Vec<usize>> = (0..HEIGHT.div_ceil(4))
+        .flat_map(|wy| (0..WIDTH / 8).map(move |wx| (wx, wy)))
+        .map(|(wx, wy)| (0..4).flat_map(|dy| (0..8).map(move |dx| (wx * 8 + dx, wy * 4 + dy))).filter(|&(_, y)| y < HEIGHT).map(|(x, y)| y * WIDTH + x).collect())
+        .collect();
+    // A place's visits by threads, by warps, and the most by one thread,
+    // summed over the warps' samples.
+    let (mut threads, mut visits, mut least) = ([0u64; 4], [0u64; 4], [0u64; 4]);
+    for sample in 0..samples {
+        let mut mine = vec![[0u32; 4]; WIDTH * HEIGHT];
+        for pass in 0..PASSES {
+            settings.scene_seed = sample * PASSES + pass;
+            let mut framebuffer = Framebuffer::new(WIDTH, HEIGHT);
+            renderer.render_pass(&mut framebuffer, &settings, 1);
+            let words = |p: usize| {
+                let pixel = &framebuffer.pixels()[p];
+                [pixel.sum.r, pixel.sum.g, pixel.sum.b, pixel.background_sum.r, pixel.background_sum.g, pixel.background_sum.b].map(|v| v as u32)
+            };
+            for warp in &warps {
+                let held: Vec<[u32; 6]> = warp.iter().map(|&p| words(p)).collect();
+                for bit in 0..144 {
+                    let on = |w: &[u32; 6]| w[bit / 24] >> (bit % 24) & 1;
+                    let n: u32 = held.iter().map(on).sum();
+                    threads[bit / 36] += n as u64;
+                    visits[bit / 36] += (n > 0) as u64;
+                    if n > 0 {
+                        warp.iter().zip(&held).for_each(|(&p, w)| mine[p][bit / 36] += on(w));
+                    }
+                }
+            }
+        }
+        for warp in &warps {
+            for place in 0..4 {
+                least[place] += warp.iter().map(|&p| mine[p][place]).max().unwrap_or(0) as u64;
+            }
+        }
+    }
+    eprintln!("{label}, {samples} samples, its kernel {}:", variant.names());
+    let n = (warps.len() * samples as usize) as f64;
+    for (place, name) in PLACES.iter().enumerate() {
+        eprintln!(
+            "  {name}: {:.1} of 32 threads there; {:.2} times a sample for a warp, {:.2} the most by one of its threads",
+            threads[place] as f64 / visits[place].max(1) as f64,
+            visits[place] as f64 / n,
+            least[place] as f64 / n
+        );
+    }
+}
+
+/// The scene's variant and each edit of it (`TEQUILA_EDITS`, all) written to
+/// the folder `TEQUILA_KERNELS`: the joined source of each, by the edit's
+/// name, and `constants.txt`, the pipeline's constants - for a tool that asks
+/// the driver what it makes of a kernel.
+#[test]
+#[ignore]
+fn the_kernels_written_out() {
+    let folder = std::path::PathBuf::from(std::env::var("TEQUILA_KERNELS").expect("TEQUILA_KERNELS names a folder"));
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let (scene, _, label) = shot(2);
+    let features = GpuRenderer::new(gpu, &scene).features;
+    let wanted = std::env::var("TEQUILA_EDITS").ok();
+    std::fs::write(folder.join("constants.txt"), features.constants().iter().map(|(name, v)| format!("{name} {v}\n")).collect::<String>()).expect("the constants are written");
+    let source = plain(tequila_render_gpu::shader::source("transport"));
+    std::fs::write(folder.join("variant.wgsl"), &source).expect("the source is written");
+    for (name, edit) in edits().iter().filter(|(name, _)| wanted.as_ref().is_none_or(|w| w.split(',').any(|n| n.trim() == name))) {
+        std::fs::write(folder.join(format!("{name}.wgsl")), edit(source.clone())).expect("the source is written");
+    }
+    eprintln!("{label}: {}", features.names());
+}
+
+/// What each material's program holds: its instructions in the order they
+/// run, by opcode (program.wgsl's OP_*) and settings, the bump's after them,
+/// and how many triangles glow.
+#[test]
+#[ignore]
+fn what_the_programs_hold() {
+    let (scene, _, label) = shot(2);
+    let pictures = tequila_render_gpu::textures::CardPictures::of(&scene);
+    let on_card = tequila_render_gpu::transport::pictures_on(&pictures, &wgpu::Limits::default());
+    let lowered: Vec<_> = tequila_render_gpu::transport::lower_programs_with(&scene, on_card).into_iter().map(|l| l.ok().flatten()).collect();
+    let table = tequila_render_gpu::program::ProgramTable::new(&lowered);
+    let list = |start: u32, end: u32| {
+        let (mut pc, mut out) = (start as usize, Vec::new());
+        while pc < end as usize {
+            let (head, settings) = (table.words[pc], table.words[pc + 1]);
+            out.push(format!("{}:{settings:x}", head & 0xFF));
+            pc += 2 + (head >> 24) as usize;
+        }
+        format!("{} ({})", out.len(), out.join(" "))
+    };
+    let glowing = tequila_render_gpu::emitters::EmitterRecords::of(&scene, &|n| n);
+    eprintln!("{label}: {} instances, {} lights, a tree of {} nodes for its glowing triangles", scene.instances.len(), scene.lights.len(), glowing.nodes.len());
+    for (i, h) in table.headers.iter().enumerate() {
+        let used = scene.instances.iter().filter(|x| x.material.0 as usize == i).count();
+        if h.flags == 0 {
+            eprintln!("  material {i}, {used} parts: no program");
+            continue;
+        }
+        eprintln!("  material {i}, {used} parts, flags {:x}: main {}; bump {}; {} writes", h.flags, list(h.main_start, h.main_end), list(h.bump_start, h.bump_end), h.writes_count);
     }
 }
 
