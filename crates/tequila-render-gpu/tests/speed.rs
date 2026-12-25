@@ -23,6 +23,13 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 
 /// The scene `TEQUILA_SCENE` names, as the bench sets it up, with the seed.
 fn shot(seed: u32) -> (SceneSnapshot, FrameSettings, String) {
+    let (_, scene, settings, label) = opened(seed, &mut tequila_scene::environment::EnvironmentCache::new(), &mut MeshCache::new());
+    (scene, settings, label)
+}
+
+/// [`shot`], its document with it, through caches that can then make the
+/// document's next scene, as the application's do.
+fn opened(seed: u32, environments: &mut tequila_scene::environment::EnvironmentCache, meshes: &mut MeshCache) -> (tequila_scene::document::SceneDocument, SceneSnapshot, FrameSettings, String) {
     let name = std::env::var("TEQUILA_SCENE").unwrap_or_else(|_| "Headphones".to_string());
     let reflection = env_or("TEQUILA_REFLECTION", 1u32) != 0;
     let (mut document, generated) = match tequila_scene::bench::BenchScene::from_name(&name) {
@@ -35,9 +42,8 @@ fn shot(seed: u32) -> (SceneSnapshot, FrameSettings, String) {
     if !reflection {
         document.environment.ground.reflections = 0.0;
     }
-    let mut environments = tequila_scene::environment::EnvironmentCache::new();
     let environment = environments.environment(&document.environment);
-    let (mut scene, _) = snapshot(&document, environment, &mut MeshCache::new());
+    let (mut scene, _) = snapshot(&document, environment, meshes);
     scene.background = environments.background(&document.environment);
     let aspect = WIDTH as f32 / HEIGHT as f32;
     let mut camera = if generated { tequila_scene::bench::product_camera(&document, aspect) } else { document.cameras.active().camera };
@@ -49,7 +55,7 @@ fn shot(seed: u32) -> (SceneSnapshot, FrameSettings, String) {
         if generated { (true, None, None) } else { (document.render.reject_fireflies, document.render.clamp_indirect, document.render.clamp_direct) };
     let settings = FrameSettings { camera, config, scene_seed: seed, reject_fireflies, clamp_direct, clamp_indirect };
     let label = if reflection { name } else { format!("{name}, no floor reflection") };
-    (scene, settings, label)
+    (document, scene, settings, label)
 }
 
 /// `from` replaced by `to` in the kernel's source, which must hold it once.
@@ -129,12 +135,12 @@ const STAND_INS: &[(&str, &str, &str)] = &[
     // densities towards the light.
     ("sky draw", "let e = env_sample_sky(select(facing, vec3<f32>(0.0), finite), here.u_sky);", "var e: EnvSample; e.ok = true; e.direction = surf.geometric; e.pdf = 1.0; e.radiance = vec3<f32>(1.0); if ({G}) { e = env_sample_sky(select(facing, vec3<f32>(0.0), finite), here.u_sky); }"),
     ("glow draw", "if (medium || (frame.glass_flags & SCENE_EMITTERS) == 0u) {", "if (medium || (frame.glass_flags & SCENE_EMITTERS) == 0u || !({G})) {"),
-    ("light value", "let value = openpbr_eval_selective(bsdf, wo, wi, diffuse, specular);", "var value = vec3<f32>(0.1); if ({G}) { value = openpbr_eval_selective(bsdf, wo, wi, diffuse, specular); }"),
+    ("light value", "let value = openpbr_eval_selective_given(bsdf, wo, wi, bsdf.into, diffuse, specular);", "var value = vec3<f32>(0.1); if ({G}) { value = openpbr_eval_selective_given(bsdf, wo, wi, bsdf.into, diffuse, specular); }"),
     ("light densities", "let densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM);", "var densities = vec2<f32>(0.3, 0.1); if ({G}) { densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM); }"),
     // The share the layers over the substrate turn back, over all angles.
     ("stack transmittance", "coat_weight: f32, specular_average: f32, specular_scale: f32) -> f32 {\n    let has_coat = with_coat && b.has_coat;\n", "coat_weight: f32, specular_average: f32, specular_scale: f32) -> f32 {\n    if (!({G})) { return 0.9; }\n    let has_coat = with_coat && b.has_coat;\n"),
     // What the layers over a lobe let through, wherever it is asked.
-    ("attenuation", "fn openpbr_attenuation(b: OpenPbr, depth: u32, wo: vec3<f32>, wi: vec3<f32>) -> f32 {\n", "fn openpbr_attenuation(b: OpenPbr, depth: u32, wo: vec3<f32>, wi: vec3<f32>) -> f32 {\n    if (!({G})) { return 0.9; }\n"),
+    ("attenuation", "fn openpbr_attenuation(b: OpenPbr, depth: u32, into: vec3<f32>, out_of: vec3<f32>) -> f32 {\n", "fn openpbr_attenuation(b: OpenPbr, depth: u32, into: vec3<f32>, out_of: vec3<f32>) -> f32 {\n    if (!({G})) { return 0.9; }\n"),
 ];
 
 /// Each stand-in as an edit, dropped and kept, by name ("program",
@@ -802,4 +808,77 @@ fn the_variant_kept() {
     let renderer = GpuRenderer::with_cache(gpu, &scene, &cache);
     renderer.wait_for_aside();
     eprintln!("{label}: kernel {} kept in {dir}", renderer.kernel_now().names());
+}
+
+/// What an edit costs before its first picture (`docs/07` R4.3): the scene
+/// after a material's colour changed, and after a part moved, made anew by
+/// the application's caches, set up on the card and drawn at one sample, by
+/// parts; `TEQUILA_ROUNDS` (3) of each.
+#[test]
+#[ignore]
+fn what_an_edit_costs() {
+    let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+    let mut environments = tequila_scene::environment::EnvironmentCache::new();
+    let mut meshes = MeshCache::new();
+    let (mut document, scene, settings, label) = opened(2, &mut environments, &mut meshes);
+    let folder = std::env::temp_dir().join("tequila-edit-kernels");
+    let cache = tequila_render_gpu::variants::KernelCache::new(&folder, &gpu.info);
+    let renderer = GpuRenderer::with_cache(gpu.clone(), &scene, &cache);
+    renderer.wait_for_aside();
+    let mut framebuffer = Framebuffer::new(WIDTH, HEIGHT);
+    renderer.render_pass(&mut framebuffer, &settings, 4);
+    drop(renderer);
+    let triangles: usize = scene.meshes.iter().map(|m| m.indices.len() / 3).sum();
+    let edges = scene.meshes.len();
+    eprintln!("{label}: {} parts, {edges} meshes, {triangles} triangles", scene.instances.len());
+    let material = document.materials.keys().next().expect("a material");
+    let part = document.tree.iter().find(|n| n.mesh().is_some()).map(|n| n.id).expect("a part");
+    let mut bus = tequila_scene::command::CommandBus::new();
+    let mut before = scene;
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+    for edit in ["a colour", "a part moved"] {
+        for round in 0..env_or("TEQUILA_ROUNDS", 3usize) {
+            if edit == "a colour" {
+                let mut colour = document.materials.get(material).expect("the material").clone();
+                colour.material_mut().base_color.r = 0.1 + 0.1 * round as f32;
+                document.materials.insert_with_key(material, colour);
+            } else {
+                let step = tequila_core::math::Transform::translation(tequila_core::math::vec3(1e-4, 0.0, 0.0));
+                let moved = step * document.tree.get(part).expect("the part").transform;
+                bus.apply(&mut document, tequila_scene::command::Command::set_transform(part, moved)).expect("the part moved");
+            }
+            let t = std::time::Instant::now();
+            let environment = environments.environment(&document.environment);
+            let (mut scene, _) = snapshot(&document, environment, &mut meshes);
+            scene.background = environments.background(&document.environment);
+            let made = ms(t);
+            let shared = scene.meshes.len() == before.meshes.len() && scene.meshes.iter().zip(&before.meshes).all(|(a, b)| std::sync::Arc::ptr_eq(a, b));
+            let sky = std::sync::Arc::ptr_eq(&scene.environment, &before.environment);
+            let done = |what: &str| {
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            };
+            let t = std::time::Instant::now();
+            drop(tequila_render_gpu::scene::GpuScene::upload(&gpu.device, &gpu.queue, &scene));
+            done("shapes");
+            let shapes = ms(t);
+            let t = std::time::Instant::now();
+            drop(tequila_render_gpu::environment::GpuEnvironment::upload(&gpu.device, &scene.environment, &scene.background));
+            done("environment");
+            let environment = ms(t);
+            let t = std::time::Instant::now();
+            drop(tequila_render_gpu::textures::CardPictures::of(&scene));
+            let pictures = ms(t);
+            let t = std::time::Instant::now();
+            let renderer = GpuRenderer::with_cache(gpu.clone(), &scene, &cache);
+            let set_up = ms(t);
+            let t = std::time::Instant::now();
+            renderer.render_pass(&mut framebuffer, &settings, 1);
+            eprintln!(
+                "  {edit}: the scene {made:.1} ms (shapes shared {shared}, sky {sky}); set up {set_up:.1} ms, of which about: shapes {shapes:.1}, environment {environment:.1}, pictures read {pictures:.1}, kernel {:.1}; the first pass {:.1} ms",
+                renderer.kernel_seconds * 1000.0,
+                ms(t)
+            );
+            before = scene;
+        }
+    }
 }
