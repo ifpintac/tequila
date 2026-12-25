@@ -111,9 +111,15 @@ PYTHON
 #     copy of the scene's constants - every camera move in a live view - it
 #     hashed the whole kernel source twice and took 8-18 ms of each moving
 #     picture.
+#     And metal-shown-again.patch: the scene's ray-tracing structure is built
+#     anew, not refitted, where what its instances are made of has changed. A
+#     part hidden while the structure was built is not in it, and a refit did
+#     not put it there when the part was shown again: it stayed out of the
+#     Rendered view's picture.
 if [ "$platform" = macos_arm64 ]; then
     git -C cycles apply "$shim/session-states.patch"
     git -C cycles apply "$shim/metal-kernel-checksum.patch"
+    git -C cycles apply "$shim/metal-shown-again.patch"
 fi
 
 # 4. The shim target, once (the same block build-cycles.ps1 adds).

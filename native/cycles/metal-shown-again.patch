@@ -1,0 +1,23 @@
+--- a/src/device/metal/bvh.mm
++++ b/src/device/metal/bvh.mm
+@@ -1154,6 +1154,7 @@
+     uint32_t instance_index = 0;
+     uint32_t motion_transform_index = 0;
+ 
++    const vector<id<MTLAccelerationStructure>> built_from = std::move(blas_array);
+     blas_array.clear();
+     blas_array.reserve(num_instances);
+ 
+@@ -1313,6 +1314,12 @@
+       }
+     }
+ 
++    /* A refit only moves the instances the structure was built from. One with nothing to trace then
++     * is not in it, and a part hidden as it was built stayed out of the picture once shown again. */
++    if (refit && blas_array != built_from) {
++      refit = false;
++    }
++
+     if (use_instance_motion) {
+       BVH_status(
+           "Building motion TLAS      | %7d instances | %7d motion instances | %7d motion "
