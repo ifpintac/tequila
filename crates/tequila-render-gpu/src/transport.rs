@@ -1096,6 +1096,32 @@ pub const SPLIT_SHADE: u32 = 3;
 const SALT_SITE: &str = "if (id.x >= frame.width || y >= frame.height) {";
 const SPLIT_SALT_SITE: &str = "if (lane == SPLIT_STAYS || frame.width == 0u) {";
 
+/// A module of the transport's code, built without two of the checks wgpu
+/// writes into a shader it cannot trust, which a third of the card's time
+/// went on (`docs/07` §2.6 item 21): a counter on every loop, and a record of
+/// how far each ray query has got, looked at before each of its steps.
+///
+/// The rest stay: an array's index and a whole number's division are held to
+/// what they may be, which costs nothing measurable. Metal keeps them all
+/// until a Mac has measured it.
+fn kernel_module(device: &wgpu::Device, label: &str, source: String) -> wgpu::ShaderModule {
+    let mut checks = wgpu::ShaderRuntimeChecks::checked();
+    if device.adapter_info().backend == wgpu::Backend::Vulkan {
+        checks.force_loop_bounding = false;
+        checks.ray_query_initialization_tracking = false;
+    }
+    let descriptor = wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) };
+    // SAFETY: the source is this crate's own, and it keeps what the two
+    // checks held it to. Every loop in it ends: each counts to a bound, or
+    // halves what it searches, or stops at a path's limits. Its one ray
+    // query (transport.wgsl's walk_ray) is started, taken forward and read
+    // in that order in each pass of its loop; its geometry is opaque, so one
+    // step forward finishes it; and a ray that is not finite, or reaches
+    // back past its start, is swapped for one that meets nothing before the
+    // query is started with it.
+    unsafe { device.create_shader_module_trusted(descriptor, checks) }
+}
+
 /// The transport's pipeline for `stage` (0, the whole kernel, or one of the
 /// split's), with the parts `kernel` keeps.
 fn build_stage(
@@ -1127,10 +1153,7 @@ fn build_stage(
     if source.contains("override SPLIT_STAGE:") {
         constants.push(("SPLIT_STAGE", stage as f64));
     }
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(entry),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
+    let module = kernel_module(device, entry, source);
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
         layout: Some(layout),
@@ -2703,7 +2726,7 @@ impl GpuRenderer {
     #[allow(clippy::too_many_arguments)]
     fn run_source_on_scene(&self, settings: &FrameSettings, (width, height): (usize, usize), source: String, scene_group: &wgpu::BindGroup, entry: &str, words: &[u32], groups: u32) -> Vec<u32> {
         let device = &self.gpu.device;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(entry), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let module = kernel_module(device, entry, source);
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry),
             layout: Some(&self.layout),

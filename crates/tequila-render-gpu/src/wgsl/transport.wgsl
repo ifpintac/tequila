@@ -338,6 +338,10 @@ fn is_finite(x: f32) -> bool {
     return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
 }
 
+fn is_finite3(v: vec3<f32>) -> bool {
+    return all((bitcast<vec3<u32>>(v) & vec3<u32>(0x7f800000u)) != vec3<u32>(0x7f800000u));
+}
+
 // PathColour::finish: an RGB path's radiance made safe (sanitized); a
 // spectral one's only its non-finite values dropped, a negative channel
 // kept, as one path's estimate of a saturated colour can be.
@@ -1421,7 +1425,18 @@ fn walk_ray(w: Walk) -> WalkEnd {
             out.through = vec3<f32>(1.0);
             return out;
         }
-        rayQueryInitialize(&rq, scene_tlas, RayDesc(flags, mask, select(0.0, min(t_min, remaining), cutting), remaining, origin, direction));
+        // A ray that is no ray - not finite, or reaching back past its start
+        // - meets nothing: one in its place that no part answers, as the
+        // query may not be started with it (transport.rs's kernel_module).
+        let sound = is_finite3(origin) && is_finite3(direction) && remaining >= 0.0;
+        rayQueryInitialize(&rq, scene_tlas, RayDesc(
+            flags,
+            select(0u, mask, sound),
+            select(0.0, min(t_min, remaining), cutting && sound),
+            select(0.0, remaining, sound),
+            select(vec3<f32>(0.0), origin, sound),
+            select(vec3<f32>(0.0, 0.0, 1.0), direction, sound),
+        ));
         rayQueryProceed(&rq);
         var hit = rayQueryGetCommittedIntersection(&rq);
         if (cutting) {
