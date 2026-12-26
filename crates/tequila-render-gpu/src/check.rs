@@ -25,11 +25,12 @@ pub const SAMPLES: u32 = 32;
 /// The most of its pixels that may be apart ([`apart`]), and how much
 /// brighter or darker the whole may be ([`brighter`]). A right kernel's
 /// paths part from the processor's by rounding alone: over the parity set's
-/// 55 scenes none of its pixels were apart on an RTX 4070 walking a tree, and
-/// its light within 0.001%. Intel's UHD Graphics drew `floor_lamps` with 19%
-/// apart and three times too bright (3.9% at 2 samples a pixel, which was
-/// too few to tell), and two more lit floors with 6 and 2% apart; the rest
-/// 0.13% at the most. (`tests/check.rs`.)
+/// scenes one of its pixels was apart at the most on Intel's UHD Graphics,
+/// none on an RTX 4070 walking a tree, and its light within 0.02%. Before
+/// the kernel was made over for it (`shader::made_over`) the Intel chip drew
+/// `floor_lamps` with 19% apart and three times too bright (3.9% at 2
+/// samples a pixel, which was too few to tell), and two more lit floors with
+/// 6 and 2% apart. (`tests/check.rs`.)
 pub const MOST_APART: f64 = 0.005;
 pub const MOST_BRIGHTER: f64 = 0.005;
 

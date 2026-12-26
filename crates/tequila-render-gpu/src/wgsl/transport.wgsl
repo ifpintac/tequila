@@ -599,6 +599,9 @@ fn media_walking_in(m: Media, solid: u32) -> bool {
 // How many steps a random walk may take before it is taken as absorbed
 // (ic:306).
 const MAX_WALK_STEPS: u32 = 16384u;
+// The steps a walk takes on the spot, before the lanes beside it that wait
+// for something else have a turn (path()'s PH_START).
+const WALK_RUN: u32 = 128u;
 // More turns than a path can take: four paths at the most, the camera's, the
 // first glass's reflection, the light the product sends onto a floor and the
 // floor's reflection, each a walk of MAX_WALK_STEPS and four turns a step.
@@ -3524,6 +3527,109 @@ struct SplitOff {
     camera_ends: bool,
 };
 
+// Whether a flight of `reach` under a surface meets anything at all, by the
+// rule WALK_FIRST meets it: the first thing found answers. A query of its
+// own beside walk_ray's, as nearly every flight of a walk asks no more.
+fn flight_meets(origin: vec3<f32>, direction: vec3<f32>, reach: f32) -> bool {
+    let flags = RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT;
+    let sound = is_finite3(origin) && is_finite3(direction) && reach >= 0.0;
+    //#query
+    var rq: ray_query;
+    rayQueryInitialize(&rq, scene_tlas, RayDesc(
+        flags,
+        select(0u, MASK_SURFACE, sound),
+        0.0,
+        select(0.0, reach, sound),
+        select(vec3<f32>(0.0), origin, sound),
+        select(vec3<f32>(0.0, 0.0, 1.0), direction, sound),
+    ));
+    rayQueryProceed(&rq);
+    let hit = rayQueryGetCommittedIntersection(&rq);
+    //#query end
+    //#tree     let hit = tree_walk(flags, select(0u, MASK_SURFACE, sound), 0.0, reach, origin, direction);
+    return hit.kind != RAY_QUERY_INTERSECTION_NONE;
+}
+
+// What a walk's flight leaves the path carrying, `t` along it, where it
+// collided or reached the surface (ic:1130-1165): weighed over every channel
+// it could have been drawn in, and at a collision Russian roulette once
+// little is carried. Whether the path goes on.
+fn walk_carry(st: ptr<function, PathState>, s: ptr<function, Sampler>, chance: vec4<f32>, sigma: vec4<f32>, albedo: vec4<f32>, four: bool, turned: bool, along: f32, collided: bool) -> bool {
+    var t = vec4<f32>((*st).throughput, 0.0);
+    if (four) {
+        t = (*st).tp4;
+    }
+    var lost = false;
+    // What survives to the collision or the surface, and the density of
+    // ending there: one call for both.
+    let end = md_walk_end((*st).guide, turned, chance, sigma, four, along, collided);
+    let kept = end.kept;
+    let density = end.density;
+    if (density <= 0.0) {
+        lost = true;
+    } else if (collided) {
+        t = t * (cy_exact4(cy_exact4(albedo * sigma) * kept) * cy_div(1.0, density));
+        let carried = max(max(t.x, t.y), max(t.z, t.w));
+        if (carried < 0.1) {
+            if (sampler_next_unstructured(s) >= carried) {
+                lost = true;
+            } else {
+                t = t * cy_div(1.0, carried);
+                (*st).roulette = cy_div((*st).roulette, carried);
+            }
+        }
+    } else {
+        t = t * (kept * cy_div(1.0, density));
+    }
+    if (four) {
+        (*st).tp4 = t;
+    } else {
+        (*st).throughput = t.xyz;
+    }
+    return !(lost || !(is_finite(t.x) && is_finite(t.y) && is_finite(t.z) && is_finite(t.w)) || all(t == vec4<f32>(0.0)));
+}
+
+// The way on from a walk's collision at `at` in a medium of anisotropy `g`
+// (ic:1200-1240): guided about the entry's normal, or by the phase function
+// about the way the path was going; one call of the turn.
+fn walk_turn(st: ptr<function, PathState>, s: ptr<function, Sampler>, at: vec3<f32>, g: f32, guiding: bool) {
+    // Through a local: naga's SPIR-V writer cannot pass a pointer to a
+    // member.
+    var guide = (*st).guide;
+    var pick: vec3<f32>;
+    if (guiding) {
+        pick = md_guide_pick(&guide, at, s);
+    } else {
+        let u0 = sampler_next_unstructured(s);
+        let u1 = sampler_next_unstructured(s);
+        pick = vec3<f32>(u0, u1, 0.0);
+    }
+    let about_normal = guiding && guide.guided;
+    let axis = select((*st).direction, guide.normal, about_normal);
+    let cos_theta = select(md_phase_cosine(g, pick.x), pick.z, about_normal);
+    let onward = md_turned(axis, cos_theta, pick.y);
+    // The phase function's density for the turn: the sky's weight past the
+    // medium, and the guide's.
+    (*st).lit_pdf = md_phase(md_dot((*st).direction, onward), g);
+    if (guiding) {
+        md_guide_keep(&guide, onward, (*st).lit_pdf, pick.z);
+        (*st).guide = guide;
+    }
+    (*st).least_pdf = min((*st).least_pdf, (*st).lit_pdf);
+    (*st).origin = at;
+    (*st).direction = onward;
+    (*st).prev_pdf = PDF_INFINITE;
+    (*st).specular_chain = false;
+    (*st).through_glass = GLASS_SOLID;
+    (*st).seen.valid = false;
+}
+
+// Whether a collision in `medium` samples the lights directly: where its
+// surface bends nothing and it is the only medium the path is in.
+fn walk_lights(st: ptr<function, PathState>, medium: Medium) -> bool {
+    return FEATURE_SCATTERING && !medium.doorway && abs(medium.ior - 1.0) < 1e-3 && (*st).media.len == 1u && (frame.lamp_flags & LAMPS_UNSAMPLED) == 0u;
+}
+
 // Russian roulette, reading the vertex just left (ic:2556-2562), the
 // relative indices crossed squared taken in: false where the path ends.
 fn russian_roulette(st: ptr<function, PathState>, s: ptr<function, Sampler>) -> bool {
@@ -4896,12 +5002,6 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     if (top != NO_MEDIUM && medium_scatters(media_at(st.media, top))) {
                         seg_short = !st.seen.valid && !(FEATURE_CUTAWAYS && frame.cutters != 0u);
                         seg_pre_s = s;
-                        if (seg_short) {
-                            st.walk_steps += 1u;
-                            if (st.walk_steps > MAX_WALK_STEPS) {
-                                break;
-                            }
-                        }
                         let present = media_at(st.media, top);
                         let walk = medium_scattering(present);
                         // The medium and the path in the walk's channels: an
@@ -4909,7 +5009,6 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         let four = FEATURE_SPECTRAL && spectral_on;
                         var sigma = md_three(walk.sigma);
                         var albedo = vec4<f32>(walk.albedo, 0.0);
-                        var weight = vec4<f32>(st.throughput, 0.0);
                         if (four) {
                             if (!(st.walk_sigma.x > 0.0)) {
                                 let made = medium_at_wavelengths(present);
@@ -4918,27 +5017,62 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                             }
                             sigma = st.walk_sigma;
                             albedo = st.walk_albedo;
-                            weight = st.tp4;
                         }
                         // Guided, on the walk the path came in on: its
                         // flight stretched as its last turn says, and its
                         // first flight looking further, for the surface
                         // opposite the one it came in by.
                         let guiding = FEATURE_SUBSURFACE && st.guide.solid != NO_WALK && st.guide.solid == media_solid(st.media, top);
-                        var stretch = 1.0;
-                        if (guiding) {
-                            stretch = md_guide_stretch(st.guide);
-                        }
-                        let pick = sampler_next_unstructured(&s);
-                        let along = sampler_next_unstructured(&s);
-                        let flight = md_walk_flight(weight, albedo, sigma, four, stretch, pick, along);
-                        seg_chance = flight.chance;
-                        seg_depth = flight.depth;
-                        if (seg_short) {
-                            reach = flight.depth;
-                            if (guiding && !st.guide.flown) {
+                        // A flight that meets nothing collides where it ends,
+                        // and the walk takes its next from there at once,
+                        // WALK_RUN of them: by a turn of this loop each, with
+                        // all the other lanes wait for, a waxy part took ten
+                        // times as long as in Cycles. The draws are the same
+                        // in the same order as by the steps below, which
+                        // still take a flight that meets something, a walk's
+                        // first, and a collision that samples the lights.
+                        let lights = walk_lights(&st, present);
+                        var ends = false;
+                        for (var run = 0u; run <= WALK_RUN; run++) {
+                            if (seg_short) {
+                                st.walk_steps += 1u;
+                                if (st.walk_steps > MAX_WALK_STEPS) {
+                                    ends = true;
+                                    break;
+                                }
+                            }
+                            var weight = vec4<f32>(st.throughput, 0.0);
+                            if (four) {
+                                weight = st.tp4;
+                            }
+                            var stretch = 1.0;
+                            if (guiding) {
+                                stretch = md_guide_stretch(st.guide);
+                            }
+                            let pick = sampler_next_unstructured(&s);
+                            let along = sampler_next_unstructured(&s);
+                            let flight = md_walk_flight(weight, albedo, sigma, four, stretch, pick, along);
+                            seg_chance = flight.chance;
+                            seg_depth = flight.depth;
+                            if (seg_short) {
+                                reach = flight.depth;
+                            }
+                            let looks = guiding && !st.guide.flown;
+                            if (seg_short && looks) {
                                 reach = max(flight.depth, md_guide_look(sigma));
                             }
+                            if (!seg_short || looks || lights || run == WALK_RUN || flight_meets(st.origin, st.direction, flight.depth)) {
+                                break;
+                            }
+                            if (!walk_carry(&st, &s, flight.chance, sigma, albedo, four, guiding && st.guide.turned, flight.depth, true)) {
+                                ends = true;
+                                break;
+                            }
+                            st.lit_from = NO_SOLID;
+                            walk_turn(&st, &s, st.origin + cy_exact3(st.direction * flight.depth), walk.g, guiding);
+                        }
+                        if (ends) {
+                            break;
                         }
                         seg_drawn = true;
                     }
@@ -5060,11 +5194,9 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         let four = FEATURE_SPECTRAL && spectral_on;
                         var sigma = md_three(walk.sigma);
                         var albedo = vec4<f32>(walk.albedo, 0.0);
-                        var t = vec4<f32>(st.throughput, 0.0);
                         if (four) {
                             sigma = st.walk_sigma;
                             albedo = st.walk_albedo;
-                            t = st.tp4;
                         }
                         // Guided, on the walk the path came in on (ic:1103-1123):
                         // before its first turn, the surface opposite, if the
@@ -5084,47 +5216,18 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                             }
                             turned = st.guide.turned;
                         }
-                        let chance = seg_chance;
                         let depth = seg_depth;
                         // Where the surface ahead is: where the ray met it, or
                         // past a flight traced short, further than it goes.
                         let surface_at = select(hit.t, bitcast<f32>(0x7F800000u), open);
-                        var lost = false;
                         let collided = depth < surface_at;
-                        // What survives to the collision or the surface,
-                        // and the density of ending there: one call for
-                        // both.
-                        let end = md_walk_end(st.guide, turned, chance, sigma, four, select(surface_at, depth, collided), collided);
-                        let kept = end.kept;
-                        let density = end.density;
-                        if (density <= 0.0) {
-                            lost = true;
-                        } else if (collided) {
-                            t = t * (cy_exact4(cy_exact4(albedo * sigma) * kept) * cy_div(1.0, density));
-                            let carried = max(max(t.x, t.y), max(t.z, t.w));
-                            if (carried < 0.1) {
-                                if (sampler_next_unstructured(&s) >= carried) {
-                                    lost = true;
-                                } else {
-                                    t = t * cy_div(1.0, carried);
-                                    st.roulette = cy_div(st.roulette, carried);
-                                }
-                            }
-                        } else {
-                            t = t * (kept * cy_div(1.0, density));
-                        }
-                        if (four) {
-                            st.tp4 = t;
-                        } else {
-                            st.throughput = t.xyz;
-                        }
-                        if (lost || !(is_finite(t.x) && is_finite(t.y) && is_finite(t.z) && is_finite(t.w)) || all(t == vec4<f32>(0.0))) {
+                        if (!walk_carry(&st, &s, seg_chance, sigma, albedo, four, turned, select(surface_at, depth, collided), collided)) {
                             break;
                         }
                         if (collided) {
                             let at = st.origin + cy_exact3(st.direction * depth);
                             st.lit_from = NO_SOLID;
-                            if (FEATURE_SCATTERING && !medium.doorway && abs(medium.ior - 1.0) < 1e-3 && st.media.len == 1u && (frame.lamp_flags & LAMPS_UNSAMPLED) == 0u) {
+                            if (walk_lights(&st, medium)) {
                                 // Its light sample (medium_direct_light), by
                                 // direct_light's one call below: its draws
                                 // here, before the turn's, as the processor
@@ -5151,38 +5254,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                 st.lit_from = medium.solid;
                                 st.sky_facing = vec3<f32>(0.0);
                             }
-                            // The turn: guided about the entry's normal, or
-                            // by the phase function about the way the path
-                            // was going; one call of the turn.
-                            // Through a local: naga's SPIR-V writer cannot
-                            // pass a pointer to a member.
-                            var guide = st.guide;
-                            var pick: vec3<f32>;
-                            if (guiding) {
-                                pick = md_guide_pick(&guide, at, &s);
-                            } else {
-                                let u0 = sampler_next_unstructured(&s);
-                                let u1 = sampler_next_unstructured(&s);
-                                pick = vec3<f32>(u0, u1, 0.0);
-                            }
-                            let about_normal = guiding && guide.guided;
-                            let axis = select(st.direction, guide.normal, about_normal);
-                            let cos_theta = select(md_phase_cosine(walk.g, pick.x), pick.z, about_normal);
-                            let onward = md_turned(axis, cos_theta, pick.y);
-                            // The phase function's density for the turn: the
-                            // sky's weight past the medium, and the guide's.
-                            st.lit_pdf = md_phase(md_dot(st.direction, onward), walk.g);
-                            if (guiding) {
-                                md_guide_keep(&guide, onward, st.lit_pdf, pick.z);
-                                st.guide = guide;
-                            }
-                            st.least_pdf = min(st.least_pdf, st.lit_pdf);
-                            st.origin = at;
-                            st.direction = onward;
-                            st.prev_pdf = PDF_INFINITE;
-                            st.specular_chain = false;
-                            st.through_glass = GLASS_SOLID;
-                            st.seen.valid = false;
+                            walk_turn(&st, &s, at, walk.g, guiding);
                             ended = false;
                             if (colliding) {
                                 cut_next = hit_next;
