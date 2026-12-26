@@ -1,7 +1,9 @@
 //! Tequila's renderer on the graphics card (`docs/07-OWN-GPU-RENDERER.md`).
 //!
-//! Through wgpu's ray queries: Vulkan on Windows and Linux, Metal on the
-//! Mac. The kernels are hand-written WGSL in `src/wgsl/`, one file per
+//! Through wgpu: Vulkan on Windows and Linux, Metal on the Mac. Rays are
+//! traced by the card's ray queries, or on a card without them by the
+//! kernel's own walk of a tree made on the processor ([`tree`]). The kernels
+//! are hand-written WGSL in `src/wgsl/`, one file per
 //! module, each checked against its Rust twin in the processor renderer:
 //! the processor renderer stays the reference, and a card picture is right
 //! when it is the processor's picture.
@@ -25,6 +27,10 @@
 //! - [`scene`]: a snapshot's triangles, acceleration structures and the
 //!   records a hit leads back to (R2.1), their layouts held to the WGSL's
 //!   by test (R2.2).
+//! - [`tree`]: the shapes as a tree of boxes, for a card that cannot trace
+//!   rays in hardware (R5.1).
+//! - [`check`]: a kernel's first picture on a kind of card Tequila has not
+//!   been tried on, held against the processor's (R5.3).
 //! - [`lights`]: the scene's analytic lamps and the way the processor
 //!   chooses one, as `LightSet` built it (R3).
 //! - [`emitters`]: the scene's glowing triangles as lights, the tree of
@@ -45,6 +51,7 @@
 //!   the processor, gathered before anything is uploaded, for an
 //!   application to give such a render to the processor (R4.2).
 
+pub mod check;
 pub mod cutaways;
 pub mod device;
 pub mod differences;

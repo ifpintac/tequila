@@ -14,7 +14,7 @@ use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_core::scheduler::ProgressiveSchedule;
 use tequila_render_cpu::{render_pass, Device, EmbreeIntersector, RenderContext};
 use tequila_render_gpu::device::{self, Needs};
-use tequila_render_gpu::transport::{FrameSettings, GpuRenderer};
+use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, Whole};
 use tequila_render_gpu::variants::KernelFeatures;
 use tequila_scene::parity;
 use tequila_scene::snapshot::{snapshot, MeshCache};
@@ -41,8 +41,14 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// does not. On an NVIDIA card the whole kernel as one pipeline compiles in
 /// 104 s and renders about a thousand times slower since main's correctly
 /// rounded square root (`docs/07` R3, the split), and four scenes at once
-/// ran past Windows' two seconds until the card dropped out.
+/// ran past Windows' two seconds until the card dropped out. On a kind of
+/// card that is never given the whole kernel (`Whole::Never`) there is no
+/// such picture, and nothing is compared.
 fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
+    if Whole::on(&renderer.gpu) == Whole::Never {
+        eprintln!("{name}: this card is never given the whole kernel; the scene's own alone is held to the processor");
+        return 0;
+    }
     // The scene's variant, widened to what the frame's camera reaches.
     let variant = renderer.kernel | renderer.frame_features(settings, card.width, card.height);
     let split = tequila_render_gpu::transport::split_fits(&renderer.gpu);
@@ -104,9 +110,13 @@ const SPLIT_SAMPLES: u32 = 16;
 /// many pixels are apart.
 fn same_split(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
     let samples = samples.min(SPLIT_SAMPLES);
-    if !tequila_render_gpu::transport::split_fits(&renderer.gpu) {
-        eprintln!("{name}: this card does not take the split's pipelines; its whole kernel is one pipeline");
-        return 0;
+    match Whole::on(&renderer.gpu) {
+        Whole::Split => {}
+        Whole::Never => return 0,
+        Whole::One => {
+            eprintln!("{name}: this card does not take the split's pipelines; its whole kernel is one pipeline");
+            return 0;
+        }
     }
     {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

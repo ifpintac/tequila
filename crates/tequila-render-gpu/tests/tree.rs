@@ -102,6 +102,75 @@ fn a_walk_meets_what_the_cards_queries_meet() {
     }
 }
 
+/// The cards here, what each offers, and whether the renderer runs on it, by
+/// hand.
+#[test]
+#[ignore]
+fn the_cards_here() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: tequila_render_gpu::device::BACKENDS, ..wgpu::InstanceDescriptor::new_without_display_handle() });
+    for adapter in pollster::block_on(instance.enumerate_adapters(tequila_render_gpu::device::BACKENDS)) {
+        let (info, limits) = (adapter.get_info(), adapter.limits());
+        eprintln!(
+            "{} ({:?}, {:?}, {}): ray queries {}, {} storage buffers and {} in all a program, {} MB in one, workgroups of {} and {} KB; {}",
+            info.name,
+            info.device_type,
+            info.backend,
+            info.driver_info,
+            adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+            limits.max_storage_buffers_per_shader_stage,
+            limits.max_buffers_and_acceleration_structures_per_shader_stage,
+            limits.max_storage_buffer_binding_size >> 20,
+            limits.max_compute_invocations_per_workgroup,
+            limits.max_compute_workgroup_storage_size >> 10,
+            GpuDevice::on(Needs::RayQueries, Some((info.name.as_str(), 0))).map_or_else(|why| why, |gpu| format!("renders, by {:?}", gpu.rays)),
+        );
+    }
+}
+
+/// A first picture on the card `TEQUILA_TEST_CARD` names, by hand: how long
+/// its kernel takes to build, and how long a small picture of the scene
+/// `TEQUILA_SCENE` (`grey_product`) of the parity set.
+#[test]
+#[ignore]
+fn a_first_picture() {
+    let gpu = tequila_render_gpu::device::for_test(Needs::RayQueries).expect("the card named");
+    eprintln!("{}, by {:?}", gpu.describe(), gpu.rays);
+    let name = std::env::var("TEQUILA_SCENE").unwrap_or_else(|_| "grey_product".to_string());
+    let (snap, settings) = shot(&name);
+    let begun = std::time::Instant::now();
+    let mut renderer = GpuRenderer::new(gpu, &snap);
+    eprintln!("{name}: set up in {:.1} s, its kernel {:.1} s", begun.elapsed().as_secs_f64(), renderer.kernel_seconds);
+    // The whole kernel, split, as a first launch starts with.
+    if let Ok(which) = std::env::var("TEQUILA_SPLIT") {
+        let begun = std::time::Instant::now();
+        let mut features = if which.starts_with("own") { renderer.kernel } else { tequila_render_gpu::variants::KernelFeatures::ALL };
+        for name in which.split('+').skip(1) {
+            features.parts |= tequila_render_gpu::variants::KernelFeatures::NAMED.iter().find(|(_, n)| *n == name).unwrap_or_else(|| panic!("{name}?")).0.parts;
+        }
+        for name in which.split('-').skip(1) {
+            features.parts &= !tequila_render_gpu::variants::KernelFeatures::NAMED.iter().find(|(_, n)| *n == name).unwrap_or_else(|| panic!("{name}?")).0.parts;
+        }
+        renderer.set_split_edited(features, &|source| source);
+        eprintln!("  the whole kernel, split: {:.1} s", begun.elapsed().as_secs_f64());
+    }
+    for (width, height, samples) in [(32, 18, 1), (160, 90, 1), (320, 180, 4)] {
+        let mut framebuffer = Framebuffer::new(width, height);
+        let begun = std::time::Instant::now();
+        renderer.render_pass(&mut framebuffer, &settings, samples);
+        let mean = framebuffer.pixels().iter().map(|p| p.sum.luminance() as f64 / p.samples.max(1) as f64).sum::<f64>() / (width * height) as f64;
+        eprintln!("  {width} x {height}, {samples} samples: {:.3} s, {mean:.4} in the mean", begun.elapsed().as_secs_f64());
+    }
+    // And its samples one at a time: which one a card never comes back from.
+    if let Some(samples) = std::env::var("TEQUILA_SAMPLES").ok().and_then(|n| n.parse::<u32>().ok()) {
+        let mut framebuffer = Framebuffer::new(320, 180);
+        for sample in 0..samples {
+            let begun = std::time::Instant::now();
+            renderer.render_pass(&mut framebuffer, &settings, 1);
+            eprintln!("  sample {sample}: {:.3} s", begun.elapsed().as_secs_f64());
+        }
+    }
+}
+
 /// A picture by the walk is the queries' own: the same paths, but for one
 /// that passes an edge.
 #[test]

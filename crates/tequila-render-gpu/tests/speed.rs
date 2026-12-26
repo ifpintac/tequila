@@ -271,6 +271,61 @@ fn what_a_call_costs() {
     }
 }
 
+/// How fast each card here draws the scene, by its ray queries and by the
+/// walk of a tree (`docs/07` R5.1), and the processor: the scene at 960 x
+/// 540, taking turns, `TEQUILA_ROUNDS` (3) times, each as many samples as it
+/// draws in about two seconds.
+#[test]
+#[ignore]
+fn what_the_walk_costs() {
+    use tequila_render_gpu::device::Rays;
+    let (scene, settings, label) = shot(2);
+    let mut ways: Vec<(String, GpuRenderer)> = Vec::new();
+    for card in device::adapters(Needs::RayQueries).into_iter().filter(|a| a.refused.is_none()) {
+        for rays in [Rays::Queries, Rays::Tree] {
+            let Ok(gpu) = tequila_render_gpu::GpuDevice::tracing(Needs::RayQueries, Some((&card.name, 0)), Some(rays)) else { continue };
+            if gpu.rays != rays {
+                continue;
+            }
+            let renderer = GpuRenderer::new(gpu, &scene);
+            ways.push((format!("{} by {rays:?} (kernel {:.1} s)", card.name, renderer.kernel_seconds), renderer));
+        }
+    }
+    let intersector = tequila_render_cpu::EmbreeIntersector::build(&tequila_render_cpu::Device::shared().expect("an Embree device"), scene).expect("builds");
+    let context = tequila_render_cpu::RenderContext { camera: settings.camera, config: settings.config.clone(), scene_seed: 2, ..Default::default() };
+    let mut schedule = tequila_render_core::scheduler::ProgressiveSchedule::default();
+    schedule.update(60_000);
+    let draw = |which: usize, samples: u32| {
+        let mut framebuffer = Framebuffer::new(WIDTH, HEIGHT);
+        let started = std::time::Instant::now();
+        match ways.get(which) {
+            Some((_, renderer)) => renderer.render_pass(&mut framebuffer, &settings, samples),
+            None => drop(tequila_render_cpu::render_pass(&intersector, &mut framebuffer, &context, &schedule, samples)),
+        }
+        started.elapsed().as_secs_f64()
+    };
+    let mut samples = vec![1u32; ways.len() + 1];
+    for (which, samples) in samples.iter_mut().enumerate() {
+        draw(which, 1);
+        while draw(which, *samples) < 0.5 && *samples < 4096 {
+            *samples *= 2;
+        }
+        *samples = (*samples * 3).max(2);
+    }
+    let mut paces: Vec<Vec<f64>> = vec![Vec::new(); samples.len()];
+    for round in 0..env_or("TEQUILA_ROUNDS", 3usize) {
+        for turn in 0..samples.len() {
+            let which = (turn + round) % samples.len();
+            paces[which].push(samples[which] as f64 / draw(which, samples[which]));
+        }
+    }
+    eprintln!("{label} at {WIDTH} x {HEIGHT}, samples of every pixel a second:");
+    for (which, paces) in paces.iter().enumerate() {
+        let name = ways.get(which).map_or("the processor", |(name, _)| name.as_str());
+        eprintln!("  {:.1} by {name}, {paces:.1?}", median(paces));
+    }
+}
+
 /// What a call of the Rendered view costs beyond its samples (`docs/07`
 /// R4.6): the scene at 1920 x 1079, its sums kept on the card and its pixels
 /// settling, brought to `TEQUILA_FROM` (64) samples and then on in calls of

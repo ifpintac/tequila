@@ -1461,7 +1461,7 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
             tequila_render_core::devices::Choice::Chosen(keys) if keys.iter().all(|k| k == tequila_render_core::devices::PROCESSOR) => {
                 Err("Preferences › Rendering has final renders on the processor".to_string())
             }
-            choice => Ok(devices::card_for(&devices::with_cards_renderer(false), &choice)),
+            choice => Ok(devices::card_for(&devices::with_cards_renderer(true), &choice)),
         }
     } else {
         Ok(None)
@@ -1522,7 +1522,22 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
             clamp_direct: context.clamp_direct,
             clamp_indirect: context.clamp_indirect,
         };
-        Some((tequila_render_gpu::transport::GpuRenderer::new(gpu, tequila_render_core::intersect::Intersector::scene(&intersector)), settings))
+        let kernels = tequila_render_gpu::variants::KernelCache::new(tequila_format::library::cache_directory().join("kernels"), &gpu.info);
+        let renderer = tequila_render_gpu::transport::GpuRenderer::new(gpu, tequila_render_core::intersect::Intersector::scene(&intersector));
+        // On a kind of card Tequila has not been tried on, a small picture
+        // first, drawn by the processor too.
+        let agrees = tequila_render_gpu::check::agrees(&renderer, &kernels, &settings, &|small, samples| {
+            let context = RenderContext { region: None, ..context.clone() };
+            render_pass(&intersector, small, &context, &schedule, samples);
+        });
+        match agrees {
+            Ok(()) => Some((renderer, settings)),
+            Err(why) if project_card => {
+                println!("  {why}, so the processor renders");
+                None
+            }
+            Err(why) => return Err(why),
+        }
     } else {
         None
     };

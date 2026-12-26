@@ -707,6 +707,21 @@ const DISPATCH_SECONDS: f64 = 0.1;
 /// under two seconds.
 const FIRST_DISPATCH_WORK: u64 = 1 << 18;
 
+/// The same on a card that walks a tree, or one built into the processor:
+/// some are a hundred times slower. Intel's UHD Graphics took more than two
+/// seconds over the other's on a glass product, and Windows reset it. Each
+/// dispatch may be twice the last, so a quick card is at its pace in six.
+const FIRST_DISPATCH_WORK_SLOW: u64 = 1 << 12;
+
+fn first_dispatch_work(gpu: &GpuDevice) -> u64 {
+    let built_in = gpu.info.device_type == wgpu::DeviceType::IntegratedGpu && gpu.info.backend != wgpu::Backend::Metal;
+    if built_in || gpu.rays == crate::device::Rays::Tree {
+        FIRST_DISPATCH_WORK_SLOW
+    } else {
+        FIRST_DISPATCH_WORK
+    }
+}
+
 /// A scene on one card, ready to render.
 pub struct GpuRenderer {
     pub gpu: GpuDevice,
@@ -1016,8 +1031,10 @@ impl Default for Carried {
 /// device: its own, still being built or not, where the scene reaches the
 /// same parts; the scene's own variant where it is built; else the one it
 /// rendered with, where that keeps every part, the scene's own built aside
-/// to take over. None where one is to be waited for.
-fn kernels_after((reached, before): (KernelFeatures, Kernels), kept: &std::sync::Arc<CardKept>, device: &wgpu::Device, layout: &wgpu::PipelineLayout, features: KernelFeatures, cache: &KernelCache) -> Option<Kernels> {
+/// to take over - but on a card where each kernel is checked before it draws
+/// ([`crate::check`]). None where one is to be waited for.
+#[allow(clippy::too_many_arguments)]
+fn kernels_after((reached, before): (KernelFeatures, Kernels), kept: &std::sync::Arc<CardKept>, device: &wgpu::Device, layout: &wgpu::PipelineLayout, features: KernelFeatures, cache: &KernelCache, checked: bool) -> Option<Kernels> {
     if reached == features {
         return Some(before);
     }
@@ -1027,7 +1044,8 @@ fn kernels_after((reached, before): (KernelFeatures, Kernels), kept: &std::sync:
     let (kernel, pipeline, _, aside) = before;
     let taken_up = aside.and_then(|a| a.take_up.then(|| a.ready.get().cloned().map(|p| (a.kernel, p))).flatten());
     let (kernel, pipeline) = [taken_up, pipeline.map(|p| (kernel, p))].into_iter().flatten().find(|(k, _)| k.contains(features))?;
-    Some((kernel, Some(pipeline), None, Some(Aside::spawn(kept, device, layout, cache, features, true))))
+    let aside = (!checked).then(|| Aside::spawn(kept, device, layout, cache, features, true));
+    Some((kernel, Some(pipeline), None, aside))
 }
 
 /// A kernel being built on a thread of its own while the renderer goes on
@@ -1177,9 +1195,20 @@ const KERNELS_KEPT: usize = 6;
 pub struct CardKept {
     layouts: std::sync::OnceLock<Layouts>,
     kernels: std::sync::Mutex<Vec<(KernelFeatures, wgpu::ComputePipeline)>>,
+    /// The kernels whose small picture was the processor's
+    /// ([`crate::check`]).
+    right: std::sync::Mutex<Vec<KernelFeatures>>,
 }
 
 impl CardKept {
+    pub(crate) fn found_right(&self, kernel: KernelFeatures) -> bool {
+        self.right.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&kernel)
+    }
+
+    pub(crate) fn keep_right(&self, kernel: KernelFeatures) {
+        self.right.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(kernel);
+    }
+
     fn layouts(&self, device: &wgpu::Device) -> &Layouts {
         self.layouts.get_or_init(|| Layouts::new(device))
     }
@@ -1236,7 +1265,37 @@ fn kept_pipeline(kept: &CardKept, device: &wgpu::Device, layout: &wgpu::Pipeline
 /// is one pipeline, which renders many times faster and compiles no slower.
 type Kernels = (KernelFeatures, Option<wgpu::ComputePipeline>, Option<(KernelFeatures, SplitKernel)>, Option<Aside>);
 
-fn kept_kernel(kept: &std::sync::Arc<CardKept>, device: &wgpu::Device, layout: &wgpu::PipelineLayout, split_layout: &wgpu::PipelineLayout, split: bool, features: KernelFeatures, cache: &KernelCache) -> Kernels {
+/// How a card runs the whole kernel, for a scene whose own variant is not
+/// built yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whole {
+    /// Not at all: every scene waits for its own variant, the processor
+    /// drawing meanwhile. For a kind of card Tequila has not been tried on
+    /// ([`crate::check::tried`]): the whole kernel is the hardest there is
+    /// on a driver's compiler, and Intel's gets it wrong, where it builds
+    /// every scene's variant rightly.
+    Never,
+    /// As one pipeline.
+    One,
+    /// Split.
+    Split,
+}
+
+impl Whole {
+    pub fn on(gpu: &GpuDevice) -> Whole {
+        match (crate::check::tried(gpu), split_fits(gpu)) {
+            (false, _) => Whole::Never,
+            (true, false) => Whole::One,
+            (true, true) => Whole::Split,
+        }
+    }
+}
+
+fn kept_kernel(kept: &std::sync::Arc<CardKept>, device: &wgpu::Device, layout: &wgpu::PipelineLayout, split_layout: &wgpu::PipelineLayout, whole: Whole, features: KernelFeatures, cache: &KernelCache) -> Kernels {
+    if whole == Whole::Never {
+        return (features, Some(kept_pipeline(kept, device, layout, cache, features)), None, None);
+    }
+    let split = whole == Whole::Split;
     let all = KernelFeatures::ALL;
     let knows_all = if split { cache.knows_split(all) } else { cache.knows(all) };
     if cache.knows(features) || !knows_all {
@@ -1614,7 +1673,7 @@ fn storage(read_only: bool) -> wgpu::BindingType {
 }
 
 impl GpuRenderer {
-    /// Upload `scene` to `gpu`, which must have ray queries, with the
+    /// Upload `scene` to `gpu`, a device for rendering, with the
     /// kernel built for the parts the scene reaches (`crate::variants`);
     /// `TEQUILA_GPU_KERNEL=full` builds the whole kernel instead.
     pub fn new(gpu: GpuDevice, scene: &SceneSnapshot) -> GpuRenderer {
@@ -1703,7 +1762,7 @@ impl GpuRenderer {
                 // may cost many times as much, as a part made of skin does:
                 // Windows resets a card whose dispatch takes two seconds,
                 // and each is timed and the next twice it at the most.
-                dispatch_work: (self.dispatch_work.into_inner() / 8).max(FIRST_DISPATCH_WORK),
+                dispatch_work: (self.dispatch_work.into_inner() / 8).max(first_dispatch_work(&self.gpu)),
             },
         }
     }
@@ -1716,7 +1775,7 @@ impl GpuRenderer {
         let device = &gpu.device;
         let (shapes, environment, pictures, carried) = match before {
             Some(Before { shapes, environment, pictures, carried }) => (Some(shapes), Some(environment), Some(pictures), carried),
-            None => (None, None, None, Carried::default()),
+            None => (None, None, None, Carried { dispatch_work: first_dispatch_work(&gpu), ..Carried::default() }),
         };
         // What the edit changed goes before what takes its place comes.
         let environment = environment.filter(|e| e.holds(&scene.environment, &scene.background));
@@ -1774,8 +1833,8 @@ impl GpuRenderer {
                 (kernel, Some(transport_pipeline(device, &layout, None, kernel)), None, None)
             }
             KernelChoice::Kept(cache) => kernels
-                .and_then(|kernels| kernels_after(kernels, &gpu.kept, device, &layout, records.features, cache))
-                .unwrap_or_else(|| kept_kernel(&gpu.kept, device, &layout, &split_layout, split_fits(&gpu), records.features, cache)),
+                .and_then(|kernels| kernels_after(kernels, &gpu.kept, device, &layout, records.features, cache, !crate::check::tried(&gpu)))
+                .unwrap_or_else(|| kept_kernel(&gpu.kept, device, &layout, &split_layout, Whole::on(&gpu), records.features, cache)),
         };
         let kernel_seconds = started.elapsed().as_secs_f64();
         let scene_group = device.create_bind_group(&wgpu::BindGroupDescriptor {

@@ -47,7 +47,11 @@ fn gather() -> Catalogue {
     let name = crate::readout::Readout::default().processor().to_string();
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let cycles = tequila_render_cycles::devices().unwrap_or_default();
-    Catalogue::assemble(Processor { name, threads }, system_cards(), &cycles)
+    let mut catalogue = Catalogue::assemble(Processor { name, threads }, system_cards(), &cycles);
+    // And the name Tequila's renderer finds each by, which is not always
+    // the system's.
+    catalogue.add_gpu_backends(crate::card::adapters_here().as_deref().unwrap_or_default());
+    catalogue
 }
 
 /// The Cycles session for `engine` and `choice`: Cycles on the processor

@@ -144,6 +144,11 @@ fn tree_triangle(way: TreeWay, p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, zero
     return TreeMet(true, dot(sides, vec3<f32>(a.z, b.z, c.z)) / sum, sides.yz / sum);
 }
 
+// What a walk sets aside, `held` of it. The thread's own, and not the
+// walk's: a walk's would be cleared for every ray, which took a fifth of the
+// Headphones' time.
+var<private> tree_stack: array<vec2<u32>, TREE_STACK>;
+
 // The nearest triangle between `t_min` and `t_max` of the instances in
 // `mask`, or where `flags` ask for any, the first found.
 fn tree_walk(flags: u32, mask: u32, t_min: f32, t_max: f32, origin: vec3<f32>, direction: vec3<f32>) -> TreeHit {
@@ -160,7 +165,6 @@ fn tree_walk(flags: u32, mask: u32, t_min: f32, t_max: f32, origin: vec3<f32>, d
     var way = world;
     var nodes_at = 1u;
     var leaves_at = records;
-    var stack: array<vec2<u32>, TREE_STACK>;
     var held = 0u;
     // In an instance's own tree, and what was set aside when it was entered.
     var inside = false;
@@ -174,7 +178,7 @@ fn tree_walk(flags: u32, mask: u32, t_min: f32, t_max: f32, origin: vec3<f32>, d
             let bit = firstLeadingBit(group.y);
             group.y &= ~(1u << bit);
             if (group.y > TREE_LEAVES) {
-                stack[held] = group;
+                tree_stack[held] = group;
                 held += 1u;
             }
             let place = (bit - 24u) ^ way.octant;
@@ -209,11 +213,11 @@ fn tree_walk(flags: u32, mask: u32, t_min: f32, t_max: f32, origin: vec3<f32>, d
                     continue;
                 }
                 if (leaves.y != 0u) {
-                    stack[held] = leaves;
+                    tree_stack[held] = leaves;
                     held += 1u;
                 }
                 if (group.y > TREE_LEAVES) {
-                    stack[held] = group;
+                    tree_stack[held] = group;
                     held += 1u;
                 }
                 inside = true;
@@ -238,7 +242,7 @@ fn tree_walk(flags: u32, mask: u32, t_min: f32, t_max: f32, origin: vec3<f32>, d
                 break;
             }
             held -= 1u;
-            let next = stack[held];
+            let next = tree_stack[held];
             if (next.y > TREE_LEAVES) {
                 group = next;
             } else {

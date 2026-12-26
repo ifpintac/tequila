@@ -47,3 +47,15 @@ fn what_the_card_leaves_out_is_said() {
     assert!(found.iter().any(|d| d.what.starts_with("a 10000 by 10000 picture takes")), "{found:?}");
     assert!(differences(&snap, &camera, &config, &limits(), 3840, 2160).is_empty(), "a 4K picture fits");
 }
+
+/// A card that walks trees holds them in one buffer; one that traces rays in
+/// hardware has the driver's structures, whatever they take.
+#[test]
+fn shapes_too_large_for_one_buffer_are_said() {
+    let (snap, camera, config) = snapshot_of("grey_product");
+    let small = wgpu::Limits { max_storage_buffer_binding_size: 64 << 10, ..limits() };
+    let said = |limits: &wgpu::Limits| differences(&snap, &camera, &config, limits, 16, 16).iter().any(|d| d.what.starts_with("its shapes take about"));
+    assert!(said(&small));
+    assert!(!said(&wgpu::Limits { max_tlas_instance_count: 1 << 20, ..small }));
+    assert!(!said(&limits()));
+}

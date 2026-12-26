@@ -17,17 +17,37 @@ use tequila_render_cpu::RenderContext;
 use tequila_render_gpu::memory;
 use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, KeptPixels};
 use tequila_render_gpu::variants::KernelCache;
-use tequila_render_gpu::{GpuDevice, Needs};
+use tequila_render_gpu::{check, GpuDevice, Needs};
+
+/// Every card here as Tequila's renderer sees it, the one it would use
+/// first, or why there is no saying: asked once, since listing the cards
+/// wakes their driver.
+fn listed() -> &'static Result<Vec<tequila_render_gpu::device::Adapter>, String> {
+    static LISTED: OnceLock<Result<Vec<tequila_render_gpu::device::Adapter>, String>> = OnceLock::new();
+    LISTED.get_or_init(|| {
+        tequila_core::guard::catching(|| tequila_render_gpu::device::adapters(Needs::RayQueries))
+            .map_err(|_| "the graphics driver failed while its cards were listed".to_string())
+    })
+}
+
+/// The cards Tequila's renderer can use, by the name their driver gives them
+/// and what it reaches them through; none where they cannot be listed.
+pub fn adapters_here() -> Option<Vec<(String, String)>> {
+    let adapters = listed().as_ref().ok()?;
+    Some(adapters.iter().filter(|a| a.refused.is_none()).map(|a| (a.name.clone(), a.backend.clone())).collect())
+}
 
 /// The card Tequila's renderer would use here, by name, or why there is
-/// none: asked once, since listing the cards wakes their driver.
+/// none.
 pub fn card_here() -> &'static Result<String, String> {
     static HERE: OnceLock<Result<String, String>> = OnceLock::new();
     HERE.get_or_init(|| {
-        let adapters = tequila_core::guard::catching(|| tequila_render_gpu::device::adapters(Needs::RayQueries))
-            .map_err(|_| "the graphics driver failed while its cards were listed".to_string())?;
-        if let Some(card) = adapters.iter().find(|a| a.refused.is_none()) {
+        let adapters = listed().as_ref().map_err(String::clone)?;
+        if let Some(card) = adapters.iter().find(|a| a.refused.is_none() && !a.slower) {
             return Ok(card.name.clone());
+        }
+        if let Some(card) = adapters.iter().find(|a| a.refused.is_none()) {
+            return Err(format!("{} isn't used unless it is chosen in Preferences › Rendering: {}", card.name, tequila_render_gpu::device::SLOWER));
         }
         Err(match adapters.first() {
             Some(card) => format!("{} can't run it: {}", card.name, card.refused.clone().unwrap_or_default()),
@@ -47,11 +67,10 @@ fn card_for(choice: &Choice) -> Result<Option<(String, usize)>, String> {
         return Err("Preferences › Rendering has final renders on the processor".to_string());
     };
     let catalogue = crate::render_devices::catalogue();
-    let Some(card) = catalogue.card(key) else {
-        return Err(format!("{} was chosen, and isn't in this computer now", tequila_render_core::devices::name_in(key)));
-    };
-    let ordinal = catalogue.cards.iter().take_while(|c| c.key != card.key).filter(|c| c.name == card.name).count();
-    Ok(Some((card.name.clone(), ordinal)))
+    match catalogue.adapter(key) {
+        Some(card) => Ok(Some(card)),
+        None => Err(format!("{} was chosen, and isn't in this computer now", tequila_render_core::devices::name_in(key))),
+    }
 }
 
 /// The cards opened, kept from one render to the next, each by which card
@@ -88,6 +107,48 @@ const CALL_SECONDS: f64 = 1.0;
 
 /// The most samples one call renders.
 const CALL_SAMPLES: u32 = 256;
+
+/// The frame `context` asks for, as the card takes it.
+fn settings(context: &RenderContext) -> FrameSettings {
+    FrameSettings {
+        camera: context.camera,
+        config: context.config.clone(),
+        scene_seed: context.scene_seed,
+        reject_fireflies: context.reject_fireflies,
+        clamp_direct: context.clamp_direct,
+        clamp_indirect: context.clamp_indirect,
+    }
+}
+
+/// On a kind of card Tequila has not been tried on, whether the kernel a
+/// frame of `scene` from `context` takes draws the processor's picture: a
+/// small one drawn by both, once for each kernel on this machine
+/// (`tequila_render_gpu::check`); or why the processor draws instead.
+fn checked(renderer: &GpuRenderer, cache: &KernelCache, scene: &SceneSnapshot, context: &RenderContext) -> Result<(), String> {
+    if check::tried(&renderer.gpu) {
+        return Ok(());
+    }
+    let settings = settings(context);
+    if !check::wanted(renderer, cache, &settings) {
+        return Ok(());
+    }
+    let begun = Instant::now();
+    tequila_core::guard::catching(|| check::agrees(renderer, cache, &settings, &|framebuffer, samples| on_processor(scene, context, framebuffer, samples)))
+        .map_err(|why| failure("drawing its first small picture", why))??;
+    eprintln!("Tequila: {} drew a small picture as the processor does, looked at in {:.2} s", renderer.gpu.info.name.trim(), begun.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// `samples` samples of `scene` from `context` into every pixel of
+/// `framebuffer`, by the processor.
+fn on_processor(scene: &SceneSnapshot, context: &RenderContext, framebuffer: &mut Framebuffer, samples: u32) {
+    let device = tequila_render_cpu::Device::shared().expect("the processor's ray tracer");
+    let intersector = tequila_render_cpu::EmbreeIntersector::build(&device, scene.clone()).expect("the scene set up for the processor");
+    let context = RenderContext { region: None, ..context.clone() };
+    let mut schedule = tequila_render_core::scheduler::ProgressiveSchedule::default();
+    schedule.update(60_000);
+    tequila_render_cpu::render_pass(&intersector, framebuffer, &context, &schedule, samples);
+}
 
 /// A render on the card, ready to draw.
 pub struct CardPass {
@@ -139,14 +200,8 @@ impl CardPass {
         let card = gpu.info.name.trim().to_string();
         let cache = KernelCache::new(kernels(), &gpu.info);
         let renderer = tequila_core::guard::catching(|| GpuRenderer::with_cache(gpu, scene, &cache)).map_err(|why| failure("setting the scene up", why))?;
-        let settings = FrameSettings {
-            camera: context.camera,
-            config: context.config.clone(),
-            scene_seed: context.scene_seed,
-            reject_fireflies: context.reject_fireflies,
-            clamp_direct: context.clamp_direct,
-            clamp_indirect: context.clamp_indirect,
-        };
+        checked(&renderer, &cache, scene, context)?;
+        let settings = settings(context);
         Ok(CardPass { renderer, settings, batch: 1, card, calls: 0, seconds: 0.0, kept: KeptPixels::new(), behind: false })
     }
 
@@ -425,10 +480,18 @@ impl CardView {
                     self.room_for = width * height;
                 }
                 let found = tequila_render_gpu::differences::of_frame(renderer, &context.camera, &context.config, width, height);
-                return match found.is_empty() {
-                    true => ViewCard::Draws,
-                    false => ViewCard::Refused(said(&found, &|_| "a material".to_string())),
-                };
+                if !found.is_empty() {
+                    return ViewCard::Refused(said(&found, &|_| "a material".to_string()));
+                }
+                // A camera that takes a part of the kernel no frame has yet.
+                let looked = self.ready_on.as_ref().map_or(Ok(()), |(_, cache)| checked(renderer, cache, scene, context));
+                if let Err(why) = looked {
+                    self.refused = Some((Arc::downgrade(scene), why.clone(), None));
+                    self.ready = None;
+                    self.kept = KeptPixels::new();
+                    return ViewCard::Refused(why);
+                }
+                return ViewCard::Draws;
             }
         }
         if let Some(preparing) = &self.preparing {
@@ -538,14 +601,8 @@ impl CardView {
                 // card's pace is known: a renderer starts at a row a
                 // dispatch (`DISPATCH_SECONDS`), and its first pass of a
                 // view at 1920 x 1080 was a thousand dispatches, 1.7 s.
-                let settings = FrameSettings {
-                    camera: context.camera,
-                    config: context.config.clone(),
-                    scene_seed: context.scene_seed,
-                    reject_fireflies: context.reject_fireflies,
-                    clamp_direct: context.clamp_direct,
-                    clamp_indirect: context.clamp_indirect,
-                };
+                let settings = settings(&context);
+                checked(&renderer, &cache, &scene, &context)?;
                 tequila_core::guard::catching(|| renderer.render_pass(&mut Framebuffer::new(512, 288), &settings, 2)).map_err(|why| failure("drawing its first pixels", why))?;
                 eprintln!("Tequila: {card} ready for the Rendered view in {:.2} s (the card opened in {opened:.2} s)", begun.elapsed().as_secs_f64());
                 Ok((renderer, card, cache))
@@ -584,14 +641,7 @@ impl CardView {
         if fresh {
             self.kept.forget();
         }
-        let settings = FrameSettings {
-            camera: context.camera,
-            config: context.config.clone(),
-            scene_seed: context.scene_seed,
-            reject_fireflies: context.reject_fireflies,
-            clamp_direct: context.clamp_direct,
-            clamp_indirect: context.clamp_indirect,
-        };
+        let settings = settings(context);
         let begun = Instant::now();
         #[cfg(test)]
         let fails = VIEW_FAILS.swap(false, std::sync::atomic::Ordering::AcqRel);

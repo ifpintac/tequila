@@ -46,6 +46,7 @@
 //! first frame that asks for one it left out, building the wider kernel
 //! once and keeping it for the frames after.
 
+use crate::check::Known;
 use crate::lights::{FLAG_IES, FLAG_SHADOW_LINKS_ALL_BUT, FLAG_SHADOW_LINKS_ONLY};
 use crate::material::GpuMaterial;
 use crate::program::ProgramTable;
@@ -532,6 +533,27 @@ impl KernelCache {
         crate::transport::split_stages(kernel).iter().all(|&stage| self.path_of(kernel, stage).is_file())
     }
 
+    /// What came of `kernel`'s small picture on this card
+    /// ([`crate::check`]).
+    pub fn known(&self, kernel: KernelFeatures) -> Known {
+        let said = std::fs::read_to_string(self.path(kernel).with_extension("known")).unwrap_or_default();
+        match said.trim() {
+            "right" => Known::Right,
+            "wrong" => Known::Wrong,
+            tries => Known::Untold(tries.parse().unwrap_or(0)),
+        }
+    }
+
+    /// Keep what came of it.
+    pub fn keep_known(&self, kernel: KernelFeatures, known: Known) {
+        let said = match known {
+            Known::Right => "right".to_string(),
+            Known::Wrong => "wrong".to_string(),
+            Known::Untold(tries) => tries.to_string(),
+        };
+        self.write(&self.path(kernel).with_extension("known"), said.as_bytes());
+    }
+
     /// The pipeline cache to build `kernel` with on `device`: what was kept
     /// of it, or an empty one; none where the device keeps none.
     pub fn pipeline_cache(&self, device: &wgpu::Device, kernel: KernelFeatures) -> Option<wgpu::PipelineCache> {
@@ -560,13 +582,16 @@ impl KernelCache {
     /// [`KernelCache::keep`] of one of `kernel`'s pipelines, `stage`.
     pub fn keep_of(&self, kernel: KernelFeatures, stage: u32, cache: Option<&wgpu::PipelineCache>) {
         let data = cache.and_then(wgpu::PipelineCache::get_data).unwrap_or_default();
-        let path = self.path_of(kernel, stage);
+        self.write(&self.path_of(kernel, stage), &data);
+    }
+
+    fn write(&self, path: &std::path::Path, data: &[u8]) {
         if std::fs::create_dir_all(&self.dir).is_err() {
             return;
         }
         // Written aside and renamed, so no reader finds half a file.
         let aside = path.with_extension(format!("{}.part", std::process::id()));
-        if std::fs::write(&aside, &data).is_ok() && std::fs::rename(&aside, &path).is_err() {
+        if std::fs::write(&aside, data).is_ok() && std::fs::rename(&aside, path).is_err() {
             let _ = std::fs::remove_file(&aside);
         }
     }

@@ -301,6 +301,25 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
      - wgpu's own `memory_budget_thresholds` is not used: with a small window onto the card's memory (a BAR of 256 MB) it refuses uploads that fit.
      - Tested by telling it the card is full (`PRETENDED_FREE`, `TEQUILA_CARD_FREE_MB`), never by filling one: a full card took this laptop down on 2026-12-24.
    - **Not measured:** any other card, and a Mac. There the edits' path and the kernel's changes run as here, but nothing has been timed since, and Metal's own checks stay on.
+22. **Cards that cannot trace rays in hardware** (R5.1, D6; `own-renderer`, 2026-12-26, on the Windows laptop). Until now the renderer needed a card with ray queries. It now runs on any whose driver lets a program read 28 buffers: a GeForce GTX, an older AMD card, a Mac before macOS 15, a processor's own graphics.
+   - **How.** `tree.rs` makes a tree of boxes over each mesh's triangles, and one over the scene's parts (eight children a node, 80 bytes a node; Ylitie, Karras and Laine 2017). `tree.wgsl` walks them, at the one place where the kernel asked the card's ray query. All of it is one buffer in the place of the driver's structure, so a Mac's 29 slots hold. It takes 56 to 58 bytes a triangle. Written here rather than taken from `obvhs`: the walk needs its own layout, and the building is 300 lines.
+     - The triangle test is the watertight one of Woop, Benthin and Wald (2013), each product rounded on its own. Embree's own let one ray of 40,000 out where corners meet.
+     - `TEQUILA_CARD_RAYS=tree` has any card walk, for testing.
+   - **Speed**, samples of every pixel a second at 960 × 540 (`what_the_walk_costs`):
+
+     | | Headphones | Perfume | 2,000 parts |
+     |---|---|---|---|
+     | RTX 4070, its ray tracing | 79-90 | 98 | 276-303 |
+     | RTX 4070, walking | 60 | 65 (before the stack below) | 172 |
+     | Intel UHD Graphics, walking | 5.8 | 5.1 | 11.4 |
+     | The processor, i9-14900HX | 15 | 24 | 32 |
+
+     The walk costs 1.3 to 1.7 times the hardware, as D6 guessed. Keeping what a walk sets aside in the thread's memory, not the function's, gave a fifth of the Headphones' time back (50.9 → 60.5; 2,000 parts 170 → 172): a function's is cleared for every ray. Leaving out the checks on array indices gained nothing, and they stay.
+   - **Choosing.** A discrete card comes before a processor's own graphics, and of either one with ray tracing first. A processor's own graphics without ray tracing are slower than the processor itself, so they are never chosen unasked; named in Preferences › Rendering or with `--device`, they are used. Windows and Vulkan may call one chip by two names ("Intel(R) UHD Graphics", "Intel(R) RaptorLake-S Mobile Graphics Controller"); the list now knows them for one.
+   - **A first dispatch is 64 times smaller** on a card that walks or is built in. The old size ran past Windows' two seconds on the Intel chip, and Windows reset it.
+   - **Intel's compiler gets the whole kernel wrong.** Split, with every part in, the trace wrote over the lanes' counts, or lost the card in 9 ms. The same program is right on the RTX 4070, any quarter of its parts is right on the Intel chip, and leaving out any one group of parts still fails: it is the size. So a kind of card Tequila has not been tried on never gets the whole kernel (`Whole::Never`): each scene waits for its own variant, 8 to 25 s the first time on the Intel chip, the processor drawing meanwhile.
+   - **A small picture first** (`check.rs`, the ground for R5.3). On a kind of card Tequila has not been tried on - anything but NVIDIA's with ray tracing and Apple's - each new kernel first draws 64 × 36 at 2 samples, and so does the processor. The two take the same samples (D7), so a right kernel's picture is the processor's: over the parity set's 55 scenes at most 0.04% of pixels were apart on the RTX 4070 walking, and at most 3.9% on the Intel chip (`floor_lamps`; the next 1.3%). A kernel broken on purpose had 91% apart. Past 15% the processor draws, and the reason is said. What came of it is kept with the built kernel, so it is done once for each card and driver; a kernel that twice never came back is not tried a third time.
+   - **Not measured:** a GeForce GTX, any AMD card, an Intel Arc, a Mac. None is here. The walk's kernel is checked to compile for Metal (`the_walk_of_a_tree_compiles_for_vulkan_and_metal`), no more. R5.2's timing of both ways on one card is not built: where a card has ray queries they are used.
 
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
@@ -851,7 +870,7 @@ Each item is: port to WGSL, differential tests for its functions (R2.4), its sce
 
 ### R5 — Every card Cycles serves today (M)
 
-- **R5.1 The processor-built tree.** A wide BVH built on the processor (evaluate the `obvhs` crate and its licence before writing one), flattened to buffers, traversed in WGSL behind D6's interface; fibres and cutouts as leaf kinds. Parity against the ray-query path on the whole parity set.
+- **R5.1 The processor-built tree.** *(Built, §2.6 item 22; fibres stay the processor's.)* A wide BVH built on the processor (evaluate the `obvhs` crate and its licence before writing one), flattened to buffers, traversed in WGSL behind D6's interface; fibres and cutouts as leaf kinds. Parity against the ray-query path on the whole parity set.
 - **R5.2 Choosing.** Where both exist, time each for one second in the self-test and remember the faster in Preferences.
 - **R5.3 The device matrix.** A self-test report that passes, gathered from users through the experimental release, for each of: NVIDIA RTX; NVIDIA GTX 10 and 16 series; AMD with and without ray-tracing hardware; Intel Arc; Intel integrated; Apple M1 or M2; Apple M3 or later; macOS 14; an Intel Mac; Linux on Mesa. A class with no report is neither passed nor failed: say which are missing.
 - **R5.4 Several cards.** One renderer per adapter, each given its own tiles, all feeding the one film (D8).

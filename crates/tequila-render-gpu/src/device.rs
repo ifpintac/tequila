@@ -67,7 +67,8 @@ pub const BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN.union(wgpu::Backends
 
 impl GpuDevice {
     /// The best card that has what `needs` asks: a discrete one before an
-    /// integrated one, either before a software one. The error lists every
+    /// integrated one, either before a software one; for rendering, none
+    /// slower than the processor ([`Adapter::slower`]). The error lists every
     /// adapter seen and why it was passed over.
     pub fn new(needs: Needs) -> Result<GpuDevice, String> {
         GpuDevice::on(needs, None)
@@ -96,6 +97,10 @@ impl GpuDevice {
         let mut named = 0;
         for adapter in adapters {
             let info = adapter.get_info();
+            if needs == Needs::RayQueries && wanted.is_none() && slower(&adapter) {
+                let _ = writeln!(refused, "  {} ({:?}): {SLOWER}", info.name, info.backend);
+                continue;
+            }
             if let Some((name, ordinal)) = wanted {
                 if !info.name.trim().eq_ignore_ascii_case(name.trim()) {
                     continue;
@@ -109,12 +114,7 @@ impl GpuDevice {
                 let _ = writeln!(refused, "  {} ({:?}): {reason}", info.name, info.backend);
                 continue;
             }
-            let rank = match info.device_type {
-                wgpu::DeviceType::DiscreteGpu => 3,
-                wgpu::DeviceType::IntegratedGpu => 2,
-                wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => 1,
-                wgpu::DeviceType::Cpu => 0,
-            };
+            let rank = rank(&adapter);
             if best.as_ref().is_none_or(|(r, _)| rank > *r) {
                 best = Some((rank, adapter));
             }
@@ -209,16 +209,47 @@ pub struct Adapter {
     pub name: String,
     pub backend: String,
     pub refused: Option<String>,
+    /// It would render slower than the computer's processor: used only where
+    /// a person chose it by name.
+    pub slower: bool,
 }
 
-/// Every card wgpu finds through Tequila's backends, software ones left
-/// out: nobody chooses those to render on.
+/// Why a card is not chosen that could be.
+pub const SLOWER: &str = "built into the processor and with no ray tracing of its own, it would be slower than the processor";
+
+/// Whether `adapter` renders slower than the processor it is built into:
+/// graphics of a processor's own that cannot trace rays in hardware. Intel's
+/// UHD Graphics drew 5.7 samples of the Headphones a second at 960 x 540
+/// where its processor, an i9-14900HX, drew 15; 5.1 of the perfume bottle to
+/// 24; 11 of 2,000 parts to 32. Not Apple's, whose graphics are many times
+/// as large.
+fn slower(adapter: &wgpu::Adapter) -> bool {
+    let info = adapter.get_info();
+    info.device_type == wgpu::DeviceType::IntegratedGpu && info.backend != wgpu::Backend::Metal && !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+}
+
+/// How soon a card is chosen: a discrete one before an integrated one, and
+/// of either, one with ray queries before one without.
+fn rank(adapter: &wgpu::Adapter) -> u32 {
+    let kind = match adapter.get_info().device_type {
+        wgpu::DeviceType::DiscreteGpu => 3,
+        wgpu::DeviceType::IntegratedGpu => 2,
+        wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => 1,
+        wgpu::DeviceType::Cpu => 0,
+    };
+    2 * kind + adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) as u32
+}
+
+/// Every card wgpu finds through Tequila's backends, the one it would choose
+/// first, software ones left out: nobody chooses those to render on.
 pub fn adapters(needs: Needs) -> Vec<Adapter> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: BACKENDS,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
-    pollster::block_on(instance.enumerate_adapters(BACKENDS))
+    let mut adapters = pollster::block_on(instance.enumerate_adapters(BACKENDS));
+    adapters.sort_by_key(|adapter| std::cmp::Reverse(rank(adapter)));
+    adapters
         .into_iter()
         .filter(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
         .map(|adapter| {
@@ -228,7 +259,7 @@ pub fn adapters(needs: Needs) -> Vec<Adapter> {
                 wgpu::Backend::Metal => "Metal".to_string(),
                 other => format!("{other:?}"),
             };
-            Adapter { name: info.name.trim().to_string(), backend, refused: refusal(&adapter, needs) }
+            Adapter { name: info.name.trim().to_string(), backend, refused: refusal(&adapter, needs), slower: slower(&adapter) }
         })
         .collect()
 }
@@ -266,12 +297,14 @@ fn refusal(adapter: &wgpu::Adapter, needs: Needs) -> Option<String> {
 /// (`docs/07` R2.4). A software driver is never chosen for ray queries
 /// (see `refusal`), so a test that needs them fails for want of them only
 /// under `TEQUILA_REQUIRE_RAY_QUERIES=1`, for a machine with a card.
+/// `TEQUILA_TEST_CARD` names the card to test, on a machine with several.
 pub fn for_test(needs: Needs) -> Option<GpuDevice> {
     let required = match needs {
         Needs::Compute => "TEQUILA_REQUIRE_GPU_TESTS",
         Needs::RayQueries => "TEQUILA_REQUIRE_RAY_QUERIES",
     };
-    match GpuDevice::new(needs) {
+    let named = std::env::var("TEQUILA_TEST_CARD").ok();
+    match GpuDevice::on(needs, named.as_deref().map(|name| (name, 0))) {
         Ok(device) => Some(device),
         Err(e) if std::env::var(required).is_ok_and(|v| v == "1") => {
             panic!("{required} is set and {e}")
@@ -290,6 +323,23 @@ mod tests {
     #[test]
     fn the_kernels_buffers_are_counted() {
         assert_eq!(crate::shader::bound_buffers(&crate::shader::source("transport")), KERNEL_BUFFERS as usize);
+    }
+
+    /// Graphics slower than their processor are listed last, never opened
+    /// unasked, and opened when named. Says nothing on a machine without.
+    #[test]
+    fn a_card_slower_than_the_processor_is_opened_by_name_alone() {
+        let adapters = adapters(Needs::RayQueries);
+        let slow: Vec<&Adapter> = adapters.iter().filter(|a| a.slower && a.refused.is_none()).collect();
+        assert!(adapters.iter().skip_while(|a| !a.slower).all(|a| a.slower), "{adapters:?}");
+        for card in slow {
+            let gpu = GpuDevice::on(Needs::RayQueries, Some((&card.name, 0))).unwrap_or_else(|why| panic!("{why}"));
+            assert_eq!(gpu.rays, Rays::Tree);
+            match GpuDevice::new(Needs::RayQueries) {
+                Ok(best) => assert_ne!(best.info.name.trim(), card.name),
+                Err(why) => assert!(why.contains(SLOWER), "{why}"),
+            }
+        }
     }
 
     /// A card a person chose that is not here is said by its name, never
