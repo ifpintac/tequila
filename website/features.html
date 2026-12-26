@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Features · Tequila</title>
-<meta name="description" content="Everything Tequila does: CAD and Blender import, about 600 materials, studio lighting, Cycles and Tequila's own renderer, a full UV editor, wireframe drawings, sharing, scripting and AI apps.">
+<meta name="description" content="Everything Tequila does: CAD and Blender import, over 600 materials, studio lighting, Cycles and Tequila's own renderer, a full UV editor, exploded views, wireframe drawings, sharing, scripting and AI apps.">
 <meta property="og:title" content="Features · Tequila">
 <meta property="og:image" content="https://ifpintac.github.io/tequila/assets/img/social.jpg">
 <meta name="theme-color" content="#0b0c0d">
@@ -56,6 +56,7 @@
         <a href="#rendering">Rendering</a>
         <a href="#uv">UV editor and labels</a>
         <a href="#camera">Camera and look</a>
+        <a href="#animation">Animation</a>
         <a href="#sharing">Sharing</a>
         <a href="#automation">Scripting and AI</a>
         <a href="#platforms">Platforms</a>
@@ -64,7 +65,7 @@
 
         <h2 id="import">Import</h2>
         <p>Bring in what your CAD or 3D software makes, at full size, with its structure intact.</p>
-        <figure><img src="assets/img/app-scene.jpg" alt="The Scene tab listing the headphones part by part" loading="lazy" data-zoom><figcaption>The Scene tab: a model arrives part by part, by name, ready for materials.</figcaption></figure>
+        <figure><img src="assets/img/app-scene.jpg" alt="The Scene tab listing an FPV drone part by part, its top plate selected with the move handles on it" loading="lazy" data-zoom><figcaption>The Scene tab: a STEP file arrives part by part, by name. The top plate is selected, with its handles in the view and its position on the right.</figcaption></figure>
         <figure><img src="assets/img/holder-hero.jpg" alt="An orange 3D-printed helmet holder on a teal wall, its triangle thrown across the wall as a long shadow" loading="lazy" data-zoom><figcaption>A helmet holder designed in Fusion and brought in as an STL: orange PLA on a teal wall, one low, hard light throwing its triangle across the wall.</figcaption></figure>
         <ul>
           <li><strong>CAD:</strong> STEP through OpenCASCADE and IGES, with assemblies, names, colours, units, attributes and layers. Show or hide a layer at once.</li>
@@ -73,23 +74,53 @@
           <li><strong>Blender:</strong> <code>.blend</code> files, read by the Blender on your computer: modifiers applied, collections as the scene tree, instances, cameras, and materials node for node, procedural textures and packed images included. Light it with Blender's own lights and world, at Blender's brightness, or keep Tequila's studio: Tequila asks.</li>
           <li><strong>An Import window</strong> for every model: where it goes, which way is up, the unit, and how much surface detail.</li>
           <li><strong>A Detail slider for CAD surfaces</strong>, from 0 to 100 between and past Draft, Medium, High and Ultra, with a rough triangle count before you apply it.</li>
-          <li><strong>Very large models.</strong> Re-tessellate a CAD part finer or coarser, and re-import a changed model without losing your materials, labels or names.</li>
+          <li><strong>Very large models.</strong> On a 2,000-part assembly, hiding or deleting a part takes under a tenth of a second. Re-import a changed model without losing your materials, labels or names.</li>
+          <li><strong>Box selection, as in CAD programs:</strong> hold Shift and drag. To the right takes only the parts wholly inside the box; to the left takes every part it touches.</li>
+          <li><strong>Arrange it:</strong> type exact positions, drop a product to the floor, snap a corner onto another part's corner, repeat a part along a line or around a circle, and add planes, backdrops and simple shapes.</li>
+          <li><strong>Keep track of it:</strong> measure distances, find parts by the fields in the CAD file, and export the parts list as a spreadsheet.</li>
+          <li><strong>Dress it by rules:</strong> "every part named bolt gets zinc" does an assembly of five hundred parts in one step.</li>
           <li><strong>Live from other apps:</strong> send models from Blender (live), SolidWorks and ZBrush.</li>
           <li><strong>KeyShot scenes:</strong> open <code>.ksp</code> and <code>.bip</code> files with their parts, materials, labels, environments, cameras and model sets.</li>
         </ul>
+        <figure><img src="assets/img/app-box-select.jpg" alt="The drone twice: a solid blue box over one motor, labelled Parts wholly inside, and a dashed green box over half of the drone, labelled Parts it touches" loading="lazy" data-zoom><figcaption>Box selection: solid blue to the right, dashed green to the left.</figcaption></figure>
 
         <h2 id="materials">Materials</h2>
-        <figure><img src="assets/img/materials-sheet.jpg" alt="Twenty-four material balls from Tequila's library" loading="lazy" data-zoom><figcaption>Some of the library, each ball rendered in Tequila.</figcaption></figure>
+        <figure><div class="swatches" aria-label="Some of the materials in the library">
+          <div class="swatch"><img src="assets/img/materials/chrome.jpg" alt="" loading="lazy"><span>Chrome</span></div>
+          <div class="swatch"><img src="assets/img/materials/gold-geneva-stripes.jpg" alt="" loading="lazy"><span>Gold Geneva Stripes</span></div>
+          <div class="swatch"><img src="assets/img/materials/damascus-steel.jpg" alt="" loading="lazy"><span>Damascus Steel</span></div>
+          <div class="swatch"><img src="assets/img/materials/rose-gold.jpg" alt="" loading="lazy"><span>Rose Gold</span></div>
+          <div class="swatch"><img src="assets/img/materials/brass-brushed.jpg" alt="" loading="lazy"><span>Brass Brushed</span></div>
+          <div class="swatch"><img src="assets/img/materials/aluminium-knurled-straight.jpg" alt="" loading="lazy"><span>Aluminium Knurled Straight</span></div>
+          <div class="swatch"><img src="assets/img/materials/automotive-blue-metallic.jpg" alt="" loading="lazy"><span>Automotive Blue Metallic</span></div>
+          <div class="swatch"><img src="assets/img/materials/automotive-racing-green.jpg" alt="" loading="lazy"><span>Automotive Racing Green</span></div>
+          <div class="swatch"><img src="assets/img/materials/soft-touch-black.jpg" alt="" loading="lazy"><span>Soft Touch Black</span></div>
+          <div class="swatch"><img src="assets/img/materials/forged-carbon.jpg" alt="" loading="lazy"><span>Forged Carbon</span></div>
+          <div class="swatch"><img src="assets/img/materials/plastic-glitter-purple.jpg" alt="" loading="lazy"><span>Plastic Glitter Purple</span></div>
+          <div class="swatch"><img src="assets/img/materials/recycled-plastic-confetti.jpg" alt="" loading="lazy"><span>Recycled Plastic Confetti</span></div>
+          <div class="swatch"><img src="assets/img/materials/diamond.jpg" alt="" loading="lazy"><span>Diamond</span></div>
+          <div class="swatch"><img src="assets/img/materials/sapphire-blue.jpg" alt="" loading="lazy"><span>Sapphire Blue</span></div>
+          <div class="swatch"><img src="assets/img/materials/jade.jpg" alt="" loading="lazy"><span>Jade</span></div>
+          <div class="swatch"><img src="assets/img/materials/glass-reeded.jpg" alt="" loading="lazy"><span>Glass Reeded</span></div>
+          <div class="swatch"><img src="assets/img/materials/red-wine.jpg" alt="" loading="lazy"><span>Red Wine</span></div>
+          <div class="swatch"><img src="assets/img/materials/neon-pink.jpg" alt="" loading="lazy"><span>Neon Pink</span></div>
+          <div class="swatch"><img src="assets/img/materials/wood-zebrawood.jpg" alt="" loading="lazy"><span>Wood Zebrawood</span></div>
+          <div class="swatch"><img src="assets/img/materials/cork.jpg" alt="" loading="lazy"><span>Cork</span></div>
+          <div class="swatch"><img src="assets/img/materials/terrazzo.jpg" alt="" loading="lazy"><span>Terrazzo</span></div>
+          <div class="swatch"><img src="assets/img/materials/ceramic-reactive-blue.jpg" alt="" loading="lazy"><span>Ceramic Reactive Blue</span></div>
+          <div class="swatch"><img src="assets/img/materials/denim-indigo.jpg" alt="" loading="lazy"><span>Denim Indigo</span></div>
+          <div class="swatch"><img src="assets/img/materials/boucle-cream.jpg" alt="" loading="lazy"><span>Boucle Cream</span></div>
+        </div><figcaption>Twenty-four of the library's 604 materials, as the library shows them.</figcaption></figure>
         <figure><img src="assets/img/palma-front.jpg" alt="The palma P8 handheld in clear lime plastic, its boards and buttons seen through the shell" loading="lazy" data-zoom><figcaption>Clear lime polycarbonate, tinted by how much plastic the light crosses: the boards, chips and screws inside show through it. The palma P8, a handheld made for Tequila.</figcaption></figure>
         <figure><img src="assets/img/palma-glance.jpg" alt="Close on the palma P8's screen, with a faint fingerprint on its glass" loading="lazy" data-zoom><figcaption>Close on the glass: very faint smudges, a fingerprint and specks of dust, drawn by procedural nodes in the material's roughness, so they show only where the glass catches the light.</figcaption></figure>
         <figure><img src="assets/img/holder-colours.jpg" alt="Six helmet holders in different 3D-print filament colours" loading="lazy" data-zoom><figcaption>The library's 3D-print material in six colours on the same part: white, yellow, red, green, blue and black.</figcaption></figure>
         <figure><img src="assets/img/holder-macro.jpg" alt="Close-up of a navy 3D-printed part, its layer lines wrapping a rounded end" loading="lazy" data-zoom><figcaption>Close on the rounded end: the print's layers wrap the curve, stacked through the part's thickness, as it prints lying flat.</figcaption></figure>
         <ul>
-          <li><strong>A library of about 600</strong> procedural materials: plastics with mould textures, enamels, powder coats and hammertones, plated and zinc hardware, grilles and meshes, lit buttons, LEDs and displays, anodised, brushed and polished metals, car paint with flakes, glass, gems, liquids with bubbles, wood, stone, leather, ceramics, fabrics and 3D-print filaments.</li>
+          <li><strong>A library of over 600</strong> procedural materials: plastics with mould textures, enamels, powder coats and hammertones, plated and zinc hardware, grilles and meshes, lit buttons, LEDs and displays, anodised, brushed and polished metals, car paint with flakes, glass, gems, liquids with bubbles, wood, stone, leather, ceramics, fabrics and 3D-print filaments.</li>
           <li><strong>Real fibres:</strong> a material's Fuzz grows fibres for felt, velvet, fur and tennis-ball fuzz, a texture colours each fibre where it grows, and both renderers draw them.</li>
           <li><strong>Suedes and footwear:</strong> roughout and fine suedes, Faux Fur Camel, jersey lining, nylon taffeta, outsole rubber, laces, bonded thread and webbing.</li>
           <li><strong>Adobe Substance materials</strong> (<code>.sbsar</code>, <code>.sbs</code>) with their settings; with Adobe's Substance tools installed, the textures render again as you change them.</li>
-          <li><strong>A node editor</strong> for your own materials, with procedural patterns, and recipes that an AI app can write for you.</li>
+          <li><strong>A node editor</strong> for your own materials, with 22 procedural patterns, ready-made setups such as worn edges and dirt in the creases, and recipes that an AI app can write for you.</li>
           <li><strong>Wear:</strong> scratches (no UVs needed), dust, fingerprints, scuffs and edge wear, on any material.</li>
           <li><strong>Move a material in the view:</strong> press T and drag on the part to slide it, size it or turn it, wood grain and patterns included, with the exact numbers under Placement.</li>
           <li><strong>Copy and paste a material</strong> from one part to others, textures and labels included, from the right-click menu or with Alt+C and Alt+V.</li>
@@ -98,7 +129,7 @@
           <li><strong>Colourways and variants</strong>, and multi-materials to switch between.</li>
           <li><strong>Texture formats:</strong> PNG, JPEG, EXR, HDR, TGA, WebP, TIFF, BMP, SVG, GIF, DDS, JPEG XL and Photoshop files.</li>
         </ul>
-        <figure><img src="assets/img/app-graph.jpg" alt="The material node editor, with noise textures feeding a leather grain" loading="lazy" data-zoom><figcaption>The node editor: the headphones' leather grain, made from noise, with its preview beside it.</figcaption></figure>
+        <figure><img src="assets/img/app-graph.jpg" alt="The material node editor, with noise textures feeding a leather grain" loading="lazy" data-zoom><figcaption>The node editor: the headphones' leather grain, made from noise. Everything you can add is in the browser beside it.</figcaption></figure>
 
         <h2 id="lighting">Lighting</h2>
         <figure><img src="assets/img/lighting-trio.jpg" alt="The same perfume bottle under three lighting setups: warm rims, a cold top light, and a white sweep" loading="lazy" data-zoom><figcaption>One bottle, three studios. Only the lights changed: warm rims with a glow through the liquid, a hard top light with cold rims, and a white sweep.</figcaption></figure>
@@ -107,32 +138,33 @@
           <li><strong>Sun and sky</strong>, and area, spot, point and IES lights, drawn in the view as outlines of their size and shape. A panel light can light the product while the camera doesn't see it.</li>
           <li><strong>Light groups</strong> you can rebalance after the render is done.</li>
           <li><strong>Light like a photographer:</strong> click where you want a highlight and the light moves to put it there; add a softbox, strip, card or flag in one click. Softboxes fall off toward their edges, in both renderers.</li>
-          <li><strong>Seven studios</strong> ready in the Library, among them Photo Studio (softboxes close to the product in a dark room) and Catalogue Studio (cut out on white).</li>
+          <li><strong>Seven studios</strong> ready in the Library, among them Photo Studio (softboxes close to the product in a dark room), Soft Studio (cut out, with a short reflection) and Catalogue Studio (cut out on white).</li>
           <li><strong>Snapshots:</strong> lighting, camera and look saved by name, and a set of views to render in one go.</li>
-          <li><strong>Floors:</strong> shadow catchers, contact shadows that take light from the product (a white part casts a lighter shadow, frosted glass lets light through), and mirror reflections of the product alone.</li>
+          <li><strong>Floors:</strong> shadow catchers and holdouts, contact shadows that take light from the product (a white part casts a lighter shadow, frosted glass lets light through), and mirror reflections of the product alone.</li>
           <li><strong>Caustics</strong> off, by photons, or by working out each lamp's path through smooth glass.</li>
         </ul>
-        <figure><img src="assets/img/soft-studio.jpg" alt="The headphones in the Soft Studio preset, on a grey seamless floor" loading="lazy" data-zoom><figcaption>Soft Studio, the studio preset that comes with Tequila: three softboxes and a seamless floor, put on any product in one step.</figcaption></figure>
+        <figure><img src="assets/img/studios-seven.jpg" alt="A guitar pedal in each of the seven studios" loading="lazy" data-zoom><figcaption>The seven studios on one pedal: Photo, Dark, Gel, Soft, White Seamless, Flat and Catalogue. Each goes on any product in one step.</figcaption></figure>
         <figure><img src="assets/img/app-environment.jpg" alt="The Environment tab, with the HDRI editor and its light pins" loading="lazy" data-zoom><figcaption>The Environment tab: the HDRI editor, with the headphones' lights as pins on it, and the background and floor below.</figcaption></figure>
 
         <h2 id="rendering">Rendering</h2>
         <figure><img src="assets/img/palma-dark.jpg" alt="The palma P8 handheld in clear lime plastic, glowing against a dark set" loading="lazy" data-zoom><figcaption>Rendered with Cycles on the graphics card: light carried round the clear shell, the boards inside it, and the screen's own glow.</figcaption></figure>
         <ul>
-          <li><strong>Two renderers.</strong> Cycles, Blender's production path tracer, on NVIDIA and AMD graphics cards (every card at once) or the processor. And Tequila's own path tracer, which renders on any computer, and on the graphics card too (experimental).</li>
+          <li><strong>Two renderers.</strong> Cycles, Blender's production path tracer, on NVIDIA and AMD graphics cards (every card at once), on Macs with Apple silicon, or on the processor. And Tequila's own path tracer, which renders on any computer, and on the graphics card too (experimental).</li>
           <li><strong>Choose what renders:</strong> the processor and each graphics card, separately for the live view and for final renders.</li>
-          <li><strong>The viewport renders the final picture live</strong>, denoised as it goes, with Wireframe, Solid and Material Preview views beside it.</li>
+          <li><strong>The viewport renders the final picture live</strong>, denoised as it goes, with Wireframe, Solid and Material Preview views beside it. Hide a part, move a lamp or change a material, and only that changes in the render: the picture stays.</li>
+          <li><strong>A picture straight away after an update:</strong> while the graphics card gets ready for a new version, the view starts on what is ready and moves over by itself.</li>
           <li><strong>Spectral rendering</strong> in Tequila's own renderer, for the fire in gems and dispersive glass.</li>
-          <li><strong>A Render window</strong> to zoom into a render as it comes in, pause it or stop it and keep what it has.</li>
-          <li><strong>A render queue</strong>, region renders, render layers and passes, Cryptomatte, and EXR, PNG and JPEG output.</li>
+          <li><strong>A Render window</strong> to zoom into a render as it comes in, pause it, stop it and keep what it has, or compare it with another. Set the size in pixels, or in inches for print.</li>
+          <li><strong>A render queue</strong>, region renders, render layers and passes, Cryptomatte, and EXR, PNG, JPEG, TIFF and Photoshop output.</li>
           <li><strong>Batch renders</strong> of every configuration of a product, named by its choices.</li>
           <li><strong>Network rendering</strong> across the computers in the room.</li>
           <li><strong>Render wireframe:</strong> the model's edges drawn at any size in a second or two, as a technical drawing or a line drawing.</li>
         </ul>
         <figure><img src="assets/img/wireframe.jpg" alt="A line drawing of the headphones made by Render wireframe" loading="lazy" data-zoom><figcaption>Render wireframe: the headphones as a line drawing, in a second or two.</figcaption></figure>
-        <figure><img src="assets/img/app-lighting.jpg" alt="The Lighting tab with its presets" loading="lazy" data-zoom><figcaption>The Lighting tab: how light travels, from Performance to Jewelry, or Custom.</figcaption></figure>
+        <figure><img src="assets/img/app-lighting.jpg" alt="The Lighting tab beside a perfume bottle, with its presets and Add to the studio" loading="lazy" data-zoom><figcaption>The Lighting tab: a softbox, strip light, reflector card or flag in one click, and how light travels, from Performance to Jewelry.</figcaption></figure>
 
         <h2 id="uv">UV editor and labels</h2>
-        <figure><img src="assets/img/app-uv.jpg" alt="The UV editor" loading="lazy" data-zoom><figcaption>The UV editor: a part's islands, the rulers, and the tools beside them.</figcaption></figure>
+        <figure><img src="assets/img/app-uv.jpg" alt="The UV editor" loading="lazy" data-zoom><figcaption>The UV editor: an ear shell laid out flat, with the rulers and the tools beside it.</figcaption></figure>
         <ul>
           <li><strong>Unwrap</strong> a part in a click; faces come apart at sharp edges, and curved surfaces in a few even pieces.</li>
           <li><strong>Labels:</strong> drag, scale and turn them, fit them to a face, or set their width in millimetres.</li>
@@ -142,16 +174,29 @@
           <li><strong>Symmetry and arranging:</strong> make one side mirror the other, a 2D cursor, sort, stack repeated pieces, and lay islands out as the part looks.</li>
           <li><strong>See it on the part:</strong> texel density, a stretch heatmap, a checker in the viewport, and padding at a texture size. Export the layout as SVG or PNG.</li>
         </ul>
-        <figure><img src="assets/img/app-material.jpg" alt="The Material tab for a selected cushion, with its labels and values" loading="lazy" data-zoom><figcaption>The Material tab for a selected part: its material, its labels, and every value, with the move gizmo on the part.</figcaption></figure>
+        <figure><img src="assets/img/app-material.jpg" alt="The Material tab for a selected cushion, with its labels and values" loading="lazy" data-zoom><figcaption>The Material tab for the selected cushion: its material, its labels, and every value.</figcaption></figure>
 
         <h2 id="camera">Camera and look</h2>
         <figure><img src="assets/img/dof.jpg" alt="A row of material balls, the second sharp and the rest falling out of focus" loading="lazy" data-zoom><figcaption>Depth of field at f/3.5, focused on the velvet ball.</figcaption></figure>
         <ul>
           <li>A photographic camera with focal length, depth of field from the lens’s own opening (f/4 blurs as f/4 does), lens shift and orthographic views. Click the model to pick the focus. Several cameras per scene.</li>
+          <li><strong>Match a photo:</strong> put a picture behind the product and line the camera up with its perspective.</li>
           <li><strong>Composition guides</strong> over the view: thirds, golden spiral, triangles and more.</li>
-          <li>AgX, ACES and PBR Neutral tone mapping, with exposure and white balance.</li>
-          <li>ACES colour end to end through OpenColorIO, with every ACES 1.3 output transform and the common camera log curves.</li>
+          <li>PBR Neutral, AgX, ACES, sRGB and Raw tone mapping, with exposure and white balance.</li>
+          <li>ACES colour end to end through OpenColorIO, with ACES 1.3 output transforms and the common camera log curves.</li>
         </ul>
+
+        <h2 id="animation">Animation</h2>
+        <figure class="apart" data-apart="assets/img/explode/" data-frames="15">
+          <img src="assets/img/explode/14.jpg" alt="The palma P8 handheld taken apart in a line: back shell, battery, circuit board, front shell and screen, over a dark mirror floor" width="1200" height="675" loading="lazy">
+          <div class="apart-bar" hidden><label for="apart-features">Together</label><input id="apart-features" type="range" min="0" max="14" value="14" step="1" aria-label="How far apart the parts are"><span aria-hidden="true">Apart</span></div>
+          <figcaption>An exploded view of the palma P8, along its thickness. Drag the slider.</figcaption>
+        </figure>
+        <ul>
+          <li><strong>Exploded views:</strong> the parts slide outward or along one axis, as far as you choose. Slide them in the view, or render the move as numbered frames. The product rises as it opens, so nothing goes through the floor.</li>
+          <li><strong>Turntables:</strong> the product turning, as frames or as a spin viewer for the web.</li>
+        </ul>
+        <figure><img src="assets/img/app-explode.jpg" alt="An FPV drone taken apart in the view, with the Exploded view section open in the Snapshots tab" loading="lazy" data-zoom><figcaption>Snapshots › Exploded view: the direction, how far, and how many frames.</figcaption></figure>
 
         <h2 id="sharing">Sharing</h2>
         <figure class="demo"><iframe src="demo/helmet-holder/" title="The helmet holder in live 3D, from Tequila's web export" loading="lazy"></iframe><figcaption><strong>This one is live.</strong> Tequila's web export of the helmet holder, as it wrote it: drag to turn it, pick a filament, or press <strong>Photo</strong> for each colour's path-traced render. About 1 MB, with no library and nothing fetched. <a href="demo/helmet-holder/">Open it on its own</a>.</figcaption></figure>
@@ -163,16 +208,16 @@
           <li><strong>Presentation mode</strong>, full screen.</li>
           <li><strong>Cutaways and measurements</strong>, model sets and a configurator.</li>
         </ul>
-        <figure><div class="pair"><img src="assets/img/app-configurator.jpg" alt="The configurator in the Studios tab, with six filament choices" loading="lazy" data-zoom><img src="assets/img/app-present.jpg" alt="Presentation mode, full screen, with the colour picker" loading="lazy" data-zoom></div><figcaption>Making the page above: the configurator in the Studios tab, and the same picker full screen in presentation mode.</figcaption></figure>
+        <figure><div class="pair"><img src="assets/img/app-configurator.jpg" alt="The configurator in the Snapshots tab, with six frame colours for a drone" loading="lazy" data-zoom><img src="assets/img/app-present.jpg" alt="Presentation mode, full screen, with the colour picker" loading="lazy" data-zoom></div><figcaption>The configurator in the Snapshots tab, with six colours for a drone's frame, and the same picker full screen in presentation mode.</figcaption></figure>
 
         <h2 id="automation">Scripting and AI</h2>
-        <figure><img src="assets/img/app-connect.jpg" alt="The Connect an AI window, listing AI apps that can drive Tequila" loading="lazy" data-zoom><figcaption>Connect an AI: each AI app on the computer, one click away.</figcaption></figure>
+        <figure><img src="assets/img/app-assistant.jpg" alt="The Assistant beside the palma P8 handheld, asking What should we make?" loading="lazy" data-zoom><figcaption>The Assistant, beside your model: ask for a material, a light or a set of renders in your own words.</figcaption></figure>
         <ul>
-          <li><strong>Connect an AI app</strong> in one click: Claude, Cursor, VS Code (GitHub Copilot), Codex, Gemini CLI, Windsurf, LM Studio, or any other app that speaks MCP. It can set up materials, lighting and renders, make materials from a description, and write plugins.</li>
-          <li><strong>A built-in Assistant:</strong> a chat, with a list of chats and the model picker in the message box. Claude, ChatGPT and Gemini answer it through their own apps, or an API key or a local model does. Every one is held to the same rules: Tequila and the project’s folder, never a shell; it asks before anything leaves the scene.</li>
+          <li><strong>A built-in Assistant:</strong> it sets up materials, lighting and renders, makes materials from a description, and writes plugins. Sign in with Claude, ChatGPT or Gemini, use an API key, or run a model on your own computer. Every one is held to the same rules: Tequila and the project’s folder, never a shell; it asks before anything leaves the scene.</li>
+          <li><strong>Your own AI app, too:</strong> Claude, Cursor, VS Code (GitHub Copilot), Codex, Gemini CLI, Windsurf, LM Studio, or any other app that speaks MCP can work in the Tequila you have open.</li>
           <li><strong>Python scripting and plugins</strong>, a command-line renderer, and a Blender live link. A plugin can be a whole tool, with its own panels, tabs, tables, pictures and drawing areas.</li>
           <li><strong>A 3Dconnexion SpaceMouse</strong> to turn, pan and zoom the view, on a Mac through 3Dconnexion’s own driver.</li>
-          <li><strong>Preferences</strong> in one window, every key of the main window yours to change, and navigation like Blender, Maya or a CAD package.</li>
+          <li><strong>Preferences</strong> in one window, every key of the main window yours to change, and navigation like Blender, Maya, Cinema 4D, 3ds Max, SolidWorks, Rhino or Fusion 360.</li>
           <li>Every edit is an undoable command with a name, so scripts and AI apps can do anything the buttons do. See <a href="docs.html#scripting">Scripting</a>.</li>
         </ul>
 
@@ -182,9 +227,9 @@
           <li><strong>Mac</strong> with Apple silicon, and <strong>Intel Macs</strong> on macOS 12 or newer (with Tequila's own renderer).</li>
           <li><strong>Linux</strong>, 64-bit, glibc 2.35 or newer.</li>
           <li><strong>Test this computer</strong> (Help menu) renders with every engine and graphics card it finds and gives a short report to share.</li>
-          <li>NVIDIA (GTX 900 series or newer) and AMD (RX 5000 series or newer) cards render with Cycles; any other computer renders on the processor.</li>
+          <li>NVIDIA cards (GTX 900 series or newer), AMD cards (RX 5000 series or newer) and Macs with Apple silicon render with Cycles on their graphics; any other computer renders on the processor.</li>
         </ul>
-        <p>Beyond turntables, animation isn't part of Tequila yet; it's on the <a href="roadmap.html">Roadmap</a>.</p>
+        <p>Beyond exploded views and turntables, animation isn't part of Tequila yet; camera moves and motion blur are on the <a href="roadmap.html">Roadmap</a>.</p>
         <p><a class="button button-primary" href="download.html"><i class="icon" aria-hidden="true">&#xe0b6;</i>Download Tequila</a></p>
 
       </div>

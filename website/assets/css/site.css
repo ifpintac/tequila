@@ -165,6 +165,8 @@ pre code { background: none; border: 0; padding: 0; font-size: inherit; }
 .swatch span { position: absolute; left: 8px; right: 8px; bottom: 7px; font-size: 12px; line-height: 1.25; color: #fff; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7); opacity: 0; transform: translateY(4px); transition: opacity 0.2s ease, transform 0.2s ease; }
 .swatch:hover img { transform: scale(1.06); }
 .swatch:hover span, .swatch:focus-within span { opacity: 1; transform: none; }
+/* With no pointer to hover with, the names always show. */
+@media (hover: none) { .swatch span { opacity: 1; transform: none; } }
 
 /* A grid of smaller features, each with an icon. */
 .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
@@ -459,7 +461,9 @@ kbd { white-space: nowrap; }
 .lesson-meta .icon { color: var(--teal); margin-right: 4px; }
 .prose .tip { background: var(--bg-raised); border: 1px solid var(--line); border-left: 3px solid var(--warm); border-radius: var(--radius-small); padding: 14px 18px; margin: 18px 0 24px; }
 .prose .tip p { margin: 0; font-size: 15.5px; }
-.prose .tip strong { color: var(--warm); }
+.prose .tip strong { color: var(--text); }
+.prose .tip p > strong:first-child { color: var(--warm); }
+.prose .keys { margin: 6px 0 22px; }
 .prose ol.steps { padding: 0; margin: 18px 0 22px; }
 .next-lesson { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; margin-top: 56px; padding-top: 24px; border-top: 1px solid var(--line); }
 .doc-nav .group { color: var(--text-faint); font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase; padding: 14px 12px 4px; }
@@ -515,7 +519,7 @@ kbd { white-space: nowrap; }
 @media (max-width: 640px) {
   .platforms { grid-template-columns: 1fr; }
   .map-key { grid-template-columns: minmax(0, 1fr); }
-  .map .mark { width: 22px; height: 22px; font-size: 12px; line-height: 22px; }
+  .map .mark { width: 17px; height: 17px; font-size: 10px; line-height: 17px; box-shadow: 0 0 0 2px rgba(53, 199, 176, 0.28); }
   /* A row of the finder becomes a small card: name, then where, then level. */
   .finder-table thead { display: none; }
   .finder-table, .finder-table tbody, .finder-table tr, .finder-table td { display: block; width: auto !important; }
@@ -580,3 +584,23 @@ kbd { white-space: nowrap; }
   .progress-fill { animation: none; }
   .js .progress.reveal .progress-fill { width: var(--p); transition: none; }
 }
+
+/* ---------- Taken apart: the frames of an exploded view under a slider ---------- */
+.apart { margin: 0; position: relative; }
+.apart img { display: block; width: 100%; height: auto; }
+.apart-bar { display: flex; align-items: center; gap: 14px; padding: 14px 18px; border-top: 1px solid var(--line); background: var(--bg-raised); font-size: 14px; font-weight: 600; color: var(--text-soft); }
+.apart-bar[hidden] { display: none; }
+.apart-bar input { flex: 1; min-width: 0; height: 28px; margin: 0; accent-color: var(--teal); cursor: ew-resize; touch-action: pan-y; }
+.prose figure.apart { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--bg-card); }
+.prose figure.apart img { border: 0; border-radius: 0; }
+.prose figure.apart figcaption { margin: 0; padding: 0 18px 14px; background: var(--bg-raised); }
+
+/* What got faster, in numbers. */
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 32px; }
+.stat { background: var(--bg-raised); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px 24px; }
+.stat strong { display: block; font: 650 clamp(26px, 2.6vw, 34px)/1.1 var(--font-display); letter-spacing: -0.025em; color: var(--teal); margin-bottom: 8px; font-variant-numeric: tabular-nums; }
+.stat p { margin: 0; color: var(--text-soft); font-size: 15px; }
+.stats-note { grid-column: 1 / -1; margin: 0; color: var(--text-faint); font-size: 14px; }
+.stats + .feature { margin-top: clamp(80px, 10vw, 130px); }
+@media (max-width: 860px) { .stats { grid-template-columns: 1fr; gap: 12px; } .stat { padding: 18px 20px; } }
+.prose .swatch img { border: 0; border-radius: 0; }

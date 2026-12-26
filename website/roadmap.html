@@ -42,7 +42,7 @@
     <span class="kicker">Roadmap</span>
     <h1>Where Tequila is going.</h1>
     <p class="lede">What's being worked on now, what comes next, and what's further out. Plans move as people use Tequila and tell us what they need; what has actually shipped is on <a href="whats-new.html">What's new</a>.</p>
-    <p class="updated">Updated December 7, 2026</p>
+    <p class="updated">Updated December 26, 2026</p>
   </div>
 </section>
 
@@ -59,7 +59,7 @@
           <span class="when">Beta, on the way to Stable</span>
           <h3><span data-progress-value>71</span>% of the way to Stable</h3>
         </div>
-        <p>As of 2026.12.07.0051, with rendering on the graphics card to try.</p>
+        <p>As of 2026.12.26.0556, with exploded views and quicker work on big assemblies.</p>
       </div>
       <div class="progress-track" role="progressbar" aria-label="How close Tequila is to Stable" aria-valuemin="0" aria-valuemax="100" aria-valuenow="71">
         <div class="progress-fill" style="--p:71%"></div>
@@ -71,14 +71,13 @@
         <li class="done"><strong>Alpha:</strong> the renderer, the materials and the app, built up and tried out.</li>
         <li class="done"><strong>Every main feature in</strong>, on Windows, Mac and Linux.</li>
         <li class="done"><strong>Used for real work</strong> by a growing community, client renders included.</li>
-        <li class="done"><strong>Your feedback, built in:</strong> eight requests from the Discord shipped in the latest release.</li>
+        <li class="done"><strong>Your feedback, built in:</strong> requests and reports from the Discord and GitHub go into every release, and so does code from people who use Tequila.</li>
         <li class="doing"><strong>Tested on many more computers</strong> and graphics cards: run <strong>Help › Test this computer…</strong> and share the report.</li>
         <li class="doing"><strong>The newest features tried on real hardware:</strong> see <a href="#lane-now">Now</a> below.</li>
         <li><strong>A signed Windows installer</strong>, so Windows stops warning when you open it.</li>
       </ol>
       <p class="progress-foot">Each step done counts in full, each one under way counts half. Beta means you can use Tequila for real work, updates come often (<strong>Help › Check for updates</strong> keeps your materials and settings), and a few things are still rough. Tell us what breaks, on the <a href="https://discord.gg/Na5T2qgQBX">Discord</a>.</p>
     </div>
-  </div>
   </div>
 </section>
 
@@ -93,11 +92,11 @@
         </header>
         <article class="item">
           <h3><i class="icon" aria-hidden="true">&#xe0ad;</i>Tested on more machines</h3>
-          <p>Choose <strong>Help › Test this computer…</strong>: it renders a small scene with every engine and graphics card it finds, checks the pictures and gives you a short report. Paste it on <a href="https://discord.gg/Na5T2qgQBX">Discord</a>. Reports from AMD cards, several cards at once, and Intel and Apple-silicon Macs help most.</p>
+          <p>Choose <strong>Help › Test this computer…</strong>: it renders a small scene with every engine and graphics card it finds, checks the pictures and gives you a short report. Paste it on <a href="https://discord.gg/Na5T2qgQBX">Discord</a>. <strong>AMD cards on Windows</strong> help most: the newest version has the files a Radeon RX 5000 to 9000 needs, and nobody has tried them on a real one yet. Several cards at once and Intel Macs are next.</p>
         </article>
         <article class="item">
           <h3><i class="icon" aria-hidden="true">&#xe044;</i>The graphics card, beyond experimental</h3>
-          <p>Tequila's own renderer now makes final renders on the graphics card, as an experiment. Next it gets tried on many more cards, renders everything it still hands back to the processor, and draws the Rendered view too. Pick <strong>Tequila (graphics card) · experimental</strong> as the engine and tell us how it goes.</p>
+          <p>Tequila's own renderer now draws both the Rendered view and final renders on the graphics card, as an experiment. Next it gets tried on many more cards, and renders everything it still hands back to the processor. Pick <strong>Tequila (graphics card) · experimental</strong> as the engine and tell us how it goes.</p>
         </article>
         <article class="item">
           <h3><i class="icon" aria-hidden="true">&#xe2e4;</i>New features, on real hardware</h3>
@@ -116,7 +115,7 @@
         </article>
         <article class="item">
           <h3><i class="icon" aria-hidden="true">&#xe29a;</i>More animation</h3>
-          <p>Exploded views, camera fly-throughs, part reveals and motion blur, on top of today's turntables.</p>
+          <p>Camera fly-throughs, part reveals and motion blur, on top of today's turntables and exploded views.</p>
         </article>
         <article class="item">
           <h3><i class="icon" aria-hidden="true">&#xe5a3;</i>KeyShot materials, closer</h3>
@@ -148,31 +147,31 @@
     <div class="section-head">
       <span class="kicker">Recently shipped</span>
       <h2>Already in Tequila.</h2>
-      <p>The last three releases. December 7 brought rendering on the graphics card and eight requests from the Discord. Every version's full notes are on <a href="whats-new.html">What's new</a>.</p>
+      <p>The last three releases. Every version's full notes are on <a href="whats-new.html">What's new</a>.</p>
     </div>
     <div class="shipped">
+      <a class="card" href="whats-new.html">
+        <img src="assets/img/palma-exploded.jpg" alt="The palma P8 handheld taken apart in a line, over a dark mirror floor" loading="lazy">
+        <div class="body">
+          <time datetime="2026-12-26">December 26, 2026</time>
+          <h3>2026.12.26.0556</h3>
+          <p>Exploded views, and edits that show almost at once on models with thousands of parts: hiding a part in a 2,000-part assembly went from 3.4 seconds to a tenth. Large STEP files import in half the time, turning is smoother, and AMD cards on Windows have the files they were missing.</p>
+        </div>
+      </a>
+      <a class="card" href="whats-new.html">
+        <img src="assets/img/box-select-card.jpg" alt="A dashed green selection box dragged over an FPV drone" loading="lazy">
+        <div class="body">
+          <time datetime="2026-12-19">December 19, 2026</time>
+          <h3>2026.12.19.1813</h3>
+          <p>Box selection, as in CAD programs. The Rendered view on the graphics card in Tequila's own renderer, and a picture straight away after an update, instead of a wait while the card gets ready.</p>
+        </div>
+      </a>
       <a class="card" href="whats-new.html">
         <img src="assets/img/drone-card.jpg" alt="An orange FPV drone on a glossy teal floor, rendered in Tequila" loading="lazy">
         <div class="body">
           <time datetime="2026-12-07">December 7, 2026</time>
           <h3>2026.12.07.0051</h3>
           <p>Tequila's renderer on the graphics card (experimental), moving a material right on the model, a Detail slider for CAD surfaces, a new Import window, scratches, dust and fingerprints, plugins that can be whole tools, a choice of processor and graphics cards, and faster, truer renders with a floor that takes light from the product.</p>
-        </div>
-      </a>
-      <a class="card" href="whats-new.html">
-        <img src="assets/img/studios-seven.jpg" alt="A guitar pedal in each of the seven studios" loading="lazy">
-        <div class="body">
-          <time datetime="2026-11-13">November 13, 2026</time>
-          <h3>2026.11.13.2336</h3>
-          <p>Blender files, lighting like a photographer and seven studios, 264 new materials, a faster Rendered view, depth of field from the lens's opening, composition guides, the universal gizmo, shapes, patterns and Ctrl+D, Preferences and your own keys, a portable Windows version, and an Assistant that answers through Claude, ChatGPT, Gemini or a local model.</p>
-        </div>
-      </a>
-      <a class="card" href="whats-new.html">
-        <img src="assets/img/fur-suedes.jpg" alt="Fine Suede Sand, Roughout Suede Tobacco and Faux Fur Camel on three swatches" loading="lazy">
-        <div class="body">
-          <time datetime="2026-11-06">November 6, 2026</time>
-          <h3>2026.11.06.0224</h3>
-          <p>Everything that was under Now and Next: USDZ export for AR, Rhino, FBX, 3MF and PLY, Substance materials, glossy reflections and fibres finished, suedes and Faux Fur Camel, previews ready from the start, bottles in Cycles, Test this computer, SpaceMouse, Studios and the UV editor.</p>
         </div>
       </a>
     </div>
