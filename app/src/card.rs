@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use tequila_render_core::devices::{Choice, PROCESSOR};
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_core::scene::SceneSnapshot;
+use tequila_render_core::scheduler::Tile;
 use tequila_render_cpu::RenderContext;
 use tequila_render_gpu::memory;
-use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, KeptPixels};
+use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, KeptPixels, Window};
 use tequila_render_gpu::variants::KernelCache;
 use tequila_render_gpu::{check, GpuDevice, Needs};
 
@@ -170,39 +171,81 @@ pub struct CardPass {
     kept: KeptPixels,
     /// Whether the card holds samples the framebuffer has not been given.
     behind: bool,
+    /// A render's region (`RenderContext::region`), all of it the card is
+    /// given: a small picture of its own, laid into the framebuffer where it
+    /// belongs whenever it is brought back.
+    region: Option<(Tile, Framebuffer)>,
+}
+
+/// How much of a `width` by `height` picture the card draws: `region`, where
+/// there is one.
+fn drawn((width, height): (usize, usize), region: Option<Tile>) -> (usize, usize) {
+    region.map_or((width, height), |r| (r.x1 - r.x0, r.y1 - r.y0))
+}
+
+/// `from`, a region's own picture, laid into the whole at `region`.
+fn lay(from: &Framebuffer, region: &Tile, into: &mut Framebuffer) {
+    for y in 0..from.height {
+        for x in 0..from.width {
+            *into.pixel_mut(region.x0 + x, region.y0 + y) = *from.pixel(x, y);
+        }
+    }
 }
 
 impl CardPass {
     /// `scene` set up on the card for a `width` by `height` render from
-    /// `context` on the card `choice` takes, or why the processor renders it
-    /// instead: no card it can use, one the person chose that is not here,
-    /// a picture the card would make otherwise than the processor (each
-    /// way, `name` naming the materials), or one its memory has no room for
-    /// (`docs/07` R4.5).
+    /// `context`, or its region alone, on the card `choice` takes, or why
+    /// the processor renders it instead: no card it can use, one the person
+    /// chose that is not here, a picture the card would make otherwise than
+    /// the processor (each way, `name` naming the materials), or one its
+    /// memory has no room for (`docs/07` R4.5).
     pub fn start(scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), choice: &Choice, name: &dyn Fn(usize) -> String) -> Result<CardPass, String> {
         CardPass::start_with(scene, context, size, choice, name, &memory::free)
     }
 
     /// [`CardPass::start`] on a card with `free` of its memory free, where
     /// that is known.
-    fn start_with(scene: &SceneSnapshot, context: &RenderContext, (width, height): (usize, usize), choice: &Choice, name: &dyn Fn(usize) -> String, free: &dyn Fn(&GpuDevice) -> Option<u64>) -> Result<CardPass, String> {
+    fn start_with(scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), choice: &Choice, name: &dyn Fn(usize) -> String, free: &dyn Fn(&GpuDevice) -> Option<u64>) -> Result<CardPass, String> {
         let wanted = card_for(choice)?;
-        let gpu = device(wanted)?;
+        CardPass::set_up(device(wanted)?, None, scene, context, size, name, free)
+    }
+
+    /// The same frame of another scene, `scene`, on the same card: a render
+    /// layer's, once this render is done. What the two have in common - the
+    /// shapes, the sky, the pictures - stays there.
+    pub fn next(self, scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), name: &dyn Fn(usize) -> String) -> Result<CardPass, String> {
+        let CardPass { renderer, kept, .. } = self;
+        drop(kept);
+        CardPass::set_up(renderer.gpu.clone(), Some(renderer), scene, context, size, name, &memory::free)
+    }
+
+    fn set_up(gpu: GpuDevice, before: Option<GpuRenderer>, scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), name: &dyn Fn(usize) -> String, free: &dyn Fn(&GpuDevice) -> Option<u64>) -> Result<CardPass, String> {
+        let (width, height) = drawn(size, context.region);
         let differences = tequila_render_gpu::differences::differences(scene, &context.camera, &context.config, &gpu.device.limits(), width, height);
         if !differences.is_empty() {
             return Err(said(&differences, name));
         }
         // What was let go of for this render given back before it is asked.
         gpu.wait();
-        if let Some(short) = free(&gpu).and_then(|free| memory::no_room(&gpu, scene, width, height, free)) {
+        let there = before.as_ref().map_or(0, GpuRenderer::held);
+        if let Some(short) = free(&gpu).and_then(|free| memory::no_room(&gpu, scene, width, height, free + there)) {
             return Err(short.why);
         }
         let card = gpu.info.name.trim().to_string();
         let cache = KernelCache::new(kernels(), &gpu.info);
-        let renderer = tequila_core::guard::catching(|| GpuRenderer::with_cache(gpu, scene, &cache)).map_err(|why| failure("setting the scene up", why))?;
+        let renderer = tequila_core::guard::catching(|| match before {
+            Some(before) => GpuRenderer::after(before, gpu, scene, &cache),
+            None => GpuRenderer::with_cache(gpu, scene, &cache),
+        })
+        .map_err(|why| failure("setting the scene up", why))?;
         checked(&renderer, &cache, scene, context)?;
         let settings = settings(context);
-        Ok(CardPass { renderer, settings, batch: 1, card, calls: 0, seconds: 0.0, kept: KeptPixels::new(), behind: false })
+        let region = context.region.map(|r| (r, Framebuffer::new(width, height)));
+        let kept = match context.region {
+            Some(r) => KeptPixels::of(Window { x: r.x0, y: r.y0, width: size.0, height: size.1 }),
+            None => KeptPixels::new(),
+        };
+        Ok(CardPass { renderer, settings, batch: 1, card, calls: 0, seconds: 0.0, kept, behind: false, region })
     }
 
     /// What the card has done, for the log: "256 samples in 15.9 s, 20
@@ -228,7 +271,10 @@ impl CardPass {
         // brought to by the end of a call; else as the framebuffer has them.
         let (fewest, held) = match self.kept.samples() {
             Some(held) => (held, held),
-            None => (framebuffer.min_samples(), framebuffer.max_samples()),
+            None => {
+                let ours = self.region.as_ref().map_or(&*framebuffer, |(_, own)| own);
+                (ours.min_samples(), ours.max_samples())
+            }
         };
         // Settling, a call with none to add still catches up the pixels
         // woken behind the rest.
@@ -238,9 +284,7 @@ impl CardPass {
             self.batch.min(most).max(1)
         };
         let begun = Instant::now();
-        let (renderer, settings, kept) = (&self.renderer, &self.settings, &mut self.kept);
-        tequila_core::guard::catching(|| renderer.render_pass_kept(kept, framebuffer, settings, samples, read_back, settling)).map_err(|why| failure("rendering", why))?;
-        self.behind = !read_back;
+        self.call(framebuffer, samples, read_back, settling).map_err(|why| failure("rendering", why))?;
         let seconds = begun.elapsed().as_secs_f64();
         self.calls += 1;
         self.seconds += seconds;
@@ -275,9 +319,17 @@ impl CardPass {
             return Ok(());
         }
         let settling = self.settings.config.adaptive_sampling_threshold > 0.0;
+        self.call(framebuffer, 0, true, settling).map_err(|why| failure("bringing the picture back", why))
+    }
+
+    fn call(&mut self, framebuffer: &mut Framebuffer, samples: u32, read_back: bool, settling: bool) -> std::thread::Result<()> {
         let (renderer, settings, kept) = (&self.renderer, &self.settings, &mut self.kept);
-        tequila_core::guard::catching(|| renderer.render_pass_kept(kept, framebuffer, settings, 0, true, settling)).map_err(|why| failure("bringing the picture back", why))?;
-        self.behind = false;
+        let own = self.region.as_mut().map(|(_, own)| own);
+        tequila_core::guard::catching(|| renderer.render_pass_kept(kept, own.unwrap_or(&mut *framebuffer), settings, samples, read_back, settling))?;
+        if let (Some((region, own)), true) = (&self.region, read_back) {
+            lay(own, region, framebuffer);
+        }
+        self.behind = !read_back;
         Ok(())
     }
 }

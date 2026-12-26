@@ -18,15 +18,18 @@ use crate::variants::{KernelCache, KernelFeatures};
 /// The small picture.
 pub const WIDTH: usize = 64;
 pub const HEIGHT: usize = 36;
-pub const SAMPLES: u32 = 2;
+pub const SAMPLES: u32 = 32;
 
-/// The most of its pixels that may be apart ([`apart`]). A right kernel's
-/// paths part from the processor's by rounding alone, the most where glass
-/// bends them again and again. Over the parity set's 55 scenes that was
-/// 0.04% of them at the most on an RTX 4070 walking a tree and 3.9% on
-/// Intel's UHD Graphics (`floor_lamps`; the next 1.3%); a kernel whose rays
-/// went astray had 91% (`tests/check.rs`).
-pub const MOST_APART: f64 = 0.15;
+/// The most of its pixels that may be apart ([`apart`]), and how much
+/// brighter or darker the whole may be ([`brighter`]). A right kernel's
+/// paths part from the processor's by rounding alone: over the parity set's
+/// 55 scenes none of its pixels were apart on an RTX 4070 walking a tree, and
+/// its light within 0.001%. Intel's UHD Graphics drew `floor_lamps` with 19%
+/// apart and three times too bright (3.9% at 2 samples a pixel, which was
+/// too few to tell), and two more lit floors with 6 and 2% apart; the rest
+/// 0.13% at the most. (`tests/check.rs`.)
+pub const MOST_APART: f64 = 0.005;
+pub const MOST_BRIGHTER: f64 = 0.005;
 
 /// How many times a kernel may be tried that never came back, the card lost
 /// or the program gone with it: the second may have been closed by hand.
@@ -94,9 +97,10 @@ pub fn agrees(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSetti
     renderer.render_pass(&mut by_card, settings, SAMPLES);
     let mut by_processor = Framebuffer::new(WIDTH, HEIGHT);
     draw(&mut by_processor, SAMPLES);
-    let apart = apart(&by_card, &by_processor);
-    if apart > MOST_APART {
-        eprintln!("Tequila: {card} drew {:.0}% of a small picture otherwise than the processor, by the kernel {}", 100.0 * apart, kernel.names());
+    let (apart, brighter) = (apart(&by_card, &by_processor), brighter(&by_card, &by_processor));
+    // No number is no answer either.
+    if !(apart <= MOST_APART && brighter <= MOST_BRIGHTER) {
+        eprintln!("Tequila: {card} drew {:.1}% of a small picture otherwise than the processor, its light {:.1}% apart, by the kernel {}", 100.0 * apart, 100.0 * brighter, kernel.names());
         cache.keep_known(kernel, Known::Wrong);
         return Err(wrong(card));
     }
@@ -107,6 +111,14 @@ pub fn agrees(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSetti
 
 fn wrong(card: &str) -> String {
     format!("{card} draws this scene wrongly: its driver doesn't build the renderer as it should")
+}
+
+/// How much more or less light `card`'s picture holds than `processor`'s, of
+/// the latter's.
+pub fn brighter(card: &Framebuffer, processor: &Framebuffer) -> f64 {
+    let light = |f: &Framebuffer| f.pixels().iter().map(|p| p.mean()).map(|c| (c.r + c.g + c.b) as f64).sum::<f64>();
+    let (card, processor) = (light(card), light(processor));
+    ((card - processor) / processor.max(1e-9)).abs()
 }
 
 /// The share of `card`'s pixels that are not `processor`'s: a channel or the

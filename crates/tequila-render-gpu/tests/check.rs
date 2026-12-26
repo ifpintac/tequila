@@ -34,14 +34,15 @@ fn by_processor(scene: &SceneSnapshot, settings: &FrameSettings, framebuffer: &m
     render_pass(&intersector, framebuffer, &context, &schedule, samples);
 }
 
-/// How much of the small picture of `name` is apart on `gpu`.
-fn apart(gpu: &GpuDevice, name: &str) -> f64 {
+/// How much of the small picture of `name` is apart on `gpu`, and how
+/// much brighter or darker.
+fn apart(gpu: &GpuDevice, name: &str) -> (f64, f64) {
     let (scene, settings) = shot(name);
     let renderer = GpuRenderer::new(gpu.clone(), &scene);
     let (mut card, mut processor) = (Framebuffer::new(check::WIDTH, check::HEIGHT), Framebuffer::new(check::WIDTH, check::HEIGHT));
     renderer.render_pass(&mut card, &settings, check::SAMPLES);
     by_processor(&scene, &settings, &mut processor, check::SAMPLES);
-    check::apart(&card, &processor)
+    (check::apart(&card, &processor), check::brighter(&card, &processor))
 }
 
 /// A card that walks a tree, as an untried one would be checked.
@@ -60,8 +61,8 @@ fn how_far_apart_every_scene_is() {
     let wanted = std::env::var("TEQUILA_SCENES").ok();
     let mut found: Vec<(f64, String)> = Vec::new();
     for scene in parity::SET.iter().filter(|s| wanted.as_ref().is_none_or(|w| w.split(',').any(|n| n == s.name))) {
-        let far = apart(&gpu, scene.name);
-        eprintln!("  {}: {:.1}%", scene.name, 100.0 * far);
+        let (far, brighter) = apart(&gpu, scene.name);
+        eprintln!("  {}: {:.2}% of it apart, {:.3}% brighter or darker", scene.name, 100.0 * far, 100.0 * brighter);
         found.push((far, scene.name.to_string()));
     }
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -74,9 +75,9 @@ fn how_far_apart_every_scene_is() {
 fn the_small_picture_tells_a_right_kernel() {
     let Some(gpu) = walking() else { return };
     for name in ["glass_ball_floor", "cut_glass", "subsurface_product"] {
-        let far = apart(&gpu, name);
-        eprintln!("{name}: {:.1}% apart", 100.0 * far);
-        assert!(far < check::MOST_APART / 2.0, "{name}: {far}");
+        let (far, brighter) = apart(&gpu, name);
+        eprintln!("{name}: {:.2}% apart, {:.3}% brighter or darker", 100.0 * far, 100.0 * brighter);
+        assert!(far < check::MOST_APART / 2.0 && brighter < check::MOST_BRIGHTER / 2.0, "{name}: {far}, {brighter}");
     }
 }
 

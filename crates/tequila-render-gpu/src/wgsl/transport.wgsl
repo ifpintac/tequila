@@ -4421,7 +4421,7 @@ fn path(x: u32, y: u32, sample_index: u32, resume: bool) -> PathOut {
     if (!resuming) {
         s = sampler_new(x, y, sample_index, frame.scene_seed);
         let j = filter_place(sampler_pixel_jitter(&s));
-        let film = vec2<f32>((f32(x) + j.x) / f32(frame.width), (f32(y) + j.y) / f32(frame.height));
+        let film = vec2<f32>((f32(x) + j.x) / f32(frame.film_width), (f32(y) + j.y) / f32(frame.film_height));
         camera_film = film;
         // cy_exact's zero from a word the compiler cannot see is one (the
         // frame's mode never sets its top bit): a program sets it too, but a
@@ -4451,7 +4451,7 @@ fn path(x: u32, y: u32, sample_index: u32, resume: bool) -> PathOut {
 fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
     var s = sampler_new(x, y, sample_index, frame.scene_seed);
     let j = filter_place(sampler_pixel_jitter(&s));
-    let film = vec2<f32>((f32(x) + j.x) / f32(frame.width), (f32(y) + j.y) / f32(frame.height));
+    let film = vec2<f32>((f32(x) + j.x) / f32(frame.film_width), (f32(y) + j.y) / f32(frame.film_height));
     camera_film = film;
     // cy_exact's zero from a word the compiler cannot see is one (the
     // frame's mode never sets its top bit): a program sets it too, but a
@@ -5755,7 +5755,7 @@ fn transport_main(@builtin(global_invocation_id) global: vec3<u32>) {
         if (s == NO_SAMPLE) {
             break;
         }
-        let out = path(id.x, y, s, false);
+        let out = path(frame.window_x + id.x, frame.window_y + y, s, false);
         sample_out(pixel, pixels, i, out);
     }
 }
@@ -5834,7 +5834,7 @@ fn stage_main(@builtin(global_invocation_id) id: vec3<u32>) {
             return;
         }
         lane_parked = SPLIT_STAYS;
-        let out = path(x, y, s, resume);
+        let out = path(frame.window_x + x, frame.window_y + y, s, resume);
         if (lane_parked != SPLIT_STAYS) {
             lanes.words[lane_word(lane, 0u)] = item;
             lanes.words[lane_word(lane, 1u)] = i;
@@ -5880,7 +5880,7 @@ fn program_main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (s == NO_SAMPLE) {
             break;
         }
-        let out = path(id.x, y, s);
+        let out = path(frame.window_x + id.x, frame.window_y + y, s);
         if ((frame.mode & 1u) != 0u) {
             // How luminous the film finds the light a dispersed path
             // carries (Pixel::accumulate_with's hue), 1 for any other.

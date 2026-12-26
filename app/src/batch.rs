@@ -598,13 +598,13 @@ fn run(
     // Tequila's renderer on the graphics card, where it makes this picture
     // as the processor does; else the processor, and why, which the job
     // says when it finishes.
+    let name = |m: usize| match job.material_names.get(m).filter(|n| !n.trim().is_empty()) {
+        Some(name) => format!("\u{201c}{name}\u{201d}"),
+        None => format!("material {}", m + 1),
+    };
     let (mut card, mut note) = match engine {
         RenderEngine::TequilaGpu => {
             let _ = events.send(BatchEvent::Stage { id: job.id, label: "Preparing the graphics card" });
-            let name = |m: usize| match job.material_names.get(m).filter(|n| !n.trim().is_empty()) {
-                Some(name) => format!("\u{201c}{name}\u{201d}"),
-                None => format!("material {}", m + 1),
-            };
             let scene = tequila_render_core::intersect::Intersector::scene(&intersector);
             let begun = Instant::now();
             match crate::card::CardPass::start(scene, &context, (settings.width, settings.height), &job.devices, &name) {
@@ -782,24 +782,62 @@ fn run(
     // Each a render of its own, to the samples the main image reached, so
     // the layers match it in noise and composite back without one standing
     // out. Written beside it as `<image>_<layer>`.
-    for (name, scene) in &job.layers {
+    for (layer_name, scene) in &job.layers {
         if cancel.load(Ordering::Acquire) {
             break;
         }
         let _ = events.send(BatchEvent::Stage { id: job.id, label: "Rendering layers" });
-        let intersector = EmbreeIntersector::build(&device, (**scene).clone()).map_err(|e| e.to_string())?;
+        // On the card that made the image, where it did; one it fails on
+        // is the processor's, and those after it.
+        let set_up = card.take().map(|pass| pass.next(scene, &context, (settings.width, settings.height), &name));
+        let failed = |why: &str| {
+            eprintln!("Tequila: {why}, so the processor renders the layer \u{201c}{layer_name}\u{201d}");
+            format!("the layer \u{201c}{layer_name}\u{201d} on the processor: {why}")
+        };
+        card = match set_up.transpose() {
+            Ok(pass) => pass,
+            Err(why) => {
+                note = Some(note.into_iter().chain([failed(&why)]).collect::<Vec<_>>().join("; "));
+                None
+            }
+        };
+        let mut layer_intersector = None;
         let mut layer = Framebuffer::new(settings.width, settings.height);
         let target = samples.max(1);
-        while region_progress(&layer, context.region).0 < target && !region_progress(&layer, context.region).1 {
-            begun.pause_point(job.id, events, "Rendering layers", &stopping);
-            if cancel.load(Ordering::Acquire) {
-                break;
+        loop {
+            let (held, converged) = progress(card.as_ref(), &layer, context.region);
+            let done = held >= target || converged;
+            if done || cancel.load(Ordering::Acquire) {
+                match card.as_mut().map(|pass| pass.bring_back(&mut layer)) {
+                    Some(Err(why)) => {
+                        note = Some(note.into_iter().chain([failed(&why)]).collect::<Vec<_>>().join("; "));
+                        card = None;
+                        continue;
+                    }
+                    _ => break,
+                }
             }
-            let remaining = (target - region_progress(&layer, context.region).0).min(BATCH).max(1);
-            render_pass_with_aovs(&intersector, &mut layer, None, &context, &schedule, remaining);
+            if begun.pause_point(job.id, events, "Rendering layers", &stopping) {
+                continue;
+            }
+            if let Some(pass) = card.as_mut() {
+                if let Err(why) = pass.render(&mut layer, target - held, false) {
+                    note = Some(note.into_iter().chain([failed(&why)]).collect::<Vec<_>>().join("; "));
+                    card = None;
+                }
+                continue;
+            }
+            if layer_intersector.is_none() {
+                layer_intersector = Some(EmbreeIntersector::build(&device, (**scene).clone()).map_err(|e| e.to_string())?);
+            }
+            let Some(traced) = &layer_intersector else { unreachable!("built above") };
+            render_pass_with_aovs(traced, &mut layer, None, &context, &schedule, (target - held).min(BATCH));
+        }
+        if let Some(pass) = &card {
+            eprintln!("Tequila: the layer \u{201c}{layer_name}\u{201d} on {}, {}", pass.card, pass.said(region_progress(&layer, context.region).0));
         }
         // A layer always carries alpha, so its colour is its foreground.
-        let (color, alpha) = develop(&layer, settings, true, false);
+        let (color, alpha) = develop(&layer, settings, true, card.is_some());
         let output = RenderOutput {
             width: settings.width,
             height: settings.height,
@@ -816,7 +854,7 @@ fn run(
             },
         };
         output
-            .write(&layer_path(&path, name), format)
+            .write(&layer_path(&path, layer_name), format)
             .map_err(|e| e.to_string())?;
     }
 
@@ -947,15 +985,12 @@ pub(crate) fn cycles_here() -> &'static Result<bool, String> {
 /// renders on the processor.
 pub(crate) fn engine_for(settings: &RenderSettings, layers: bool) -> (RenderEngine, Option<String>) {
     let engine = settings.engine;
-    // Tequila's renderer on the graphics card makes the image alone so far
-    // (`docs/07` R3's tier C): what else a render asks, the same renderer
-    // makes on the processor. Whether the card makes this scene's picture
+    // Tequila's renderer on the graphics card makes the image, its region
+    // and its layers so far (`docs/07` R3's tier C): what else a render
+    // asks, the same renderer makes on the processor. Whether the card makes this scene's picture
     // as the processor does is known only from the scene, when it renders
     // (`card::CardPass::start`).
     if engine == RenderEngine::TequilaGpu {
-        if layers || settings.region.is_some() {
-            return (RenderEngine::Tequila, Some("layers and regions are rendered on the processor for now".into()));
-        }
         if settings.effective_write_passes() || settings.relight {
             return (RenderEngine::Tequila, Some("passes and light groups are rendered on the processor for now".into()));
         }
@@ -9913,9 +9948,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// What Tequila's renderer on the card makes alone so far - the image -
-    /// it makes; layers, regions, passes and light groups the processor
-    /// does, saying so, as it does where there is no card.
+    /// A region and the layers of a queued render come off the card as the
+    /// processor makes them: the region where it belongs in the image and
+    /// nothing outside it, and each layer's file.
+    #[test]
+    fn a_region_and_layers_on_the_card_are_the_processors() {
+        use tequila_scene::render::{AlphaMode, Region};
+        if no_card() {
+            return;
+        }
+        let directory = scratch("tequila-batch-card-layers");
+        let renderer = BatchRenderer::new();
+        let region = Region { x: 37, y: 21, width: 90, height: 70 };
+        let made: Vec<_> = [RenderEngine::TequilaGpu, RenderEngine::Tequila].into_iter().enumerate().map(|(i, engine)| {
+            let settings = RenderSettings {
+                engine, width: 160, height: 120, max_samples: 64, adaptive: false, denoise: false,
+                alpha_mode: AlphaMode::Straight, region: Some(region), filename_template: engine.key().into(), ..Default::default()
+            };
+            let mut asked = job(20 + i as u64, &directory, settings);
+            for hidden in 0..2 {
+                let mut layer = (*asked.scene).clone();
+                layer.instances[hidden].visible_to_camera = false;
+                asked.layers.push((format!("without {hidden}"), Arc::new(layer)));
+            }
+            renderer.submit(asked);
+            match wait_for_finish(&renderer) {
+                BatchEvent::Finished { samples, note, preview, path, .. } => {
+                    assert_eq!(samples, 64);
+                    if engine == RenderEngine::TequilaGpu {
+                        let note = note.unwrap_or_default();
+                        assert!(note.starts_with("on ") && !note.contains("processor"), "{note}");
+                    }
+                    let layers: Vec<Vec<u8>> = (0..2).map(|hidden| {
+                        let file = layer_path(std::path::Path::new(&path), &format!("without {hidden}"));
+                        let image = tequila_texture::image::Image::load_raw(&file).expect("the layer's file reads");
+                        assert_eq!(image.channels, 4, "a layer has its coverage");
+                        image.data.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect()
+                    }).collect();
+                    (preview, layers)
+                }
+                BatchEvent::Failed { message, .. } => panic!("{message}"),
+                _ => unreachable!(),
+            }
+        }).collect();
+        let inside = |i: usize| (region.x..region.x + region.width).contains(&(i % 160)) && (region.y..region.y + region.height).contains(&(i / 160));
+        let ((card, card_layers), (processor, layers)) = (&made[0], &made[1]);
+        within_parity(apart(card, processor), "a region on the card");
+        for picture in [card].into_iter().chain(card_layers) {
+            assert!(picture.chunks_exact(4).enumerate().all(|(i, p)| inside(i) || p[3] == 0), "nothing outside the region");
+            assert!(picture.chunks_exact(4).enumerate().any(|(i, p)| inside(i) && p[3] > 0), "something in it");
+        }
+        for (i, (a, b)) in card_layers.iter().zip(layers).enumerate() {
+            within_parity(apart(a, b), &format!("layer {i} on the card"));
+        }
+        assert!(apart(&card_layers[0], &card_layers[1]).0 > 0.01, "the layers are two pictures");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// What Tequila's renderer on the card makes so far - the image, a
+    /// region of it, its layers - it makes; passes and light groups the
+    /// processor does, saying so, as it does where there is no card.
     #[test]
     fn the_card_engine_leaves_what_it_does_not_make_to_the_processor() {
         use tequila_scene::render::{OutputFormat, Region};
@@ -9928,8 +10020,11 @@ mod tests {
         let region = RenderSettings { region: Some(Region { x: 0, y: 0, width: 8, height: 8 }), ..card.clone() };
         let passes = RenderSettings { write_passes: true, format: OutputFormat::Exr, ..card.clone() };
         let relit = RenderSettings { relight: true, ..card.clone() };
-        for (settings, layers) in [(&region, false), (&passes, false), (&relit, false), (&card, true)] {
-            let (engine, why) = engine_for(settings, layers);
+        for (settings, layers) in [(&region, false), (&card, true)] {
+            assert_eq!(engine_for(settings, layers), engine_for(&card, false));
+        }
+        for settings in [&passes, &relit] {
+            let (engine, why) = engine_for(settings, false);
             assert_eq!(engine, RenderEngine::Tequila);
             assert!(why.is_some_and(|w| w.ends_with("on the processor for now")));
         }

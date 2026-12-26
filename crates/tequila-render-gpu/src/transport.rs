@@ -177,8 +177,14 @@ pub struct FrameParams {
     /// the list of pixels still sampling, from its `list_base`-th.
     pub list_base: u32,
     pub list_count: u32,
-    pub list_pad0: u32,
-    pub list_pad1: u32,
+    /// The frame as a window of a larger one ([`Window`]): where its first
+    /// pixel is in the whole, and the whole's size.
+    pub window_x: u32,
+    pub window_y: u32,
+    pub film_width: u32,
+    pub film_height: u32,
+    pub film_pad0: u32,
+    pub film_pad1: u32,
     pub filter_table: [[f32; 4]; 256],
 }
 
@@ -289,6 +295,19 @@ const SAMPLE_VECTORS: usize = 4;
 #[derive(Default)]
 pub struct KeptPixels {
     held: Option<Held>,
+    window: Option<Window>,
+}
+
+/// Where a framebuffer sits in a larger frame, whose pixels it holds from
+/// (`x`, `y`) on: a render's region, drawn alone, each pixel's samples those
+/// it has in the whole frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub x: usize,
+    pub y: usize,
+    /// The whole frame's size.
+    pub width: usize,
+    pub height: usize,
 }
 
 struct Held {
@@ -308,6 +327,11 @@ struct Held {
 impl KeptPixels {
     pub fn new() -> KeptPixels {
         KeptPixels::default()
+    }
+
+    /// The sums of a framebuffer that is `window` of a larger frame.
+    pub fn of(window: Window) -> KeptPixels {
+        KeptPixels { window: Some(window), ..KeptPixels::default() }
     }
 
     /// The framebuffer was changed other than by the card - cleared, resized,
@@ -2423,8 +2447,12 @@ impl GpuRenderer {
             spectral_base: if self.pictures.spectral_base != 0 || !self.spectral(&settings.config) { self.pictures.spectral_base } else { self.late_spectral().1 },
             list_base: 0,
             list_count: 0,
-            list_pad0: 0,
-            list_pad1: 0,
+            window_x: 0,
+            window_y: 0,
+            film_width: width as u32,
+            film_height: height as u32,
+            film_pad0: 0,
+            film_pad1: 0,
         }
     }
 
@@ -2491,6 +2519,8 @@ impl GpuRenderer {
         }
         let (width, height) = (framebuffer.width, framebuffer.height);
         let pixels = width * height;
+        let film = kept.as_ref().and_then(|(k, _)| k.window).unwrap_or(Window { x: 0, y: 0, width, height });
+        assert!(film.x + width <= film.width && film.y + height <= film.height, "a window lies inside its frame");
         let device = &self.gpu.device;
         // Whether the sums kept on the card are this frame's, and the
         // buffers kept for one of its size.
@@ -2597,7 +2627,7 @@ impl GpuRenderer {
         // Taken up at the pass's start, so one pass is one kernel's; widened
         // to the parts this frame's camera reaches that it left out. Split,
         // the split's pipelines and the lanes they hand each other.
-        let frame_parts = self.frame_features(settings, width, height);
+        let frame_parts = self.frame_features(settings, film.width, film.height);
         let split = self.renders_split().then(|| self.split_for(frame_parts));
         let lane_buffers = split.as_ref().map(|_| self.lane_buffers(pixels));
         let lanes = lane_buffers.as_ref().map(|b| b.lanes.clone());
@@ -2630,7 +2660,9 @@ impl GpuRenderer {
                 Items::Listed { len, per, .. } => len.div_ceil(per.max(1)),
             };
             for slice in 0..slices {
-                let mut params = self.params(settings, width, height, sample_base, count);
+                let mut params = self.params(settings, film.width, film.height, sample_base, count);
+                (params.width, params.height) = (width as u32, height as u32);
+                (params.window_x, params.window_y) = (film.x as u32, film.y as u32);
                 let (drawn, blocks) = match items {
                     Items::Rows { stride } => {
                         let rows = (height - slice).div_ceil(stride);

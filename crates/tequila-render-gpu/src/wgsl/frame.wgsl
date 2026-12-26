@@ -139,8 +139,16 @@ struct FrameParams {
     // list of pixels still sampling (frame_list), from its list_base-th.
     list_base: u32,
     list_count: u32,
-    list_pad0: u32,
-    list_pad1: u32,
+    // The frame as a window of a larger one (transport.rs's Window, a
+    // render's region): where its first pixel is in the whole, and the
+    // whole's size, which the film and each pixel's samples go by. A frame
+    // of its own is at 0, 0 of its own size.
+    window_x: u32,
+    window_y: u32,
+    film_width: u32,
+    film_height: u32,
+    film_pad0: u32,
+    film_pad1: u32,
     filter_table: array<vec4<f32>, 256>,
 };
 
