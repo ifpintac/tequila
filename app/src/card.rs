@@ -218,13 +218,18 @@ impl CardPass {
 /// R4.3, R4.4). The processor draws the view until the card is ready for
 /// its scene - set up on a thread of its own, so the view never waits on
 /// it - and the card takes over at the end of a pass; a camera that moves
-/// costs the card nothing more, a new scene is set up again. A scene, or a
+/// costs the card nothing more. An edit of the scene is the card's to draw
+/// at once where it brings no new shape, sky, picture or kernel
+/// (`GpuRenderer::edited`), and is else set up as the first scene was, with
+/// what it left as it was. A scene, or a
 /// frame of it, that the card would draw otherwise than the processor
 /// (`tequila_render_gpu::differences`), and one it failed on, the processor
 /// draws, and the view says why.
 pub struct CardView {
     /// The scene the card is ready for, and its renderer.
     ready: Option<(Weak<SceneSnapshot>, GpuRenderer)>,
+    /// The devices chosen when it was got ready, and its card's kernels.
+    ready_on: Option<(Choice, KernelCache)>,
     /// The scene being set up, since when, and the thread setting it up.
     preparing: Option<Preparing>,
     /// The scene the card does not draw, and why.
@@ -243,8 +248,9 @@ pub struct CardView {
 
 struct Preparing {
     scene: Weak<SceneSnapshot>,
+    devices: Choice,
     since: Instant,
-    thread: std::thread::JoinHandle<Result<(GpuRenderer, String), String>>,
+    thread: std::thread::JoinHandle<Result<(GpuRenderer, String, KernelCache), String>>,
 }
 
 /// Who draws a frame of the view.
@@ -273,7 +279,7 @@ fn same(kept: &Weak<SceneSnapshot>, scene: &Arc<SceneSnapshot>) -> bool {
 
 impl CardView {
     pub fn new() -> CardView {
-        CardView { ready: None, preparing: None, refused: None, card: String::new(), batch: 1, kept: KeptPixels::new(), ahead: false }
+        CardView { ready: None, ready_on: None, preparing: None, refused: None, card: String::new(), batch: 1, kept: KeptPixels::new(), ahead: false }
     }
 
     /// The card drawing the view, by name, while it does.
@@ -316,6 +322,7 @@ impl CardView {
     /// being set up finishes on its own and is let go of then.
     pub fn let_go(&mut self) {
         self.ready = None;
+        self.ready_on = None;
         self.preparing = None;
         self.refused = None;
         self.kept = KeptPixels::new();
@@ -351,10 +358,6 @@ impl CardView {
                     false => ViewCard::Refused(said(&found, &|_| "a material".to_string())),
                 };
             }
-            // Another scene's: what it holds on the card goes before the
-            // next is set up, so the two are never there at once.
-            self.ready = None;
-            self.kept = KeptPixels::new();
         }
         if let Some(preparing) = &self.preparing {
             if !preparing.thread.is_finished() {
@@ -362,26 +365,58 @@ impl CardView {
             }
             let preparing = self.preparing.take().expect("looked at above");
             let ours = same(&preparing.scene, scene);
-            let done = preparing.thread.join().unwrap_or_else(|why| Err(failure("setting the scene up", why)));
-            if ours {
-                match done {
-                    Ok((renderer, card)) => {
-                        self.ahead = true;
-                        self.ready = Some((preparing.scene, renderer));
-                        self.card = card;
+            match preparing.thread.join().unwrap_or_else(|why| Err(failure("setting the scene up", why))) {
+                // This scene's, or one since replaced, which this is an edit
+                // of: a scene changed again and again, as a colour dragged
+                // is, would else be set up from nothing each time the last
+                // was ready.
+                Ok((renderer, card, cache)) => {
+                    self.ahead = true;
+                    self.ready = Some((preparing.scene, renderer));
+                    self.ready_on = Some((preparing.devices, cache));
+                    self.card = card;
+                    if ours {
                         return self.state(scene, context, (width, height), devices);
                     }
+                }
+                Err(why) if ours => {
+                    self.ahead = true;
+                    self.refused = Some((preparing.scene, why.clone()));
+                    return ViewCard::Refused(why);
+                }
+                Err(_) => {}
+            }
+        }
+        // Ready for another scene: this one is drawn from what that one has
+        // on the card, at once or, where it takes more, set up beside the
+        // processor; on another card, from nothing, what this one holds let
+        // go of first so the two are never there at once.
+        let before = match (self.ready.take(), &self.ready_on) {
+            (Some((_, renderer)), Some((on, cache))) if on == devices => {
+                self.kept.forget();
+                match tequila_core::guard::catching(|| renderer.edited(scene, cache)) {
+                    Ok(Ok(edited)) => {
+                        self.ready = Some((Arc::downgrade(scene), edited));
+                        #[cfg(test)]
+                        VIEW_EDITED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        return self.state(scene, context, (width, height), devices);
+                    }
+                    Ok(Err(before)) => Some(before),
                     Err(why) => {
-                        self.ahead = true;
-                        self.refused = Some((preparing.scene, why.clone()));
+                        let why = failure("taking the edit up", why);
+                        self.kept = KeptPixels::new();
+                        self.refused = Some((Arc::downgrade(scene), why.clone()));
                         return ViewCard::Refused(why);
                     }
                 }
             }
-            // A scene since replaced: dropped, and this one set up.
-        }
+            _ => {
+                self.kept = KeptPixels::new();
+                None
+            }
+        };
         let (scene, context, devices) = (scene.clone(), context.clone(), devices.clone());
-        let weak = Arc::downgrade(&scene);
+        let (weak, chosen) = (Arc::downgrade(&scene), devices.clone());
         let thread = std::thread::Builder::new()
             .name("tequila-card-view".into())
             .spawn(move || {
@@ -409,7 +444,11 @@ impl CardView {
                 }
                 let card = gpu.info.name.trim().to_string();
                 let cache = KernelCache::new(kernels(), &gpu.info);
-                let renderer = tequila_core::guard::catching(|| GpuRenderer::with_cache(gpu, &scene, &cache)).map_err(|why| failure("setting the scene up", why))?;
+                let renderer = tequila_core::guard::catching(|| match before {
+                    Some(before) => GpuRenderer::after(before, gpu, &scene, &cache),
+                    None => GpuRenderer::with_cache(gpu, &scene, &cache),
+                })
+                .map_err(|why| failure("setting the scene up", why))?;
                 // Two samples of a small frame from the view's camera, so what
                 // the first pass makes - the pipelines its frame needs, the
                 // lanes - is made here, not on the render thread, and the
@@ -426,10 +465,10 @@ impl CardView {
                 };
                 tequila_core::guard::catching(|| renderer.render_pass(&mut Framebuffer::new(512, 288), &settings, 2)).map_err(|why| failure("drawing its first pixels", why))?;
                 eprintln!("Tequila: {card} ready for the Rendered view in {:.2} s (the card opened in {opened:.2} s)", begun.elapsed().as_secs_f64());
-                Ok((renderer, card))
+                Ok((renderer, card, cache))
             })
             .expect("failed to spawn the card's set-up thread");
-        self.preparing = Some(Preparing { scene: weak, since: Instant::now(), thread });
+        self.preparing = Some(Preparing { scene: weak, devices: chosen, since: Instant::now(), thread });
         ViewCard::Preparing(Duration::ZERO)
     }
 
@@ -511,6 +550,11 @@ pub static VIEW_SETUP_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// than the Rendered view showed.
 #[cfg(test)]
 pub static VIEW_GOT_AHEAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A test's: how many edits the card took up at once, the view never
+/// waiting on it.
+#[cfg(test)]
+pub static VIEW_EDITED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A test's: the view's next call to the card fails as a lost card does.
 #[cfg(test)]

@@ -2925,6 +2925,81 @@ mod tests {
         }
     }
 
+    /// The Headphones sample's Rendered view on the card as a colour is
+    /// dragged, a part moved and the sky turned (`docs/07` R4.3): from each
+    /// edit's scene asked for, the shapes and the sky it left shared with
+    /// the last, to the first picture of it, and whose that is; the next
+    /// asked for as it comes. Pictures not denoised, 1920 x 1079. Run by
+    /// hand.
+    #[test]
+    #[ignore = "times edits in the Headphones sample's Rendered view, for a person to read"]
+    fn the_headphones_edits_timed() {
+        use tequila_scene::command::{Command, CommandBus};
+        use tequila_scene::render::RenderEngine;
+        let edits: usize = std::env::var("TEQUILA_EDITS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+        let _turn = CardTurn::take();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/samples/Headphones.tequila");
+        let mut document = tequila_format::load(&path).expect("the Headphones sample").document;
+        let (mut environments, mut meshes, mut bus) = (tequila_scene::environment::EnvironmentCache::new(), tequila_scene::snapshot::MeshCache::new(), CommandBus::new());
+        let mut scene = |document: &tequila_scene::SceneDocument| {
+            let environment = environments.environment(&document.environment);
+            let (mut scene, _) = tequila_scene::snapshot::snapshot(document, environment, &mut meshes);
+            scene.background = environments.background(&document.environment);
+            Arc::new(scene)
+        };
+        let mut req = RenderRequest { engine: RenderEngine::TequilaGpu, denoise: false, ..headphones_request(1920, 1079) };
+        req.scene = scene(&document);
+        let renderer = Orchestrator::new();
+        renderer.submit(req.clone());
+        pictures_until(&renderer, 120, |i| i.engine == RenderEngine::TequilaGpu && i.width == 1920 && i.samples >= 16);
+        let part = document.tree.iter().find(|n| n.mesh().is_some()).expect("a part").id;
+        let material = document.tree.get(part).and_then(|n| n.material).expect("its material");
+        for what in ["a colour dragged", "a part moved", "the sky turned"] {
+            let (mut first, mut cards, mut last_card) = (Vec::new(), Vec::new(), Vec::new());
+            for k in 0..edits {
+                let t = k as f32 / edits as f32;
+                match what {
+                    "a colour dragged" => {
+                        let mut graph = Box::new(document.materials.get(material).expect("the material").graph.clone());
+                        graph.material_mut().base_color = tequila_core::spectrum::Spectrum { r: 0.2 + 0.6 * t, g: 0.3, b: 0.8 - 0.6 * t };
+                        bus.apply(&mut document, Command::SetGraph { material, graph }).expect("the colour");
+                    }
+                    "a part moved" => {
+                        let moved = tequila_core::math::Transform::translation(tequila_core::math::vec3(0.0005, 0.0, 0.0)) * document.tree.get(part).expect("the part").transform;
+                        bus.apply(&mut document, Command::set_transform(part, moved)).expect("the part moved");
+                    }
+                    _ => document.environment.rotation += 0.02,
+                }
+                // A slider's drag is a still view's edits; a part's, in the
+                // viewport, a moving one's.
+                (req.scene, req.interacting) = (scene(&document), what == "a part moved");
+                req.scene_generation += 1;
+                req.submitted = Instant::now();
+                let asked = req.submitted;
+                renderer.submit(req.clone());
+                let (picture, _) = pictures_until(&renderer, 60, |i| i.asked.is_some_and(|a| a >= asked) && i.samples > 0);
+                first.push(asked.elapsed().as_secs_f64() * 1000.0);
+                cards.push(picture.engine == RenderEngine::TequilaGpu);
+            }
+            // The drag let go of: how long the view takes to be the card's,
+            // sharp, with 16 samples.
+            req.interacting = false;
+            req.submitted = Instant::now();
+            let asked = req.submitted;
+            renderer.submit(req.clone());
+            pictures_until(&renderer, 120, |i| i.engine == RenderEngine::TequilaGpu && i.width == 1920 && i.samples >= 16 && i.asked.is_some_and(|a| a >= asked));
+            last_card.push(asked.elapsed().as_secs_f64() * 1000.0);
+            first.sort_by(f64::total_cmp);
+            println!(
+                "{what}: the first picture {:.0} ms after the edit in the middle, {:.0} ms at the most, {} of {edits} the card's; let go, 16 samples a pixel in {:.0} ms",
+                first[first.len() / 2],
+                first[first.len() - 1],
+                cards.iter().filter(|&&c| c).count(),
+                last_card[0],
+            );
+        }
+    }
+
     /// The Headphones sample as the window asks for it in a still Rendered
     /// view on Tequila's renderer: its scene, camera and lighting.
     fn headphones_request(width: usize, height: usize) -> RenderRequest {
@@ -3218,6 +3293,81 @@ mod tests {
         );
         assert_eq!(card.width, 96);
         assert!(card.samples > last.samples, "the card started the picture again: {} samples after the processor's {}", card.samples, last.samples);
+    }
+
+    /// The request `req` with its scene edited: the ball's colour, the
+    /// shapes and the sky the scene's own.
+    fn recoloured(req: &RenderRequest, red: f32) -> RenderRequest {
+        let mut materials = req.scene.materials.clone();
+        materials[0].base_color = tequila_core::spectrum::Spectrum { r: red, g: 0.1, b: 0.6 };
+        let scene = tequila_render_core::scene::SceneSnapshot::new(req.scene.meshes.clone(), req.scene.instances.clone(), materials, req.scene.environment.clone());
+        RenderRequest { scene: Arc::new(scene), scene_generation: req.scene_generation + 1, submitted: Instant::now(), ..req.clone() }
+    }
+
+    /// A colour changed in the card's Rendered view is the card's to draw at
+    /// once (`docs/07` R4.3): with its set-up held back, every picture of
+    /// the edited scene is the card's, and it settles on the picture of a
+    /// view opened on that scene.
+    #[test]
+    fn the_card_draws_an_edit_at_once() {
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        let gpu = tequila_scene::render::RenderEngine::TequilaGpu;
+        let renderer = Orchestrator::new();
+        let mut req = card_request();
+        renderer.submit(req.clone());
+        let (first, _) = pictures_until(&renderer, 120, |i| i.engine == gpu && i.width == 96 && i.samples >= 64);
+        crate::card::VIEW_SETUP_HELD.store(true, Ordering::Release);
+        let taken = crate::card::VIEW_EDITED.load(Ordering::Acquire);
+        for k in 0..5 {
+            req = recoloured(&req, 0.2 * k as f32);
+            let asked = req.submitted;
+            renderer.submit(req.clone());
+            let (edited, _) = pictures_until(&renderer, 20, |i| i.asked.is_some_and(|a| a >= asked));
+            assert_eq!(edited.engine, gpu, "edit {k}'s first picture is not the card's");
+        }
+        assert_eq!(crate::card::VIEW_EDITED.load(Ordering::Acquire), taken + 5);
+        let asked = req.submitted;
+        let (edited, _) = pictures_until(&renderer, 60, |i| i.engine == gpu && i.width == 96 && i.samples >= 64 && i.asked.is_some_and(|a| a >= asked));
+        crate::card::VIEW_SETUP_HELD.store(false, Ordering::Release);
+        drop(renderer);
+        let fresh = Orchestrator::new();
+        fresh.submit(req);
+        let (fresh, _) = pictures_until(&fresh, 120, |i| i.engine == gpu && i.width == 96 && i.samples >= 64);
+        let (a, b, before) = (mean_level(&edited), mean_level(&fresh), mean_level(&first));
+        println!("before the edits {before:.2}, after {a:.2}, opened on the edited scene {b:.2}");
+        assert!((a - b).abs() < 0.3, "the edited view is not the picture of its scene: {a:.2} against {b:.2}");
+        assert!((a - before).abs() > 1.0, "the edits did not change the picture, so this says nothing");
+    }
+
+    /// Edits made while the card is still being got ready for the first
+    /// scene: what was set up for that goes on to the last, rather than each
+    /// edit setting the card up from nothing again.
+    #[test]
+    fn a_scene_edited_while_the_card_gets_ready_is_drawn_from_what_was_set_up() {
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        let gpu = tequila_scene::render::RenderEngine::TequilaGpu;
+        crate::card::VIEW_SETUP_HELD.store(true, Ordering::Release);
+        let taken = crate::card::VIEW_EDITED.load(Ordering::Acquire);
+        let renderer = Orchestrator::new();
+        let mut req = card_request();
+        renderer.submit(req.clone());
+        pictures_until(&renderer, 30, |i| i.samples > 0);
+        for k in 1..4 {
+            req = recoloured(&req, 0.2 * k as f32);
+            let asked = req.submitted;
+            renderer.submit(req.clone());
+            let (picture, _) = pictures_until(&renderer, 30, |i| i.asked.is_some_and(|a| a >= asked));
+            assert_ne!(picture.engine, gpu, "the card drew before it was ready");
+        }
+        crate::card::VIEW_SETUP_HELD.store(false, Ordering::Release);
+        pictures_until(&renderer, 120, |i| i.engine == gpu && i.width == 96);
+        assert_eq!(crate::card::VIEW_EDITED.load(Ordering::Acquire), taken + 1, "the first scene's set-up was not gone on from");
     }
 
     /// The card is got ready while Solid shows, where Tequila's renderer on

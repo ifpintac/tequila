@@ -29,7 +29,7 @@ pub struct Difference {
 /// for the card's buffers.
 pub fn differences(scene: &SceneSnapshot, camera: &Camera, config: &IntegratorConfig, limits: &wgpu::Limits, width: usize, height: usize) -> Vec<Difference> {
     let mut found = Vec::new();
-    let pictures = CardPictures::of(scene);
+    let pictures = CardPictures::measured(scene);
     for (index, lowered) in lower_programs_with(scene, pictures_on(&pictures, limits)).into_iter().enumerate() {
         if let Err(refusal) = lowered {
             found.push(Difference { material: Some(index), what: refusal.to_string() });

@@ -28,9 +28,9 @@ use tequila_render_core::settings::{IntegratorConfig, ShadowGlass};
 use crate::device::GpuDevice;
 use crate::environment::GpuEnvironment;
 use crate::lights::{GpuLights, LampScene, LightRecords};
-use crate::scene::GpuScene;
+use crate::scene::{GpuMesh, GpuScene, Placed, Shapes, Unbuilt};
 use crate::tables::Tables;
-use crate::textures::{CardPictures, Pictures};
+use crate::textures::{CardPictures, MadeOf, Pictures};
 use crate::variants::{KernelCache, KernelFeatures, SceneRecords};
 
 /// Every material's program lowered for the card (`crate::program::lower`),
@@ -38,7 +38,7 @@ use crate::variants::{KernelCache, KernelFeatures, SceneRecords};
 /// the reason for one the card cannot run. Its pictures as the scene's
 /// (`CardPictures::of`), on a card that binds them all.
 pub fn lower_programs(scene: &SceneSnapshot) -> Vec<Result<Option<crate::program::CardProgram>, crate::program::Refusal>> {
-    let pictures = CardPictures::of(scene);
+    let pictures = CardPictures::measured(scene);
     lower_programs_with(scene, Pictures::On(&pictures))
 }
 
@@ -715,9 +715,8 @@ pub struct GpuRenderer {
     /// The materials' programs: their words, their constants and where
     /// each material's are (`crate::program`).
     pub programs: [wgpu::Buffer; 3],
-    /// The pictures they sample: the texels and the header
-    /// (`crate::textures`).
-    pub pictures: [wgpu::Buffer; 2],
+    /// The pictures they sample (`crate::textures`).
+    pictures: GpuPictures,
     /// The kernel as one pipeline; none while the first build on a machine
     /// renders split and builds it aside ([`GpuRenderer::with_cache`]).
     pipeline: Option<wgpu::ComputePipeline>,
@@ -746,9 +745,6 @@ pub struct GpuRenderer {
     glass_scene: GlassScene,
     /// What [`crate::textures::texture_limits`] says of the scene.
     texture_limits: Vec<&'static str>,
-    /// Where the spectral tables start in the pictures' texels, nought
-    /// where the scene disperses no light and they are not there.
-    spectral_base: u32,
     /// The scene's bind group's layout, for [`GpuRenderer::late_spectral`].
     scene_layout: wgpu::BindGroupLayout,
     /// The scene's bind group with the spectral tables at the end of a copy
@@ -803,6 +799,224 @@ pub struct GpuRenderer {
     lane_buffers: std::sync::Mutex<Option<LaneBuffers>>,
     /// The words a lane keeps and its mailbox's (`crate::lanes`).
     lane_words: (u32, u32),
+}
+
+/// The pictures a scene's programs sample, on the card.
+struct GpuPictures {
+    /// Every picture's levels, and past them the spectral tables where the
+    /// scene disperses light. Copied from as well, should a frame trace
+    /// wavelengths in a scene that disperses none
+    /// (`GpuRenderer::late_spectral`).
+    texels: wgpu::Buffer,
+    header: wgpu::Buffer,
+    /// Where each picture is, for the programs' lowering; the texels
+    /// themselves let go of.
+    known: CardPictures,
+    /// The bytes they take and the card's limit, where that is less: nothing
+    /// of them is uploaded, and every material reading one is refused, and
+    /// says so.
+    too_large: Option<(u64, u64)>,
+    /// Where the spectral tables start in the texels, nought where the scene
+    /// disperses no light and they are not there.
+    spectral_base: u32,
+    dispersion: bool,
+    made_of: MadeOf,
+}
+
+impl GpuPictures {
+    fn upload(device: &wgpu::Device, scene: &SceneSnapshot) -> GpuPictures {
+        let mut known = CardPictures::of(scene);
+        let too_large = match pictures_on(&known, &device.limits()) {
+            Pictures::TooLarge { bytes, limit } => Some((bytes, limit)),
+            _ => None,
+        };
+        if too_large.is_some() {
+            known = CardPictures::default();
+            known.finish();
+        }
+        // A scene that disperses light is rendered by wavelength (the
+        // render's SpectralMode Auto): the spectral tables ride at the end
+        // of the pictures' texels, no binding of their own.
+        let mut texels = std::mem::take(&mut known.texels);
+        let dispersion = scene.has_dispersion();
+        let spectral_base = if dispersion {
+            let base = texels.len() as u32;
+            texels.extend(spectral_tables());
+            base
+        } else {
+            0
+        };
+        let init = |label: &str, words: &[u32], usage| {
+            wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(words), usage })
+        };
+        GpuPictures {
+            texels: init("texture texels", &texels, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
+            header: init("texture header", &known.header, wgpu::BufferUsages::STORAGE),
+            known,
+            too_large,
+            spectral_base,
+            dispersion,
+            made_of: MadeOf::of(scene),
+        }
+    }
+
+    /// Whether these are the pictures `scene` reads.
+    fn hold(&self, scene: &SceneSnapshot) -> bool {
+        self.dispersion == scene.has_dispersion() && self.made_of.are(scene)
+    }
+
+    /// `scene`'s programs lowered to read them ([`lower_programs_with`]).
+    fn lowered(&self, scene: &SceneSnapshot) -> Vec<Result<Option<crate::program::CardProgram>, crate::program::Refusal>> {
+        lower_programs_with(
+            scene,
+            match self.too_large {
+                Some((bytes, limit)) => Pictures::TooLarge { bytes, limit },
+                None => Pictures::On(&self.known),
+            },
+        )
+    }
+}
+
+/// What the card reads of a scene beside its shapes, its sky and its
+/// pictures, as it reads it: worked out on the processor, in a millisecond
+/// or few, and all that most edits change.
+struct Records {
+    placed: Placed,
+    materials: Vec<crate::material::GpuMaterial>,
+    programs: crate::program::ProgramTable,
+    /// The materials whose programs the card does not run, and why.
+    refused: Vec<(usize, crate::program::Refusal)>,
+    /// How many materials the card's stack cannot render yet.
+    unsupported: usize,
+    lights: LightRecords,
+    /// Where the cutaway volumes' block starts in the lamps' links.
+    cutters: u32,
+    emitters: crate::emitters::EmitterRecords,
+    glass_scene: GlassScene,
+    cut_programs: bool,
+    background_flags: u32,
+    /// The parts of the kernel the scene reaches.
+    features: KernelFeatures,
+}
+
+impl Records {
+    /// `scene`'s, its programs lowered (`GpuPictures::lowered`) and its
+    /// meshes' records `meshes`.
+    fn of(scene: &SceneSnapshot, lowered: Vec<Result<Option<crate::program::CardProgram>, crate::program::Refusal>>, meshes: &[GpuMesh]) -> Records {
+        let placed = Placed::of(scene);
+        let refused = lowered.iter().enumerate().filter_map(|(i, l)| l.as_ref().err().map(|r| (i, r.clone()))).collect();
+        let programs = crate::program::ProgramTable::new(&lowered.into_iter().map(|l| l.ok().flatten()).collect::<Vec<_>>());
+        let bases: Vec<&tequila_materials::openpbr::Material> = (0..scene.materials.len())
+            .map(|i| match scene.program(tequila_core::ids::MaterialId(i as u32)) {
+                Some(program) => &program.constants,
+                None => &scene.materials[i],
+            })
+            .collect();
+        let records: Vec<crate::material::GpuMaterial> = bases
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let id = tequila_core::ids::MaterialId(i as u32);
+                crate::material::GpuMaterial::with_glass(m, scene.material(id), scene.pane(id))
+            })
+            .collect();
+        let unsupported = bases.iter().filter(|m| !crate::material::GpuMaterial::supports(m)).count();
+        let materials = if records.is_empty() { vec![crate::material::GpuMaterial::default()] } else { records };
+        let mut light_records = LightRecords::of(scene);
+        // The cutaway volumes after the lamps' lists in the same buffer.
+        let cutters = crate::cutaways::pack(scene.cutters(), &mut light_records.links);
+        // The glowing triangles, their parts numbered as the card's
+        // instances are.
+        let mut slots = vec![crate::emitters::EMITTER_NONE; scene.instances.len()];
+        for (slot, record) in placed.instance_records.iter().enumerate() {
+            if let Some(at) = slots.get_mut(record.instance as usize) {
+                *at = slot as u32;
+            }
+        }
+        let emitter_records = crate::emitters::EmitterRecords::of(scene, &|n| slots.get(n as usize).copied().unwrap_or(crate::emitters::EMITTER_NONE));
+        let has_emitters = !emitter_records.is_empty();
+        let glass_scene = GlassScene::of(scene);
+        let cut_programs = programs.headers.iter().any(|h| h.flags & crate::program::PROGRAM_CUTS != 0);
+        let background_flags = match &scene.background {
+            Background::Environment => 0,
+            Background::Color(_) => SCENE_BACKGROUND_COLOUR,
+            Background::Backplate { .. } => SCENE_BACKPLATE,
+        } | if scene.environment.dome().is_infinite() { 0 } else { SCENE_FINITE_DOME }
+            | if placed.catcher_records.iter().any(|c| c.product_light != 0 && c.shadows != 0) { SCENE_PRODUCT_LIGHT } else { 0 };
+        let features = KernelFeatures::of(&SceneRecords {
+            materials: &materials,
+            programs: &programs,
+            instances: &placed.instance_records,
+            meshes: meshes,
+            lamps: light_records.lights.len() as u32,
+            lamp_flags: light_records.lights.iter().fold(0, |flags, l| flags | l.flags),
+            lamps_met_past: light_records.lights.iter().any(|l| {
+                use crate::lights::{FLAG_CAN_BE_MET, FLAG_SHADOW, FLAG_SHADOW_LINKS_ALL_BUT, FLAG_SHADOW_LINKS_ONLY};
+                l.flags & FLAG_CAN_BE_MET != 0 && (l.flags & FLAG_SHADOW == 0 || l.flags & (FLAG_SHADOW_LINKS_ONLY | FLAG_SHADOW_LINKS_ALL_BUT) != 0)
+            }),
+            emitters: has_emitters,
+            cutters: cutters != 0,
+            glass_flags: glass_scene.flags() | if cut_programs { SCENE_CUT_PROGRAMS } else { 0 } | background_flags,
+        });
+        Records { placed, materials, programs, refused, unsupported, lights: light_records, cutters, emitters: emitter_records, glass_scene, cut_programs, background_flags, features }
+    }
+}
+
+/// What a renderer has on the card of a scene's shapes, sky and pictures,
+/// and what it has made for itself, which the renderer of the scene edited
+/// takes over ([`GpuRenderer::edited`], [`GpuRenderer::after`]).
+struct Before {
+    shapes: Shapes,
+    environment: GpuEnvironment,
+    pictures: GpuPictures,
+    carried: Carried,
+}
+
+/// What a renderer makes as it renders, whatever its scene.
+struct Carried {
+    /// The kernels, and the parts the scene they were chosen for reaches.
+    kernels: Option<(KernelFeatures, Kernels)>,
+    widened: std::sync::Mutex<Vec<(KernelFeatures, wgpu::ComputePipeline)>>,
+    split_widened: std::sync::Mutex<Vec<(KernelFeatures, SplitKernel)>>,
+    lane_tools: std::sync::OnceLock<LaneTools>,
+    settle_tools: std::sync::OnceLock<SettleTools>,
+    lane_buffers: std::sync::Mutex<Option<LaneBuffers>>,
+    said_floor_limits: bool,
+    dispatch_work: u64,
+}
+
+impl Default for Carried {
+    fn default() -> Carried {
+        Carried {
+            kernels: None,
+            widened: Default::default(),
+            split_widened: Default::default(),
+            lane_tools: Default::default(),
+            settle_tools: Default::default(),
+            lane_buffers: Default::default(),
+            said_floor_limits: false,
+            dispatch_work: FIRST_DISPATCH_WORK,
+        }
+    }
+}
+
+/// The kernels a scene reaching `features` renders with, of those the
+/// renderer before had for `reached` (`before`) and of those built on the
+/// device: its own, still being built or not, where the scene reaches the
+/// same parts; the scene's own variant where it is built; else the one it
+/// rendered with, where that keeps every part, the scene's own built aside
+/// to take over. None where one is to be waited for.
+fn kernels_after((reached, before): (KernelFeatures, Kernels), kept: &std::sync::Arc<CardKept>, device: &wgpu::Device, layout: &wgpu::PipelineLayout, features: KernelFeatures, cache: &KernelCache) -> Option<Kernels> {
+    if reached == features {
+        return Some(before);
+    }
+    if let Some(pipeline) = kept.kernel(features) {
+        return Some((features, Some(pipeline), None, None));
+    }
+    let (kernel, pipeline, _, aside) = before;
+    let taken_up = aside.and_then(|a| a.take_up.then(|| a.ready.get().cloned().map(|p| (a.kernel, p))).flatten());
+    let (kernel, pipeline) = [taken_up, pipeline.map(|p| (kernel, p))].into_iter().flatten().find(|(k, _)| k.contains(features))?;
+    Some((kernel, Some(pipeline), None, Some(Aside::spawn(kept, device, layout, cache, features, true))))
 }
 
 /// A kernel being built on a thread of its own while the renderer goes on
@@ -1400,139 +1614,139 @@ impl GpuRenderer {
         GpuRenderer::upload(gpu, scene, KernelChoice::Kept(cache))
     }
 
+    /// [`GpuRenderer::with_cache`] for a scene that came of an edit of the
+    /// one `before` renders, which gives up what the edit left as it was -
+    /// the shapes, the sky, the pictures, and the kernel where the scene
+    /// reaches the same parts of it - and lets go of the rest before
+    /// anything takes its place. `gpu` may be another card than `before`'s:
+    /// then nothing of it is taken.
+    pub fn after(before: GpuRenderer, gpu: GpuDevice, scene: &SceneSnapshot, cache: &KernelCache) -> GpuRenderer {
+        let before = (before.gpu.device == gpu.device && !gpu.is_lost()).then(|| before.gives_up());
+        GpuRenderer::upload_after(gpu, scene, KernelChoice::Kept(cache), before)
+    }
+
+    /// The renderer for `scene`, which came of an edit of the one this
+    /// renders, in the few milliseconds the edit's own records take
+    /// (`docs/07` R4.3): the materials and their programs, the lamps, where
+    /// the parts are, how the sky is turned. Its picture is a new
+    /// renderer's. Handed back as it was where the edit takes more than
+    /// that - a shape, a sky or a picture to upload, a kernel to build - or
+    /// where the card does not run a material's program:
+    /// [`GpuRenderer::after`] then takes what it can, off the thread that
+    /// draws.
+    #[allow(clippy::result_large_err)]
+    pub fn edited(self, scene: &SceneSnapshot, cache: &KernelCache) -> Result<GpuRenderer, GpuRenderer> {
+        if self.gpu.is_lost() || self.split_only || !self.scene.shapes.hold(scene) || !self.environment.holds(&scene.environment, &scene.background) || !self.pictures.hold(scene) {
+            return Err(self);
+        }
+        let records = Records::of(scene, self.pictures.lowered(scene), &self.scene.shapes.mesh_records);
+        if !records.refused.is_empty() || !self.has_kernel_for(records.features) {
+            return Err(self);
+        }
+        let gpu = self.gpu.clone();
+        let mut kept = self.gives_up();
+        kept.environment.turn(&scene.environment);
+        Ok(GpuRenderer::assembled(gpu, scene, records, KernelChoice::Kept(cache), kept, Unbuilt::default()))
+    }
+
+    /// Whether a scene reaching `features` renders with a kernel there is:
+    /// this one's own, whatever it is waiting for, where they are the same;
+    /// one built on the device; or this one's where it keeps them all.
+    fn has_kernel_for(&self, features: KernelFeatures) -> bool {
+        features == self.features || self.gpu.kept.kernel(features).is_some() || (self.pipeline_now().is_some() && self.kernel_now().contains(features))
+    }
+
+    /// What the renderer of an edited scene takes over.
+    fn gives_up(self) -> Before {
+        Before {
+            shapes: self.scene.shapes,
+            environment: self.environment,
+            pictures: self.pictures,
+            carried: Carried {
+                kernels: (!self.split_only).then_some((self.features, (self.kernel, self.pipeline, self.split, self.aside))),
+                widened: self.widened,
+                split_widened: self.split_widened,
+                lane_tools: self.lane_tools,
+                settle_tools: self.settle_tools,
+                lane_buffers: self.lane_buffers,
+                said_floor_limits: self.said_floor_limits.into_inner(),
+                // The pace as the scene before had it, but for a scene that
+                // may cost many times as much, as a part made of skin does:
+                // Windows resets a card whose dispatch takes two seconds,
+                // and each is timed and the next twice it at the most.
+                dispatch_work: (self.dispatch_work.into_inner() / 8).max(FIRST_DISPATCH_WORK),
+            },
+        }
+    }
+
     fn upload(gpu: GpuDevice, scene: &SceneSnapshot, choice: KernelChoice) -> GpuRenderer {
+        GpuRenderer::upload_after(gpu, scene, choice, None)
+    }
+
+    fn upload_after(gpu: GpuDevice, scene: &SceneSnapshot, choice: KernelChoice, before: Option<Before>) -> GpuRenderer {
         let device = &gpu.device;
-        let layouts = gpu.kept.layouts(device);
-        let tables = layouts.tables.clone();
-        let uploaded = GpuScene::upload(device, &gpu.queue, scene);
-        let environment = GpuEnvironment::upload(device, &scene.environment, &scene.background);
-        let shadow_far = scene.bounds().bounding_radius().max(1.0) * 1e4;
+        let (shapes, environment, pictures, carried) = match before {
+            Some(Before { shapes, environment, pictures, carried }) => (Some(shapes), Some(environment), Some(pictures), carried),
+            None => (None, None, None, Carried::default()),
+        };
+        // What the edit changed goes before what takes its place comes.
+        let environment = environment.filter(|e| e.holds(&scene.environment, &scene.background));
+        let pictures = pictures.filter(|p| p.hold(scene));
+        let (shapes, unbuilt) = Shapes::upload(device, scene, shapes);
+        let environment = GpuEnvironment::upload_after(device, &scene.environment, &scene.background, environment);
+        let pictures = pictures.unwrap_or_else(|| GpuPictures::upload(device, scene));
         // The materials as data: a material with a program has the constants
         // its graph folded to (`CompiledGraph::constants`), which the
         // program's driven parameters are written over at each point. One
         // the card's stack cannot render yet (skin, scattering)
         // renders as its opaque part, and says so; one whose program the
         // card cannot run renders as its constants, and says why.
-        let mut pictures = CardPictures::of(scene);
-        let on_card = pictures_on(&pictures, &device.limits());
-        let too_large = matches!(on_card, Pictures::TooLarge { .. });
-        let lowered = lower_programs_with(scene, on_card);
-        if too_large {
-            // Nothing of them is uploaded: every material reading one is
-            // refused, and says so.
-            pictures = CardPictures::default();
-            pictures.finish();
-        }
-        for (index, refusal) in lowered.iter().enumerate().filter_map(|(i, l)| l.as_ref().err().map(|r| (i, r))) {
+        let records = Records::of(scene, pictures.lowered(scene), &shapes.mesh_records);
+        for (index, refusal) in &records.refused {
             eprintln!("  material {index} renders as its constants on the graphics card for now: {refusal} (docs/07 R3)");
         }
-        let programs = crate::program::ProgramTable::new(&lowered.iter().map(|l| l.clone().ok().flatten()).collect::<Vec<_>>());
-        let bases: Vec<&tequila_materials::openpbr::Material> = (0..scene.materials.len())
-            .map(|i| match scene.program(tequila_core::ids::MaterialId(i as u32)) {
-                Some(program) => &program.constants,
-                None => &scene.materials[i],
-            })
-            .collect();
-        let records: Vec<crate::material::GpuMaterial> = bases
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let id = tequila_core::ids::MaterialId(i as u32);
-                crate::material::GpuMaterial::with_glass(m, scene.material(id), scene.pane(id))
-            })
-            .collect();
-        let unsupported = bases.iter().filter(|m| !crate::material::GpuMaterial::supports(m)).count();
-        if unsupported > 0 {
+        if records.unsupported > 0 {
             eprintln!(
-                "  {unsupported} material(s) render on the graphics card for now otherwise than on the processor (docs/07 R3)"
+                "  {} material(s) render on the graphics card for now otherwise than on the processor (docs/07 R3)",
+                records.unsupported
             );
         }
-        let records = if records.is_empty() { vec![crate::material::GpuMaterial::default()] } else { records };
-        let mut light_records = LightRecords::of(scene);
-        // The cutaway volumes after the lamps' lists in the same buffer.
-        let cutters = crate::cutaways::pack(scene.cutters(), &mut light_records.links);
-        let lights = GpuLights::upload(device, &light_records);
-        let materials = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("materials"),
-                contents: bytemuck::cast_slice(&records),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
+        GpuRenderer::assembled(gpu, scene, records, choice, Before { shapes, environment, pictures, carried }, unbuilt)
+    }
+
+    /// The renderer of `scene`, its shapes, sky and pictures on the card
+    /// (`on_card`), its records written there and its kernel chosen.
+    fn assembled(gpu: GpuDevice, scene: &SceneSnapshot, records: Records, choice: KernelChoice, on_card: Before, unbuilt: Unbuilt) -> GpuRenderer {
+        let device = &gpu.device;
+        let layouts = gpu.kept.layouts(device);
+        let tables = layouts.tables.clone();
+        let Before { shapes, environment, pictures, carried } = on_card;
+        let Carried { kernels, widened, split_widened, lane_tools, settle_tools, lane_buffers, said_floor_limits, dispatch_work } = carried;
+        let uploaded = GpuScene::place(device, &gpu.queue, scene, records.placed, shapes, unbuilt);
+        let shadow_far = scene.bounds().bounding_radius().max(1.0) * 1e4;
         let init = |label: &str, contents: &[u8]| {
             wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
         };
-        let program_words = init("program words", bytemuck::cast_slice(&programs.words));
-        let program_constants = init("program constants", bytemuck::cast_slice(&programs.constants));
-        let program_headers = init("programs", bytemuck::cast_slice(&programs.headers));
-        // The glowing triangles, their parts numbered as the card's
-        // instances are.
-        let mut slots = vec![crate::emitters::EMITTER_NONE; scene.instances.len()];
-        for (slot, record) in uploaded.instance_records.iter().enumerate() {
-            if let Some(at) = slots.get_mut(record.instance as usize) {
-                *at = slot as u32;
-            }
-        }
-        let emitter_records = crate::emitters::EmitterRecords::of(scene, &|n| slots.get(n as usize).copied().unwrap_or(crate::emitters::EMITTER_NONE));
-        let has_emitters = !emitter_records.is_empty();
-        let emitter_nodes = if has_emitters { emitter_records.nodes.clone() } else { vec![crate::emitters::GpuEmitterNode::default()] };
-        let emitter_leaves = if emitter_records.leaves.is_empty() { vec![crate::emitters::EMITTER_NONE] } else { emitter_records.leaves.clone() };
+        let lights = GpuLights::upload(device, &records.lights);
+        let materials = init("materials", bytemuck::cast_slice(&records.materials));
+        let program_words = init("program words", bytemuck::cast_slice(&records.programs.words));
+        let program_constants = init("program constants", bytemuck::cast_slice(&records.programs.constants));
+        let program_headers = init("programs", bytemuck::cast_slice(&records.programs.headers));
+        let has_emitters = !records.emitters.is_empty();
+        let emitter_nodes = if has_emitters { records.emitters.nodes } else { vec![crate::emitters::GpuEmitterNode::default()] };
+        let emitter_leaves = if records.emitters.leaves.is_empty() { vec![crate::emitters::EMITTER_NONE] } else { records.emitters.leaves };
         let emitter_nodes = init("emitter nodes", bytemuck::cast_slice(&emitter_nodes));
         let emitter_leaves = init("emitter leaves", bytemuck::cast_slice(&emitter_leaves));
-        // A scene that disperses light is rendered by wavelength (the
-        // render's SpectralMode Auto): the spectral tables ride at the end
-        // of the pictures' texels, no binding of their own.
-        let spectral_base = if scene.has_dispersion() {
-            let base = pictures.texels.len() as u32;
-            pictures.texels.extend(spectral_tables());
-            base
-        } else {
-            0
-        };
-        // Copied from as well, should a frame trace wavelengths in a scene
-        // that disperses no light (`GpuRenderer::late_spectral`).
-        let texture_texels = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("texture texels"),
-                contents: bytemuck::cast_slice(&pictures.texels),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            },
-        );
-        let texture_header = init("texture header", bytemuck::cast_slice(&pictures.header));
-
         let Layouts { scene_layout, environment_layout, frame_layout, layout, split_frame_layout, split_layout, .. } = layouts.clone();
-        let glass_scene = GlassScene::of(scene);
-        let cut_programs = programs.headers.iter().any(|h| h.flags & crate::program::PROGRAM_CUTS != 0);
-        let background_flags = match &scene.background {
-            Background::Environment => 0,
-            Background::Color(_) => SCENE_BACKGROUND_COLOUR,
-            Background::Backplate { .. } => SCENE_BACKPLATE,
-        } | if scene.environment.dome().is_infinite() { 0 } else { SCENE_FINITE_DOME }
-            | if uploaded.catcher_records.iter().any(|c| c.product_light != 0 && c.shadows != 0) { SCENE_PRODUCT_LIGHT } else { 0 };
-        let features = KernelFeatures::of(&SceneRecords {
-            materials: &records,
-            programs: &programs,
-            instances: &uploaded.instance_records,
-            meshes: &uploaded.mesh_records,
-            lamps: lights.count,
-            lamp_flags: light_records.lights.iter().fold(0, |flags, l| flags | l.flags),
-            lamps_met_past: light_records.lights.iter().any(|l| {
-                use crate::lights::{FLAG_CAN_BE_MET, FLAG_SHADOW, FLAG_SHADOW_LINKS_ALL_BUT, FLAG_SHADOW_LINKS_ONLY};
-                l.flags & FLAG_CAN_BE_MET != 0 && (l.flags & FLAG_SHADOW == 0 || l.flags & (FLAG_SHADOW_LINKS_ONLY | FLAG_SHADOW_LINKS_ALL_BUT) != 0)
-            }),
-            emitters: has_emitters,
-            cutters: cutters != 0,
-            glass_flags: glass_scene.flags() | if cut_programs { SCENE_CUT_PROGRAMS } else { 0 } | background_flags,
-        });
         let started = std::time::Instant::now();
         let (kernel, pipeline, split, aside) = match choice {
             KernelChoice::Parts(kernel) => {
-                let kernel = kernel.map_or(features, |k| k | features);
+                let kernel = kernel.map_or(records.features, |k| k | records.features);
                 (kernel, Some(transport_pipeline(device, &layout, None, kernel)), None, None)
             }
-            KernelChoice::Kept(cache) => kept_kernel(&gpu.kept, device, &layout, &split_layout, split_fits(&gpu), features, cache),
+            KernelChoice::Kept(cache) => kernels
+                .and_then(|kernels| kernels_after(kernels, &gpu.kept, device, &layout, records.features, cache))
+                .unwrap_or_else(|| kept_kernel(&gpu.kept, device, &layout, &split_layout, split_fits(&gpu), records.features, cache)),
         };
         let kernel_seconds = started.elapsed().as_secs_f64();
         let scene_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1540,10 +1754,10 @@ impl GpuRenderer {
             layout: &scene_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::AccelerationStructure(&uploaded.tlas) },
-                wgpu::BindGroupEntry { binding: 1, resource: uploaded.positions.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: uploaded.normals.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: uploaded.indices.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: uploaded.meshes.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: uploaded.shapes.positions.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: uploaded.shapes.normals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: uploaded.shapes.indices.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: uploaded.shapes.meshes.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: uploaded.instances.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: materials.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: uploaded.catchers.as_entire_binding() },
@@ -1553,13 +1767,13 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry { binding: 11, resource: program_words.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 12, resource: program_constants.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: program_headers.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 14, resource: uploaded.uvs.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: uploaded.tangents.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 16, resource: texture_texels.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 17, resource: texture_header.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 14, resource: uploaded.shapes.uvs.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 15, resource: uploaded.shapes.tangents.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 16, resource: pictures.texels.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 17, resource: pictures.header.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 18, resource: emitter_nodes.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 19, resource: emitter_leaves.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 20, resource: uploaded.attributes.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 20, resource: uploaded.shapes.attributes.as_entire_binding() },
             ],
         });
         let environment_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1584,7 +1798,7 @@ impl GpuRenderer {
             shadow_far,
             materials,
             programs: [program_words, program_constants, program_headers],
-            pictures: [texture_texels, texture_header],
+            pictures,
             pipeline,
             layout,
             split_layout,
@@ -1593,36 +1807,35 @@ impl GpuRenderer {
             environment_group,
             frame_layout,
             floor_scene: FloorScene::of(scene),
-            said_floor_limits: std::sync::atomic::AtomicBool::new(false),
-            dispatch_work: std::sync::atomic::AtomicU64::new(FIRST_DISPATCH_WORK),
+            said_floor_limits: std::sync::atomic::AtomicBool::new(said_floor_limits),
+            dispatch_work: std::sync::atomic::AtomicU64::new(dispatch_work),
             dispatch_seconds: std::sync::atomic::AtomicU64::new(f64::INFINITY.to_bits()),
             lights,
             lamp_scene: LampScene::of(scene),
-            glass_scene,
+            glass_scene: records.glass_scene,
             texture_limits: crate::textures::texture_limits(scene, &IntegratorConfig::default()),
-            spectral_base,
             scene_layout,
             spectral_late: std::sync::OnceLock::new(),
             emitters: [emitter_nodes, emitter_leaves],
             has_emitters,
-            cut_programs,
-            bevels: records.iter().any(|r| r.edge_radius > 0.0),
+            cut_programs: records.cut_programs,
+            bevels: records.materials.iter().any(|r| r.edge_radius > 0.0),
             part_limits: part_limits(scene, &IntegratorConfig::default()),
-            features,
+            features: records.features,
             kernel,
             kernel_seconds,
             aside,
             split,
             split_only: false,
-            split_widened: std::sync::Mutex::new(Vec::new()),
-            lane_tools: std::sync::OnceLock::new(),
-            settle_tools: std::sync::OnceLock::new(),
-            lane_buffers: std::sync::Mutex::new(None),
+            split_widened,
+            lane_tools,
+            settle_tools,
+            lane_buffers,
             lane_words,
-            background_flags,
+            background_flags: records.background_flags,
             dome: scene.environment.dome(),
-            cutters,
-            widened: std::sync::Mutex::new(Vec::new()),
+            cutters: records.cutters,
+            widened,
             background: match &scene.background {
                 Background::Color(c) => [c.r, c.g, c.b],
                 _ => [0.0; 3],
@@ -1681,7 +1894,7 @@ impl GpuRenderer {
     /// scene's own, or where it traces wavelengths in a scene that
     /// disperses no light, the one with the spectral tables.
     fn scene_group_for(&self, config: &IntegratorConfig) -> &wgpu::BindGroup {
-        if self.spectral_base == 0 && self.spectral(config) {
+        if self.pictures.spectral_base == 0 && self.spectral(config) {
             &self.late_spectral().0
         } else {
             &self.scene_group
@@ -1695,7 +1908,7 @@ impl GpuRenderer {
     fn late_spectral(&self) -> &(wgpu::BindGroup, u32) {
         self.spectral_late.get_or_init(|| {
             let device = &self.gpu.device;
-            let old = &self.pictures[0];
+            let old = &self.pictures.texels;
             let tables = spectral_tables();
             let texels = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("texture texels and the spectral tables"),
@@ -1713,10 +1926,10 @@ impl GpuRenderer {
                 layout: &self.scene_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::AccelerationStructure(&s.tlas) },
-                    wgpu::BindGroupEntry { binding: 1, resource: s.positions.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: s.normals.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: s.indices.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: s.meshes.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: s.shapes.positions.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: s.shapes.normals.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: s.shapes.indices.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: s.shapes.meshes.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: s.instances.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: self.materials.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: s.catchers.as_entire_binding() },
@@ -1726,13 +1939,13 @@ impl GpuRenderer {
                     wgpu::BindGroupEntry { binding: 11, resource: self.programs[0].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 12, resource: self.programs[1].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 13, resource: self.programs[2].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 14, resource: s.uvs.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 15, resource: s.tangents.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 14, resource: s.shapes.uvs.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 15, resource: s.shapes.tangents.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 16, resource: texels.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 17, resource: self.pictures[1].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 17, resource: self.pictures.header.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 18, resource: self.emitters[0].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 19, resource: self.emitters[1].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 20, resource: s.attributes.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 20, resource: s.shapes.attributes.as_entire_binding() },
                 ],
             });
             (group, (old.size() / 4) as u32)
@@ -2117,7 +2330,7 @@ impl GpuRenderer {
             dome_radius: self.dome.radius.unwrap_or(0.0),
             dome_height: self.dome.height,
             dome_flatten: self.dome.flatten as u32,
-            spectral_base: if self.spectral_base != 0 || !self.spectral(&settings.config) { self.spectral_base } else { self.late_spectral().1 },
+            spectral_base: if self.pictures.spectral_base != 0 || !self.spectral(&settings.config) { self.pictures.spectral_base } else { self.late_spectral().1 },
             list_base: 0,
             list_count: 0,
             list_pad0: 0,

@@ -57,7 +57,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
         ("glass_ball", F::GLASS | F::PANES),
         ("liquid_in_glass", F::GLASS | F::PANES),
         ("textured_product", F::PROGRAMS | F::op(24)),
-        ("headphones", F::FLOOR | F::PRODUCT_LIGHT | F::PROGRAMS | headphones_ops),
+        ("headphones", F::FLOOR | F::PRODUCT_LIGHT | F::PROGRAMS | F::BUMPS | headphones_ops),
     ] {
         assert_eq!(of(name), wanted, "{name}");
     }
@@ -73,6 +73,10 @@ fn each_scene_keeps_the_parts_it_reaches() {
     // And only a scene that rounds its edges keeps the bevel.
     for (name, features) in &chosen {
         assert_eq!(features.contains(F::BEVEL), name.starts_with("bevel"), "{name}: {}", features.names());
+    }
+    // And only a scene whose programs drive a bump keeps the bump's runs.
+    for (name, features) in &chosen {
+        assert_eq!(features.contains(F::BUMPS), ["bumped_product", "bevelled_product", "headphones"].contains(name), "{name}: {}", features.names());
     }
     // Only a scene with a background colour or a backplate keeps the
     // background, and only the backplate's its picture; the camera's parts
@@ -90,7 +94,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
     }
     // At least what each is in the set for.
     for (name, wanted) in [
-        ("bumped_product", F::PROGRAMS | F::TEXTURES | F::op(24)),
+        ("bumped_product", F::PROGRAMS | F::TEXTURES | F::BUMPS | F::op(24)),
         ("cutout_grille", F::CUTOUTS | F::CUT_PROGRAMS | F::PROGRAMS),
         ("glowing_screen", F::EMITTERS | F::GLOW),
         ("glowing_volume", F::GLASS | F::VOLUME_GLOW),
