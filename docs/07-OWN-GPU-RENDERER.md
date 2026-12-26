@@ -262,6 +262,46 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - Not on a Mac (`AHEAD`): OIDN and Tequila share Metal in another way, and it has not been measured there. To try: `AHEAD` true, then a drag with `TEQUILA_VIEW_TRACE`.
    - What is left: a card call takes 12.7 ms beside the denoiser and the window, 7.5 alone. The window is drawn at the screen's 166 Hz, though only every second or third time with a new picture.
 
+21. **Tequila's renderer on the card against Cycles, and what an edit and a full card cost** (`own-renderer`, 2026-12-26, on the Windows laptop: an RTX 4070 Laptop, 8 GB). Kept on that machine: the owner asked for local commits alone until told otherwise.
+   - Finals in the application, 1920 × 1080, 256 samples, denoised, kernels already built, builds taking turns; the old and the new picture 0.00 of 255 apart in all four:
+
+     | | Headphones | Perfume | A see-through coloured plastic product | 2,000 parts |
+     |---|---|---|---|---|
+     | Before | 14.6 s | 10.5 s | 47.8 s | 2.7 s |
+     | Now | 9.5 s | 7.0 s | 28.6 s | 2.1 s |
+     | Cycles on the card | 16.7 s | 23.9 s | 31.4 s | 19.6 s |
+     | View, samples after 6 s: before → now (Cycles) | 49 → 81 (88) | 52 → 93 (28) | 16 → 25 (24) | 414 → 615 (45) |
+
+     The first picture on kernels not yet built: 10.6, 12.2, 37.6 and 4.5 s. The whole kernel, cold, takes 57.8 s to build (the limit is 60), split 15.0.
+   - The pictures: every parity scene's to the bit as on main, save the textures' layers, which move the last bit of 26 and 969 of 518,400 pixels in two scenes (1.2e-7 at the most).
+   - **Tried, and left out, being slower or no quicker:**
+
+     | | The plastic | Headphones |
+     |---|---|---|
+     | A thread's next sample begun at once | 5.4% quicker | 20.4% slower |
+     | Threads begun together once a share of their group is done | 6.6-7.1% slower | 9.5-23.5% slower |
+     | Walking on inside a scattering material before shading | 11.7-12.0% slower | - |
+     | Voronoi by the nearest cells alone | 1.9% slower | 0.5% slower |
+     | The walk's root found once; a noise's value and density in one pass | the same | the same |
+
+   - **An edit (R4.3).** The renderer that drew the scene before is taken on (`GpuRenderer::edited`): what did not change stays on the card, a material or a place is written over, a changed shape alone is built. What needs a new sky, picture, part or kernel is set up beside it with only what is new (`GpuRenderer::after`), the processor drawing meanwhile. Headphones at 1920 × 1079, 20 edits a kind, three rounds taking turns:
+
+     | | A colour dragged | A part moved | The sky turned |
+     |---|---|---|---|
+     | Edit to first picture, in the middle | 54 → 27 ms | 55 → 27 ms | 53 → 27 ms |
+     | The longest | 106 → 70 ms | 114 → 63 ms | 99 → 56 ms |
+     | Drawn by the card | 0 → 20 of 20 | 0 → 20 of 20 | 0 → 20 of 20 |
+     | Let go, to 16 samples a pixel | 1.98 → 1.86 s | 2.05 → 1.72 s | 2.01 → 1.85 s |
+
+     `tests/edits.rs` puts three scenes through 27 edits, each picture a fresh renderer's to the bit; `the_headphones_edits_timed` is the timing.
+   - The view's calls are paced by the pixel. Paced by the frame, the first calls at full size took what the small size's pace said, up to 0.4 s, and the first edit after a rest waited for them: 200 ms, now 63. It costs 0.2 s to the first 16 samples of a still view (1.65 → 1.85 s).
+   - **A full card (R4.5, `memory.rs`).** Before anything is uploaded, the scene's size on the card - shapes, ray-tracing structures as the driver sizes them, sky, pictures, frame, and what building takes - is held against what is free less 256 MB. Short of it, the view and finals are the processor's, and both say how much is needed and how much is free; the view looks again every two seconds.
+     - `VK_EXT_memory_budget` does not count other programs: it said 7.0 GB free where nvidia-smi said 4.9. On NVIDIA's cards the driver's own library is asked too (NVML, by the card's place on the bus). On AMD's and Intel's the budget is all there is. On a Mac free memory is not asked, and nothing is refused.
+     - Structures are built in turns of 128 MB: wgpu takes the scratch memory of all built in one call at once.
+     - wgpu's own `memory_budget_thresholds` is not used: with a small window onto the card's memory (a BAR of 256 MB) it refuses uploads that fit.
+     - Tested by telling it the card is full (`PRETENDED_FREE`, `TEQUILA_CARD_FREE_MB`), never by filling one: a full card took this laptop down on 2026-12-24.
+   - **Not measured:** any other card, and a Mac. There the edits' path and the kernel's changes run as here, but nothing has been timed since, and Metal's own checks stay on.
+
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
 - Nothing is released until the owner asks.
