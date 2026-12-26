@@ -1984,8 +1984,9 @@ fn trace<C: PathColour>(
         } else if material.specular_roughness_anisotropy > 0.0 {
             // The graph's own direction where it draws one, in the part's
             // space: read from the registers the material was just shaded
-            // into.
-            let drawn = match (scene.program(hit.material), &point) {
+            // into, by the program that shaded it - of a mixed material's
+            // surfaces, the one the path sees.
+            let drawn = match (program, &point) {
                 (Some(program), Some(_)) => program
                     .driven
                     .iter()

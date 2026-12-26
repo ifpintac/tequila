@@ -113,17 +113,27 @@ fn the_direction_turns_with_the_part() {
 }
 
 /// A brushed sphere with no UVs - a CAD body - whose graph draws the
-/// direction it is brushed in: `direction`, in the part's own space.
-fn render_drawn(direction: Vec3) -> Framebuffer {
-    use tequila_materials::graph::{MaterialGraph, Node, NodeKind, Socket, Value};
+/// direction it is brushed in: `direction`, in the part's own space. `mixed`,
+/// the brushed surface is the one a plastic is wholly mixed with.
+fn render_drawn(direction: Vec3, mixed: bool) -> Framebuffer {
+    use tequila_materials::graph::{MaterialGraph, Node, NodeKind, Socket, Value, LAYER_INPUT};
     use tequila_materials::material_type::Param;
     let mut bare = tequila_scene::demo::uv_sphere(1.0, 128, 64);
     bare.uvs.clear();
     bare.tangents.clear();
-    let mut graph = MaterialGraph::from_material(brushed(0.0));
+    let mut graph = MaterialGraph::from_material(if mixed { MaterialType::Plastic.defaults() } else { brushed(0.0) });
     let constant = graph.add_node(Node::new(NodeKind::Constant(Value::Vector(direction))));
     let output = graph.output();
-    graph.connect(constant, output, Socket::Param(Param::Tangent));
+    let surface = if mixed {
+        let shader = graph.add_node(Node::new(NodeKind::Shader(Box::new(brushed(0.0)))));
+        let mix = graph.add_node(Node::new(NodeKind::MixShader { add: false }).with_literal(Socket::Input(0), Value::Float(1.0)));
+        graph.connect(shader, mix, Socket::Input(1));
+        graph.connect(mix, output, LAYER_INPUT);
+        shader
+    } else {
+        output
+    };
+    graph.connect(constant, surface, Socket::Param(Param::Tangent));
     let program = graph.compile().expect("compiles");
     let scene = SceneSnapshot::new(
         vec![Arc::new(bare)],
@@ -149,10 +159,14 @@ fn render_drawn(direction: Vec3) -> Framebuffer {
 /// direction, up the sphere or across it. Before, a part without UVs had
 /// only the normal's frame - across, at the front of this sphere - and a
 /// brushed pattern's lines and its highlight could run at right angles.
+/// Mixed into another surface by a Mix Shader it keeps its direction, which
+/// was looked for in the other's graph.
 #[test]
 fn a_drawn_tangent_points_the_streak() {
-    let up = across_over_down(&render_drawn(Vec3::Y));
-    let across = across_over_down(&render_drawn(Vec3::X));
-    assert!(up < 0.5, "drawn up the part, the streak should stand up; it is {up:.2}");
-    assert!(across > 2.0, "drawn across the part, the streak should run across; it is {across:.2}");
+    for mixed in [false, true] {
+        let up = across_over_down(&render_drawn(Vec3::Y, mixed));
+        let across = across_over_down(&render_drawn(Vec3::X, mixed));
+        assert!(up < 0.5, "drawn up the part (mixed: {mixed}), the streak should stand up; it is {up:.2}");
+        assert!(across > 2.0, "drawn across the part (mixed: {mixed}), the streak should run across; it is {across:.2}");
+    }
 }
