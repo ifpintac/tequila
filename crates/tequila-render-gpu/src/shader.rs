@@ -41,9 +41,14 @@ pub const MODULES: &[(&str, &str)] = &[
     ("lanes", include_str!("wgsl/lanes.wgsl")),
     ("settle", include_str!("wgsl/settle.wgsl")),
     ("tree", include_str!("wgsl/tree.wgsl")),
+    ("passes", include_str!("wgsl/passes.wgsl")),
 ];
 
 const INCLUDE: &str = "//#include ";
+
+/// What begins a line only the kernel that keeps a render's passes has
+/// ([`passes_source`]).
+const PASSES: &str = "//#aov ";
 
 /// A module's text.
 pub fn module(name: &str) -> Option<&'static str> {
@@ -58,7 +63,35 @@ pub fn source(name: &str) -> String {
     let mut done: Vec<&str> = Vec::new();
     let mut out = String::new();
     join(name, &mut done, &mut Vec::new(), &mut out);
-    split_lines(&hoist_enables(&out), false)
+    split_lines(&passes_lines(&hoist_enables(&out), false), false)
+}
+
+/// [`source`] as a render that asks for passes or light groups runs it
+/// (`passes.wgsl`): with the lines that keep them, and what they call. A
+/// kernel of its own, so that no other render pays for what it asks: the
+/// text of [`source`] is what it was before there were any.
+pub fn passes_source(name: &str) -> String {
+    let mut done: Vec<&str> = Vec::new();
+    let mut out = String::new();
+    join(name, &mut done, &mut Vec::new(), &mut out);
+    let mut out = split_lines(&passes_lines(&hoist_enables(&out), true), false);
+    out.push_str(module("passes").expect("it is above"));
+    out
+}
+
+/// The lines that begin with [`PASSES`] uncovered where `keep`, else left
+/// out.
+fn passes_lines(text: &str, keep: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        match line.strip_prefix(PASSES) {
+            Some(line) if keep => out.push_str(line),
+            Some(_) => continue,
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// [`source`] as the transport's split pipelines build it (`docs/07` D5,
@@ -72,7 +105,7 @@ pub fn split_source(name: &str) -> String {
     let mut done: Vec<&str> = Vec::new();
     let mut out = String::new();
     join(name, &mut done, &mut Vec::new(), &mut out);
-    crate::lanes::expand(&split_lines(&hoist_enables(&out), true))
+    crate::lanes::expand(&split_lines(&passes_lines(&hoist_enables(&out), false), true))
 }
 
 /// A joined source as a card without ray queries runs it (`docs/07` R5.1):
@@ -260,6 +293,21 @@ mod tests {
         for directive in ["//#if", "//#else", "//#endif", "//#lanes"] {
             assert!(!split.contains(directive), "a {directive} is left in the split's source");
         }
+    }
+
+    /// Only the kernel a render's passes ask for has any of their code: a
+    /// render without them pays nothing for it.
+    #[test]
+    fn only_the_passes_kernel_has_the_passes() {
+        for (kernel, text) in [("as one pipeline", source("transport")), ("split", split_source("transport")), ("as one pipeline, by a tree", walked_by_tree(&source("transport")))] {
+            for passes_only in ["pass_now", "pass_light", "pass_keep", "//#aov"] {
+                assert!(!text.contains(passes_only), "the passes' {passes_only:?} is in the kernel {kernel}");
+            }
+        }
+        let passes = passes_source("transport");
+        assert!(!passes.contains(PASSES) && passes.contains("pass_keep(pixel);") && passes.contains("fn pass_keep("));
+        // It takes the lanes' slot, so it fits where the split's does.
+        assert_eq!(bound_buffers(&passes), bound_buffers(&split_source("transport")));
     }
 
     #[test]

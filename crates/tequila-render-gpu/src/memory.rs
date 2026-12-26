@@ -288,11 +288,14 @@ pub struct NoRoom {
     pub why: String,
 }
 
-/// Why `scene` and a `width` by `height` frame of it do not go on `gpu`,
+/// Why `scene` and a `width` by `height` frame of it, with `passes` bytes of
+/// passes beside it (`crate::passes::Asked::bytes`), do not go on `gpu`,
 /// `there` bytes of whose memory are theirs to take - what is [`free`], and
 /// what a scene they take the place of holds; none where they fit.
-pub fn no_room(gpu: &GpuDevice, scene: &SceneSnapshot, width: usize, height: usize, there: u64) -> Option<NoRoom> {
-    let needs = need(gpu, scene, width, height).most() + LEFT_FREE;
+pub fn no_room(gpu: &GpuDevice, scene: &SceneSnapshot, width: usize, height: usize, passes: u64, there: u64) -> Option<NoRoom> {
+    let mut need = need(gpu, scene, width, height);
+    need.frame += passes;
+    let needs = need.most() + LEFT_FREE;
     (needs > there).then(|| NoRoom { needs, why: said(needs, there) })
 }
 

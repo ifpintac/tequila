@@ -2,14 +2,16 @@
 //! before anything else (`src/check.rs`, `docs/07` R5.3): it tells a kernel
 //! built rightly from one that was not, and what came of it is remembered.
 
-use tequila_render_core::framebuffer::Framebuffer;
+use tequila_render_core::aov::AovSet;
+use tequila_render_core::framebuffer::{AovBuffers, Framebuffer};
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::scheduler::ProgressiveSchedule;
-use tequila_render_cpu::{render_pass, Device, EmbreeIntersector, RenderContext};
+use tequila_render_cpu::{render_pass_with_aovs, Device, EmbreeIntersector, RenderContext};
 use tequila_render_gpu::check::{self, Known};
 use tequila_render_gpu::device::{self, Needs, Rays};
+use tequila_render_gpu::passes::Asked;
 use tequila_render_gpu::transport::{FrameSettings, GpuRenderer};
-use tequila_render_gpu::variants::KernelCache;
+use tequila_render_gpu::variants::{KernelCache, WITH_PASSES};
 use tequila_render_gpu::GpuDevice;
 use tequila_scene::parity;
 use tequila_scene::snapshot::{snapshot, MeshCache};
@@ -27,11 +29,15 @@ fn shot(name: &str) -> (SceneSnapshot, FrameSettings) {
 }
 
 fn by_processor(scene: &SceneSnapshot, settings: &FrameSettings, framebuffer: &mut Framebuffer, samples: u32) {
+    by_processor_with(scene, settings, framebuffer, None, samples);
+}
+
+fn by_processor_with(scene: &SceneSnapshot, settings: &FrameSettings, framebuffer: &mut Framebuffer, passes: Option<(&mut AovBuffers, &AovSet)>, samples: u32) {
     let intersector = EmbreeIntersector::build(&Device::shared().expect("an Embree device"), scene.clone()).expect("builds");
     let context = RenderContext { camera: settings.camera, config: settings.config.clone(), scene_seed: settings.scene_seed, ..Default::default() };
     let mut schedule = ProgressiveSchedule::default();
     schedule.update(60_000);
-    render_pass(&intersector, framebuffer, &context, &schedule, samples);
+    render_pass_with_aovs(&intersector, framebuffer, passes, &context, &schedule, samples);
 }
 
 /// How much of the small picture of `name` is apart on `gpu`, and how
@@ -126,5 +132,41 @@ fn a_wrong_kernel_is_found_and_remembered() {
     assert_eq!(cache("right").known(kernel), Known::Right);
     assert!(!check::wanted(&right, &cache("right"), &settings));
     assert_eq!(drawn.load(std::sync::atomic::Ordering::Relaxed), 2);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The kernel that keeps passes is another, looked at for itself: one whose
+/// picture is right and whose passes are not is found out, and the kernel
+/// without passes stays as it was.
+#[test]
+fn a_kernel_with_wrong_passes_is_found_out() {
+    let Some(gpu) = walking() else { return };
+    let (scene, settings) = shot("grey_product");
+    let set = AovSet::standard_for(&scene);
+    let asked = Asked::of(&set, &scene, RenderContext::default().ambient_occlusion_radius).expect("the card keeps them");
+    let folder = std::env::temp_dir().join(format!("tequila-check-passes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let cache = |name: &str| KernelCache::for_card(folder.join(name), "a card");
+    let empty = |width: usize, height: usize| AovBuffers::new(width, height, &set);
+    let draw = |framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| by_processor_with(&scene, &settings, framebuffer, Some((passes, &set)), samples);
+    // The processor's passes for its own, of light half as bright.
+    let dim = |framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| {
+        draw(framebuffer, passes, samples);
+        for light in passes.direct_visible.iter_mut() {
+            *light = *light * 0.5;
+        }
+    };
+    let renderer = GpuRenderer::new(gpu, &scene);
+    let kernel = renderer.passes_kernel(renderer.frame_features(&settings, check::WIDTH, check::HEIGHT));
+    let wrong = cache("wrong");
+    let said = check::agrees_with_passes(&renderer, &wrong, &settings, &asked, &empty, &dim).expect_err("wrong passes are found out");
+    assert!(said.contains("draws this scene wrongly"), "{said}");
+    assert_eq!(wrong.known_of(kernel, WITH_PASSES), Known::Wrong);
+    assert_eq!(wrong.known(kernel), Known::Untold(0), "the kernel without passes was not looked at");
+    let right = cache("right");
+    assert!(check::wanted_with_passes(&renderer, &right, &settings));
+    assert_eq!(check::agrees_with_passes(&renderer, &right, &settings, &asked, &empty, &draw), Ok(()));
+    assert!(!check::wanted_with_passes(&renderer, &right, &settings));
+    assert!(check::wanted(&renderer, &right, &settings), "without passes it is another kernel");
     let _ = std::fs::remove_dir_all(&folder);
 }

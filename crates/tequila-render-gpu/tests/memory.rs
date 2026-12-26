@@ -81,13 +81,16 @@ fn a_scene_that_would_not_fit_is_said_to() {
     let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
     let (scene, _, _) = parity_scene("textured_product");
     let need = memory::need(&gpu, &scene, 1920, 1080).most() + LEFT_FREE;
-    let with = |there: u64| memory::no_room(&gpu, &scene, 1920, 1080, there);
+    let with = |there: u64| memory::no_room(&gpu, &scene, 1920, 1080, 0, there);
     assert_eq!(with(need), None);
     let short = with(need / 4).expect("a card with a quarter of it free");
     assert_eq!(short.needs, need);
     let why = short.why;
     assert!(why.contains("of the graphics card's memory, and 0.") && why.ends_with("GB is free"), "{why}");
     assert!(with(need - 1).is_some());
+    // Its passes are room it needs too.
+    let asked = |bytes: u64, there: u64| memory::no_room(&gpu, &scene, 1920, 1080, bytes, there).is_some();
+    assert!(asked(1 << 30, need + (1 << 29)) && !asked(1 << 20, need + (1 << 29)));
     let real = memory::free(&gpu);
     eprintln!("the card: {:?}, {} MB free; {why}", memory::budget(&gpu), real.unwrap_or(0) >> 20);
     if let (Some(real), Some(budget)) = (real, memory::budget(&gpu)) {

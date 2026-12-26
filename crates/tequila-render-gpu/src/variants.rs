@@ -452,6 +452,10 @@ impl ProgramOps {
     }
 }
 
+/// The kernel that keeps a render's passes (`crate::shader::passes_source`),
+/// among a kernel's stages as [`KernelCache`] keeps them.
+pub const WITH_PASSES: u32 = 4;
+
 /// What this machine has built of the transport kernel, kept between runs
 /// (`docs/07` G1.6): one file per variant built, named for the card, its
 /// driver, the kernel's source and the variant, holding the driver's
@@ -469,6 +473,9 @@ impl ProgramOps {
 /// smallest cold compile there is, with the whole kernel built aside for
 /// the scenes after. The whole kernel is built split (`docs/07` D5,
 /// `crate::lanes`), a file for each of its pipelines.
+///
+/// Beside a kernel's stages (`crate::transport::SPLIT_TRACE` and the
+/// others) it keeps the one with a render's passes, as [`WITH_PASSES`].
 #[derive(Clone, Debug)]
 pub struct KernelCache {
     dir: std::path::PathBuf,
@@ -514,10 +521,21 @@ impl KernelCache {
     }
 
     /// The file of `kernel` as one pipeline (`stage` 0), or of one of its
-    /// split pipelines (`crate::transport::SPLIT_TRACE` and the others).
+    /// split pipelines (`crate::transport::SPLIT_TRACE` and the others), or
+    /// of the one that keeps a render's passes ([`WITH_PASSES`]), named for
+    /// the code only it has.
     fn path_of(&self, kernel: KernelFeatures, stage: u32) -> std::path::PathBuf {
         match stage {
             0 => self.dir.join(format!("{}-{}.bin", self.prefix, kernel.key())),
+            WITH_PASSES => {
+                static PASSES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                let passes = PASSES.get_or_init(|| {
+                    let mut hash = Fnv::default();
+                    hash.write(crate::shader::passes_source("transport").as_bytes());
+                    hash.0
+                });
+                self.dir.join(format!("{}-{}-passes-{passes:016x}.bin", self.prefix, kernel.key()))
+            }
             _ => self.dir.join(format!("{}-{}-split{stage}.bin", self.prefix, kernel.key())),
         }
     }
@@ -536,7 +554,12 @@ impl KernelCache {
     /// What came of `kernel`'s small picture on this card
     /// ([`crate::check`]).
     pub fn known(&self, kernel: KernelFeatures) -> Known {
-        let said = std::fs::read_to_string(self.path(kernel).with_extension("known")).unwrap_or_default();
+        self.known_of(kernel, 0)
+    }
+
+    /// [`KernelCache::known`] of one of `kernel`'s pipelines, `stage`.
+    pub fn known_of(&self, kernel: KernelFeatures, stage: u32) -> Known {
+        let said = std::fs::read_to_string(self.path_of(kernel, stage).with_extension("known")).unwrap_or_default();
         match said.trim() {
             "right" => Known::Right,
             "wrong" => Known::Wrong,
@@ -546,12 +569,17 @@ impl KernelCache {
 
     /// Keep what came of it.
     pub fn keep_known(&self, kernel: KernelFeatures, known: Known) {
+        self.keep_known_of(kernel, 0, known);
+    }
+
+    /// [`KernelCache::keep_known`] of one of `kernel`'s pipelines, `stage`.
+    pub fn keep_known_of(&self, kernel: KernelFeatures, stage: u32, known: Known) {
         let said = match known {
             Known::Right => "right".to_string(),
             Known::Wrong => "wrong".to_string(),
             Known::Untold(tries) => tries.to_string(),
         };
-        self.write(&self.path(kernel).with_extension("known"), said.as_bytes());
+        self.write(&self.path_of(kernel, stage).with_extension("known"), said.as_bytes());
     }
 
     /// The pipeline cache to build `kernel` with on `device`: what was kept

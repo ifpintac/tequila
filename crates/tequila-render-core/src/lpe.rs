@@ -571,6 +571,94 @@ impl LpeMatcher {
     }
 }
 
+/// How many kinds of scattering event there are: [`LpeTable::scatter`]'s.
+pub const SCATTERS: usize = 6;
+/// How many light groups: the eight layers, [`ENVIRONMENT`], [`EMISSIVE`].
+pub const GROUPS: usize = 10;
+
+/// Several expressions as one table, for a renderer on a graphics card
+/// (`docs/07` R4), which has no 64-bit words to step a [`LpeMatcher`] with:
+/// a path is in one state for all of them together, and each event is one
+/// look-up. The answers are the matcher's, which is where they come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LpeTable {
+    /// The state a path starts in, the camera met. State 0 is where no
+    /// expression can match any more.
+    pub start: u32,
+    /// The state after each event, [`SCATTERS`] to a state.
+    pub after: Vec<u32>,
+    /// The expressions a path matches, a bit each, that ends in a state at a
+    /// light of each group: [`GROUPS`] to a state.
+    pub ends: Vec<u32>,
+}
+
+impl LpeTable {
+    /// Which of a state's [`SCATTERS`] an event is.
+    pub fn scatter(transport: Transport, scatter: Scatter) -> usize {
+        let transport = match transport {
+            Transport::Reflect => 0,
+            Transport::Transmit => 3,
+        };
+        transport
+            + match scatter {
+                Scatter::Diffuse => 0,
+                Scatter::Specular => 1,
+                Scatter::Glossy => 2,
+            }
+    }
+
+    pub fn states(&self) -> usize {
+        self.after.len() / SCATTERS
+    }
+
+    /// The table of `expressions`, at most 32 of them; `None` where it would
+    /// take more than `most` states.
+    pub fn new(expressions: &[Lpe], most: usize) -> Option<LpeTable> {
+        assert!(expressions.len() <= 32, "{} expressions, a bit each of 32", expressions.len());
+        let step = |sets: &[u64], event: Event| -> (u32, Vec<u64>) {
+            let mut ended = 0u32;
+            let mut next = Vec::with_capacity(sets.len());
+            for (index, (set, expression)) in sets.iter().zip(expressions).enumerate() {
+                let (consumed, after) = expression.step(*set, event);
+                ended |= ((consumed & expression.accepting != 0) as u32) << index;
+                next.push(after);
+            }
+            (ended, next)
+        };
+        let begun: Vec<u64> = expressions.iter().map(|e| e.start).collect();
+        let mut table = LpeTable { start: 0, after: Vec::new(), ends: Vec::new() };
+        // Every state met so far, by what each expression could be in there.
+        let mut met = vec![vec![0u64; expressions.len()]];
+        let state_of = |met: &mut Vec<Vec<u64>>, sets: Vec<u64>| -> u32 {
+            let at = met.iter().position(|m| *m == sets).unwrap_or_else(|| {
+                met.push(sets);
+                met.len() - 1
+            });
+            at as u32
+        };
+        table.start = state_of(&mut met, step(&begun, Event::Camera).1);
+        let mut state = 0;
+        while state < met.len() {
+            if met.len() > most {
+                return None;
+            }
+            for transport in [Transport::Reflect, Transport::Transmit] {
+                for scatter in [Scatter::Diffuse, Scatter::Specular, Scatter::Glossy] {
+                    debug_assert_eq!(table.after.len() % SCATTERS, LpeTable::scatter(transport, scatter));
+                    let next = step(&met[state], Event::Scatter(transport, scatter)).1;
+                    let next = state_of(&mut met, next);
+                    table.after.push(next);
+                }
+            }
+            for group in 0..GROUPS as LightGroup {
+                table.ends.push(step(&met[state], Event::Light(group)).0);
+            }
+            state += 1;
+        }
+        Some(table)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,5 +848,55 @@ mod tests {
         assert!(lpe.matches(&path("CRDRSRDRSL")));
         assert!(!lpe.matches(&path("CRDL")));
         assert!(!lpe.matches(&path("CRDRSRDL")));
+    }
+
+    /// The card's table answers as the matcher does, for every path of up to
+    /// five events there is, ended at every kind of light.
+    #[test]
+    fn the_table_answers_as_the_matcher_does() {
+        let mut passes = crate::aov::standard_passes();
+        passes.extend(crate::aov::light_group_passes(0..8, true));
+        // Shapes the standard ones have none of.
+        for odd in ["C<TS>+<RD>L3", "C([DG]<.S>)*L", "C<RG><RG>.*LE"] {
+            passes.push(crate::aov::LightPathPass::new(odd, odd).unwrap());
+        }
+        let expressions: Vec<Lpe> = passes.into_iter().map(|p| p.expression).collect();
+        let table = LpeTable::new(&expressions, 256).expect("the table");
+        let events: Vec<(Transport, Scatter)> = [Transport::Reflect, Transport::Transmit]
+            .into_iter()
+            .flat_map(|t| [Scatter::Diffuse, Scatter::Specular, Scatter::Glossy].map(|s| (t, s)))
+            .collect();
+        let (mut paths, mut matched) = (0, 0);
+        for length in 0..=5u32 {
+            for which in 0..6usize.pow(length) {
+                let mut path = vec![Event::Camera];
+                let mut matcher = LpeMatcher::new(expressions.clone());
+                matcher.begin();
+                let mut state = table.start as usize;
+                let mut rest = which;
+                for _ in 0..length {
+                    let (transport, scatter) = events[rest % 6];
+                    rest /= 6;
+                    path.push(Event::Scatter(transport, scatter));
+                    matcher.scatter(transport, scatter);
+                    state = table.after[state * SCATTERS + LpeTable::scatter(transport, scatter)] as usize;
+                }
+                for group in 0..GROUPS as LightGroup {
+                    let ends = table.ends[state * GROUPS + group as usize] as u64;
+                    assert_eq!(ends, matcher.accepting_at_light(group), "{path:?} ended at group {group}");
+                    path.push(Event::Light(group));
+                    for (index, expression) in expressions.iter().enumerate() {
+                        assert_eq!(ends >> index & 1 == 1, expression.matches(&path), "{}: {path:?}", expression.source());
+                    }
+                    path.pop();
+                    paths += 1;
+                    matched += ends.count_ones();
+                }
+            }
+        }
+        assert!(paths > 90_000 && matched > paths, "{paths} paths, {matched} matches");
+        assert!(table.ends[..GROUPS].iter().all(|m| *m == 0) && table.after[..SCATTERS].iter().all(|s| *s == 0), "state 0 is not the end of it");
+        assert!(LpeTable::new(&expressions, 4).is_none(), "a table of more states than it may have");
+        println!("{} states for {} expressions", table.states(), expressions.len());
     }
 }

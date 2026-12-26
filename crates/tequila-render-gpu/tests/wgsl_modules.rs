@@ -10,8 +10,13 @@ use tequila_render_gpu::variants::KernelFeatures;
 #[test]
 fn every_module_compiles_for_vulkan_and_metal() {
     for (name, _) in shader::MODULES {
-        // The walk of a tree is only ever part of a scene's kernel.
-        let source = if *name == "tree" { shader::walked_by_tree(&shader::source("scene")) } else { shader::source(name) };
+        // The walk of a tree is only ever part of a scene's kernel, and a
+        // render's passes of the transport's.
+        let source = match *name {
+            "tree" => shader::walked_by_tree(&shader::source("scene")),
+            "passes" => shader::passes_source("transport"),
+            name => shader::source(name),
+        };
         translate(name, &source, None);
     }
 }
@@ -46,6 +51,19 @@ fn the_kernels_variants_compile_for_vulkan_and_metal() {
     }
 }
 
+/// The kernel that keeps a render's passes, with ray queries and by a tree,
+/// with every part and with none.
+#[test]
+fn the_passes_kernel_compiles_for_vulkan_and_metal() {
+    let source = shader::passes_source("transport");
+    let walked = shader::walked_by_tree(&source);
+    assert!(!walked.contains("rayQuery") && !walked.contains("ray_query;") && !walked.contains("RAY_QUERY") && !walked.contains("RAY_FLAG"), "a ray query is left in the walk's kernel");
+    for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
+        translate(&format!("transport-passes-{label}"), &source, Some((kernel, 0, "transport_main")));
+        translate(&format!("transport-passes-tree-{label}"), &walked, Some((kernel, 0, "transport_main")));
+    }
+}
+
 /// The split's pipelines (`docs/07` D5): the trace, the programs and the
 /// shade, each its entry point with its SPLIT_STAGE, with every part and
 /// with none.
@@ -70,8 +88,12 @@ fn the_split_compiles_for_vulkan_and_metal() {
 fn the_transport_kernel_fits_metals_buffer_slots() {
     const METAL_USABLE: usize = 31 - 2;
     // The kernel as one pipeline, and split: the split's lanes are a buffer
-    // more (`docs/07` D5).
-    for (label, source) in [("the transport kernel", shader::source("transport")), ("the transport kernel split", shader::split_source("transport"))] {
+    // more (`docs/07` D5), as a render's passes are.
+    for (label, source) in [
+        ("the transport kernel", shader::source("transport")),
+        ("the transport kernel split", shader::split_source("transport")),
+        ("the transport kernel with passes", shader::passes_source("transport")),
+    ] {
         let module = naga::front::wgsl::parse_str(&source).expect("transport.wgsl parses");
         let buffers: Vec<String> = module
             .global_variables

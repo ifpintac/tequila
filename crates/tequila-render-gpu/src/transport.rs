@@ -20,7 +20,7 @@ use bytemuck::{Pod, Zeroable};
 use tequila_core::spectrum::Spectrum;
 use tequila_render_core::camera::{Camera, Projection};
 use tequila_render_core::environment::Background;
-use tequila_render_core::framebuffer::Framebuffer;
+use tequila_render_core::framebuffer::{AovBuffers, Framebuffer};
 use tequila_render_core::integrator::PathResult;
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::settings::{IntegratorConfig, ShadowGlass};
@@ -28,6 +28,7 @@ use tequila_render_core::settings::{IntegratorConfig, ShadowGlass};
 use crate::device::GpuDevice;
 use crate::environment::GpuEnvironment;
 use crate::lights::{GpuLights, LampScene, LightRecords};
+use crate::passes::Asked;
 use crate::scene::{GpuMesh, GpuScene, Placed, Shapes, Unbuilt};
 use crate::tables::Tables;
 use crate::textures::{CardPictures, MadeOf, Pictures};
@@ -296,6 +297,9 @@ const SAMPLE_VECTORS: usize = 4;
 pub struct KeptPixels {
     held: Option<Held>,
     window: Option<Window>,
+    /// The passes and light groups kept beside them, where the render asks
+    /// for any (`crate::passes`).
+    passes: Option<Asked>,
 }
 
 /// Where a framebuffer sits in a larger frame, whose pixels it holds from
@@ -313,6 +317,7 @@ pub struct Window {
 struct Held {
     pixels: wgpu::Buffer,
     readback: wgpu::Buffer,
+    passes: Option<wgpu::Buffer>,
     width: usize,
     height: usize,
     /// The samples each pixel holds on the card: the most any holds.
@@ -334,6 +339,13 @@ impl KeptPixels {
         KeptPixels { window: Some(window), ..KeptPixels::default() }
     }
 
+    /// With a render's passes and light groups kept as well, from its first
+    /// sample on: what the card brings back of them is
+    /// [`GpuRenderer::bring_passes`]'s.
+    pub fn with_passes(self, asked: Asked) -> KeptPixels {
+        KeptPixels { passes: Some(asked), ..self }
+    }
+
     /// The framebuffer was changed other than by the card - cleared, resized,
     /// added to by the processor - so the next pass starts from it. The
     /// buffers are kept for it, where its size is theirs.
@@ -345,7 +357,7 @@ impl KeptPixels {
 
     /// The bytes they take on the card.
     pub fn bytes(&self) -> u64 {
-        self.held.as_ref().map_or(0, |held| held.pixels.size())
+        self.held.as_ref().map_or(0, |held| held.pixels.size() + held.passes.as_ref().map_or(0, wgpu::Buffer::size))
     }
 
     /// The samples each pixel holds on the card, where it holds the
@@ -1219,18 +1231,21 @@ const KERNELS_KEPT: usize = 6;
 pub struct CardKept {
     layouts: std::sync::OnceLock<Layouts>,
     kernels: std::sync::Mutex<Vec<(KernelFeatures, wgpu::ComputePipeline)>>,
+    /// The last kernel built that keeps a render's passes
+    /// (`crate::shader::passes_source`).
+    with_passes: std::sync::Mutex<Option<(KernelFeatures, wgpu::ComputePipeline)>>,
     /// The kernels whose small picture was the processor's
-    /// ([`crate::check`]).
-    right: std::sync::Mutex<Vec<KernelFeatures>>,
+    /// ([`crate::check`]), each with whether it keeps passes.
+    right: std::sync::Mutex<Vec<(KernelFeatures, bool)>>,
 }
 
 impl CardKept {
-    pub(crate) fn found_right(&self, kernel: KernelFeatures) -> bool {
-        self.right.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&kernel)
+    pub(crate) fn found_right(&self, kernel: KernelFeatures, passes: bool) -> bool {
+        self.right.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&(kernel, passes))
     }
 
-    pub(crate) fn keep_right(&self, kernel: KernelFeatures) {
-        self.right.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(kernel);
+    pub(crate) fn keep_right(&self, kernel: KernelFeatures, passes: bool) {
+        self.right.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((kernel, passes));
     }
 
     fn layouts(&self, device: &wgpu::Device) -> &Layouts {
@@ -1431,12 +1446,13 @@ fn kernel_module(device: &wgpu::Device, label: &str, source: String) -> wgpu::Sh
     let descriptor = wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) };
     // SAFETY: the source is this crate's own, and it keeps what the two
     // checks held it to. Every loop in it ends: each counts to a bound, or
-    // halves what it searches, or stops at a path's limits. Its one ray
-    // query (transport.wgsl's walk_ray) is started, taken forward and read
-    // in that order in each pass of its loop; its geometry is opaque, so one
-    // step forward finishes it; and a ray that is not finite, or reaches
-    // back past its start, is swapped for one that meets nothing before the
-    // query is started with it. A tree's walk (tree.wgsl) visits each node
+    // halves what it searches, or stops at a path's limits. Its ray queries
+    // (transport.wgsl's walk_ray, and a render's passes' own in passes.wgsl)
+    // are started, taken forward and read in that order in each pass of
+    // their loops; their geometry is opaque, so one step forward finishes
+    // one; and a ray that is not finite, or reaches back past its start, is
+    // swapped for one that meets nothing before the query is started with
+    // it, or meets none. A tree's walk (tree.wgsl) visits each node
     // once at the most, and sets aside no more than tree.rs has made room
     // for.
     unsafe { device.create_shader_module_trusted(descriptor, checks) }
@@ -2090,6 +2106,51 @@ impl GpuRenderer {
         pipeline
     }
 
+    /// The parts of the kernel that keeps a render's passes, for a frame
+    /// that reaches `frame`'s: the scene's own and those, whatever kernel
+    /// the picture alone would be drawn with.
+    pub fn passes_kernel(&self, frame: KernelFeatures) -> KernelFeatures {
+        self.features | frame
+    }
+
+    /// That kernel, built where this device has not built it yet, through
+    /// what `cache` keeps of it. A pass that keeps passes builds it where it
+    /// must; built before, no pass waits.
+    pub fn build_passes(&self, settings: &FrameSettings, width: usize, height: usize, cache: &KernelCache) {
+        self.passes_pipeline(self.frame_features(settings, width, height), Some(cache));
+    }
+
+    fn passes_pipeline(&self, frame: KernelFeatures, cache: Option<&KernelCache>) -> wgpu::ComputePipeline {
+        let kernel = self.passes_kernel(frame);
+        let mut kept = self.gpu.kept.with_passes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, pipeline)) = kept.as_ref().filter(|(k, _)| *k == kernel) {
+            return pipeline.clone();
+        }
+        let device = &self.gpu.device;
+        let stored = cache.and_then(|cache| cache.pipeline_cache_of(device, kernel, crate::variants::WITH_PASSES));
+        let salt = cache.and_then(|_| crate::variants::cold_salt());
+        let pipeline = build_pipeline(device, &self.split_layout, salt, crate::shader::passes_source("transport"), kernel, stored.as_ref());
+        if let Some(cache) = cache {
+            cache.keep_of(kernel, crate::variants::WITH_PASSES, stored.as_ref());
+        }
+        *kept = Some((kernel, pipeline.clone()));
+        pipeline
+    }
+
+    /// The passes `kept` holds beside `framebuffer`'s sums, brought back
+    /// into `into` in place of what it held, where the frame's window lies
+    /// in it; and the depths into `framebuffer`, which must hold the sums
+    /// themselves already (a pass that read them back, and none since).
+    pub fn bring_passes(&self, kept: &KeptPixels, framebuffer: &mut Framebuffer, into: &mut AovBuffers) {
+        let (Some(asked), Some(held)) = (&kept.passes, &kept.held) else { return };
+        let Some(buffer) = held.passes.as_ref().filter(|_| !held.stale) else { return };
+        assert!((framebuffer.width, framebuffer.height) == (held.width, held.height), "the passes are another frame's");
+        assert!(framebuffer.max_samples() == held.samples, "the passes hold samples the picture was not given");
+        let at = kept.window.map_or((0, 0), |w| (w.x, w.y));
+        asked.bring(&self.gpu, buffer, framebuffer, into, at);
+        self.check_device();
+    }
+
     /// Render with the transport split into its pipelines (`docs/07` D5,
     /// [`SplitKernel`]), built now for the parts the kernel keeps, or with
     /// the whole kernel again: the same picture either way.
@@ -2583,6 +2644,7 @@ impl GpuRenderer {
                 kept.held = Some(Held {
                     pixels: buffer("kept pixels", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST),
                     readback: buffer("kept read back", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+                    passes: kept.passes.as_ref().map(|asked| asked.room(&self.gpu, width, height)),
                     width,
                     height,
                     samples: start,
@@ -2593,8 +2655,13 @@ impl GpuRenderer {
             let held = kept.held.as_ref().expect("made above");
             if !holds {
                 self.gpu.queue.write_buffer(&held.pixels, 0, bytemuck::cast_slice(&sums));
+                if let (Some(asked), Some(buffer)) = (&kept.passes, &held.passes) {
+                    assert!(start == 0, "a frame's passes are kept from its first sample on");
+                    asked.empty(&self.gpu, buffer);
+                }
             }
         }
+        let passes = kept.as_ref().and_then(|(k, _)| k.held.as_ref()).and_then(|held| held.passes.clone());
         let made;
         let (pixel_buffer, readback) = match kept.as_ref().and_then(|(k, _)| k.held.as_ref()) {
             Some(held) => (&held.pixels, &held.readback),
@@ -2626,9 +2693,11 @@ impl GpuRenderer {
         });
         // Taken up at the pass's start, so one pass is one kernel's; widened
         // to the parts this frame's camera reaches that it left out. Split,
-        // the split's pipelines and the lanes they hand each other.
+        // the split's pipelines and the lanes they hand each other. A pass
+        // that keeps passes has a kernel of its own, never split, with them
+        // where the split has its lanes.
         let frame_parts = self.frame_features(settings, film.width, film.height);
-        let split = self.renders_split().then(|| self.split_for(frame_parts));
+        let split = (passes.is_none() && self.renders_split()).then(|| self.split_for(frame_parts));
         let lane_buffers = split.as_ref().map(|_| self.lane_buffers(pixels));
         let lanes = lane_buffers.as_ref().map(|b| b.lanes.clone());
         let mut frame_entries = vec![
@@ -2636,16 +2705,18 @@ impl GpuRenderer {
             wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: pixel_buffer.as_entire_binding() },
         ];
-        if let Some(lanes) = &lanes {
-            frame_entries.push(wgpu::BindGroupEntry { binding: 3, resource: lanes.as_entire_binding() });
+        let beside = passes.as_ref().or(lanes.as_ref());
+        if let Some(beside) = beside {
+            frame_entries.push(wgpu::BindGroupEntry { binding: 3, resource: beside.as_entire_binding() });
         }
         let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame"),
-            layout: if lanes.is_some() { &self.split_frame_layout } else { &self.frame_layout },
+            layout: if beside.is_some() { &self.split_frame_layout } else { &self.frame_layout },
             entries: &frame_entries,
         });
         let pipeline = &match split {
             Some(_) => None,
+            None if passes.is_some() => Some(self.passes_pipeline(frame_parts, None)),
             None => Some(self.pipeline_for(frame_parts)),
         };
         // The most a dispatch may do: every pixel, `batch` samples each.

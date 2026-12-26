@@ -11,11 +11,14 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use tequila_render_core::devices::{Choice, PROCESSOR};
-use tequila_render_core::framebuffer::Framebuffer;
+use tequila_render_core::aov::AovSet;
+use tequila_render_core::framebuffer::{AovBuffers, Framebuffer};
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::scheduler::Tile;
 use tequila_render_cpu::RenderContext;
+use tequila_render_gpu::differences::Difference;
 use tequila_render_gpu::memory;
+use tequila_render_gpu::passes::Asked;
 use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, KeptPixels, Window};
 use tequila_render_gpu::variants::KernelCache;
 use tequila_render_gpu::{check, GpuDevice, Needs};
@@ -140,15 +143,35 @@ fn checked(renderer: &GpuRenderer, cache: &KernelCache, scene: &SceneSnapshot, c
     Ok(())
 }
 
+/// [`checked`] of a render that keeps `set`'s passes, `asked` as the card
+/// takes them.
+fn checked_with_passes(renderer: &GpuRenderer, cache: &KernelCache, scene: &SceneSnapshot, context: &RenderContext, (set, asked): (&AovSet, &Asked)) -> Result<(), String> {
+    let settings = settings(context);
+    if !check::wanted_with_passes(renderer, cache, &settings) {
+        return Ok(());
+    }
+    let begun = Instant::now();
+    let empty = |width, height| AovBuffers::new(width, height, set);
+    let draw = |framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples| on_processor_with(scene, context, framebuffer, Some((passes, set)), samples);
+    tequila_core::guard::catching(|| check::agrees_with_passes(renderer, cache, &settings, asked, &empty, &draw)).map_err(|why| failure("drawing its first small passes", why))??;
+    eprintln!("Tequila: {} drew a small picture's passes as the processor does, looked at in {:.2} s", renderer.gpu.info.name.trim(), begun.elapsed().as_secs_f64());
+    Ok(())
+}
+
 /// `samples` samples of `scene` from `context` into every pixel of
 /// `framebuffer`, by the processor.
 fn on_processor(scene: &SceneSnapshot, context: &RenderContext, framebuffer: &mut Framebuffer, samples: u32) {
+    on_processor_with(scene, context, framebuffer, None, samples);
+}
+
+/// [`on_processor`], its passes with it.
+fn on_processor_with(scene: &SceneSnapshot, context: &RenderContext, framebuffer: &mut Framebuffer, passes: Option<(&mut AovBuffers, &AovSet)>, samples: u32) {
     let device = tequila_render_cpu::Device::shared().expect("the processor's ray tracer");
     let intersector = tequila_render_cpu::EmbreeIntersector::build(&device, scene.clone()).expect("the scene set up for the processor");
     let context = RenderContext { region: None, ..context.clone() };
     let mut schedule = tequila_render_core::scheduler::ProgressiveSchedule::default();
     schedule.update(60_000);
-    tequila_render_cpu::render_pass(&intersector, framebuffer, &context, &schedule, samples);
+    tequila_render_cpu::render_pass_with_aovs(&intersector, framebuffer, passes, &context, &schedule, samples);
 }
 
 /// A render on the card, ready to draw.
@@ -169,8 +192,10 @@ pub struct CardPass {
     /// 1920 x 1080 on the laptop's RTX 4070, a sixth of a final render's
     /// sampling, where nothing looked at them in between.
     kept: KeptPixels,
-    /// Whether the card holds samples the framebuffer has not been given.
+    /// Whether the card holds samples the framebuffer has not been given,
+    /// and whether it holds passes nothing has been given.
     behind: bool,
+    passes_behind: bool,
     /// A render's region (`RenderContext::region`), all of it the card is
     /// given: a small picture of its own, laid into the framebuffer where it
     /// belongs whenever it is brought back.
@@ -198,16 +223,18 @@ impl CardPass {
     /// the processor renders it instead: no card it can use, one the person
     /// chose that is not here, a picture the card would make otherwise than
     /// the processor (each way, `name` naming the materials), or one its
-    /// memory has no room for (`docs/07` R4.5).
-    pub fn start(scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), choice: &Choice, name: &dyn Fn(usize) -> String) -> Result<CardPass, String> {
-        CardPass::start_with(scene, context, size, choice, name, &memory::free)
+    /// memory has no room for (`docs/07` R4.5). `passes`, where the render
+    /// asks for any, are kept from the first sample on, and come back with
+    /// [`CardPass::bring_back`].
+    pub fn start(scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), passes: Option<&AovSet>, choice: &Choice, name: &dyn Fn(usize) -> String) -> Result<CardPass, String> {
+        CardPass::start_with(scene, context, size, passes, choice, name, &memory::free)
     }
 
     /// [`CardPass::start`] on a card with `free` of its memory free, where
     /// that is known.
-    fn start_with(scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), choice: &Choice, name: &dyn Fn(usize) -> String, free: &dyn Fn(&GpuDevice) -> Option<u64>) -> Result<CardPass, String> {
+    fn start_with(scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), passes: Option<&AovSet>, choice: &Choice, name: &dyn Fn(usize) -> String, free: &dyn Fn(&GpuDevice) -> Option<u64>) -> Result<CardPass, String> {
         let wanted = card_for(choice)?;
-        CardPass::set_up(device(wanted)?, None, scene, context, size, name, free)
+        CardPass::set_up(device(wanted)?, None, scene, context, size, passes, name, free)
     }
 
     /// The same frame of another scene, `scene`, on the same card: a render
@@ -216,19 +243,29 @@ impl CardPass {
     pub fn next(self, scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), name: &dyn Fn(usize) -> String) -> Result<CardPass, String> {
         let CardPass { renderer, kept, .. } = self;
         drop(kept);
-        CardPass::set_up(renderer.gpu.clone(), Some(renderer), scene, context, size, name, &memory::free)
+        CardPass::set_up(renderer.gpu.clone(), Some(renderer), scene, context, size, None, name, &memory::free)
     }
 
-    fn set_up(gpu: GpuDevice, before: Option<GpuRenderer>, scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), name: &dyn Fn(usize) -> String, free: &dyn Fn(&GpuDevice) -> Option<u64>) -> Result<CardPass, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn set_up(gpu: GpuDevice, before: Option<GpuRenderer>, scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), passes: Option<&AovSet>, name: &dyn Fn(usize) -> String, free: &dyn Fn(&GpuDevice) -> Option<u64>) -> Result<CardPass, String> {
         let (width, height) = drawn(size, context.region);
-        let differences = tequila_render_gpu::differences::differences(scene, &context.camera, &context.config, &gpu.device.limits(), width, height);
+        let mut differences = tequila_render_gpu::differences::differences(scene, &context.camera, &context.config, &gpu.device.limits(), width, height);
+        let asked = match passes.map(|set| Asked::of(set, scene, context.ambient_occlusion_radius)).transpose() {
+            Ok(asked) => asked,
+            Err(what) => {
+                differences.push(Difference { material: None, what });
+                None
+            }
+        };
+        differences.extend(asked.as_ref().and_then(|asked| asked.refused(&gpu, width, height)).map(|what| Difference { material: None, what }));
         if !differences.is_empty() {
             return Err(said(&differences, name));
         }
+        let beside = asked.as_ref().map_or(0, |asked| asked.bytes(width, height));
         // What was let go of for this render given back before it is asked.
         gpu.wait();
         let there = before.as_ref().map_or(0, GpuRenderer::held);
-        if let Some(short) = free(&gpu).and_then(|free| memory::no_room(&gpu, scene, width, height, free + there)) {
+        if let Some(short) = free(&gpu).and_then(|free| memory::no_room(&gpu, scene, width, height, beside, free + there)) {
             return Err(short.why);
         }
         let card = gpu.info.name.trim().to_string();
@@ -238,14 +275,26 @@ impl CardPass {
             None => GpuRenderer::with_cache(gpu, scene, &cache),
         })
         .map_err(|why| failure("setting the scene up", why))?;
-        checked(&renderer, &cache, scene, context)?;
         let settings = settings(context);
+        match (&asked, passes) {
+            // A kernel of its own, built now: the first call is timed.
+            (Some(asked), Some(set)) => {
+                tequila_core::guard::catching(|| renderer.build_passes(&settings, size.0, size.1, &cache)).map_err(|why| failure("setting its passes up", why))?;
+                checked_with_passes(&renderer, &cache, scene, context, (set, asked))?;
+            }
+            _ => checked(&renderer, &cache, scene, context)?,
+        }
         let region = context.region.map(|r| (r, Framebuffer::new(width, height)));
         let kept = match context.region {
             Some(r) => KeptPixels::of(Window { x: r.x0, y: r.y0, width: size.0, height: size.1 }),
             None => KeptPixels::new(),
         };
-        Ok(CardPass { renderer, settings, batch: 1, card, calls: 0, seconds: 0.0, kept, behind: false, region })
+        let passes_behind = asked.is_some();
+        let kept = match asked {
+            Some(asked) => kept.with_passes(asked),
+            None => kept,
+        };
+        Ok(CardPass { renderer, settings, batch: 1, card, calls: 0, seconds: 0.0, kept, behind: false, passes_behind, region })
     }
 
     /// What the card has done, for the log: "256 samples in 15.9 s, 20
@@ -312,14 +361,25 @@ impl CardPass {
     }
 
     /// The sums the card holds brought back into `framebuffer`, adding no
-    /// samples; or why the card failed, `framebuffer` then as it last
-    /// brought it back.
-    pub fn bring_back(&mut self, framebuffer: &mut Framebuffer) -> Result<(), String> {
-        if !self.behind {
-            return Ok(());
+    /// samples, and into `passes`, where the render keeps any, all it holds
+    /// of them; or why the card failed, `framebuffer` then as it last
+    /// brought it back and `passes` of no use to it
+    /// (`AovBuffers::samples`).
+    pub fn bring_back(&mut self, framebuffer: &mut Framebuffer, passes: Option<&mut AovBuffers>) -> Result<(), String> {
+        if self.behind {
+            let settling = self.settings.config.adaptive_sampling_threshold > 0.0;
+            self.call(framebuffer, 0, true, settling).map_err(|why| failure("bringing the picture back", why))?;
         }
-        let settling = self.settings.config.adaptive_sampling_threshold > 0.0;
-        self.call(framebuffer, 0, true, settling).map_err(|why| failure("bringing the picture back", why))
+        let Some(passes) = passes.filter(|_| self.passes_behind && self.kept.samples().is_some()) else { return Ok(()) };
+        let (renderer, kept) = (&self.renderer, &self.kept);
+        let own = self.region.as_mut().map(|(_, own)| own);
+        tequila_core::guard::catching(|| renderer.bring_passes(kept, own.unwrap_or(&mut *framebuffer), passes)).map_err(|why| failure("bringing its passes back", why))?;
+        // The depths came with them.
+        if let Some((region, own)) = &self.region {
+            lay(own, region, framebuffer);
+        }
+        self.passes_behind = false;
+        Ok(())
     }
 
     fn call(&mut self, framebuffer: &mut Framebuffer, samples: u32, read_back: bool, settling: bool) -> std::thread::Result<()> {
@@ -330,6 +390,7 @@ impl CardPass {
             lay(own, region, framebuffer);
         }
         self.behind = !read_back;
+        self.passes_behind = true;
         Ok(())
     }
 }
@@ -636,7 +697,7 @@ impl CardView {
                 // before it holds; else the processor's until there is.
                 let there = before.as_ref().filter(|before| before.gpu.device == gpu.device).map_or(0, |before| before.held()) + kept;
                 gpu.wait();
-                if let Some(short) = view_free(&gpu).and_then(|free| memory::no_room(&gpu, &scene, width, height, free + there)) {
+                if let Some(short) = view_free(&gpu).and_then(|free| memory::no_room(&gpu, &scene, width, height, 0, free + there)) {
                     drop(before);
                     return Err(NotReady { why: short.why, room: Some(Room { gpu, needs: short.needs, looked: Instant::now() }) });
                 }
@@ -807,11 +868,18 @@ mod tests {
         }
         let scene = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.2);
         let context = RenderContext { config: tequila_render_core::settings::IntegratorConfig::product(), ..Default::default() };
-        let with = |free: Option<u64>| CardPass::start_with(&scene, &context, (3840, 2160), &Choice::default(), &|_| "a material".to_string(), &|_| free).map(|_| ());
+        let with = |free: Option<u64>| CardPass::start_with(&scene, &context, (3840, 2160), None, &Choice::default(), &|_| "a material".to_string(), &|_| free).map(|_| ());
         assert_eq!(with(Some(1 << 40)), Ok(()));
         assert_eq!(with(None), Ok(()), "a card that does not say what is free is tried");
         let why = with(Some(512 << 20)).expect_err("half a gigabyte for a picture that needs more");
         assert!(why.contains("graphics card's memory, and 0.5 GB is free"), "{why}");
+        // Its passes take room too, more at this size than the picture.
+        let set = AovSet::standard_for(&scene);
+        let with = |set: Option<&AovSet>, free| CardPass::start_with(&scene, &context, (2560, 1440), set, &Choice::default(), &|_| "a material".to_string(), &|_| Some(free)).map(|_| ());
+        assert_eq!(with(None, 1 << 30), Ok(()));
+        let why = with(Some(&set), 1 << 30).expect_err("a gigabyte for a picture and passes that need more");
+        assert!(why.contains("graphics card's memory, and 1.0 GB is free"), "{why}");
+        assert_eq!(with(Some(&set), 1 << 40), Ok(()));
     }
 
     /// A view's call takes about as long at every size it goes up through:

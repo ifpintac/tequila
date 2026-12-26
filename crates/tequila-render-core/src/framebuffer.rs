@@ -60,6 +60,43 @@ pub struct AovBuffers {
     material_ids: Vec<f32>,
 }
 
+/// What one pixel's passes add up to over its samples ([`AovBuffers::set`]).
+#[derive(Clone, Debug)]
+pub struct PixelPasses {
+    pub samples: u32,
+    /// The light-path passes, in the set's order.
+    pub light: Vec<Spectrum>,
+    pub position: tequila_core::math::Vec3,
+    /// What the first sample that met something met, by index; `u32::MAX`
+    /// for nothing.
+    pub object: u32,
+    pub material: u32,
+    pub unshadowed: Spectrum,
+    pub visible: Spectrum,
+    pub occlusion: f32,
+    /// The parts and the materials its samples met, by index, and how many
+    /// met each.
+    pub objects: Vec<(u32, u32)>,
+    pub materials: Vec<(u32, u32)>,
+}
+
+impl Default for PixelPasses {
+    fn default() -> PixelPasses {
+        PixelPasses {
+            samples: 0,
+            light: Vec::new(),
+            position: tequila_core::math::Vec3::ZERO,
+            object: u32::MAX,
+            material: u32::MAX,
+            unshadowed: Spectrum::ZERO,
+            visible: Spectrum::ZERO,
+            occlusion: 0.0,
+            objects: Vec::new(),
+            materials: Vec::new(),
+        }
+    }
+}
+
 impl AovBuffers {
     pub fn new(width: usize, height: usize, set: &crate::aov::AovSet) -> AovBuffers {
         let count = width * height;
@@ -173,6 +210,54 @@ impl AovBuffers {
             self.object_id[index] = result.object_id;
             self.material_id[index] = result.material_id;
         }
+    }
+
+    /// What a pixel's passes add up to, in place of what they were: for a
+    /// renderer that adds its samples up itself, as the graphics card does.
+    pub fn set(&mut self, x: usize, y: usize, pixel: &PixelPasses) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let index = y * self.width + x;
+        self.samples[index] = pixel.samples;
+        self.passes.set(x, y, &pixel.light);
+        self.position_sum[index] = pixel.position;
+        self.direct_unshadowed[index] = pixel.unshadowed;
+        self.direct_visible[index] = pixel.visible;
+        self.occlusion_sum[index] = pixel.occlusion;
+        self.object_id[index] = pixel.object;
+        self.material_id[index] = pixel.material;
+        if let Some(matte) = &mut self.objects {
+            matte.clear_at(x, y);
+        }
+        if let Some(matte) = &mut self.materials {
+            matte.clear_at(x, y);
+        }
+        for &(object, samples) in &pixel.objects {
+            let id = self.object_id_of(object);
+            if let (Some(matte), Some(id)) = (&mut self.objects, id) {
+                matte.accumulate(x, y, id, samples as f32);
+            }
+        }
+        for &(material, samples) in &pixel.materials {
+            let id = self.material_id_of(material);
+            if let (Some(matte), Some(id)) = (&mut self.materials, id) {
+                matte.accumulate(x, y, id, samples as f32);
+            }
+        }
+    }
+
+    /// Every pixel as no sample had been added to it; what things are called
+    /// is kept.
+    pub fn clear(&mut self) {
+        let empty = PixelPasses { light: vec![Spectrum::ZERO; self.passes.passes()], ..PixelPasses::default() };
+        for y in 0..self.height {
+            for x in 0..self.width {
+                self.set(x, y, &empty);
+            }
+        }
+        self.labels_sum.fill(Spectrum::ZERO);
+        self.labels_alpha_sum.fill(0.0);
     }
 
     /// §12's Shadow pass: how much of the direct light was blocked.

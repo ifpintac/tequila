@@ -59,7 +59,7 @@ fn trees_too_large(scene: &SceneSnapshot, limits: &wgpu::Limits) -> Option<Strin
 }
 
 /// The largest buffer a program on the card may read.
-fn most_bound(limits: &wgpu::Limits) -> u64 {
+pub(crate) fn most_bound(limits: &wgpu::Limits) -> u64 {
     limits.max_storage_buffer_binding_size.min(limits.max_buffer_size)
 }
 

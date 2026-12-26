@@ -181,6 +181,13 @@ impl Cryptomatte {
         entries.push((id, coverage));
     }
 
+    /// A pixel as nothing had touched it.
+    pub fn clear_at(&mut self, x: usize, y: usize) {
+        if x < self.width && y < self.height {
+            self.pixels[y * self.width + x].clear();
+        }
+    }
+
     /// Normalize by the sample count and sort each pixel's ranks.
     ///
     /// Called once before writing. Sorting is not cosmetic: a compositor reads

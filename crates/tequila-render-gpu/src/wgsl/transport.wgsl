@@ -2071,6 +2071,7 @@ fn light_past_part(st: ptr<function, PathState>, hit: RayIntersection, place: Su
                 }
             }
             if (!spectral) {
+//#aov                 pass_light(clamp_light((*st).throughput * lobes * (emitted * through * weight), ceiling), pass_lamp(i));
                 (*st).radiance += clamp_light((*st).throughput * lobes * (emitted * through * weight), ceiling);
                 continue;
             }
@@ -2086,6 +2087,7 @@ fn light_past_part(st: ptr<function, PathState>, hit: RayIntersection, place: Su
                 let sky = cy_exact3(past_the_scene(false, false, false, origin, direction));
                 let pdf_light = cy_exact(env_pdf_from(origin, direction, (*st).sky_facing));
                 if (!spectral) {
+//#aov                     pass_light(clamp_light((*st).throughput * (sky * through * mis_power(pdf, pdf_light)), ceiling), PASS_SKY);
                     (*st).radiance += clamp_light((*st).throughput * (sky * through * mis_power(pdf, pdf_light)), ceiling);
                 }
                 light4 = sky * through * mis_power(pdf, pdf_light);
@@ -2099,6 +2101,7 @@ fn light_past_part(st: ptr<function, PathState>, hit: RayIntersection, place: Su
                         let to = stop.position - (*st).receiver_position;
                         let glow = scene_emitter_nodes[scene_emitter_leaves[first + next.primitive_index]].radiance.xyz;
                         if (!spectral) {
+//#aov                             pass_light(clamp_light((*st).throughput * (glow * through * mis_against_area(pdf, density, dot(to, to), dot(direction, stop.geometric))), ceiling), PASS_GLOW);
                             (*st).radiance += clamp_light((*st).throughput * (glow * through * mis_against_area(pdf, density, dot(to, to), dot(direction, stop.geometric))), ceiling);
                         }
                         light4 = glow * through * mis_against_area(pdf, density, dot(to, to), dot(direction, stop.geometric));
@@ -2115,6 +2118,7 @@ fn light_past_part(st: ptr<function, PathState>, hit: RayIntersection, place: Su
                 lit = lit * spectral_of(select(lobes4, light4, k == 1u), k == 1u);
             }
             (*st).rad4 += cy_exact4(clamp_light4(lit, ceiling));
+//#aov             pass_light(spectral_rgb(clamp_light4(lit, ceiling)), pass_met_group(is_sky, stopped, i));
         }
     }
     return out;
@@ -2575,12 +2579,14 @@ fn meet_and_escape(st: ptr<function, PathState>, hit: RayIntersection, start: u3
             }
             let contribution = cy_exact4(clamp_light4(lit * weight, ceiling));
             (*st).rad4 += contribution;
+//#aov             pass_light(spectral_rgb(contribution), pass_met_group(is_sky, false, i));
             if (is_sky) {
                 sky = spectral_rgb(contribution);
             }
         } else {
             let contribution = clamp_light((*st).throughput * lobes * emitted * weight, ceiling);
             (*st).radiance += contribution;
+//#aov             pass_light(contribution, pass_met_group(is_sky, false, i));
             if (is_sky) {
                 sky = contribution;
             }
@@ -2756,6 +2762,7 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
     for (var source = 0u; source < 3u; source++) {
         let sky = source == 0u;
         let glow = source == 2u;
+//#aov         pass_lit[source].any = false;
         var draw: LightDraw;
         var diffuse = true;
         var specular = true;
@@ -2881,6 +2888,10 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
         let densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM);
         let phase = md_phase(md_dot(wo, draw.direction), here.g);
         let bsdf_pdf = select(densities.x, 0.0, draw.is_delta);
+//#aov         var open_light = vec3<f32>(0.0);
+//#aov         if (!medium) {
+//#aov             open_light = pass_unshadowed(here.throughput, here.tp4, value, draw, wi.z, bsdf_pdf, p_select);
+//#aov         }
         var visibility = vec3<f32>(1.0);
         var bent = false;
         if (frame.shadows != 0u && shadow) {
@@ -2923,9 +2934,11 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
             } else {
                 lit = (draw.radiance * visibility) * cy_div(phase, select(draw.pdf * p_select, p_select, draw.is_delta));
             }
+//#aov             pass_light(clamp_light(here.throughput * lit, here.ceiling), pass_met_group(sky, false, here.choice.index));
             direct += clamp_light(here.throughput * lit, here.ceiling);
             continue;
         }
+//#aov         pass_visible(open_light * visibility);
         var scale: vec3<f32>;
         if (!(source == 1u)) {
             // The sky, or a glowing triangle, which the bounce can meet too.
@@ -2949,6 +2962,7 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
             scale = draw.radiance * ((abs(wi.z) * share) / density);
         }
         direct += value * (scale * visibility);
+//#aov         pass_lit[source] = PassLit(true, wi.z < 0.0, select(pass_met_group(sky, false, here.choice.index), PASS_GLOW, glow), value, openpbr_eval_selective_given(bsdf, wo, wi, bsdf.into, diffuse, false), scale * visibility);
         if (FEATURE_SPECTRAL) {
             let lit = scale * visibility;
             if (source == 0u) {
@@ -3491,6 +3505,7 @@ fn shade_ends(split: ptr<function, SplitOff>, splitting: bool) -> u32 {
 // roulette (ic:1862-2562), off the material `shaded` (material_at).
 fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: RayIntersection, surf: Surface, shaded: ProgShaded, split: ptr<function, SplitOff>, light: ptr<function, LightSampleAt>) -> u32 {
     let bounce = (*st).bounce;
+//#aov     pass_before = pass_now.state;
     // Passes through glass spend no bounce (ic:1944).
     if (bounce - (*st).glass_crossings >= (*st).max_bounces) {
         return SHADE_END;
@@ -3604,6 +3619,9 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         }
         break;
     }
+//#aov     if (bounce == 0u && !(*st).in_floor && !(*st).reflected) {
+//#aov         pass_now.facing = shaded.normal;
+//#aov     }
     // The denoiser's guides here, at the first vertex that is more than
     // mirrors and clear glass (ic:2123-2127).
     if (!(*st).aov_set && !pure_delta(bsdf)) {
@@ -3676,6 +3694,9 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     // Carrying wavelengths, only while they all share one weight, which the
     // reflection's own wavelengths are filtered by (ic:2277-2286).
     let shares = !(FEATURE_SPECTRAL && spectral_on) || all((*st).tp4 == vec4<f32>((*st).tp4.x));
+//#aov     // With passes the path is not split, whose reflection routes nothing
+//#aov     // (ic:2364).
+//#aov     if (true) { } else
     if (FEATURE_PANES && shares && bounce == 0u && !(*st).reflected && !(*st).in_floor && !exiting_walk && (material.glass & (GLASS_PANE | GLASS_PLAIN)) == (GLASS_PANE | GLASS_PLAIN)) {
         let eta = select(relative, cy_div(1.0, relative), from_inside);
         let reflected = fresnel_dielectric(wo.z, eta);
@@ -3890,6 +3911,9 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     if ((*st).catcher_view && !sample.is_delta) {
         (*st).catcher_view = !sample.is_transmission && sampler_next_unstructured(s) < catcher_view_through(material);
     }
+//#aov     // The event the path just made (ic:2606), by what the sample did.
+//#aov     let scattered = select(select(2u, 0u, chosen.slot == LOBE_DIFFUSE || chosen.slot == LOBE_SUBSURFACE), 1u, sample.is_delta);
+//#aov     pass_scatter(select(0u, 3u, sample.is_transmission) + scattered);
     (*st).origin = offset_at(surf.position, select(surf.geometric, -surf.geometric, sample.is_transmission), surf.magnitude);
     (*st).direction = wi_world;
     (*st).bounce = bounce + 1u;
@@ -4127,8 +4151,10 @@ fn floor_met(st: ptr<function, PathState>, c: GpuCatcher, raw: Surface, open: f3
     if (c.bounce.w != 0.0) {
         if (FEATURE_SPECTRAL && spectral_on) {
             (*st).rad4 += cy_exact4((*st).tp4 * spectral_of(c.bounce.xyz, true) * open);
+//#aov             pass_light(spectral_rgb((*st).tp4 * spectral_of(c.bounce.xyz, true) * open), PASS_SKY);
         } else {
             (*st).radiance += (*st).throughput * c.bounce.xyz * open;
+//#aov             pass_light((*st).throughput * c.bounce.xyz * open, PASS_SKY);
         }
         return MET_END;
     }
@@ -4470,6 +4496,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
     }
 
     var st = path_start(ray.origin, ray.direction, frame.max_bounces, false, false);
+//#aov     pass_begin();
 //#endif
     var background = vec3<f32>(0.0);
     var coverage = 0.0;
@@ -4596,6 +4623,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             if (FEATURE_CUT_PROGRAMS && (frame.glass_flags & SCENE_CUT_PROGRAMS) != 0u) {
                 start_st = st;
                 start_s = s;
+//#aov                 pass_start = pass_now;
             }
 //#if split
         }
@@ -4808,16 +4836,19 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     if (phase >= PH_HIT) {
                         st = hit_st;
                         s = hit_s;
+//#aov                         pass_now = pass_hit;
                         cut_next = hit_next;
                         phase = PH_HIT;
                     } else if (FEATURE_PRODUCT_LIGHT && floor_resume) {
                         st = start_st;
                         s = start_s;
+//#aov                         pass_now = pass_start;
                         cut_next = 0u;
                         at_step = 8u;
                     } else {
                         st = seg_st;
                         s = seg_s;
+//#aov                         pass_now = pass_seg;
                         cut_next = 0u;
                         phase = PH_TRACED;
                     }
@@ -4835,6 +4866,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 if (programs_cut) {
                     seg_st = st;
                     seg_s = s;
+//#aov                     pass_seg = pass_now;
                 }
                 cut_next = 0u;
                 at_i = 0u;
@@ -5049,6 +5081,8 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         // The part the camera's ray meets (ic:1441's
                         // object_id), for the selection's outline.
                         object = scene_instances[hit.instance_custom_data].instance;
+//#aov                         // Past a hole, from the camera still, not from the hole.
+//#aov                         pass_met(select(hit.t, length(raw.position - ray.origin), st.crossings > 0u), raw.position, select(raw.shading, -raw.shading, dot(st.direction, raw.geometric) > 0.0), raw.magnitude, object, hit_material(hit));
                     }
                     // Held out (ic:1377-1382): a hole where a path first meets
                     // it, nothing past it, and where it is the camera's, no
@@ -5173,6 +5207,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                 st = path_start(offset_at(raw.position, normal, raw.magnitude), mirror_dir, min(st.max_bounces, 4u), st.reflected, true);
                                 product = true;
                                 next = first;
+//#aov                                 pass_now.off = true;
                                 have_next = true;
                                 ended = false;
                                 break;
@@ -5238,6 +5273,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                             st = path_start(origin, mirror_dir, min(st.max_bounces, 3u), st.reflected, true);
                             mirror = true;
                             next = first;
+//#aov                             pass_now.off = true;
                             have_next = true;
                             ended = false;
                         }
@@ -5287,6 +5323,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         if (any(glow != vec3<f32>(0.0)) && !(FEATURE_SPECTRAL && spectral_on)) {
                             let found_at = select(st.bounce - 1u, 0u, st.bounce == 0u);
                             st.radiance += clamp_light(st.throughput * glow, light_ceiling(st.specular_chain, found_at, st.roulette));
+//#aov                             pass_light(clamp_light(st.throughput * glow, light_ceiling(st.specular_chain, found_at, st.roulette)), PASS_GLOW);
                         }
                         if (FEATURE_SPECTRAL && spectral_on) {
                             // The glow, where there is one, then the spectrum
@@ -5298,6 +5335,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                 let c4 = spectral_of(select(glow, transmitted, k == 1u), k == 0u);
                                 if (k == 0u) {
                                     st.rad4 += cy_exact4(clamp_light4(st.tp4 * c4, light_ceiling(st.specular_chain, found_at, st.roulette)));
+//#aov                                     pass_light(spectral_rgb(clamp_light4(st.tp4 * c4, light_ceiling(st.specular_chain, found_at, st.roulette))), PASS_GLOW);
                                 } else {
                                     st.tp4 = st.tp4 * c4;
                                 }
@@ -5390,6 +5428,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 if (programs_cut) {
                     hit_st = st;
                     hit_s = s;
+//#aov                     pass_hit = pass_now;
                 }
                 continue;
             }
@@ -5511,8 +5550,10 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     let found_at = select(st.bounce - 1u, 0u, st.bounce == 0u);
                     if (FEATURE_SPECTRAL && spectral_on) {
                         st.rad4 += cy_exact4(clamp_light4(st.tp4 * spectral_of(material_emission(material.material), true) * (weight * face), light_ceiling(st.specular_chain, found_at, st.roulette)));
+//#aov                         pass_light(spectral_rgb(clamp_light4(st.tp4 * spectral_of(material_emission(material.material), true) * (weight * face), light_ceiling(st.specular_chain, found_at, st.roulette))), pass_glow_group(inst.light));
                     } else {
                         st.radiance += clamp_light(st.throughput * material_emission(material.material) * (weight * face), light_ceiling(st.specular_chain, found_at, st.roulette));
+//#aov                         pass_light(clamp_light(st.throughput * material_emission(material.material) * (weight * face), light_ceiling(st.specular_chain, found_at, st.roulette)), pass_glow_group(inst.light));
                     }
                 }
             }
@@ -5571,8 +5612,10 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         contribution = contribution + cy_exact4(by * spectral_of(lit, true));
                     }
                     st.rad4 += cy_exact4(clamp_light4(contribution, light.ceiling));
+//#aov                     pass_direct(light.throughput, light.tp4, apart, pass_share(spectral_rgb(contribution), light.ceiling));
                 } else {
                     st.radiance += clamp_light(light.throughput * direct.total, light.ceiling);
+//#aov                     pass_direct(light.throughput, light.tp4, false, pass_share(light.throughput * direct.total, light.ceiling));
                 }
             }
             // Its shadow rays past a cutout a program drives whose opacity
@@ -5603,6 +5646,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
         if (keep_cut) {
             st = start_st;
             s = start_s;
+//#aov             pass_now = pass_start;
             continue;
         }
         floor_resume = false;
@@ -5684,12 +5728,14 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     let c4 = spectral_of(select(caught.radiance, floor.behind, k == 1u), true);
                     if (k == 0u) {
                         result = spectral_rgb(floor.rad4 + cy_exact4(floor.tp4 * c4));
+//#aov                         pass_floor(spectral_rgb(floor.tp4 * c4));
                     } else {
                         background = spectral_rgb(floor.tp4 * c4 * (1.0 - caught.coverage));
                     }
                 }
             } else {
                 result = floor.radiance + floor.throughput * caught.radiance;
+//#aov                 pass_floor(floor.throughput * caught.radiance);
             }
             if (floor.bounce == 0u && floor.camera) {
                 if (!(FEATURE_SPECTRAL && spectral_on)) {
@@ -5724,6 +5770,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
         out = PathOut(finished(result + split_light), background, coverage, wavelength, spectral_hue(alone), select(vec3<f32>(0.0), aov_albedo, aov_set), select(-aov_way, aov_normal, aov_set), object);
         break;
     }
+//#aov     pass_blocked = pass_occlusion(&s);
     return out;
 }
 
@@ -5881,6 +5928,7 @@ fn program_main(@builtin(global_invocation_id) id: vec3<u32>) {
             break;
         }
         let out = path(frame.window_x + id.x, frame.window_y + y, s);
+//#aov         pass_keep(pixel);
         if ((frame.mode & 1u) != 0u) {
             // How luminous the film finds the light a dispersed path
             // carries (Pixel::accumulate_with's hue), 1 for any other.

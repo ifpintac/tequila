@@ -47,6 +47,8 @@
 //! - [`variants`]: the transport kernel built with only the parts a scene
 //!   uses, which the driver compiles in a fraction of the whole kernel's
 //!   time, and gives the whole kernel's picture.
+//! - [`passes`]: a render's passes and light groups, kept by a kernel of
+//!   their own (R4).
 //! - [`differences`]: what of a render the card would make otherwise than
 //!   the processor, gathered before anything is uploaded, for an
 //!   application to give such a render to the processor (R4.2).
@@ -62,6 +64,7 @@ pub mod lanes;
 pub mod lights;
 pub mod material;
 pub mod memory;
+pub mod passes;
 pub mod program;
 pub mod scene;
 pub mod shader;

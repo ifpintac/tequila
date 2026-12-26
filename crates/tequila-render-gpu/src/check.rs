@@ -9,11 +9,13 @@
 //! Once for each kernel, card and driver: what came of it is kept beside
 //! what the driver built ([`KernelCache`]).
 
-use tequila_render_core::framebuffer::Framebuffer;
+use tequila_core::spectrum::Spectrum;
+use tequila_render_core::framebuffer::{AovBuffers, Framebuffer};
 
 use crate::device::{GpuDevice, Rays};
-use crate::transport::{FrameSettings, GpuRenderer};
-use crate::variants::{KernelCache, KernelFeatures};
+use crate::passes::Asked;
+use crate::transport::{FrameSettings, GpuRenderer, KeptPixels};
+use crate::variants::{KernelCache, KernelFeatures, WITH_PASSES};
 
 /// The small picture.
 pub const WIDTH: usize = 64;
@@ -56,25 +58,37 @@ pub fn tried(gpu: &GpuDevice) -> bool {
     gpu.rays == Rays::Queries && (gpu.info.vendor == NVIDIA || apples)
 }
 
-/// The kernel a frame of `settings` renders with, where it is one to check:
-/// none on a card of a kind already tried, nor once it was found right.
-fn unchecked(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings) -> Option<KernelFeatures> {
+/// The kernel a frame of `settings` renders with, one that keeps `passes` or
+/// one that does not, where it is one to check: none on a card of a kind
+/// already tried, nor once it was found right.
+fn unchecked(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings, passes: bool) -> Option<KernelFeatures> {
     if tried(&renderer.gpu) {
         return None;
     }
-    let kernel = renderer.kernel_now() | renderer.frame_features(settings, WIDTH, HEIGHT);
-    (!renderer.gpu.kept.found_right(kernel)).then_some(kernel).filter(|&kernel| {
-        let right = cache.known(kernel) == Known::Right;
+    let frame = renderer.frame_features(settings, WIDTH, HEIGHT);
+    let kernel = if passes { renderer.passes_kernel(frame) } else { renderer.kernel_now() | frame };
+    (!renderer.gpu.kept.found_right(kernel, passes)).then_some(kernel).filter(|&kernel| {
+        let right = cache.known_of(kernel, stage(passes)) == Known::Right;
         if right {
-            renderer.gpu.kept.keep_right(kernel);
+            renderer.gpu.kept.keep_right(kernel, passes);
         }
         !right
     })
 }
 
+/// Which of a kernel's stages keeps passes, or not, to [`KernelCache`].
+fn stage(passes: bool) -> u32 {
+    if passes { WITH_PASSES } else { 0 }
+}
+
 /// Whether [`agrees`] would draw anything: cheap enough for every frame.
 pub fn wanted(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings) -> bool {
-    unchecked(renderer, cache, settings).is_some()
+    unchecked(renderer, cache, settings, false).is_some()
+}
+
+/// [`wanted`] of a render that keeps passes, whose kernel is another.
+pub fn wanted_with_passes(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings) -> bool {
+    unchecked(renderer, cache, settings, true).is_some()
 }
 
 /// Whether the kernel a frame of `settings` renders with draws the
@@ -85,27 +99,83 @@ pub fn wanted(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSetti
 /// The card may be lost on the way, which panics as any render's does; the
 /// next time knows it was tried.
 pub fn agrees(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings, draw: &dyn Fn(&mut Framebuffer, u32)) -> Result<(), String> {
-    let Some(kernel) = unchecked(renderer, cache, settings) else { return Ok(()) };
-    let card = renderer.gpu.info.name.trim();
-    match cache.known(kernel) {
+    settled(renderer, cache, settings, false, &|| {
+        let mut by_card = Framebuffer::new(WIDTH, HEIGHT);
+        renderer.render_pass(&mut by_card, settings, SAMPLES);
+        let mut by_processor = Framebuffer::new(WIDTH, HEIGHT);
+        draw(&mut by_processor, SAMPLES);
+        (apart(&by_card, &by_processor), brighter(&by_card, &by_processor))
+    })
+}
+
+/// [`agrees`] of a render that keeps `asked`'s passes: the small picture
+/// with them, each a picture held to the processor's as the picture itself
+/// is. `empty` makes the buffers they go into, and `draw` draws both on the
+/// processor.
+pub fn agrees_with_passes(
+    renderer: &GpuRenderer,
+    cache: &KernelCache,
+    settings: &FrameSettings,
+    asked: &Asked,
+    empty: &dyn Fn(usize, usize) -> AovBuffers,
+    draw: &dyn Fn(&mut Framebuffer, &mut AovBuffers, u32),
+) -> Result<(), String> {
+    settled(renderer, cache, settings, true, &|| {
+        let (mut by_card, mut cards) = (Framebuffer::new(WIDTH, HEIGHT), empty(WIDTH, HEIGHT));
+        let mut kept = KeptPixels::new().with_passes(asked.clone());
+        renderer.render_pass_kept(&mut kept, &mut by_card, settings, SAMPLES, true, false);
+        renderer.bring_passes(&kept, &mut by_card, &mut cards);
+        let (mut by_processor, mut processors) = (Framebuffer::new(WIDTH, HEIGHT), empty(WIDTH, HEIGHT));
+        draw(&mut by_processor, &mut processors, SAMPLES);
+        let whole = light(by_processor.pixels().iter().map(|p| p.mean()));
+        let (mut far, mut off) = (apart(&by_card, &by_processor), brighter(&by_card, &by_processor));
+        for (card, processor) in passes_of(&cards).iter().zip(passes_of(&processors)) {
+            far = far.max(pictures_apart(card, &processor));
+            // Of the whole picture's light: a pass may hold next to none.
+            off = off.max((light(card.iter().copied()) - light(processor.iter().copied())).abs() / whole.max(1e-9));
+        }
+        (far, off)
+    })
+}
+
+/// Each pass that is a picture: the light's, the direct light with nothing
+/// in its way and as it came, and the occlusion.
+fn passes_of(passes: &AovBuffers) -> Vec<Vec<Spectrum>> {
+    let each = |of: &dyn Fn(usize, usize) -> Spectrum| (0..passes.height).flat_map(|y| (0..passes.width).map(move |x| (x, y))).map(|(x, y)| of(x, y)).collect::<Vec<_>>();
+    let over = |sums: &[Spectrum], x: usize, y: usize| sums[y * passes.width + x] * (1.0 / passes.samples[y * passes.width + x].max(1) as f32);
+    let mut out: Vec<_> = (0..passes.passes.passes()).map(|i| each(&|x, y| passes.mean(i, x, y))).collect();
+    out.push(each(&|x, y| over(&passes.direct_unshadowed, x, y)));
+    out.push(each(&|x, y| over(&passes.direct_visible, x, y)));
+    out.push(each(&|x, y| Spectrum::splat(passes.mean_occlusion(x, y))));
+    out
+}
+
+/// What came of the kernel a frame of `settings` renders with, as `look`
+/// finds it (how much is apart, how much brighter) where it is not known.
+fn settled(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings, passes: bool, look: &dyn Fn() -> (f64, f64)) -> Result<(), String> {
+    let Some(kernel) = unchecked(renderer, cache, settings, passes) else { return Ok(()) };
+    let (card, stage) = (renderer.gpu.info.name.trim(), stage(passes));
+    match cache.known_of(kernel, stage) {
         Known::Right => return Ok(()),
         Known::Wrong => return Err(wrong(card)),
         Known::Untold(tries) if tries >= TRIES => return Err(format!("{card} failed on this scene before, and its driver is still the same")),
-        Known::Untold(tries) => cache.keep_known(kernel, Known::Untold(tries + 1)),
+        Known::Untold(tries) => cache.keep_known_of(kernel, stage, Known::Untold(tries + 1)),
     }
-    let mut by_card = Framebuffer::new(WIDTH, HEIGHT);
-    renderer.render_pass(&mut by_card, settings, SAMPLES);
-    let mut by_processor = Framebuffer::new(WIDTH, HEIGHT);
-    draw(&mut by_processor, SAMPLES);
-    let (apart, brighter) = (apart(&by_card, &by_processor), brighter(&by_card, &by_processor));
+    let (apart, brighter) = look();
     // No number is no answer either.
     if !(apart <= MOST_APART && brighter <= MOST_BRIGHTER) {
-        eprintln!("Tequila: {card} drew {:.1}% of a small picture otherwise than the processor, its light {:.1}% apart, by the kernel {}", 100.0 * apart, 100.0 * brighter, kernel.names());
-        cache.keep_known(kernel, Known::Wrong);
+        eprintln!(
+            "Tequila: {card} drew {:.1}% of a small picture{} otherwise than the processor, its light {:.1}% apart, by the kernel {}",
+            100.0 * apart,
+            if passes { " or its passes" } else { "" },
+            100.0 * brighter,
+            kernel.names()
+        );
+        cache.keep_known_of(kernel, stage, Known::Wrong);
         return Err(wrong(card));
     }
-    cache.keep_known(kernel, Known::Right);
-    renderer.gpu.kept.keep_right(kernel);
+    cache.keep_known_of(kernel, stage, Known::Right);
+    renderer.gpu.kept.keep_right(kernel, passes);
     Ok(())
 }
 
@@ -116,15 +186,27 @@ fn wrong(card: &str) -> String {
 /// How much more or less light `card`'s picture holds than `processor`'s, of
 /// the latter's.
 pub fn brighter(card: &Framebuffer, processor: &Framebuffer) -> f64 {
-    let light = |f: &Framebuffer| f.pixels().iter().map(|p| p.mean()).map(|c| (c.r + c.g + c.b) as f64).sum::<f64>();
-    let (card, processor) = (light(card), light(processor));
+    let (card, processor) = (light(card.pixels().iter().map(|p| p.mean())), light(processor.pixels().iter().map(|p| p.mean())));
     ((card - processor) / processor.max(1e-9)).abs()
+}
+
+fn light(picture: impl Iterator<Item = Spectrum>) -> f64 {
+    picture.map(|c| (c.r + c.g + c.b) as f64).sum()
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 0.02 + 0.05 * b.abs()
+}
+
+/// [`apart`] of two pictures of a pass.
+fn pictures_apart(card: &[Spectrum], processor: &[Spectrum]) -> f64 {
+    let far = card.iter().zip(processor).filter(|(c, p)| !(near(c.r, p.r) && near(c.g, p.g) && near(c.b, p.b))).count();
+    far as f64 / processor.len().max(1) as f64
 }
 
 /// The share of `card`'s pixels that are not `processor`'s: a channel or the
 /// coverage more than 0.02 and a twentieth apart, or no number.
 pub fn apart(card: &Framebuffer, processor: &Framebuffer) -> f64 {
-    let near = |a: f32, b: f32| (a - b).abs() <= 0.02 + 0.05 * b.abs();
     let far = card
         .pixels()
         .iter()
