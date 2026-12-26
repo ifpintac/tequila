@@ -328,9 +328,10 @@ fn tex_powf(x: f32, k: f32) -> f32 {
     return ldexp(r, i32(n));
 }
 
-// MipPyramid::sample: the level whose texels match the footprint `width`
-// (level_for), bilinear within it, blended with the next where the level is
-// between two.
+// MipPyramid::sample: the level whose texels match the share of the pixel's
+// footprint `width` one lookup averages (TextureCoords::lookup_width, the
+// share in the record's resolution; level_for), bilinear within it, blended
+// with the next where the level is between two.
 fn tex_pyramid_sample(pyramid: u32, u: f32, v: f32, width: f32, wrap: u32) -> vec3<f32> {
     let record = TEX_PYRAMIDS + 4u * pyramid;
     let first = texture_header[record];

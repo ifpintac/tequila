@@ -19,7 +19,8 @@
 //!   ln 2, high and low halves, for powf;
 //! - from [`PYRAMIDS`]: per pyramid [`PYRAMID_WORDS`] words, its first
 //!   level's record (a word index into the header), its level count, its
-//!   resolution (`max(width, height) as f32`, bits) and nought;
+//!   resolution (`max(width, height) as f32`, times the share of a pixel's
+//!   footprint one lookup averages, `LOOKUP_SHARE`; bits) and nought;
 //! - then per level [`LEVEL_WORDS`]: its first word in the texel buffer,
 //!   width, height, and its encoding with its stored channels above bit 8.
 //!
@@ -247,7 +248,7 @@ impl CardPictures {
             self.levels.push([offset, level.width as u32, level.height as u32, encoding | (level.stored_channels() as u32) << 8]);
         }
         let base = pyramid.base();
-        self.records.push([first, pyramid.levels() as u32, (base.width.max(base.height) as f32).to_bits()]);
+        self.records.push([first, pyramid.levels() as u32, (base.width.max(base.height) as f32 * tequila_texture::projection::LOOKUP_SHARE).to_bits()]);
         self.pyramids += 1;
         self.pyramids as u32 - 1
     }

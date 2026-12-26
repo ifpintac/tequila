@@ -196,6 +196,24 @@ impl Default for Mapping {
     }
 }
 
+/// How much of a pixel's footprint one lookup averages, by width; the
+/// pixel's samples average the rest.
+///
+/// A lookup used to average the whole footprint, and the samples then
+/// averaged those averages: every picture on a product was blurred twice, and
+/// softer than Cycles has it, which looks at single texels. Measured on a
+/// checkered product at 1280x720, by the RMS error at 4, 16, 64 and 256
+/// samples a pixel, in 255ths, against what 4,096 samples of single texels
+/// come to: 20.1, 11.3, 7.9 and 7.1 for the whole footprint, which never gets
+/// there; 19.3, 9.2, 4.1 and 2.1 for an eighth of it; 19.5, 9.3, 4.0 and 1.8
+/// for single texels. At an eighth nothing is lost that shows and nothing is
+/// noisier, and a map with thousands of texels to a pixel is still read from
+/// a level that fits the memory's cache.
+///
+/// A power of two, so a graphics card's copy of it, folded into a picture's
+/// resolution, picks the same level to the last bit.
+pub const LOOKUP_SHARE: f32 = 0.125;
+
 /// What a projection produced: coordinates, and how big the shading point's
 /// footprint is in them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -224,6 +242,12 @@ impl TextureCoords {
     #[inline]
     pub fn width(&self) -> f32 {
         self.width_u.max(self.width_v)
+    }
+
+    /// How wide one of the pixel's lookups is ([`LOOKUP_SHARE`]).
+    #[inline]
+    pub fn lookup_width(&self) -> f32 {
+        self.width() * LOOKUP_SHARE
     }
 
     /// How far from isotropic the footprint is. 1 is square; larger means one

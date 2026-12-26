@@ -470,6 +470,8 @@ Sample shutter time `t ∈ [shutter_open, shutter_close]` per camera ray (Sobol 
 
 Track ray differentials [Igehy 1999] from the camera through the first few bounces. Use the footprint to select MIP level and anisotropic filter width. After a diffuse bounce, ray differentials become meaningless; substitute a heuristic footprint based on path roughness and distance (this is what makes distant textured surfaces stop aliasing without over-blurring).
 
+As built, one lookup averages an eighth of its pixel's width (`projection::LOOKUP_SHARE`, which has the figures) and the pixel's samples the rest. Averaged over the whole pixel first, every picture was blurred twice and never came to the exact one; at an eighth it does, and is no noisier at any sample count.
+
 **"Sharper Texture Filtering"** (KeyShot's control) maps to: enable higher-order anisotropic filtering (up to 16×) and reduce the MIP bias by 0.5. Default off (cheaper, slightly softer); on for final renders.
 
 ---
