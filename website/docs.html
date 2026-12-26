@@ -62,25 +62,26 @@
         <a class="card" href="learn.html" style="display:block;margin-bottom:40px"><i class="icon" aria-hidden="true">&#xe233;</i><h3>New to Tequila? Start with Learn.</h3><p>Step-by-step lessons from your first render to scripting, a map of the window, and every feature with where to find it.</p><span class="more">Go to Learn<i class="icon" aria-hidden="true">&#xe04d;</i></span></a>
 
         <h2 id="start">Your first render</h2>
-        <p>When Tequila opens, a welcome card lists the same three steps. The start screen also has three sample scenes, the headphones, the perfume bottle and the palma P8 handheld, if you'd like to look around first.</p>
-        <figure><img src="assets/img/app-start.jpg" alt="Tequila's welcome card with its three steps, over the headphones sample rendering live" loading="lazy" data-zoom><figcaption>The welcome card, over the headphones sample.</figcaption></figure>
+        <p>Tequila opens on its start screen: a new project, your recent ones, and three sample scenes, the headphones, the perfume bottle and the palma P8 handheld, if you'd like to look around first. <strong>Help › Start screen</strong> brings it back.</p>
+        <figure><img src="assets/img/app-start.jpg" alt="Tequila's start screen, with New project, Open project, Import model, recent projects and the three samples" loading="lazy" data-zoom><figcaption>The start screen.</figcaption></figure>
         <ol class="steps">
           <li><strong>Bring in a model.</strong> Choose <strong>File › Import model…</strong>, or drop a file on the window: STEP, IGES, Rhino (<code>.3dm</code>), Blender (<code>.blend</code>), glTF, FBX, OBJ, STL, 3MF, PLY, USD (<code>.usdz</code> too), IFC, or a KeyShot scene. Tequila keeps the model's parts, names and colours.</li>
-          <li><strong>Dress it.</strong> Open the <strong>Library</strong> and drag a material onto any part. Drop it on a selection or a group to dress several at once. The Material tab beside it fine-tunes what you dropped.</li>
+          <li><strong>Dress it.</strong> Open the <strong>Library</strong> and drag a material onto any part. Drop it on a selection or a group to dress several at once. The Material tab, on the right, fine-tunes what you dropped.</li>
           <li><strong>Take the shot.</strong> Press <strong>Render</strong>, then choose the size, the quality and the file. The render window shows it as it finishes, and the queue keeps going while you work.</li>
         </ol>
         <figure><img src="assets/img/app-library.jpg" alt="The material library open beside the viewport" loading="lazy" data-zoom><figcaption>The Library: drag a ball onto a part.</figcaption></figure>
-        <p>For the light, pick an environment in the <strong>Environment</strong> tab, or a whole setup of lighting, camera and look in <strong>Studios</strong>. Then turn the environment until the highlights fall where you want them.</p>
+        <p>For the light, pick an environment in the <strong>Environment</strong> tab, or a whole setup of lighting, camera and look in the Library's <strong>Studios</strong> section. Then turn the environment until the highlights fall where you want them.</p>
 
         <h2 id="viewport">The viewport</h2>
-        <p>The viewport has four views. Switch between them with the buttons at its top left.</p>
+        <p>The viewport has four views. Switch between them with the buttons at its top right.</p>
         <ul>
-          <li><strong>Wireframe:</strong> the model's triangles, for checking a mesh.</li>
-          <li><strong>Solid:</strong> plain shading on the graphics card, for arranging parts quickly.</li>
+          <li><strong>Wireframe:</strong> every edge of the model, for checking a mesh.</li>
+          <li><strong>Solid:</strong> plain shading in the parts' own colours, for arranging parts quickly.</li>
           <li><strong>Material Preview:</strong> materials and lighting on the graphics card, instantly.</li>
           <li><strong>Rendered:</strong> the final picture, path traced and refining live. It's denoised as it goes, and pauses its denoising while you move the camera.</li>
         </ul>
-        <p><strong>Help › Navigation and shortcuts</strong> lists the mouse and keyboard controls.</p>
+        <p>Hold <strong>Shift</strong> and drag to select with a box: to the right for the parts wholly inside it, to the left for every part it touches.</p>
+        <p>Every mouse and keyboard control is in <a href="learn.html#shortcuts">the shortcut list</a>, and in Tequila under <strong>Help › Navigation and shortcuts</strong>.</p>
 
         <h2 id="renderers">Which renderer</h2>
         <p>New projects render with <strong>Cycles on the graphics card</strong>: Blender's production path tracer, on NVIDIA (CUDA and OptiX), AMD (HIP) and Apple (Metal) graphics. You can change it per project in the render settings. Tequila picks another renderer by itself when it has to:</p>
@@ -90,12 +91,13 @@
           <li>Render layers and render regions always come from Tequila's own renderer.</li>
         </ul>
         <p>Tequila's own renderer also does spectral rendering for gems and dispersive glass. Both renderers draw the same materials, lights and fibres, and their results are meant to look alike.</p>
-        <p>Tequila's own renderer can also make final renders on the graphics card: pick <strong>Tequila (graphics card) · experimental</strong> as the engine. It gives the same picture as on the processor, much sooner; anything the card can't make yet is rendered on the processor, and the job says why. <strong>Edit › Preferences… › Rendering</strong> chooses the processor and each graphics card, separately for the Rendered view and for final renders.</p>
+        <p>Tequila's own renderer also runs on the graphics card, for the Rendered view and for final renders: pick <strong>Tequila (graphics card) · experimental</strong> as the engine. It gives the same picture as on the processor, much sooner; anything the card can't make yet is rendered on the processor, and the job says why. <strong>Edit › Preferences… › Rendering</strong> chooses the processor and each graphics card, separately for the Rendered view and for final renders.</p>
 
         <h2 id="scripting">Scripting and AI apps</h2>
-        <h3>Connect an AI app</h3>
-        <p>The <strong>Connect an AI</strong> window sets up an AI app in one click: Claude, Cursor, VS Code (GitHub Copilot), Codex, Gemini CLI, Windsurf or LM Studio, or any other app that speaks MCP. Then ask it, in your own words, to set up materials, lighting and renders, to make a material from a description, or to write a plugin. Tequila's built-in Assistant does the same with the provider you choose, or with a local model.</p>
-        <figure><img src="assets/img/app-connect.jpg" alt="The Connect an AI window" loading="lazy" data-zoom></figure>
+        <h3>The Assistant, and your own AI apps</h3>
+        <p>Open the <strong>Assistant</strong> and ask, in your own words, for materials, lighting and renders, a material from a description, or a plugin. Choose who answers in the <strong>Connections</strong> window: sign in with Claude, ChatGPT or Gemini, add an API key, or use a model on your own computer.</p>
+        <p>It works the other way round too. At the foot of the same window, <strong>AI apps that can use Tequila</strong> connects Claude, Cursor, VS Code (GitHub Copilot), Codex, Gemini CLI, Windsurf, LM Studio or any other app that speaks MCP, so it can work in the Tequila you have open.</p>
+        <figure class="tall"><img src="assets/img/app-connect.jpg" alt="The Connections window, with Claude, ChatGPT and Gemini to sign in to, API keys, and models on this computer" loading="lazy" data-zoom><figcaption>The Connections window: who answers the Assistant.</figcaption></figure>
 
         <h3>Python</h3>
         <p>The <code>tequila</code> Python module drives Tequila from scripts: open a model, dress it and render it, with or without the window.</p>
@@ -109,7 +111,7 @@ with tequila.open('product.step') as fs:
         <h3>The command line</h3>
         <p><code>tequila-cli</code> renders projects and models without a window, for build servers and batch jobs:</p>
 <pre><code>tequila-cli -i product.tequila -o product.png -w 1920 -h 1080 -s 256 --engine cycles</code></pre>
-        <p><code>tequila-cli --help</code> lists everything, including <code>--wireframe</code> for line drawings and <code>--studio</code> to render a saved studio view.</p>
+        <p><code>tequila-cli --help</code> lists everything, including <code>--wireframe</code> for line drawings and <code>--studio</code> to render a saved Snapshot.</p>
 
         <h2 id="guides">Guides</h2>
         <div class="grid grid-3" style="margin-top:8px">
@@ -125,14 +127,14 @@ with tequila.open('product.step') as fs:
         </div>
 
         <h2 id="faq">Questions</h2>
-        <details class="faq"><summary>Is Tequila finished?</summary><p>It's in beta. Every main feature is in and it's ready for real work, client renders included, but it's still changing quickly and has some rough edges. Updates come often, and <strong>Help › Check for updates</strong> installs them. The <a href="roadmap.html#stage">Roadmap</a> says what's left before it's called stable.</p></details>
+        <details class="faq"><summary>Is Tequila finished?</summary><p>It's in beta. Every main feature is in and it's ready for real work, client renders included, but it's still changing quickly and has some rough edges. Updates come often, and <strong>Help › Check for updates</strong> brings them. The <a href="roadmap.html#stage">Roadmap</a> says what's left before it's called stable.</p></details>
         <details class="faq"><summary>Is it really free?</summary><p>Yes. Tequila is open source under the Apache License 2.0: free to use for any work, commercial included, with no account and no licence key.</p></details>
         <details class="faq"><summary>Do I need a graphics card?</summary><p>No. With an NVIDIA or AMD card (or a Mac with Apple silicon), Cycles renders on it, which is much faster. Without one, Tequila renders on the processor.</p></details>
         <details class="faq"><summary>Is it a copy of KeyShot?</summary><p>No. Tequila follows the same kind of workflow as commercial product renderers, and it can open KeyShot scenes, but it's written independently from published rendering science. It isn't affiliated with Luxion, the makers of KeyShot.</p></details>
-        <details class="faq"><summary>Does it do animation?</summary><p>Turntables, yes: the Studio tab makes one, and spin viewers and web pages go round the product too. Exploded views, fly-throughs and motion blur are on the <a href="roadmap.html">Roadmap</a>.</p></details>
+        <details class="faq"><summary>Does it do animation?</summary><p>Exploded views and turntables, yes: the Snapshots tab makes both, and renders them as numbered images for any video editor. Spin viewers and web pages go round the product too. Camera fly-throughs and motion blur are on the <a href="roadmap.html">Roadmap</a>.</p></details>
         <details class="faq"><summary>Why does my computer warn me when I open it?</summary><p>Because it isn't signed with a paid certificate yet. The <a href="download.html">Download page</a> shows the two clicks that get past the warning on Windows and on a Mac.</p></details>
-        <details class="faq"><summary>How do I update?</summary><p><strong>Help › Check for updates</strong> installs the newest version and keeps your materials, plugins and settings. Tequila also checks once a day when it starts, which you can turn off in the same window.</p></details>
-        <details class="faq"><summary>Is there a portable version, with nothing to install?</summary><p>Yes, for Windows, in the releases after 2026.11.06.0224: <code>Tequila-Portable-&lt;version&gt;-windows.zip</code> on the <a href="download.html">Download page</a>. Extract it anywhere you can write to, a USB drive or your Documents but not Program Files, and open <code>Tequila.exe</code>; it needs no administrator rights. The <code>portable.txt</code> file beside it makes it keep your settings, library materials, plugins, studio presets, recent projects, caches and crash reports in the <code>data</code> folder beside it, not in the computer's user folders, and <strong>Help › About Tequila</strong> says so. Renders and projects still go where you save them. To update, <strong>Help › Check for updates</strong> downloads the newer zip into the folder: close Tequila and extract it over the same folder. The <code>data</code> folder isn't in the zip, so your things stay. Live Link from Blender and Send to Tequila from SolidWorks look for an installed Tequila, so they don't find a portable one; the ZBrush bridge asks where Tequila is, and works with either.</p></details>
+        <details class="faq"><summary>How do I update?</summary><p><strong>Help › Check for updates</strong> fetches the newest version and keeps your materials, plugins and settings. On Windows it installs it for you; on a Mac it opens the disk image, to drag into Applications; on Linux and the portable version it shows you the download. Tequila also checks once a day when it starts, which you can turn off in the same window.</p></details>
+        <details class="faq"><summary>Is there a portable version, with nothing to install?</summary><p>Yes, for Windows: <code>Tequila-Portable-&lt;version&gt;-windows.zip</code> on the <a href="download.html">Download page</a>. Extract it anywhere you can write to, a USB drive or your Documents but not Program Files, and open <code>Tequila.exe</code>; it needs no administrator rights. The <code>portable.txt</code> file beside it makes it keep your settings, library materials, plugins, studio presets, recent projects, caches and crash reports in the <code>data</code> folder beside it, not in the computer's user folders, and <strong>Help › About Tequila</strong> says so. Renders and projects still go where you save them. To update, <strong>Help › Check for updates</strong> downloads the newer zip into the folder: close Tequila and extract it over the same folder. The <code>data</code> folder isn't in the zip, so your things stay. Live Link from Blender and Send to Tequila from SolidWorks look for an installed Tequila, so they don't find a portable one; the ZBrush bridge asks where Tequila is, and works with either.</p></details>
         <details class="faq"><summary>Where do I get help or report a bug?</summary><p>Ask on the <a href="https://discord.gg/Na5T2qgQBX">Discord</a>, or open a <a href="https://github.com/ifpintac/tequila/issues">GitHub issue</a>. If Tequila closes unexpectedly, the next launch shows a crash report with a <strong>Copy for Discord</strong> button.</p></details>
 
         <div class="discord-note">

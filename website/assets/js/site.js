@@ -220,6 +220,75 @@
     box.classList.add('open');
   });
 
+  // ---------- Taken apart ----------
+
+  // An exploded view's frames under a slider. The still in the page is the
+  // last frame; the others are fetched when the picture comes near, and it
+  // plays through once, unless the visitor prefers less motion.
+  document.querySelectorAll('[data-apart]').forEach(function (view) {
+    var img = view.querySelector('img');
+    var bar = view.querySelector('.apart-bar');
+    var slider = view.querySelector('input[type="range"]');
+    var folder = view.getAttribute('data-apart');
+    var last = parseInt(view.getAttribute('data-frames'), 10) - 1;
+    if (!img || !bar || !slider || !(last > 0)) return;
+    var frames = [], loading = null, playing = 0, touched = false;
+    bar.hidden = false;
+
+    function load() {
+      if (loading) return loading;
+      var waits = [];
+      for (var i = 0; i <= last; i++) {
+        var frame = new Image();
+        frame.src = folder + (i < 10 ? '0' : '') + i + '.jpg';
+        frames.push(frame);
+        waits.push(frame.decode ? frame.decode().catch(function () {}) : Promise.resolve());
+      }
+      loading = Promise.all(waits);
+      return loading;
+    }
+    function show(i) {
+      load();
+      if (frames[i]) img.src = frames[i].src;
+    }
+    slider.addEventListener('input', function () {
+      touched = true;
+      cancelAnimationFrame(playing);
+      show(parseInt(slider.value, 10));
+    });
+    slider.addEventListener('focus', load);
+    slider.addEventListener('pointerenter', load);
+
+    var still = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var saving = navigator.connection && navigator.connection.saveData;
+    if (still || saving || !('IntersectionObserver' in window)) return;
+    function play() {
+      if (touched) return;
+      var start = null, seconds = 1.8;
+      playing = requestAnimationFrame(function step(now) {
+        if (touched) return;
+        if (start === null) start = now;
+        var t = Math.min((now - start) / 1000 / seconds, 1);
+        var i = Math.round(t * last);
+        slider.value = i;
+        show(i);
+        if (t < 1) playing = requestAnimationFrame(step);
+      });
+    }
+    var near = new IntersectionObserver(function (entries) {
+      if (!entries[0].isIntersecting) return;
+      near.disconnect();
+      load();
+    }, { rootMargin: '600px 0px' });
+    near.observe(view);
+    var inView = new IntersectionObserver(function (entries) {
+      if (!entries[0].isIntersecting) return;
+      inView.disconnect();
+      load().then(play);
+    }, { threshold: 0.6 });
+    inView.observe(view);
+  });
+
   // ---------- Feature finder ----------
 
   // The Learn page's table of every feature: narrowed as you type, and by
@@ -316,6 +385,13 @@
   // Pictures for the releases the website has them for, by the section
   // heading they go under. Later releases can carry their own in the notes.
   var ART = {
+    'v2026.12.26.0556': {
+      'New': ['assets/img/palma-exploded.jpg', 'Exploded view on the palma P8 sample, along Z: the shells, the battery, the board and the screen, in order.'],
+      'Faster': ['assets/img/app-main.jpg', 'Edits in the Rendered view change only the part concerned, and the picture stays.']
+    },
+    'v2026.12.19.1813': {
+      'New': ['assets/img/app-box-select.jpg', 'Left to right, a solid blue box takes the parts wholly inside it; right to left, a dashed green box takes every part it touches.']
+    },
     'v2026.12.07.0051': {
       'New': ['assets/img/move-material.jpg', 'Move material… on the headphones sample: drag on the part to slide the wood grain, the square sizes it and the circle turns it.'],
       'Better pictures': ['assets/img/hero-drone.jpg', 'An FPV drone in Gel Studio: CAD surfaces at Detail 60, scratched standoffs and a dusty battery strap from the new wear materials, and a floor that takes light from the product.']
@@ -343,7 +419,7 @@
     'v2026.10.30.1120': {
       'Studio presets': ['assets/img/soft-studio.jpg', 'The headphones in Soft Studio, the preset that comes with Tequila.'],
       'Turntables': ['assets/img/turntable.jpg', 'Six frames of a turntable.'],
-      'AI': ['assets/img/app-connect.jpg', 'Connect an AI: the AI apps on this computer, one click each.']
+      'AI': ['assets/img/app-connect.jpg', 'The Connections window: the AI you use in Tequila, and at the foot the AI apps that can work in it.']
     },
     'v2026.10.20.1656': {
       'Auto Materials 3.0': ['assets/img/materials-sheet.jpg', 'Materials from the library.']

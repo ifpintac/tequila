@@ -72,17 +72,18 @@
         <h2 id="graph">1. Build materials from nodes</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe1dc;</i>Material tab › Edit graph…</span></p>
         <p>Every material can also be a node graph: textures, patterns, maths and colour feeding the material's settings. Select a part and press <strong>Edit graph…</strong> on the Material tab. The graph opens in a window of its own, which you can put on a second screen; it reopens where you left it.</p>
-        <figure><img src="assets/img/app-graph.jpg" alt="The material graph window with texture nodes feeding a Surface node" loading="lazy" data-zoom><figcaption>The graph window: the nodes, the Surface node they feed, and a live preview at the right.</figcaption></figure>
+        <figure><img src="assets/img/app-graph.jpg" alt="The material graph window with texture nodes feeding a Surface node" loading="lazy" data-zoom><figcaption>The graph window: the browser on the left, the nodes, and the Surface node they feed.</figcaption></figure>
         <ul>
           <li><strong>The Surface node</strong> is the material. Its inputs are the material's settings; wire anything into them.</li>
-          <li><strong>Add a node</strong> with <kbd>Shift</kbd>+<kbd>A</kbd> or <kbd>Tab</kbd>, right-click › <strong>Add…</strong>, or by dropping a wire on empty canvas (then only nodes that fit the wire are offered). Type to search: "multiply" finds the multiply operation of Math, Vector Math and Mix.</li>
-          <li><strong>The families:</strong> Input, Texture, Pattern (the 17 patterns, plus FDM Layer Lines for 3D prints), Color, Converter, Vector, Surface and Layout.</li>
+          <li><strong>Add a node</strong> with <kbd>Shift</kbd>+<kbd>A</kbd> or <kbd>Tab</kbd>, the <strong>+ Add</strong> button, a right-click on empty canvas, or by dropping a wire on empty canvas (then only nodes that fit the wire are offered). Type to search: "multiply" finds the multiply operation of Math, Vector Math and Mix.</li>
+          <li><strong>The families:</strong> Input, Texture, Pattern (the 22 patterns, plus some 20 ready-made ones such as Knurl, Tread plate, Hammered, Terrazzo, Herringbone and FDM Layer Lines for 3D prints), Color, Converter, Vector, Surface and Layout.</li>
           <li><strong>Surface nodes</strong> do more than colour: <strong>Curvature</strong> for worn edges, <strong>Occlusion</strong> for dirt in crevices, <strong>Bubbles</strong> inside glass and liquid, <strong>Fuzz</strong> for grown fibres, and <strong>Shader</strong>, <strong>Mix Shader</strong> and <strong>Add Shader</strong> to layer whole materials.</li>
+          <li><strong>Ready-made setups:</strong> the <strong>Browser</strong> down the left (<kbd>T</kbd>) has whole groups to drop in: worn edges, dirt in the creases, a random colour per part, a picture without visible repeats. Library materials come in from there too.</li>
           <li><strong>Wires:</strong> drag from a socket; drag off a connected input to pick its wire up; <kbd>Ctrl</kbd>+right-drag cuts wires; drop a node on a wire to put it in between.</li>
           <li><strong>Look at one node</strong> with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click (or <strong>Solo</strong> in the sidebar): the viewport shows only its output on the model. Click again for its next output; <strong>End solo</strong> stops.</li>
           <li><strong>Keep it tidy:</strong> <kbd>Ctrl</kbd>+<kbd>J</kbd> wraps nodes in a frame, <kbd>M</kbd> mutes, <kbd>H</kbd> collapses, <strong>Tidy</strong> lays everything out in columns, <kbd>Home</kbd> fits it in view.</li>
         </ul>
-        <div class="tip"><p><strong>Good to know.</strong> The graph only offers pictures already in the project. To use a new one, put it on a setting with the Material tab's <strong>Image…</strong> first; then any Image node can switch to it. An edit that would make a loop, or join sockets of different kinds, is refused with a note saying why.</p></div>
+        <div class="tip"><p><strong>Good to know.</strong> An Image node only offers pictures already in the project. To use a new one, put it on a setting with the Material tab's <strong>Image…</strong> first; then the node can switch to it. An edit that would make a loop, or join sockets of different kinds, is refused with a note saying why.</p></div>
 
         <h2 id="uv">2. Lay out UVs</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe301;</i>View › UV editor</span></p>
@@ -109,20 +110,21 @@
         <div class="tip"><p><strong>Tip.</strong> Studio presets can carry rules too. Applying one offers <strong>Dress it with the studio's materials</strong>, so a house style lights <em>and</em> dresses a new product.</p></div>
 
         <h2 id="configurator">4. Configurators, presentations and the web</h2>
-        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe068;</i>Studios tab › Configurator</span></p>
-        <p>A configurator turns colourways, alternative parts and saved shots into the choices a customer makes. You need at least one of: a set of material variants (<a href="learn-intermediate.html#colourways">Colourways</a>), two <strong>Model sets</strong>, or two Studios.</p>
+        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe068;</i>Snapshots tab › Configurator</span></p>
+        <p>A configurator turns colourways, alternative parts and saved shots into the choices a customer makes. You need at least one of: a set of material variants (<a href="learn-intermediate.html#colourways">Colourways</a>), two <strong>Model sets</strong>, or two Snapshots.</p>
         <ul>
-          <li><strong>Model sets</strong> are which parts show: a version with the handle and one without. On the Studios tab, select the parts and press <strong>+ Set from selection</strong>; Tick <strong>Always</strong> on a set that should show whichever set is chosen, such as the body every version shares.</li>
+          <li><strong>Model sets</strong> are which parts show: a version with the handle and one without. Select the parts and, on the Snapshots tab under <strong>Model sets</strong>, press <strong>+ Set from selection</strong>. Tick <strong>Always</strong> on a set that should show whichever set is chosen, such as the body every version shares.</li>
         </ul>
         <ol class="steps">
-          <li><strong>Press Build a configurator</strong> at the bottom of the Studios tab (or choose <strong>Workspace › Configurator</strong>).</li>
-          <li><strong>Options:</strong> each option is variants, model sets or Studios, shown as <strong>Swatches</strong>, <strong>Buttons</strong> or a <strong>List</strong>. Name the choices and set their swatch colours.</li>
+          <li><strong>Press Build a configurator</strong> at the bottom of the Snapshots tab (or choose <strong>Workspace › Configurator</strong>).</li>
+          <li><strong>Options:</strong> each option is variants, model sets or Snapshots, shown as <strong>Swatches</strong>, <strong>Buttons</strong> or a <strong>List</strong>. Name the choices and set their swatch colours.</li>
           <li><strong>Rules:</strong> "when this choice, rule out or require that one". It counts how many combinations remain valid.</li>
           <li><strong>Layout:</strong> a title, a subtitle, and the picker on the left, right or bottom.</li>
           <li><strong>Try it:</strong> the live picker. From here, <strong>Present full screen</strong>, <strong>Render all N…</strong> (one picture per valid combination) or <strong>Export for the web…</strong>.</li>
         </ol>
+        <figure><img src="assets/img/app-configurator.jpg" alt="The Configurator section of the Snapshots tab, with six colours for a drone's frame" loading="lazy" data-zoom><figcaption>One option, six frame colours, shown as swatches.</figcaption></figure>
         <figure><img src="assets/img/app-present.jpg" alt="Presentation mode: the product full screen with the configurator's picker" loading="lazy" data-zoom><figcaption><strong>Workspace › Present</strong> (<kbd>F5</kbd>): rendered, full screen, with the picker. <kbd>Esc</kbd> leaves.</figcaption></figure>
-        <p><strong>File › Export for the web…</strong> writes a folder with a page that opens in any browser and loads nothing from anywhere: <strong>Live 3D</strong>, <strong>Photos of every combination</strong>, or both. The <a href="features.html#sharing">Features page</a> has a live one to try.</p>
+        <p><strong>File › Export › For the web…</strong> writes a folder with a page that opens in any browser and loads nothing from anywhere: <strong>Live 3D</strong>, <strong>Photos of every combination</strong>, or both. The <a href="features.html#sharing">Features page</a> has a live one to try.</p>
 
         <h2 id="passes">5. Passes, layers and relighting</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe0f9;</i>Render window</span></p>
@@ -139,29 +141,31 @@
         <p>The <strong>Lighting</strong> tab decides how light travels, which is what you trade against speed.</p>
         <ul>
           <li><strong>Performance</strong> drops shadows and bounced light while you set up; <strong>Basic</strong> is direct light and shadows; <strong>Product</strong> (the default) adds bounced light; <strong>Interior</strong> is for spaces lit through openings; <strong>Jewelry</strong> follows light deep through gems and cut glass, with caustics.</li>
-          <li><strong>Transport</strong> sets it all by hand: <strong>Ray bounces</strong>, <strong>Transmission bounces</strong> (counted apart, so glass gets enough without slowing everything), global illumination, shadows, and <strong>Caustics</strong>: Off, Photons, or Manifold (for lamps). Changing any of these switches to Custom.</li>
+          <li><strong>Settings</strong> sets it all by hand: <strong>Ray bounces</strong>, <strong>Transmission bounces</strong> (counted apart, so glass gets enough without slowing everything), global illumination, shadows, and <strong>Caustics</strong>: Off, Photons, or Manifold (for lamps). Changing any of these switches to Custom.</li>
           <li>Caustics need solid glass: Glass (Solid), Liquid or Gem. A thin pane passes light straight through.</li>
         </ul>
         <figure><img src="assets/img/app-lighting.jpg" alt="The Lighting tab with its quality presets" loading="lazy" data-zoom><figcaption>The Lighting tab. The bars show how fast each preset renders.</figcaption></figure>
         <p><strong>Which renderer:</strong> new projects render with <strong>Cycles (graphics card)</strong>. Tequila's own renderer also does spectral rendering, so gems and dispersive glass split light into colours; the Render window's <strong>Spectral</strong> setting decides when.</p>
-        <p><strong>Tequila on the graphics card:</strong> pick <strong>Tequila (graphics card) · experimental</strong> as the Render window's engine, and final renders use your graphics card, with the same picture Tequila makes on the processor and much sooner. Anything the card can't make yet is rendered on the processor, and the job says why. The Rendered view still draws on the processor for now, and the first render on a computer takes a little longer while the card gets ready.</p>
+        <p><strong>Tequila on the graphics card:</strong> pick <strong>Tequila (graphics card) · experimental</strong> as the engine, and both the Rendered view and final renders use your graphics card, with the same picture Tequila makes on the processor and much sooner. Anything the card can't make yet is rendered on the processor, and the job says why. The first render on a computer takes a little longer while the card gets ready.</p>
         <p><strong>Which devices:</strong> <strong>Edit › Preferences… › Rendering</strong> picks the processor and each graphics card, separately for the Rendered view and for final renders.</p>
 
         <h2 id="visibility">7. Ray visibility and cutaways</h2>
-        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe065;</i>Scene tab › Visible to · Add › Cutaway</span></p>
+        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe065;</i>Scene tab › Visible to · + Add › Cutaway</span></p>
         <ul>
-          <li><strong>Visible to:</strong> select a part, and choose which rays see it: <strong>Camera</strong>, <strong>Reflections</strong>, <strong>Light it bounces</strong>, <strong>Through glass</strong>, <strong>Casts shadows</strong>. A card the camera can't see but reflections can is a hidden reflector, as in a real studio. <strong>Holdout</strong> cuts a part out of the picture for compositing.</li>
+          <li><strong>Visible to:</strong> select a part, and choose which rays see it: <strong>Camera</strong>, <strong>Reflections</strong>, <strong>Light it bounces</strong>, <strong>Through glass</strong>, <strong>Casts shadows</strong>. A card the camera can't see but reflections can is a hidden reflector, as in a real studio. <strong>Shadow catcher</strong> leaves only the shadows that fall on a part, and <strong>Holdout</strong> cuts it out of the picture, both for compositing.</li>
           <li><strong>Light linking:</strong> select a scene light; <strong>Light linking</strong> and <strong>Shadow linking</strong> choose which parts it lights and which cast its shadow.</li>
-          <li><strong>Cutaways:</strong> <strong>Add › Cutaway</strong> (Plane, Box, Sphere or Cylinder) cuts the model open to show what's inside. Move it with the gizmo; select it and its settings are on the Material tab, including <strong>Cut face</strong>: the part's own material or a flat colour.</li>
+          <li><strong>Cutaways:</strong> <strong>+ Add › Cutaway</strong> (Plane, Box, Sphere or Cylinder) cuts the model open to show what's inside. Move it with the gizmo; select it and its settings are on the Material tab, including <strong>Cut face</strong>: the part's own material or a flat colour.</li>
         </ul>
 
         <h2 id="assemblies">8. Big CAD assemblies</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe065;</i>Scene tab</span></p>
+        <p>Models with thousands of parts stay quick to work on: hiding, deleting, repainting or undoing changes only the part concerned, and the render keeps going.</p>
         <ul>
+          <li><strong>Pick out what you need:</strong> <kbd>Shift</kbd>+drag selects with a box, <kbd>/</kbd> isolates the selection, and <kbd>Alt</kbd>+<kbd>H</kbd> shows everything again.</li>
           <li><strong>Tessellation:</strong> right-click a CAD model › <strong>Tessellation</strong>: Draft, Medium, High or Ultra, for how finely curved surfaces are divided. <strong>Detail and exact numbers…</strong> opens a <strong>Detail</strong> slider from 0 to 100 that runs between the presets and past them, with a rough triangle count before you apply it. The Import window has the same slider, so you can choose before a big file is read.</li>
           <li><strong>Improve model…</strong> re-divides CAD surfaces, subdivides meshes, and re-shades them smooth with an angle above which edges stay sharp.</li>
           <li><strong>A new version from CAD:</strong> <strong>File › Reload model from file</strong>, or right-click › <strong>Update from another file…</strong>. Materials, labels and names are kept, parts are matched by name, new parts are added, and parts no longer there are hidden. The <strong>Model updated</strong> window lists both and can delete the hidden ones.</li>
-          <li><strong>Metadata:</strong> the <strong>Metadata</strong> section shows each part's fields from the CAD file. Click a field's magnifier to select every part with that value, add your own fields, or <strong>Export CSV</strong> for a parts list.</li>
+          <li><strong>Part details:</strong> the <strong>Details</strong> section shows each part's fields from the CAD file. Click a field's magnifier to select every part with that value, add your own fields, or <strong>Export CSV</strong> for a parts list.</li>
           <li><strong>Layers:</strong> CAD files with layers show a <strong>Layers</strong> section to hide or select them.</li>
         </ul>
         <div class="tip"><p><strong>Tip.</strong> A part renamed in CAD looks like one part removed and another added. Rename it in Tequila too, or re-dress it, after an update.</p></div>
@@ -196,7 +200,7 @@ tequila-cli -i product.tequila --all-studios -o "shots {view}.png"
 tequila-cli -i product.tequila --export-web site --photos</code></pre>
         <p><code>tequila-cli --help</code> lists everything: wireframes, studio presets, every configuration, glTF, USD and spin viewers.</p>
         <h3>AI apps</h3>
-        <p>The same channel is how AI apps drive Tequila over MCP. <strong>Connect an AI</strong> sets them up; the <strong>Scripting</strong> tab's <strong>Copy instructions for an AI assistant</strong> gives any other one what it needs.</p>
+        <p>The same channel is how AI apps drive Tequila over MCP. In the Assistant's <strong>Connections…</strong> window, <strong>AI apps that can use Tequila</strong> sets them up; the <strong>Scripting</strong> tab's <strong>Copy instructions for an AI</strong> gives any other one what it needs.</p>
         <p>The <a href="https://github.com/ifpintac/tequila/blob/main/docs/SCRIPTING.md">scripting guide</a> and the <a href="https://github.com/ifpintac/tequila/blob/main/docs/scripting-api.md">command reference</a> have the rest.</p>
 
         <h2 id="plugins">12. Plugins</h2>

@@ -52,7 +52,7 @@
         <a class="button button-primary" href="download.html" data-download><i class="icon" aria-hidden="true">&#xe0b6;</i><span data-label>Download Tequila</span></a>
         <a class="button button-quiet" href="features.html">See what it does <i class="icon" aria-hidden="true">&#xe04d;</i></a>
       </div>
-      <p class="hero-note">Version <span data-version>2026.12.07.0051</span> · <a href="roadmap.html#stage">Beta</a> · Free · Apache-2.0 · <a href="whats-new.html">What's new</a> · <a class="discord-link" href="https://discord.gg/Na5T2qgQBX"><i class="icon" aria-hidden="true">&#xe411;</i>Join the Discord</a></p>
+      <p class="hero-note">Version <span data-version>2026.12.26.0556</span> · <a href="roadmap.html#stage">Beta</a> · Free · Apache-2.0 · <a href="whats-new.html">What's new</a> · <a class="discord-link" href="https://discord.gg/Na5T2qgQBX"><i class="icon" aria-hidden="true">&#xe411;</i>Join the Discord</a></p>
     </div>
   </div>
 </section>
@@ -60,7 +60,7 @@
 <section class="section-tight">
   <div class="wrap">
     <div class="engines">
-      <span><i class="icon" aria-hidden="true">&#xe0ad;</i>Cycles on NVIDIA and AMD graphics cards</span>
+      <span><i class="icon" aria-hidden="true">&#xe0ad;</i>Cycles on NVIDIA, AMD and Apple graphics</span>
       <span><i class="icon" aria-hidden="true">&#xe044;</i>Tequila's own path tracer</span>
       <span><i class="icon" aria-hidden="true">&#xe416;</i>Denoised as it renders</span>
       <span><i class="icon" aria-hidden="true">&#xe120;</i>Windows, Mac and Linux</span>
@@ -74,7 +74,7 @@
   <div class="wrap">
 
     <div class="feature reveal">
-      <div class="feature-media"><img src="assets/img/app-main.jpg" alt="Tequila's main window with the headphones rendering live in the viewport" width="1600" height="1000" loading="lazy" data-zoom></div>
+      <div class="feature-media"><img src="assets/img/app-main.jpg" alt="Tequila's main window: an orange FPV drone rendering live in the viewport, its parts listed beside it" width="1600" height="1000" loading="lazy" data-zoom></div>
       <div class="feature-text">
         <span class="kicker">From CAD file to picture</span>
         <h2>The viewport is the render.</h2>
@@ -133,20 +133,41 @@
     </div>
 
     <div class="feature flip reveal">
-      <div class="feature-media"><img src="assets/img/app-uv.jpg" alt="Tequila's UV editor with a part laid out flat in islands" width="1600" height="1000" loading="lazy" data-zoom></div>
+      <div class="feature-media">
+        <figure class="apart" data-apart="assets/img/explode/" data-frames="15">
+          <img src="assets/img/explode/14.jpg" alt="The palma P8 handheld taken apart in a line: back shell, battery, circuit board, front shell and screen, over a dark mirror floor" width="1200" height="675" loading="lazy">
+          <div class="apart-bar" hidden><label for="apart-home">Together</label><input id="apart-home" type="range" min="0" max="14" value="14" step="1" aria-label="How far apart the parts are"><span aria-hidden="true">Apart</span></div>
+        </figure>
+      </div>
       <div class="feature-text">
         <span class="kicker">New in this version</span>
-        <h2>A real UV editor.</h2>
-        <p>Unwrap a part in a click, then put labels and textures exactly where they print. Every change is one undo step, and every tool works from scripts too.</p>
+        <h2>Take it apart.</h2>
+        <p>An exploded view in one click: the parts slide outward, or along one axis, as far as you choose. Drag the slider to try it.</p>
         <ul class="ticks">
-          <li>Snapping, rulers, guides, layers and a measure tool</li>
-          <li>Move, cut, stitch, pin, relax, straighten and pack islands</li>
-          <li>Symmetry, texel density and a checker right on the part</li>
+          <li>Slide the product apart and together in the live view</li>
+          <li>Render the whole move as numbered frames</li>
+          <li>Every part goes back exactly where it was</li>
         </ul>
       </div>
     </div>
 
     <div class="feature reveal">
+      <div class="feature-media"><img src="assets/img/app-box-select.jpg" alt="The drone twice: a solid blue box over one motor, labelled Parts wholly inside, and a dashed green box over half of the drone, labelled Parts it touches" width="1600" height="625" loading="lazy" data-zoom></div>
+      <div class="feature-text">
+        <span class="kicker">Big assemblies</span>
+        <h2>Thousands of parts, no waiting.</h2>
+        <p>Hide, delete, repaint or undo, and only the part concerned changes in the render. Select the way CAD programs do: a box to the right takes what is wholly inside, a box to the left takes whatever it touches.</p>
+      </div>
+    </div>
+
+    <div class="stats reveal">
+      <div class="stat"><strong>0.1 s</strong><p>to hide or delete a part in a 2,000-part assembly, down from 3.4 s</p></div>
+      <div class="stat"><strong>Half the time</strong><p>to import a large STEP file, with exactly the same result</p></div>
+      <div class="stat"><strong>28 to 35</strong><p>pictures a second as you turn the Rendered view on an RTX 4070 laptop, up from 18 to 21</p></div>
+      <p class="stats-note">Version 2026.12.26.0556 against the one before it. The first is on an Apple M3 Max.</p>
+    </div>
+
+    <div class="feature flip reveal">
       <div class="feature-media"><img src="assets/img/fibres.jpg" alt="Close-up of a tennis ball rendered with real fibres" width="1600" height="1000" loading="lazy" data-zoom></div>
       <div class="feature-text">
         <span class="kicker">The hard stuff</span>
@@ -161,24 +182,15 @@
       </div>
     </div>
 
-    <div class="feature flip reveal">
-      <div class="feature-media" style="background:#fff"><img src="assets/img/wireframe.jpg" alt="A line drawing of the headphones made by Render wireframe" width="1600" height="960" loading="lazy" data-zoom></div>
-      <div class="feature-text">
-        <span class="kicker">Drawings</span>
-        <h2>Line drawings in a second.</h2>
-        <p><strong>Render wireframe</strong> draws the model's edges at any size, with no ray tracing: every triangle, or just the parts' own edges and outline for a clean drawing. Hidden lines faint or gone, any line width, dark or paper colours.</p>
-      </div>
-    </div>
-
     <div class="feature reveal">
-      <div class="feature-media"><img src="assets/img/app-connect.jpg" alt="The Connect an AI window, listing AI apps that can drive Tequila" width="1600" height="1000" loading="lazy" data-zoom></div>
+      <div class="feature-media"><img src="assets/img/app-assistant.jpg" alt="The Assistant beside the palma P8 handheld, asking What should we make?" width="1600" height="1000" loading="lazy" data-zoom></div>
       <div class="feature-text">
         <span class="kicker">Automation</span>
-        <h2>Script it, or let an AI app drive it.</h2>
-        <p>Connect an AI app in one click and ask it to set up materials, lighting and renders, make a material from a description, or write you a plugin. Or write the Python yourself.</p>
+        <h2>Ask for it, or script it.</h2>
+        <p>Tell the Assistant what you want: a material from a description, a lighting setup, a batch of renders, even a plugin. It works through your own Claude, ChatGPT or Gemini, and every step can be undone. Or write the Python yourself.</p>
         <ul class="ticks">
-          <li>Works with any app that speaks MCP</li>
-          <li>A built-in Assistant for the AI provider you choose, or a local model</li>
+          <li>An API key, or a model running on your own computer, works too</li>
+          <li>Claude, Cursor, VS Code and any app that speaks MCP can work in Tequila</li>
           <li>Python scripting, plugins and a command-line renderer</li>
         </ul>
       </div>
@@ -193,7 +205,11 @@
       <h2>Everything else a product shot needs.</h2>
     </div>
     <div class="grid">
-      <div class="card"><i class="icon" aria-hidden="true">&#xe52d;</i><h3>Layers and passes</h3><p>Render layers, Cryptomatte and every pass for compositing, in EXR, PNG or JPEG.</p></div>
+      <a class="card" href="features.html#uv"><i class="icon" aria-hidden="true">&#xe0ec;</i><h3>A real UV editor</h3><p>Unwrap a part in a click, and put labels exactly where they print.</p></a>
+      <a class="card" href="features.html#rendering"><i class="icon" aria-hidden="true">&#xe1f8;</i><h3>Line drawings</h3><p>The model's edges at any size, in a second or two, with no ray tracing.</p></a>
+      <a class="card" href="features.html#animation"><i class="icon" aria-hidden="true">&#xe2e9;</i><h3>Turntables</h3><p>The product turning, as frames or as a spin viewer for the web.</p></a>
+      <a class="card" href="learn.html"><i class="icon" aria-hidden="true">&#xe233;</i><h3>Lessons for all of it</h3><p>Step by step, from your first render to plugins, and a finder for every feature.</p></a>
+      <div class="card"><i class="icon" aria-hidden="true">&#xe52d;</i><h3>Layers and passes</h3><p>Render layers, Cryptomatte and every pass for compositing, in EXR or Photoshop files.</p></div>
       <div class="card"><i class="icon" aria-hidden="true">&#xe2cf;</i><h3>Every configuration</h3><p>Colourways, variants and a configurator, rendered in one batch.</p></div>
       <div class="card"><i class="icon" aria-hidden="true">&#xe128;</i><h3>Network rendering</h3><p>Share the work across every computer in the room.</p></div>
       <a class="card" href="features.html#sharing"><i class="icon" aria-hidden="true">&#xe0eb;</i><h3>Web and 3D export</h3><p>Live 3D or pre-rendered web pages, a spin viewer, glTF and USD.</p><span class="more">Try a live one <i class="icon" aria-hidden="true">&#xe04d;</i></span></a>
@@ -210,11 +226,11 @@
     <div class="section-head">
       <span class="kicker">Gallery</span>
       <h2>Rendered in Tequila.</h2>
-      <p>Every render on this site was made in Tequila, from its sample scenes and its material library.</p>
+      <p>Every render on this site was made in Tequila, with its own materials and lights.</p>
     </div>
     <div class="strip reveal">
       <a href="gallery.html"><img src="assets/img/palma-dark.jpg" alt="The palma P8 handheld in clear lime plastic, glowing against a dark set" loading="lazy"></a>
-      <a href="gallery.html"><img src="assets/img/perfume-close.jpg" alt="Perfume bottle close up" loading="lazy"></a>
+      <a href="gallery.html"><img src="assets/img/drone-card.jpg" alt="An orange FPV drone on a glossy teal floor" loading="lazy" style="object-position: 40% 50%"></a>
       <a href="gallery.html"><img src="assets/img/holder-hero.jpg" alt="An orange 3D-printed helmet holder on a teal wall, its triangle thrown across the wall as a long shadow" loading="lazy" style="object-position: 24% 50%"></a>
     </div>
     <p style="margin-top:22px"><a href="gallery.html">See the gallery <i class="icon" aria-hidden="true">&#xe04d;</i></a></p>

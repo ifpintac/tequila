@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Intermediate · Learn Tequila</title>
-<meta name="description" content="Tequila, intermediate: textures and texture packs, labels, your own materials, lighting pins and scene lights, depth of field, grading, Studios, colourways, turntables and output.">
+<meta name="description" content="Tequila, intermediate: textures and texture packs, labels, your own materials, lighting pins and scene lights, depth of field, grading, Snapshots, colourways, turntables, exploded views and output.">
 <meta property="og:title" content="Learn Tequila: intermediate">
 <meta property="og:image" content="https://ifpintac.github.io/tequila/assets/img/social.jpg">
 <meta name="theme-color" content="#0b0c0d">
@@ -58,9 +58,9 @@
         <a href="#lights">6. Lights in the scene</a>
         <a href="#lens">7. Lens and focus</a>
         <a href="#grade">8. Develop the picture</a>
-        <a href="#studios">9. Studios</a>
+        <a href="#studios">9. Snapshots</a>
         <a href="#colourways">10. Colourways</a>
-        <a href="#turntables">11. Turntables</a>
+        <a href="#turntables">11. Turntables, exploded views</a>
         <a href="#output">12. Cut-outs and file types</a>
         <a href="#assistant">13. Ask an AI</a>
         <span class="group">More</span>
@@ -74,37 +74,38 @@
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe065;</i>Scene tab · tool strip</span></p>
         <p>A tidy parts list makes everything after it quicker: a group can be dressed, hidden or moved in one go.</p>
         <ul>
-          <li><strong>Group:</strong> select two or more parts and press <strong>Group</strong> in the Scene tab (<kbd>Ctrl</kbd>+<kbd>G</kbd>). <strong>Ungroup</strong> undoes it.</li>
+          <li><strong>Group:</strong> select two or more parts and press <kbd>Ctrl</kbd>+<kbd>G</kbd>, or the Group button at the top of the Scene tab. The Ungroup button beside it undoes it.</li>
           <li><strong>Rename:</strong> double-click a row, or select it and press <kbd>F2</kbd>.</li>
           <li><strong>Reparent:</strong> drag a row onto a group to put it inside (a box shows), or onto any other row to put it beside that one (a line shows).</li>
           <li><strong>Lock:</strong> the lock on a row stops that part, and everything in it, being moved, deleted or re-dressed by accident.</li>
           <li><strong>Search:</strong> the box at the top takes a name, or a field and a value from the model's data, like <code>Material = ABS</code> or <code>AB*</code>. <strong>Select all</strong> selects everything it found.</li>
-          <li><strong>Selection level:</strong> <strong>Select</strong> sets what a click picks: a <strong>Part</strong>, the <strong>Object</strong> it belongs to, every part with the same <strong>Material</strong>, or a <strong>Face</strong>.</li>
+          <li><strong>What a click picks:</strong> <strong>Click picks</strong> sets it: a <strong>Part</strong>, the <strong>Object</strong> it belongs to, every part with the same <strong>Material</strong>, or a <strong>Face</strong>.</li>
         </ul>
         <h3>Moving parts</h3>
         <ol class="steps">
-          <li><strong>Select a part</strong> and press <kbd>W</kbd> (move), <kbd>E</kbd> (rotate) or <kbd>R</kbd> (scale), or use the tool strip at the viewport's left.</li>
+          <li><strong>Select a part.</strong> Its handles move, turn and scale it, all three at once (<kbd>Q</kbd>). For one at a time, press <kbd>W</kbd> (move), <kbd>E</kbd> (rotate) or <kbd>R</kbd> (scale), or use the tool strip at the viewport's left.</li>
           <li><strong>Drag a handle.</strong> Arrows move along an axis, squares in a plane, rings rotate. The button under the tools switches between <strong>Local axes</strong> and <strong>World axes</strong>.</li>
           <li><strong>Snap</strong> with the magnet: <strong>Grid snap</strong>, <strong>Angle snap</strong> (15°, on to begin with) or <strong>Vertex snap</strong>, which lands a corner on another part's corner.</li>
         </ol>
-        <p>For exact numbers, the Scene tab's <strong>Transform</strong> section takes a position you type, with units (<code>2.5in</code>) or a sum (<code>=120/2</code>). <strong>Drop to ground</strong> sets the part on the floor. <strong>Pivot</strong> sets the point it turns about; hold <kbd>Insert</kbd> and click the model to put it exactly there.</p>
-        <p>To check a size, open <strong>Measurements</strong> in the Scene tab, press <strong>Measure</strong> and click two points. It snaps to corners, midpoints, edges and surfaces, and the distances are saved with the project.</p>
+        <p>For exact numbers, the Scene tab's <strong>Position</strong> section takes a position you type, with units (<code>2.5in</code>) or a sum (<code>=120/2</code>). <strong>Drop to floor</strong> sets the part on the floor. <strong>Turn about</strong> sets the point it turns about; hold <kbd>Insert</kbd> and click the model to put it exactly there.</p>
+        <p>To check a size, open <strong>Measure</strong> in the Scene tab, press <strong>Measure a distance</strong> and click two points. It snaps to corners, midpoints, edges and surfaces, and the distances are saved with the project.</p>
+        <p>To repeat a part, right-click it and choose <strong>Pattern</strong>: copies along a line, or around a circle for bolts and buttons. Change their number and spacing later in the Scene tab's <strong>Pattern</strong> section.</p>
 
         <h2 id="textures">2. Textures, patterns and texture packs</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe1dc;</i>Material tab</span></p>
-        <p>Any setting on the Material tab can be driven by a picture or a pattern instead of one value: a wood grain in the colour, scratches in the roughness, a weave in the bump.</p>
+        <p>Most settings on the Material tab can be driven by a picture or a pattern instead of one value: a wood grain in the colour, scratches in the roughness, a weave in the bump.</p>
         <ol class="steps">
           <li><strong>Press the picture button</strong> at the right of a setting ("Drive this from an image or a pattern").</li>
-          <li><strong>Choose Image…</strong> for a picture file, or one of the 17 patterns: Noise, Cellular, Scratches, Marble, Wood, Wood (Advanced), Brushed, Noise (Texture), Ridged noise, Granite, Leather, Spots, Camouflage, Contour, Brushed (Radial), Weave, Perforated mesh. Five more add wear: a second <strong>Scratches</strong> made for wear (with length, bend, wobble, taper, swirls and layers, and no UV layout needed), <strong>Dust</strong>, <strong>Fingerprints</strong>, <strong>Scuffs</strong> and <strong>Edge wear</strong>.</li>
+          <li><strong>Choose Image…</strong> for a picture file, or one of the 17 patterns: Noise, Cellular, Flat scratches, Marble, Wood, Wood (Advanced), Brushed, Noise (Texture), Ridged noise, Granite, Leather, Spots, Camouflage, Contour, Brushed (Radial), Weave, Perforated mesh. Five more add wear: <strong>Scratches</strong> (with length, bend, wobble, taper, swirls and layers, and no UV layout needed), <strong>Dust</strong>, <strong>Fingerprints</strong>, <strong>Scuffs</strong> and <strong>Edge wear</strong>.</li>
           <li><strong>Adjust it.</strong> The pattern's own controls appear under the setting. On a colour, <strong>Colour ramp</strong> maps it onto colours you pick, with presets Greyscale, Wood, Marble and Rust. On bump, <strong>Depth</strong> says how far its highest point stands above its lowest, in millimetres.</li>
           <li><strong>Fit it to the part</strong> in the <strong>Mapping</strong> fold: the <strong>Projection</strong> (UV, Tri-planar, Planar, Cylindrical, Spherical), <strong>Real-world size</strong>, how many <strong>Repeats</strong>, <strong>Offset</strong>, <strong>Rotation</strong> and <strong>Wrap</strong>.</li>
         </ol>
-        <p>The <strong>x</strong> beside the setting's name takes the picture off and goes back to a plain value.</p>
+        <p>The <strong>×</strong> at the right end of the row takes the picture off and goes back to a plain value.</p>
         <h3>Move a material on the part</h3>
         <p>When a wood grain, a weave or a texture sits wrong on a part, move it right there in the view:</p>
         <ol class="steps">
           <li><strong>Right-click the part and choose Move material…</strong>, or select it and press <kbd>T</kbd>.</li>
-          <li><strong>Drag on the part</strong> to slide the material, <strong>drag the square</strong> to size it, and <strong>drag the circle</strong> to turn it. Everything in the material moves together, patterns and images alike.</li>
+          <li><strong>Drag on the part</strong> to slide the material, <strong>drag the square</strong> to size it, and <strong>drag the circle</strong> to turn it. Everything in the material moves together, except pictures laid on by the part's own UV layout, which stay put.</li>
           <li><strong>Press <kbd>Esc</kbd></strong> when it's right.</li>
         </ol>
         <p>The Material tab's <strong>Placement</strong> section shows the same move as numbers, to type exact values, and <strong>Reset</strong> puts it back. A material shared by several parts moves on all of them, each along its own axes: <strong>Unlink</strong> a part first to move it there alone.</p>
@@ -115,7 +116,7 @@
         <ol class="steps">
           <li><strong>Select the parts</strong> it's for.</li>
           <li><strong>Choose File › Import texture pack › From a folder…</strong> or <strong>From a ZIP or one of its maps…</strong>, or drop the folder or ZIP on the window.</li>
-          <li><strong>Check the size.</strong> One repeat is sized to the part to begin with. <strong>Texture size</strong> on the Material tab changes it.</li>
+          <li><strong>Check the size.</strong> One repeat is sized to the part to begin with. <strong>Texture size</strong> on the Material tab changes it, or <strong>Repeats</strong> on a part with its own UV layout.</li>
         </ol>
         <div class="tip"><p><strong>Good to know.</strong> A pack follows the model's own UV layout when it has one; CAD parts and parts without a layout get tri-planar mapping, which needs none. For bump, a file whose name ends in <code>_normal</code>, <code>_nrm</code> or <code>_n</code> is read as a normal map; anything else as a height map.</p></div>
 
@@ -124,7 +125,7 @@
         <p>A label is artwork printed on a part: a logo, a button legend, a packaging design. Transparent areas let the material show through.</p>
         <ol class="steps">
           <li><strong>Select the part</strong>, and in the Material tab's <strong>Labels</strong> press <strong>+ Add label…</strong>. Pictures and video both work; for a video, pick the frame you want and press <strong>Use this frame</strong>.</li>
-          <li><strong>Press + Place</strong> and click the part where the artwork should go. Drag to slide it, <kbd>Ctrl</kbd>+scroll to size it, <kbd>Shift</kbd>+scroll to turn it, and <kbd>Esc</kbd> when you're done.</li>
+          <li><strong>Press + Place</strong> and click the part where the artwork should go. Drag to slide it, <kbd>Ctrl</kbd>+scroll to size it, <kbd>Shift</kbd>+scroll to turn it, and <kbd>Esc</kbd> when you're done. If <strong>+ Place</strong> is grey, the label follows the part's UV layout: set <strong>Placement</strong> to <strong>Project flat</strong> or <strong>Wrap around</strong> first.</li>
           <li><strong>Finish it</strong> in <strong>Placement &amp; finish</strong>.</li>
         </ol>
         <ul>
@@ -151,15 +152,17 @@
         <p>Pins are lights painted onto the environment: softboxes, strips, pictures and backdrops. They light the product, cast soft shadows and show in its reflections, which is where most of a product photo's look comes from.</p>
         <ol class="steps">
           <li><strong>Open Lighting pins</strong> on the Environment tab and press <strong>+ Softbox</strong>. Or start from a setup: <strong>Three-point</strong>, <strong>Overhead softbox</strong> or <strong>Two strips</strong> (these replace the pins you have).</li>
-          <li><strong>Place it.</strong> Drag it on the map at the top of the tab, or set <strong>Around °</strong> and <strong>Height °</strong> (90 is straight overhead).</li>
-          <li><strong>Shape it:</strong> <strong>Brightness</strong>, <strong>Size °</strong>, <strong>Softness</strong> (how it falls off to its edge, like a diffuser), <strong>Turn °</strong>, and <strong>Shape</strong>: Box or Round.</li>
-          <li><strong>Aim the highlight.</strong> Press the pin's <strong>◎ Aim</strong> and click the model where you want its highlight; the pin moves so it lands there. Drag to slide it, <kbd>Esc</kbd> when done.</li>
+          <li><strong>Place it.</strong> Drag it on the map at the top of the tab, or set <strong>Around</strong> and <strong>Height</strong> (90 is straight overhead).</li>
+          <li><strong>Shape it:</strong> <strong>Brightness</strong>, <strong>Size</strong> (<strong>Wide</strong> and <strong>Tall</strong> for a strip), <strong>Softness</strong> (how it falls off to its edge, like a diffuser), <strong>Turn</strong>, and <strong>Shape</strong>: Box or Round.</li>
+          <li><strong>Aim the highlight.</strong> Press the pin's <strong>Aim in the view</strong> and click the model where you want its highlight; the pin moves so it lands there. Drag to slide it, <kbd>Esc</kbd> when done.</li>
         </ol>
         <ul>
           <li>The eye on a pin's row hides it from the background without turning it off: it still lights and still reflects.</li>
           <li><strong>+ Image…</strong> paints a picture into the environment: a window, a photographed softbox.</li>
           <li><strong>+ Backdrop</strong> adds a gradient behind the product that doesn't change the light at all.</li>
+          <li>The pin by the map holds it at the top of the tab while you scroll through the settings.</li>
         </ul>
+        <figure><img src="assets/img/app-environment.jpg" alt="The Environment tab with its map, five lights drawn on it, beside the headphones" loading="lazy" data-zoom><figcaption>The headphones' light: five pins on the map.</figcaption></figure>
         <figure><img src="assets/img/lighting-studio.jpg" alt="A perfume bottle lit by pins, with the lamps reflected in its glass" loading="lazy" data-zoom><figcaption>Lit with pins: their shapes are what you see reflected in the glass.</figcaption></figure>
         <h3>The floor, and the sun</h3>
         <ul>
@@ -168,14 +171,16 @@
         </ul>
 
         <h2 id="lights">6. Lights in the scene</h2>
-        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe1c1;</i>Scene tab › Add</span></p>
+        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe1c1;</i>Scene tab › + Add · Lighting tab</span></p>
         <p>Sometimes a light has to be <em>in</em> the scene: inside a lamp shade, close beside the product, or a spot on one part.</p>
+        <p>The quick way is <strong>Add to the studio</strong> on the <strong>Lighting</strong> tab: a <strong>Softbox</strong>, <strong>Strip light</strong>, <strong>Reflector card</strong> or <strong>Flag</strong> arrives already placed by the product. For any other light:</p>
         <ol class="steps">
-          <li><strong>In the Scene tab, choose Add › Light</strong> and pick <strong>Area light</strong>, <strong>Disc light</strong>, <strong>Point light</strong>, <strong>Spot light</strong> or <strong>Sun</strong>.</li>
+          <li><strong>In the Scene tab, choose + Add › Light</strong> and pick <strong>Area light</strong>, <strong>Disc light</strong>, <strong>Point light</strong>, <strong>Spot light</strong> or <strong>Sun</strong>.</li>
           <li><strong>Move it</strong> with the gizmo, like a part.</li>
-          <li><strong>Set it up on the Material tab.</strong> With a light selected, that's where its settings are: its size or cone, its strength, and its colour or <strong>Colour temperature</strong>.</li>
+          <li><strong>Set it up on the Material tab.</strong> With a light selected, that's where its settings are: <strong>Shape</strong>, <strong>Brightness</strong>, and <strong>Colour</strong>, set by a colour or a temperature.</li>
+          <li><strong>Aim it.</strong> Press <strong>Aim at a highlight</strong> and click the model where you want the highlight; the light moves to put it there.</li>
         </ol>
-        <p>Each light is drawn in the view as a dashed outline of its shape and size, so you can see where it is and which way it faces while you set it up. <strong>View › Light outlines</strong> hides or shows them; they never appear in screenshots or renders.</p>
+        <p>Each light is drawn in the view as an outline of its shape and size, so you can see where it is and which way it faces while you set it up. <strong>View › Light outlines</strong> hides or shows them; they never appear in screenshots or renders. A dashed outline means the camera won't see the light itself.</p>
         <p>An area or disc light is a bright panel the camera can see. To keep its light but not the panel, tick <strong>Hide in final render</strong> on its page: it still lights the product and its highlights stay.</p>
         <figure><img src="assets/img/learn-light-outlines.jpg" alt="A selected area light above the drone, drawn as a dashed outline with its size, and its page on the Material tab with Hide in final render ticked" loading="lazy" data-zoom><figcaption>A light's outline and size in the view, with Hide in final render on its page.</figcaption></figure>
         <div class="tip"><p><strong>Good to know.</strong> A light's strength is a number and a unit: lm, nits, cd or lx. Switching the unit keeps the number you typed rather than converting it.</p></div>
@@ -185,7 +190,7 @@
         <ul>
           <li><strong>Depth of field:</strong> under <strong>Focus</strong>, tick <strong>Blur what is out of focus</strong>, then set the <strong>Aperture</strong> (a smaller f-number means less in focus) and the <strong>Focus distance</strong>. <strong>Keep focus</strong> keeps the camera's target in focus as you orbit. <strong>Blur shape</strong> chooses round or bladed out-of-focus highlights.</li>
           <li><strong>Pick focus:</strong> press the crosshair beside <strong>Focus distance</strong>, then click the point on the model that should be sharp. The distance is set for you, and the blur turns on if it was off. <kbd>Esc</kbd> cancels.</li>
-          <li><strong>Lens:</strong> <strong>Perspective</strong> as a camera sees, <strong>Orthographic</strong> with no perspective at all (for technical views), <strong>Shift</strong> to keep verticals straight as on an architectural camera, or <strong>Spherical</strong> for 360° pictures.</li>
+          <li><strong>Lens › Kind:</strong> <strong>Perspective</strong> as a camera sees, <strong>Orthographic</strong> with no perspective at all (for technical views), <strong>Shift</strong> to keep verticals straight as on an architectural camera, or <strong>Spherical</strong> for 360° pictures.</li>
           <li><strong>Field of view</strong> and <strong>Sensor width</strong> are the same lens described another way; <strong>Full frame</strong> sets a 36 mm sensor.</li>
         </ul>
         <figure><img src="assets/img/learn-pick-focus.jpg" alt="The Camera tab's Focus section beside a blurred drone, with the prompt Click the point to focus on" loading="lazy" data-zoom><figcaption>Picking focus: after the crosshair, the next click on the model sets the focus distance.</figcaption></figure>
@@ -193,26 +198,26 @@
 
         <h2 id="grade">8. Develop the picture</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe0f9;</i>Image tab</span></p>
-        <p>The Image tab works on the picture the way you'd develop a photo, and none of it starts the render again: change it as the samples build up.</p>
+        <p>The Image tab works on the picture the way you'd develop a photo, without starting the render again: change it as the samples build up.</p>
         <ul>
           <li><strong>Basic</strong> has <strong>Exposure</strong>, <strong>Contrast</strong> and <strong>Saturation</strong>.</li>
           <li><strong>Photographic</strong> adds <strong>Highlights</strong>, <strong>Shadows</strong>, <strong>Whites</strong>, <strong>Blacks</strong>, <strong>Temperature</strong> and <strong>Tint</strong> (<strong>Neutral</strong> resets them), <strong>Vignette</strong>, <strong>Bloom</strong>, <strong>Sharpening</strong> and <strong>Chromatic aberration</strong>.</li>
           <li><strong>Tone map</strong> decides how bright light is squeezed into the picture: <strong>PBR Neutral</strong> (the default) keeps product colours true; <strong>AgX</strong> and <strong>ACES</strong> are filmic.</li>
-          <li><strong>Denoise</strong> cleans the noise out as it renders. <strong>Reset</strong> puts the grade back.</li>
+          <li><strong>Remove noise › Clean up the final render</strong> takes the noise out of the picture you save. The view has a switch of its own, the wand among the view buttons. <strong>Reset</strong> puts the grade back.</li>
         </ul>
-        <figure><img src="assets/img/learn-image.jpg" alt="The Image tab in Photographic mode, with a little vignette and cooler highlights" loading="lazy" data-zoom><figcaption>Photographic: a slight vignette and a touch of warmth taken out.</figcaption></figure>
+        <figure><img src="assets/img/learn-image.jpg" alt="The Image tab in Photographic mode, beside a perfume bottle" loading="lazy" data-zoom><figcaption>The Photographic look, on the perfume bottle.</figcaption></figure>
 
-        <h2 id="studios">9. Studios and studio presets</h2>
-        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe068;</i>Studios tab · Library › Studios</span></p>
-        <p>A <strong>Studio</strong> is a saved shot inside the project: a hero, a side view, a dark version. A <strong>studio preset</strong> is a lighting setup you keep for any product.</p>
-        <h3>Studios in a project</h3>
+        <h2 id="studios">9. Snapshots and studio presets</h2>
+        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe068;</i>Snapshots tab · Library › Studios</span></p>
+        <p>A <strong>Snapshot</strong> is a saved shot inside the project: a hero, a side view, a dark version. A <strong>studio preset</strong> is a lighting setup you keep for any product.</p>
+        <h3>Snapshots in a project</h3>
         <ol class="steps">
-          <li><strong>Set up a shot</strong>, then on the <strong>Studios</strong> tab (<kbd>U</kbd>) press <strong>+ Studio from the current shot</strong>.</li>
+          <li><strong>Set up a shot</strong>, then on the <strong>Snapshots</strong> tab (<kbd>U</kbd>) press <strong>+ Snapshot from the current shot</strong>.</li>
           <li><strong>Choose what it holds</strong>: <strong>Camera</strong>, <strong>Environment</strong>, <strong>Image</strong>, <strong>Model set</strong>, <strong>Variants</strong>, <strong>Lights</strong>, <strong>Product turn</strong>. What it doesn't hold, it leaves as it is.</li>
-          <li><strong>Switch shots</strong> by clicking a Studio's picture or <strong>▶ Apply</strong>. <strong>Update from the current shot</strong> saves changes into it.</li>
-          <li><strong>Render them all:</strong> with two or more Studios, <strong>Render all N views</strong> queues one render of each.</li>
+          <li><strong>Switch shots</strong> by clicking a Snapshot's picture or <strong>▶ Apply</strong>. <strong>Update from the current shot</strong> saves changes into it.</li>
+          <li><strong>Render them all:</strong> with two or more, <strong>Render all N Snapshots</strong> queues one render of each.</li>
         </ol>
-        <figure><img src="assets/img/learn-studios.jpg" alt="The Studios tab with three saved shots of the headphones" loading="lazy" data-zoom><figcaption>Three Studios, each turning the product a little further.</figcaption></figure>
+        <figure><img src="assets/img/learn-snapshots.jpg" alt="The Snapshots tab with three saved shots: Hero, Front and Above" loading="lazy" data-zoom><figcaption>Three Snapshots: Hero, Front and Above.</figcaption></figure>
         <h3>Studio presets</h3>
         <ul>
           <li><strong>Save one:</strong> in the library's <strong>Studios</strong>, press <strong>Save current studio…</strong>, give it a name, a family and a size, and save. The viewport becomes its picture.</li>
@@ -221,34 +226,45 @@
         </ul>
 
         <h2 id="colourways">10. Colourways</h2>
-        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe1dc;</i>Studios tab › Material variants</span></p>
+        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe1dc;</i>Snapshots tab › Material variants</span></p>
         <p>Material variants are several materials for the same parts, one in use at a time: a product in red, blue and black.</p>
         <ol class="steps">
           <li><strong>Select the parts</strong> with the material to vary, and in <strong>Material variants</strong> press <strong>+ Variants from selection</strong>.</li>
           <li><strong>Add the others.</strong> <strong>Duplicate</strong> copies the one in use for you to recolour on the Material tab; <strong>+ Existing material</strong> adds one already in the project.</li>
-          <li><strong>Switch</strong> with the round button beside each. A Studio that holds <strong>Variants</strong> remembers which was on.</li>
+          <li><strong>Switch</strong> with the round button beside each. A Snapshot that holds <strong>Variants</strong> remembers which was on.</li>
         </ol>
-        <figure><img src="assets/img/app-configurator.jpg" alt="Material variants for a 3D-printed holder: six filament colours" loading="lazy" data-zoom><figcaption>Six filament colours as variants. The Configurator underneath turns them into a picker (see <a href="learn-advanced.html#configurator">Advanced</a>).</figcaption></figure>
+        <figure><img src="assets/img/app-variants.jpg" alt="Material variants for a drone's frame: Orange, Lime, Red, Ice blue, White and Graphite" loading="lazy" data-zoom><figcaption>Six colours for the drone's frame as variants. The Configurator turns them into a picker (see <a href="learn-advanced.html#configurator">Advanced</a>).</figcaption></figure>
 
-        <h2 id="turntables">11. Turntables and spin viewers</h2>
-        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe2e9;</i>Studios tab · File menu</span></p>
+        <h2 id="turntables">11. Turntables, exploded views and spin viewers</h2>
+        <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe2e9;</i>Snapshots tab · File menu</span></p>
         <ol class="steps">
-          <li><strong>On the Studios tab's Turntable</strong>, set how many frames, how many degrees and the frames per second; <strong>Ease in and out</strong> starts and stops it gently.</li>
+          <li><strong>Open Turntable on the Snapshots tab</strong> and set the <strong>Frames</strong>, the <strong>Turn</strong> in degrees and the <strong>Frames a second</strong>; <strong>Ease in and out</strong> starts and stops it gently.</li>
           <li><strong>Press Make turntable.</strong> <strong>Frame N</strong> and <strong>Show</strong> preview any frame.</li>
           <li><strong>Press Render N frames.</strong> They're saved as numbered pictures, ready to join into a video in any video editor.</li>
         </ol>
-        <figure><img src="assets/img/turntable.jpg" alt="Six frames of the headphones turning" loading="lazy" data-zoom><figcaption>Six frames of a turntable.</figcaption></figure>
+        <figure><img src="assets/img/turntable.jpg" alt="Six frames of a helmet holder turning" loading="lazy" data-zoom><figcaption>Six frames of a turntable.</figcaption></figure>
         <p>Stopped part-way? Render again: frames already done are skipped.</p>
-        <p>A <strong>spin viewer</strong> is a web page where people drag to turn the product. <strong>File › Export spin viewer…</strong> asks for <strong>Frames round</strong>, <strong>Rows of tilt</strong> and the direction, optionally with a <strong>Transparent background</strong>, then renders into a new folder and builds the page when the frames are done.</p>
+        <h3 id="exploded">Take it apart</h3>
+        <p>An <strong>exploded view</strong> slides a product's parts away from each other, to show what's inside and how it goes together.</p>
+        <ol class="steps">
+          <li><strong>Select the parts to take apart</strong>, or select nothing for the whole product.</li>
+          <li><strong>Open Exploded view on the Snapshots tab</strong> and choose the <strong>Direction</strong>: <strong>Outward</strong>, or along <strong>X</strong>, <strong>Y</strong> or <strong>Z</strong>. <strong>Spread</strong> says how far.</li>
+          <li><strong>Press Make exploded view</strong>, then drag <strong>Apart</strong> to slide the parts out and back. The largest part stays put, and the product rises so nothing goes through the floor.</li>
+          <li><strong>Take the shot.</strong> Render the view as it stands, or press <strong>Render N frames</strong> for the whole move as numbered pictures. Tick <strong>Come back together</strong> to have it close again.</li>
+        </ol>
+        <figure><img src="assets/img/app-explode.jpg" alt="An FPV drone taken apart in the view, with the Exploded view section open in the Snapshots tab" loading="lazy" data-zoom><figcaption>The drone apart along Y: propellers, motors, battery, plates and frame.</figcaption></figure>
+        <div class="tip"><p><strong>Tip.</strong> Products built in layers, like a phone or a handheld, read best along one axis. Set <strong>Apart</strong> back to nothing, or press <strong>Remove</strong>, and every part is back where it was.</p></div>
+        <h3>Spin viewers</h3>
+        <p>A <strong>spin viewer</strong> is a web page where people drag to turn the product. <strong>File › Export › Spin viewer…</strong> asks for <strong>Frames round</strong>, <strong>Rows of tilt</strong> and which way it <strong>Turns</strong>, optionally with a <strong>Transparent background</strong>, then renders into a new folder and builds the page when the frames are done.</p>
 
         <h2 id="output">12. Cut-outs, line drawings and file types</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe0f9;</i>Render window</span></p>
         <ul>
-          <li><strong>Transparent background:</strong> <strong>File › Alpha</strong>. <strong>Straight</strong> or <strong>Premultiplied</strong> keep the floor's shadow, ready for compositing. <strong>Silhouette</strong> cuts the product out along its outline with glass kept solid: the catalogue cut-out.</li>
+          <li><strong>Transparent background:</strong> <strong>Alpha</strong>, in the Render window's <strong>File</strong> section. <strong>None</strong> keeps the background. <strong>Straight</strong> or <strong>Premultiplied</strong> keep the floor's shadow, ready for compositing. <strong>Silhouette</strong> cuts the product out along its outline with glass kept solid: the catalogue cut-out.</li>
           <li><strong>File type:</strong> <strong>Format</strong> is PNG, JPEG, TIFF, EXR or PSD, at 8, 16 or 32 bits where the format allows. JPEG has no transparency.</li>
           <li><strong>File names:</strong> the <strong>+ project</strong>, <strong>+ camera</strong>, <strong>+ view</strong>, <strong>+ date</strong>… buttons add parts to the name, so batches name themselves.</li>
           <li><strong>Line drawings:</strong> <strong>Render wireframe</strong> draws the model's edges in a second or two, with hidden lines faint, hidden or shown, on a dark background or on <strong>Paper</strong>.</li>
-          <li><strong>The queue:</strong> renders wait their turn along the bottom of the window. Right-click one to hold, move or remove it. <strong>Stop &amp; save</strong> keeps a render that's good enough already.</li>
+          <li><strong>The queue:</strong> renders wait their turn along the bottom of the window. Right-click one to hold, move or remove it. <strong>Stop</strong>, under the picture, ends a render that's good enough already and saves it.</li>
           <li><strong>Compare:</strong> right-click a finished render › <strong>Compare with the one on screen</strong>, and drag the split.</li>
         </ul>
         <figure><img src="assets/img/wireframe.jpg" alt="The headphones as a line drawing" loading="lazy" data-zoom><figcaption>Render wireframe.</figcaption></figure>
@@ -257,21 +273,24 @@
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe1ba;</i>Toolbar › Assistant</span></p>
         <p>The <strong>Assistant</strong> panel takes requests in your own words, like "make the strap black velvet and light it like a studio shot", and makes the changes in the scene: materials, textures, lighting, camera. It can make a material from a description when nothing in the library fits.</p>
         <ol class="steps">
-          <li><strong>Press Assistant</strong> in the toolbar, then <strong>Connect an AI…</strong>.</li>
-          <li><strong>Pick a provider</strong> (OpenAI, Claude, Google Gemini, Mistral and others, or Ollama and LM Studio on your own computer) and give it your key, or choose one of the <strong>AI apps on this computer</strong> and press <strong>Connect</strong>.</li>
+          <li><strong>Press Assistant</strong> in the toolbar.</li>
+          <li><strong>Choose who answers.</strong> <strong>Use Claude</strong>, <strong>Use ChatGPT</strong> and <strong>Use Gemini</strong> sign in with your own account. <strong>Connect an API key or a model on this computer…</strong> takes a key (OpenAI, Claude, Google Gemini, OpenRouter, Mistral and others), or Ollama and LM Studio.</li>
           <li><strong>Ask.</strong> <kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> starts a new line. <strong>Undo request</strong> takes back everything the last request changed.</li>
         </ol>
-        <figure><img src="assets/img/app-connect.jpg" alt="The Connect an AI window" loading="lazy" data-zoom><figcaption>Connect an AI: the providers, and the AI apps found on this computer.</figcaption></figure>
-        <p>While it works, the line under the conversation says what it is doing and for how long: loading the model, reading the request, thinking, writing, or calling a tool. A model that reasons shows its thinking as it comes, dimmed; click it to fold it away. <strong>Stop</strong> ends a request at once, and the conversation is kept, so asking again carries on.</p>
+        <figure><img src="assets/img/app-assistant.jpg" alt="The Assistant beside the palma P8 handheld, asking What should we make?" loading="lazy" data-zoom><figcaption>The Assistant, ready for the first request.</figcaption></figure>
+        <p>To point at something, type <kbd>@</kbd> and a part's or material's name; <strong>+</strong> attaches a picture and the camera sends the view as it is. Before it renders to a file, imports a model or changes your preferences, it asks: <strong>Allow</strong> or <strong>Deny</strong>. The clock opens past chats.</p>
+        <p>While it works, the line under the conversation says what it is doing and for how long: loading the model, reading the request, thinking, writing, or calling a tool. A model that reasons keeps its thinking folded under <strong>Thinking…</strong>; click it to read along. <strong>Stop</strong> ends a request at once, and the conversation is kept, so asking again carries on.</p>
+        <p>To change who answers later, click the model's name in the message box and choose <strong>Connections…</strong>.</p>
+        <figure class="tall"><img src="assets/img/app-connect.jpg" alt="The Connections window, with Claude, ChatGPT and Gemini to sign in to, API keys, and models on this computer" loading="lazy" data-zoom><figcaption>Connections: accounts, API keys and models on this computer. The folded part at the foot, <strong>AI apps that can use Tequila</strong>, is the other way round: it lets an AI app you already use work in Tequila.</figcaption></figure>
 
         <h3 id="local-model">Using a model on this computer</h3>
         <p>Ollama and LM Studio run a model on your own computer, for free. Three things make it work with the Assistant:</p>
         <ul>
           <li><strong>A model that can use tools.</strong> The Assistant works through tools. Ollama's library marks the models that can with <em>tools</em>, Qwen 3 among them.</li>
-          <li><strong>A context length of 32k or more.</strong> The Assistant's instructions and tools alone are about 5,000 tokens, the command catalog it reads before editing materials about 16,000 more, and Ollama gives a model 4,096 unless told otherwise. Set it in the Ollama app under <strong>Settings › Context length</strong>, or set <code>OLLAMA_CONTEXT_LENGTH=32768</code> and restart Ollama. In LM Studio, set <strong>Context Length</strong> when you load the model. Tequila checks with Ollama first and tells you if a request won't fit.</li>
+          <li><strong>A context length of 32k or more.</strong> The Assistant's instructions and tools alone are about 5,000 tokens, the full command catalog, when it asks for it, about 16,000 more, and Ollama gives a model 4,096 unless told otherwise. Set it in the Ollama app under <strong>Settings › Context length</strong>, or set <code>OLLAMA_CONTEXT_LENGTH=32768</code> and restart Ollama. In LM Studio, set <strong>Context Length</strong> when you load the model. Tequila checks with Ollama first and tells you if a request won't fit.</li>
           <li><strong>A model that fits in the graphics card's memory.</strong> A local model reads the whole request before it answers: seconds on the graphics card, minutes on the processor. <code>ollama ps</code> shows where it runs. <code>OLLAMA_FLASH_ATTENTION=1</code> with <code>OLLAMA_KV_CACHE_TYPE=q8_0</code> roughly halves the memory the context takes; with them, <code>qwen3:4b</code> at 32k runs three quarters on a 6 GB card.</li>
         </ul>
-        <div class="tip"><p><strong>Good to know.</strong> <strong>Test</strong>, under Providers…, checks the context length and tool use for an Ollama model as well as the connection.</p></div>
+        <div class="tip"><p><strong>Good to know.</strong> <strong>Test</strong>, under <strong>Connections… › Edit</strong>, checks the context length and tool use for an Ollama model as well as the connection.</p></div>
 
         <div class="next-lesson">
           <a class="button button-quiet" href="learn-basics.html"><i class="icon" aria-hidden="true">&#xe063;</i>Basics</a>
