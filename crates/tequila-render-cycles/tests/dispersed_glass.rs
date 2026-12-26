@@ -5,7 +5,8 @@
 //! is tinted once, and every reflection inside comes out the same way. The
 //! dispersed glass is three glasses, one a colour channel; built of
 //! Cycles' Glass BSDF, which tints its reflections too, a garnet's face
-//! reflected red and every reflection inside darkened the stone again.
+//! reflected red and every reflection inside darkened the stone again; of
+//! its principled glass, the three made light at the rim.
 //!
 //! Skipped where Cycles is not installed.
 
@@ -23,9 +24,10 @@ use tequila_render_cycles::{translate, Session};
 
 const SIZE: usize = 64;
 
-/// The middle of a Cycles picture of a ball of radius 1 in `material`, from
-/// 3.5 in front, in a white world, with every limit lifted.
-fn middle(material: Material) -> [f64; 3] {
+/// A Cycles picture of a ball of radius 1 in `material`, from 3.5 in front,
+/// in a white world, with every limit lifted: the mean of its middle, and of
+/// all of it.
+fn means(material: Material) -> [[f64; 3]; 2] {
     let scene = SceneSnapshot::new(
         vec![Arc::new(tequila_scene::demo::uv_sphere(1.0, 128, 64))],
         vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0)).with_transform(Transform::IDENTITY)],
@@ -49,19 +51,24 @@ fn middle(material: Material) -> [f64; 3] {
     for warning in &translation.warnings {
         eprintln!("translation: {warning}");
     }
-    translate::configure(&mut session, &translate::Quality::with_lighting(false, false, None, &lighting)).expect("the settings take");
+    // Unclamped: a path keeps its colour at each surface one time in three,
+    // and three times as strong, so the few that cross many are bright.
+    let quality = translate::Quality { reject_fireflies: false, ..translate::Quality::with_lighting(false, false, None, &lighting) };
+    translate::configure(&mut session, &quality).expect("the settings take");
     let rgba = session.render(SIZE, SIZE, 1024, |_, _| {}).expect("Cycles renders");
-    let mut sum = [0.0f64; 3];
-    let mut count = 0.0;
-    for y in SIZE / 2 - 2..SIZE / 2 + 2 {
-        for x in SIZE / 2 - 2..SIZE / 2 + 2 {
-            for c in 0..3 {
-                sum[c] += rgba[(y * SIZE + x) * 4 + c] as f64;
+    [SIZE / 2 - 2..SIZE / 2 + 2, 0..SIZE].map(|across| {
+        let mut sum = [0.0f64; 3];
+        let mut count = 0.0;
+        for y in across.clone() {
+            for x in across.clone() {
+                for c in 0..3 {
+                    sum[c] += rgba[(y * SIZE + x) * 4 + c] as f64;
+                }
+                count += 1.0;
             }
-            count += 1.0;
         }
-    }
-    sum.map(|s| s / count)
+        sum.map(|s| s / count)
+    })
 }
 
 #[test]
@@ -76,7 +83,7 @@ fn a_dispersed_garnet_passes_what_an_undispersed_one_does() {
     let still = Material { transmission_dispersion_abbe: 0.0, ..garnet.clone() };
     let f0 = ((1.79f64 - 1.0) / 2.79).powi(2);
     let expected = [colour.r, colour.g, colour.b].map(|c| f0 + c as f64 * (1.0 - f0));
-    let (dispersed, undispersed) = (middle(garnet), middle(still));
+    let ([dispersed, dispersed_all], [undispersed, undispersed_all]) = (means(garnet), means(still));
     println!("expected {expected:.4?}\nundispersed {undispersed:.4?}\ndispersed {dispersed:.4?}");
     for (c, channel) in ["red", "green", "blue"].iter().enumerate() {
         assert!(
@@ -91,5 +98,31 @@ fn a_dispersed_garnet_passes_what_an_undispersed_one_does() {
             dispersed[c],
             expected[c]
         );
+        // To its rim too, where its faces reflect most and turn light back
+        // inside.
+        assert!(
+            (dispersed_all[c] - undispersed_all[c]).abs() < 0.01 * undispersed_all[c],
+            "the picture of the dispersed garnet has {:.4} {channel}, of the undispersed one {:.4}",
+            dispersed_all[c],
+            undispersed_all[c]
+        );
+    }
+}
+
+/// Clear glass takes no light, so a ball of it cannot be seen in a white
+/// world, dispersing or not. Dispersed, it was brighter than the world: at a
+/// grazing angle each of its three glasses reflected every colour.
+#[test]
+fn a_dispersed_diamond_makes_no_light() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let diamond = Material { specular_ior: 2.42, transmission_color: Spectrum::ONE, transmission_dispersion_abbe: 55.0, ..MaterialType::Gem.defaults() };
+    // The picture: its middle's sixteen pixels are too few to tell a percent.
+    let [_, all] = means(diamond);
+    println!("a clear dispersed ball in a white world: the picture reads {all:.4?}");
+    for c in all {
+        assert!((c - 1.0).abs() < 0.005, "the picture reads {all:.4?} in a world of 1");
     }
 }

@@ -3979,18 +3979,41 @@ impl Builder<'_> {
         Ok(sum)
     }
 
+    /// The square root of a colour, channel by channel: a tint's share at
+    /// each of the two crossings of what it tints.
+    fn colour_root(&mut self, shader: Shader, colour: Slot) -> Result<Slot, String> {
+        Ok(match colour {
+            Slot::Value(colour) => {
+                let c = colour.as_color();
+                Slot::Value(Value::Color(Spectrum { r: c.r.max(0.0).sqrt(), g: c.g.max(0.0).sqrt(), b: c.b.max(0.0).sqrt() }))
+            }
+            link => {
+                let root = self.session.node(shader, "gamma")?;
+                self.feed(shader, root, "Color", link, true)?;
+                self.session.set_float(root, "Gamma", 0.5)?;
+                Slot::Link(root, "Color")
+            }
+        })
+    }
+
     /// Glass that disperses (an Abbe number), as Cycles can have it: three
     /// glasses, each passing one colour channel at the index that channel
     /// bends by (`dispersion::channel_iors`), added, so their refractions
-    /// part in fringes where Tequila's renderer has a spectrum. Each is
-    /// Cycles' principled glass, which tints what it lets through by the
-    /// square root of `base` at each crossing and reflects untinted, as the
-    /// undispersed glass does; its reflection is its own channel's, so the
-    /// three come to white. Cycles' Glass BSDF, used here before, tints its
-    /// reflections by its colour too: a garnet's face reflected red, and
-    /// every reflection inside the stone darkened it again - its middle in a
-    /// white world read 0.37, 0.095, 0.092 against the 0.41, 0.16, 0.15 a
-    /// tinted sphere passes (`tests/dispersed_glass.rs`). `None` without an
+    /// part in fringes where Tequila's renderer has a spectrum. Each lets
+    /// through its channel of the square root of `base`, so that light in
+    /// and out again is tinted once, and reflects its channel alone, so that
+    /// the three come to white.
+    ///
+    /// What they are made of has to keep a reflection to its channel at
+    /// every angle. Cycles' principled glass, used here before, does so
+    /// straight on only: its specular tint is of the reflectance there, and
+    /// at a grazing angle, or where a face turns all the light back inside,
+    /// each of the three returned all of it in every colour - a cut stone
+    /// came out brighter than the white world around it, and a garnet pink.
+    /// Cycles' Glass BSDF tints both alike, which is right for glass with no
+    /// `base` of its own; with one it darkened every reflection, and a
+    /// garnet's face reflected red, so that is a Glossy and a Refraction
+    /// BSDF by the Fresnel (`tests/dispersed_glass.rs`). `None` without an
     /// Abbe number, or for a material that is more than `plain` glass, which
     /// disperses only in Tequila's renderer.
     fn dispersed_glass(
@@ -4011,29 +4034,57 @@ impl Builder<'_> {
         }
         let iors = tequila_materials::dispersion::channel_iors(m.specular_ior, m.transmission_dispersion_abbe);
         let channels = [Spectrum { r: 1.0, g: 0.0, b: 0.0 }, Spectrum { r: 0.0, g: 1.0, b: 0.0 }, Spectrum { r: 0.0, g: 0.0, b: 1.0 }];
+        let clear = matches!(base, Slot::Value(Value::Color(c)) if c == Spectrum::ONE);
+        // The tint of one crossing of the two.
+        let root = if clear { base } else { self.colour_root(shader, base)? };
+        if !clear && m.thin_film_weight > 0.0 {
+            self.out.warn("a thin film on tinted glass that disperses is left out");
+        }
         let mut sum: Option<(Node, &'static str)> = None;
         for (ior, channel) in iors.into_iter().zip(channels) {
-            let glass = self.session.node(shader, "principled_bsdf")?;
-            let colour = self.apply(shader, &NodeKind::Multiply, &[base, Slot::Value(Value::Color(channel))], 0)?;
-            self.feed(shader, glass, "base_color", colour, true)?;
-            self.feed(shader, glass, "roughness", roughness, false)?;
             let index = self.against_outside(shader, num(ior))?;
-            self.feed(shader, glass, "ior", index, false)?;
-            self.session.set_float3(glass, "specular_tint", rgb(channel))?;
-            self.session.set_float(glass, "transmission_weight", 1.0)?;
-            if m.thin_film_weight > 0.0 {
-                self.session.set_float(glass, "thin_film_thickness", m.thin_film_thickness * m.thin_film_weight)?;
-                self.session.set_float(glass, "thin_film_ior", m.thin_film_ior)?;
-            }
-            if let Some((node, socket)) = normal {
-                self.session.connect(shader, node, socket, glass, "Normal")?;
-            }
+            let glass = if clear {
+                let glass = self.session.node(shader, "glass_bsdf")?;
+                self.session.set_float3(glass, "Color", rgb(channel))?;
+                self.feed(shader, glass, "Roughness", roughness, false)?;
+                self.feed(shader, glass, "IOR", index, false)?;
+                if m.thin_film_weight > 0.0 {
+                    self.session.set_float(glass, "thin_film_thickness", m.thin_film_thickness * m.thin_film_weight)?;
+                    self.session.set_float(glass, "thin_film_ior", m.thin_film_ior)?;
+                }
+                if let Some((node, socket)) = normal {
+                    self.session.connect(shader, node, socket, glass, "Normal")?;
+                }
+                (glass, "BSDF")
+            } else {
+                let mirror = self.session.node(shader, "glossy_bsdf")?;
+                self.session.set_float3(mirror, "Color", rgb(channel))?;
+                let through = self.session.node(shader, "refraction_bsdf")?;
+                let colour = self.apply(shader, &NodeKind::Multiply, &[root, Slot::Value(Value::Color(channel))], 0)?;
+                self.feed(shader, through, "Color", colour, true)?;
+                self.feed(shader, through, "IOR", index, false)?;
+                let fresnel = self.session.node(shader, "fresnel")?;
+                self.feed(shader, fresnel, "IOR", index, false)?;
+                for part in [mirror, through] {
+                    self.feed(shader, part, "Roughness", roughness, false)?;
+                }
+                if let Some((node, socket)) = normal {
+                    for part in [mirror, through, fresnel] {
+                        self.session.connect(shader, node, socket, part, "Normal")?;
+                    }
+                }
+                let mix = self.session.node(shader, "mix_closure")?;
+                self.session.connect(shader, fresnel, "Fac", mix, "Fac")?;
+                self.session.connect(shader, through, "BSDF", mix, "Closure1")?;
+                self.session.connect(shader, mirror, "BSDF", mix, "Closure2")?;
+                (mix, "Closure")
+            };
             sum = Some(match sum {
-                None => (glass, "BSDF"),
+                None => glass,
                 Some((node, socket)) => {
                     let add = self.session.node(shader, "add_closure")?;
                     self.session.connect(shader, node, socket, add, "Closure1")?;
-                    self.session.connect(shader, glass, "BSDF", add, "Closure2")?;
+                    self.session.connect(shader, glass.0, glass.1, add, "Closure2")?;
                     (add, "Closure")
                 }
             });
@@ -4621,18 +4672,8 @@ impl Builder<'_> {
         };
         let colour = value(Param::TransmissionColor, Value::Color(m.transmission_color));
         let surface_tint = value(Param::TransmissionTint, Value::Color(m.transmission_tint));
-        let tint = match self.apply(shader, &NodeKind::Multiply, &[colour, surface_tint], 0)? {
-            Slot::Value(colour) => {
-                let c = colour.as_color();
-                Slot::Value(Value::Color(Spectrum { r: c.r.max(0.0).sqrt(), g: c.g.max(0.0).sqrt(), b: c.b.max(0.0).sqrt() }))
-            }
-            link => {
-                let root = self.session.node(shader, "gamma")?;
-                self.feed(shader, root, "Color", link, true)?;
-                self.session.set_float(root, "Gamma", 0.5)?;
-                Slot::Link(root, "Color")
-            }
-        };
+        let tint = self.apply(shader, &NodeKind::Multiply, &[colour, surface_tint], 0)?;
+        let tint = self.colour_root(shader, tint)?;
         let roughness = value(Param::SpecularRoughness, Value::Float(m.specular_roughness));
         let through = if matches!(roughness, Slot::Value(r) if r.as_float() <= 0.02) {
             let clear = self.session.node(shader, "transparent_bsdf")?;
