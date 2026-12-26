@@ -2083,6 +2083,21 @@ fn trace<C: PathColour>(
         } else {
             shaded
         };
+        // A flake that leans so far that it would mirror the way it is seen
+        // into the paint is turned just far enough not to, as a surface's
+        // smoothed normal is above and as Cycles turns a flake's: in real
+        // paint what one flake throws down the next ones throw back, where
+        // here it was lost, and white flakes over white came out grey.
+        let turned;
+        let material = if material.flake_weight > 1e-4 && material.flake_coverage > 0.0 {
+            turned = crate::material::Material {
+                flake_normal: valid_for_reflection(Vec3::Z, wo, material.flake_normal),
+                ..material.clone()
+            };
+            &turned
+        } else {
+            material
+        };
         // A walk that reaches its own part's surface from inside leaves
         // through it, spread over the hemisphere outside: the doorway it came
         // in by, turned round. What the part is made of has already been

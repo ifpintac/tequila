@@ -3830,12 +3830,16 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         lobes.specular_ior = relative;
     }
     // Metallic paint's flakes (ic:1668-1678): which flake this point lies
-    // on, if any, and how it leans, in the part's object space. No program
-    // on the card drives them, so the record's weight is the point's.
+    // on, if any, and how it leans, in the part's object space - turned just
+    // far enough that it does not mirror the way it is seen into the paint.
+    // No program on the card drives them, so the record's weight is the
+    // point's.
     if (FEATURE_FLAKES && lobes.flake_color.w > 1e-4) {
         let at = flake_at(rows_point(inst.world_to_object, surf.position), inst.scale, lobes.flake.x, lobes.flake_color.w, lobes.flake.y);
         lobes.flake.w = at.w;
-        lobes.flake_normal = vec4<f32>(at.xyz, 0.0);
+        if (at.w > 0.0) {
+            lobes.flake_normal = vec4<f32>(valid_for_reflection(vec3<f32>(0.0, 0.0, 1.0), wo, at.xyz), 0.0);
+        }
     }
     if (exiting_walk) {
         lobes = walk_exit_material(lobes);
