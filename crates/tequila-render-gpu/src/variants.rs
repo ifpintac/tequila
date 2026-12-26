@@ -509,7 +509,9 @@ impl KernelCache {
         let card = hash.0;
         let mut hash = Fnv::default();
         hash.write(crate::shader::split_source("transport").as_bytes());
-        hash.write(crate::shader::module("tree").expect("a module").as_bytes());
+        for part in ["tree", "maths"] {
+            hash.write(crate::shader::module(part).expect("a module").as_bytes());
+        }
         if let Some(salt) = cold_salt() {
             hash.write(&salt.to_le_bytes());
         }

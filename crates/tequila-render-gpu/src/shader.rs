@@ -42,6 +42,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("settle", include_str!("wgsl/settle.wgsl")),
     ("tree", include_str!("wgsl/tree.wgsl")),
     ("passes", include_str!("wgsl/passes.wgsl")),
+    ("maths", include_str!("wgsl/maths.wgsl")),
 ];
 
 const INCLUDE: &str = "//#include ";
@@ -146,6 +147,44 @@ pub fn walked_by_tree(source: &str) -> String {
         .replace("RayIntersection", "TreeHit")
         .replace("RAY_QUERY_INTERSECTION_NONE", "TREE_NOTHING")
         .replace("RAY_FLAG_", "TREE_FLAG_")
+}
+
+/// The transport's joined source with the kernel's own functions
+/// (`maths.wgsl`) where it calls WGSL's sines, arcs, exponentials and
+/// powers: for a card whose own are looser than the processor's
+/// (`crate::device::loose_maths`). A source without what they are made of is
+/// handed back as it is.
+pub fn with_own_maths(source: &str) -> String {
+    const OWN: [(&str, &str); 8] = [
+        ("sin", "own_sin"),
+        ("cos", "own_cos"),
+        ("asin", "own_asin"),
+        ("acos", "own_acos"),
+        ("atan2", "tex_atan2"),
+        ("exp", "md_exp"),
+        ("log", "md_ln"),
+        ("pow", "md_pow"),
+    ];
+    if !source.contains("fn md_sincos(") {
+        return source.to_string();
+    }
+    let part_of_a_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(source.len() + 16_000);
+    for line in source.lines() {
+        let mut rest = line;
+        while let Some(at) = rest.find('(') {
+            let name = rest[..at].rfind(|c| !part_of_a_name(c)).map_or(0, |i| i + 1);
+            out.push_str(&rest[..name]);
+            let called = &rest[name..at];
+            out.push_str(OWN.iter().find(|(theirs, _)| *theirs == called).map_or(called, |(_, own)| own));
+            out.push('(');
+            rest = &rest[at + 1..];
+        }
+        out.push_str(rest);
+        out.push('\n');
+    }
+    out.push_str(module("maths").expect("it is above"));
+    out
 }
 
 /// The buffers a joined source binds - its storage and uniform buffers and
@@ -308,6 +347,19 @@ mod tests {
         assert!(!passes.contains(PASSES) && passes.contains("pass_keep(pixel);") && passes.contains("fn pass_keep("));
         // It takes the lanes' slot, so it fits where the split's does.
         assert_eq!(bound_buffers(&passes), bound_buffers(&split_source("transport")));
+    }
+
+    /// A card whose own sines are loose is given none of them to work out,
+    /// and nothing else of the kernel is another's.
+    #[test]
+    fn own_maths_takes_the_place_of_every_call() {
+        let own = with_own_maths(&source("transport"));
+        for theirs in ["sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "pow"] {
+            let called = own.lines().filter(|l| !l.trim_start().starts_with("//")).find(|l| l.match_indices(&format!("{theirs}(")).any(|(i, _)| !l[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')));
+            assert_eq!(called, None, "the card's own {theirs}");
+        }
+        assert!(own.contains("own_cos(") && own.contains("fn own_cos("));
+        assert_eq!(with_own_maths("fn a() -> f32 { return sin(1.0); }"), "fn a() -> f32 { return sin(1.0); }");
     }
 
     #[test]

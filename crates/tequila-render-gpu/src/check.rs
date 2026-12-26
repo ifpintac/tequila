@@ -53,9 +53,8 @@ pub enum Known {
 /// hardware, and Apple's own. Another's, or one that walks a tree
 /// (`TEQUILA_CARD_RAYS=tree` with it), is checked as it goes.
 pub fn tried(gpu: &GpuDevice) -> bool {
-    const NVIDIA: u32 = 0x10DE;
     let apples = gpu.info.backend == wgpu::Backend::Metal && gpu.info.name.trim().starts_with("Apple");
-    gpu.rays == Rays::Queries && (gpu.info.vendor == NVIDIA || apples)
+    gpu.rays == Rays::Queries && (gpu.info.vendor == crate::device::NVIDIA || apples)
 }
 
 /// The kernel a frame of `settings` renders with, one that keeps `passes` or

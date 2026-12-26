@@ -1432,14 +1432,18 @@ const SPLIT_SALT_SITE: &str = "if (lane == SPLIT_STAYS || frame.width == 0u) {";
 ///
 /// The rest stay: an array's index and a whole number's division are held to
 /// what they may be, which costs nothing measurable. Metal keeps them all
-/// until a Mac has measured it.
+/// until a Mac has measured it, and so does every card but NVIDIA's: without
+/// the counters Intel's compiler gets the kernel's loops wrong, and rays
+/// miss what is in their way (item 22).
 fn kernel_module(device: &wgpu::Device, label: &str, source: String) -> wgpu::ShaderModule {
     let source = match crate::device::Rays::of(device) {
         crate::device::Rays::Queries => source,
         crate::device::Rays::Tree => crate::shader::walked_by_tree(&source),
     };
+    let source = if crate::device::loose_maths(device) { crate::shader::with_own_maths(&source) } else { source };
     let mut checks = wgpu::ShaderRuntimeChecks::checked();
-    if device.adapter_info().backend == wgpu::Backend::Vulkan {
+    let info = device.adapter_info();
+    if info.backend == wgpu::Backend::Vulkan && info.vendor == crate::device::NVIDIA {
         checks.force_loop_bounding = false;
         checks.ray_query_initialization_tracking = false;
     }

@@ -11,10 +11,11 @@ use tequila_render_gpu::variants::KernelFeatures;
 fn every_module_compiles_for_vulkan_and_metal() {
     for (name, _) in shader::MODULES {
         // The walk of a tree is only ever part of a scene's kernel, and a
-        // render's passes of the transport's.
+        // render's passes, and the kernel's own maths, of the transport's.
         let source = match *name {
             "tree" => shader::walked_by_tree(&shader::source("scene")),
             "passes" => shader::passes_source("transport"),
+            "maths" => shader::with_own_maths(&shader::source("transport")),
             name => shader::source(name),
         };
         translate(name, &source, None);
@@ -36,6 +37,18 @@ fn the_walk_of_a_tree_compiles_for_vulkan_and_metal() {
         translate(&format!("transport-tree-{label}"), &walked[0], Some((kernel, 0, "transport_main")));
         for (stage, entry) in [(1, "stage_main"), (2, "program_main"), (3, "stage_main")] {
             translate(&format!("transport-tree-{label}-split{stage}"), &walked[1], Some((kernel, stage, entry)));
+        }
+    }
+}
+
+/// The kernel with its own sines, arcs and powers, for a card whose own are
+/// loose: whole, split and with a render's passes, by a tree and not.
+#[test]
+fn the_kernel_with_its_own_maths_compiles_for_vulkan_and_metal() {
+    let sources = [("whole", shader::source("transport"), 0, "transport_main"), ("shade", shader::split_source("transport"), 3, "stage_main"), ("passes", shader::passes_source("transport"), 0, "transport_main")];
+    for (label, source, stage, entry) in sources {
+        for (rays, source) in [("queries", source.clone()), ("tree", shader::walked_by_tree(&source))] {
+            translate(&format!("transport-own-maths-{label}-{rays}"), &shader::with_own_maths(&source), Some((KernelFeatures::ALL, stage, entry)));
         }
     }
 }
