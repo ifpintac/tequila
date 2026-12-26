@@ -21,6 +21,7 @@ use crate::device::GpuDevice;
 const DATA: u32 = 1;
 const OCCLUSION: u32 = 2;
 const MATTES: u32 = 4;
+const LABELS: u32 = 8;
 
 /// The parts and the materials a pixel's mattes tell apart: two more than a
 /// file holds (`cryptomatte.rs`'s `RANKS`).
@@ -42,6 +43,8 @@ pub struct Asked {
     light: usize,
     data: bool,
     occlusion: bool,
+    /// The labels alone, where the scene has any.
+    labels: bool,
     mattes: bool,
     /// The buffer's words up to the first pixel's.
     begins: Vec<u32>,
@@ -54,12 +57,13 @@ impl Asked {
         let expressions = set.expressions();
         debug_assert!(expressions.len() <= MAX_LIGHT_PATH_PASSES);
         let table = LpeTable::new(&expressions, STATES).ok_or_else(|| "its light path passes are too many to tell apart on the card".to_string())?;
-        let mut asked = Asked { light: expressions.len(), data: set.data.any(), occlusion: set.data.ambient_occlusion, mattes: set.cryptomatte, begins: Vec::new() };
+        let labels = set.data.labels && scene.programs.iter().flatten().any(|program| program.decals.iter().any(crate::program::prints));
+        let mut asked = Asked { light: expressions.len(), data: set.data.any(), occlusion: set.data.ambient_occlusion, labels, mattes: set.cryptomatte, begins: Vec::new() };
         let after = HEADER;
         let ends = after + table.after.len();
         let lamps = ends + table.ends.len();
         let pixels = lamps + scene.lights.lights().len();
-        let wanted = [(asked.data, DATA), (asked.occlusion, OCCLUSION), (asked.mattes, MATTES)].iter().filter(|(on, _)| *on).map(|(_, flag)| flag).sum::<u32>();
+        let wanted = [(asked.data, DATA), (asked.occlusion, OCCLUSION), (asked.mattes, MATTES), (asked.labels, LABELS)].iter().filter(|(on, _)| *on).map(|(_, flag)| flag).sum::<u32>();
         asked.begins = vec![
             pixels as u32,
             asked.stride() as u32,
@@ -80,7 +84,7 @@ impl Asked {
 
     /// A pixel's words.
     fn stride(&self) -> usize {
-        self.light * 3 + if self.data { 12 } else { 0 } + if self.occlusion { 1 } else { 0 } + if self.mattes { SLOTS * 4 } else { 0 }
+        self.light * 3 + if self.data { 12 } else { 0 } + if self.occlusion { 1 } else { 0 } + if self.labels { 4 } else { 0 } + if self.mattes { SLOTS * 4 } else { 0 }
     }
 
     /// What they take on the card for a `width` by `height` picture.
@@ -182,6 +186,10 @@ impl Asked {
         if self.occlusion {
             out.occlusion = float(at);
             at += 1;
+        }
+        if self.labels {
+            (out.labels, out.labels_alpha) = (light(at), float(at + 3));
+            at += 4;
         }
         if self.mattes {
             let slots = |at: usize| words[at..at + 2 * SLOTS].chunks_exact(2).filter(|slot| slot[0] != 0).map(|slot| (index(slot[0]), slot[1])).collect();

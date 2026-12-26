@@ -3,7 +3,7 @@
 // filters it - level.rs's decode, mip.rs's bilinear and trilinear lookup
 // and its level for a footprint, texture.rs's lookups through a mapping
 // and at a place the graph worked out, projection.rs's projections - and
-// shade.rs's colour_of. One instruction (program.rs's OP_TEXTURE) reaches
+// shade.rs's colour_of. One arm (program.rs's OP_TEXTURE and OP_LABEL) reaches
 // all of it from one call: the projection is called from one place (in a
 // loop for a normal map's moved points), the lookup from one (in a loop
 // over the contributions), a level's bilinear lookup from one (over one or
@@ -355,6 +355,73 @@ fn tex_pyramid_sample(pyramid: u32, u: f32, v: f32, width: f32, wrap: u32) -> ve
     return cy_exact3(c[0] * (1.0 - blend)) + cy_exact3(c[1] * blend);
 }
 
+// Level::rgba: (x, y) as linear RGB and alpha, which never had the sRGB
+// curve; 1 for the alpha of a level without one.
+fn tex_rgba(level: vec4<u32>, x: u32, y: u32) -> vec4<f32> {
+    let stored = level.w >> 8u;
+    let at = (y * level.y + x) * stored;
+    let has_alpha = (stored & 1u) == 0u;
+    let colours = stored - select(0u, 1u, has_alpha);
+    var c = array<f32, 4>(0.0, 0.0, 0.0, 1.0);
+    for (var k = 0u; k < stored; k++) {
+        var straight = level;
+        if (k == colours && (level.w & 0xFFu) == 0u) {
+            straight.w = level.w + 1u;
+        }
+        c[select(k, 3u, k == colours)] = tex_value(straight, at + k);
+    }
+    if (colours < 3u) {
+        return vec4<f32>(vec3<f32>(c[0]), c[3]);
+    }
+    return vec4<f32>(c[0], c[1], c[2], c[3]);
+}
+
+// MipPyramid::sample_rgba_border: premultiplied, nothing beyond the
+// picture's edges, the four taps weighed one by one.
+fn tex_label_sample(pyramid: u32, u: f32, v: f32, width: f32) -> vec4<f32> {
+    if (!(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0)) {
+        return vec4<f32>(0.0);
+    }
+    let record = TEX_PYRAMIDS + 4u * pyramid;
+    let first = texture_header[record];
+    let count = texture_header[record + 1u];
+    let resolution = bitcast<f32>(texture_header[record + 2u]);
+    let wide = width * resolution;
+    let texels = select(1e-8, wide, wide > 1e-8);
+    let level = min(max(tex_log2(texels), 0.0), f32(count - 1u));
+    let lower = floor(level);
+    let blend = level - lower;
+    var c: array<vec4<f32>, 2>;
+    let two = blend > 0.0;
+    for (var k = 0u; k < select(1u, 2u, two); k++) {
+        let at = first + 4u * min(u32(lower) + k, count - 1u);
+        let rec = vec4<u32>(texture_header[at], texture_header[at + 1u], texture_header[at + 2u], texture_header[at + 3u]);
+        let x = cy_exact(u * f32(rec.y)) - 0.5;
+        let y = cy_exact(v * f32(rec.z)) - 0.5;
+        let x0 = floor(x);
+        let y0 = floor(y);
+        let fx = x - x0;
+        let fy = y - y0;
+        var sum = vec4<f32>(0.0);
+        for (var t = 0u; t < 4u; t++) {
+            let right = (t & 1u) == 1u;
+            let below = t >= 2u;
+            let tx = i32(x0) + select(0, 1, right);
+            let ty = i32(y0) + select(0, 1, below);
+            if (tx < 0 || ty < 0 || tx >= i32(rec.y) || ty >= i32(rec.z)) {
+                continue;
+            }
+            let weight = cy_exact(select(1.0 - fx, fx, right) * select(1.0 - fy, fy, below));
+            sum = sum + cy_exact4(tex_rgba(rec, u32(tx), u32(ty)) * weight);
+        }
+        c[k] = sum;
+    }
+    if (!two) {
+        return c[0];
+    }
+    return cy_exact4(c[0] * (1.0 - blend)) + cy_exact4(c[1] * blend);
+}
+
 // texture.rs's sample_axes: one wrap for both axes, or each axis wrapped
 // first and the lookup clamped.
 fn tex_lookup(pyramid: u32, u_in: f32, v_in: f32, width: f32, wrap_u: u32, wrap_v: u32) -> vec3<f32> {
@@ -622,8 +689,9 @@ fn tex_acescg(v: vec3<f32>) -> vec3<f32> {
 // (Texture::sample_normal_with: each contribution decoded in the frame the
 // projection's coordinates run in, read off the projection a step along
 // each axis; the normal in the part's space and 1, or nought where none
-// lands).
-fn tex_instruction(settings: u32, place: vec4<f32>, scale_offset: vec4<f32>, turn: vec4<f32>, extra: vec4<f32>, pt: TexPoint) -> vec4<f32> {
+// lands). With `label`, an OP_LABEL's artwork (Texture::sample_decal): its
+// colour, premultiplied, and its coverage.
+fn tex_instruction(settings: u32, label: bool, place: vec4<f32>, scale_offset: vec4<f32>, turn: vec4<f32>, extra: vec4<f32>, pt: TexPoint) -> vec4<f32> {
     let mode = settings & 3u;
     var coords: array<vec4<f32>, 3>;
     var count = 1u;
@@ -665,6 +733,14 @@ fn tex_instruction(settings: u32, place: vec4<f32>, scale_offset: vec4<f32>, tur
     var total = vec3<f32>(0.0);
     var weight = 0.0;
     var any = false;
+    if (label) {
+        var printed = vec4<f32>(0.0);
+        for (var k = 0u; k < count; k++) {
+            printed = printed + cy_exact4(tex_label_sample(pyramid, coords[k].x, coords[k].y, coords[k].z) * coords[k].w);
+        }
+        let colour = select(printed.xyz, tex_acescg(printed.xyz), (settings & TEX_MANAGED) != 0u);
+        return vec4<f32>(colour, clamp(printed.w, 0.0, 1.0));
+    }
     for (var k = 0u; k < count; k++) {
         let c = coords[k];
         if (!tex_inside(wrap_u, c.x) || !tex_inside(wrap_v, c.y)) {

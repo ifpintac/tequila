@@ -74,6 +74,9 @@ pub struct PixelPasses {
     pub unshadowed: Spectrum,
     pub visible: Spectrum,
     pub occlusion: f32,
+    /// The labels alone, premultiplied, and their coverage.
+    pub labels: Spectrum,
+    pub labels_alpha: f32,
     /// The parts and the materials its samples met, by index, and how many
     /// met each.
     pub objects: Vec<(u32, u32)>,
@@ -91,6 +94,8 @@ impl Default for PixelPasses {
             unshadowed: Spectrum::ZERO,
             visible: Spectrum::ZERO,
             occlusion: 0.0,
+            labels: Spectrum::ZERO,
+            labels_alpha: 0.0,
             objects: Vec::new(),
             materials: Vec::new(),
         }
@@ -225,6 +230,10 @@ impl AovBuffers {
         self.direct_unshadowed[index] = pixel.unshadowed;
         self.direct_visible[index] = pixel.visible;
         self.occlusion_sum[index] = pixel.occlusion;
+        if !self.labels_sum.is_empty() {
+            self.labels_sum[index] = pixel.labels;
+            self.labels_alpha_sum[index] = pixel.labels_alpha;
+        }
         self.object_id[index] = pixel.object;
         self.material_id[index] = pixel.material;
         if let Some(matte) = &mut self.objects {
@@ -256,8 +265,6 @@ impl AovBuffers {
                 self.set(x, y, &empty);
             }
         }
-        self.labels_sum.fill(Spectrum::ZERO);
-        self.labels_alpha_sum.fill(0.0);
     }
 
     /// §12's Shadow pass: how much of the direct light was blocked.

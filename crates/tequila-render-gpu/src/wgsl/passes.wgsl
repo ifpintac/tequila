@@ -16,7 +16,8 @@
 // floats' bits: the light passes', three a pass; where PASS_DATA is asked
 // for, the depth, the place, the part and the material first met, each one
 // more than its number, and the direct light with nothing in its way and as
-// it came; where PASS_OCCLUSION is, the occlusion; and where PASS_MATTES
+// it came; where PASS_OCCLUSION is, the occlusion; where PASS_LABELS are, the
+// labels' colour and their coverage; and where PASS_MATTES
 // are, PASS_SLOTS parts and as many materials, each one more than its
 // number, with the samples that met it.
 @group(3) @binding(3) var<storage, read_write> passes: array<u32>;
@@ -34,6 +35,7 @@ const PASS_AT_LAMPS: u32 = 8u;
 const PASS_DATA: u32 = 1u;
 const PASS_OCCLUSION: u32 = 2u;
 const PASS_MATTES: u32 = 4u;
+const PASS_LABELS: u32 = 8u;
 
 // aov.rs's MAX_LIGHT_PATH_PASSES, and lpe.rs's SCATTERS and GROUPS with the
 // groups that are no lamp's: ENVIRONMENT and EMISSIVE.
@@ -58,11 +60,18 @@ struct SamplePasses {
     position: vec3<f32>,
     facing: vec3<f32>,
     magnitude: f32,
+    // The labels of the last part met there that has any (PathResult's
+    // labels and labels_alpha).
+    labels: vec4<f32>,
     // PathResult's direct_unshadowed and direct_visible.
     unshadowed: vec3<f32>,
     visible: vec3<f32>,
     light: array<vec3<f32>, 20>,
 };
+
+// The labels alone at the point a program was last run at, over nothing
+// (shade.rs's labels_at): program.wgsl's OP_LABEL.
+var<private> prog_labels: vec4<f32>;
 
 var<private> pass_now: SamplePasses;
 // As the path's state is kept where a stretch may be run again (start_st,
@@ -294,6 +303,11 @@ fn pass_keep(pixel: u32) {
     if ((wanted & PASS_OCCLUSION) != 0u) {
         pass_add(at, pass_blocked);
         at += 1u;
+    }
+    if ((wanted & PASS_LABELS) != 0u) {
+        pass_add3(at, pass_now.labels.xyz);
+        pass_add(at + 3u, pass_now.labels.w);
+        at += 4u;
     }
     if ((wanted & PASS_MATTES) != 0u && met) {
         pass_matte(at, pass_now.object + 1u);

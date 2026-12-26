@@ -762,7 +762,70 @@ pub const SET: &[ParityScene] = &[ParityScene {
     build: cutaways,
     lens: framed,
     pictures: no_pictures,
+}, ParityScene {
+    name: "labelled_product",
+    covers: "R3 tier B, labels: glass_ball with artwork printed on its parts - the body's front two deep and one-sided, a \
+             turned logo under a foil sticker, and one round the back; the bezel's in a coloured ink over a driven \
+             roughness; the screen's tri-planar over a placed checker, which moves the checker and not the label; a \
+             button's round its side; the lens's through its UVs; the glass ball's, which lets no light through \
+             where it prints; and the ground's of half floats, blended between its levels",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: labelled_product,
+    lens: framed,
+    pictures: parity_pictures,
 }];
+
+/// glass_ball, its parts printed with labels.
+fn labelled_product() -> SceneDocument {
+    use tequila_materials::decal::{Decal, DecalSide};
+    let mut document = glass_ball();
+    store_pictures(&mut document);
+    texture_material(&mut document, "Bezel", &[wire(2, Some(uv_repeats(2.0, 2.0)), Param::SpecularRoughness)]);
+    let mut print = |name: &str, labels: Vec<Decal>| {
+        let key = document.materials.iter().find(|(_, m)| m.name == name).map(|(k, _)| k).expect("the material");
+        document.materials.get_mut(key).expect("the material").graph.decals = labels;
+    };
+    // Artwork `width` by `height` about (`x`, `y`) of a plane.
+    let flat = |axis: Axis, (width, height): (f32, f32), (x, y): (f32, f32)| Mapping {
+        projection: Projection::Planar,
+        axis,
+        rigid: true,
+        scale: vec3(1.0 / width, 1.0 / height, 1.0),
+        offset: vec2(0.5 - x / width, 0.5 - y / height),
+        ..Mapping::default()
+    };
+    let label = |texture: u32, mapping: Mapping| Decal { mapping, ..Decal::new("Print", TextureId(texture)) };
+    print(
+        "Body",
+        vec![
+            Decal { side: DecalSide::Positive, opacity: 0.9, ..label(4, Mapping { rotation: 0.02, ..flat(Axis::Z, (0.5, 0.22), (-0.35, 0.0)) }) },
+            Decal { side: DecalSide::Positive, metallic: true, roughness: 0.2, opacity: 0.8, ..label(1, flat(Axis::Z, (0.16, 0.16), (-0.2, 0.0))) },
+            Decal { side: DecalSide::Negative, ..label(1, flat(Axis::Z, (1.0, 0.25), (0.0, 0.0))) },
+        ],
+    );
+    let ink = Spectrum { r: 0.9, g: 0.25, b: 0.12 };
+    print("Bezel", vec![Decal { ink, ..label(4, Mapping { real_world_units: true, scale: vec3(0.3, 0.05, 1.0), offset: vec2(0.0, 1.0), ..flat(Axis::Z, (1.0, 1.0), (0.0, 0.0)) }) }]);
+    let tri_planar = Mapping { projection: Projection::TriPlanar, scale: vec3(1.6, 1.6, 1.0), offset: vec2(0.5, 0.5), blend_sharpness: 4.0, ..Mapping::default() };
+    print("Screen", vec![Decal { opacity: 0.6, ..label(4, tri_planar) }]);
+    let around = Mapping { projection: Projection::Cylindrical, axis: Axis::Y, scale: vec3(3.0, 25.0, 1.0), offset: vec2(-1.0, 0.5), ..Mapping::default() };
+    print("Button", vec![label(1, around)]);
+    print("Lens", vec![label(4, uv_repeats(1.0, 1.0))]);
+    print("Glass Ball", vec![label(4, Mapping { projection: Projection::Spherical, scale: vec3(2.0, 1.0, 1.0), offset: vec2(-0.8, 0.0), ..Mapping::default() })]);
+    print("Ground", vec![Decal { opacity: 0.7, ..label(3, flat(Axis::Y, (1.2, 0.9), (-0.7, 1.2))) }]);
+    // The screen's checker, moved and turned on the part, its label not.
+    let key = document.materials.iter().find(|(_, m)| m.name == "Screen").map(|(k, _)| k).expect("the screen");
+    let graph = &mut document.materials.get_mut(key).expect("the screen").graph;
+    let output = graph.output();
+    let mut checker = Node::new(GraphKind::Node(tequila_materials::nodes::ShaderNode::Checker));
+    checker.literals.insert(Socket::Input(3), Value::Float(6.0));
+    let checker = graph.add_node(checker);
+    graph.connect(checker, output, Socket::Param(Param::BaseColor));
+    graph.placement = tequila_materials::placement::Placement { offset: vec3(0.1, 0.05, 0.02), turn: vec3(0.0, 20.0, 0.0), scale: 1.5 };
+    document
+}
 
 /// glass_ball_floor and a block of plastic before the product, cut by a box,
 /// a cylinder, a sphere, a plane and a ball of the Cutaway material. Where

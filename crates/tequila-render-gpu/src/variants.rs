@@ -677,7 +677,7 @@ mod tests {
     /// A program of one instruction `op` with `operands` operands, writing
     /// `writes` back.
     fn program(op: u32, writes: Vec<u32>) -> CardProgram {
-        CardProgram { main: vec![op | (0xFF << 16) | (1 << 24), 0, 0], bump: Vec::new(), constants: vec![[0.0; 4]], writes, bump_here: u32::MAX, bump_height: u32::MAX, tangent: u32::MAX, registers: 1, normal_map: 0, placement: None }
+        CardProgram { main: vec![op | (0xFF << 16) | (1 << 24), 0, 0], bump: Vec::new(), constants: vec![[0.0; 4]], writes, bump_here: u32::MAX, bump_height: u32::MAX, tangent: u32::MAX, registers: 1, normal_map: 0, placement: None, labels: false }
     }
 
     #[test]
@@ -797,7 +797,10 @@ mod tests {
         assert!(features.contains("override FEATURE_OPS: u32 = 0xFFFFFFFFu;"));
         // And every arm of the interpreter is the instruction's.
         let program = crate::shader::module("program").unwrap();
-        for op in 1..=28 {
+        // A picture's arm is a label's too.
+        let shared = "case 24u, 30u: { if (prog_holds(24u) || prog_holds(30u)) {";
+        assert!(program.contains(shared), "the pictures' arm is not kept by its instructions");
+        for (_, op) in crate::program::OPCODES.iter().filter(|(_, op)| ![24, 30].contains(op)) {
             assert!(program.contains(&format!("case {op}u: {{ if (prog_holds({op}u)) {{")), "arm {op} is not kept by its instruction");
         }
     }

@@ -213,6 +213,14 @@ fn the_projected_product_is_the_processors_picture() {
     same_picture("projected_product");
 }
 
+/// Labels: planar and one-sided, one over another, in foil and in a coloured
+/// ink, over a driven surface and a placed one, tri-planar, cylindrical,
+/// spherical on glass, and through the UVs.
+#[test]
+fn the_labelled_product_is_the_processors_picture() {
+    same_picture("labelled_product");
+}
+
 /// Bumps from pictures: a height map through a Bump node, a normal map
 /// through the UVs, the normal map laid down tri-planar and planar.
 #[test]

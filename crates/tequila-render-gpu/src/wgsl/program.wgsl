@@ -43,6 +43,8 @@ const PROGRAM_NORMAL_PROJECTED: u32 = 8u;
 // (the glow, the cutout's opacity); it drives the cutout's opacity.
 const PROGRAM_AT_HIT: u32 = 16u;
 const PROGRAM_CUTS: u32 = 32u;
+// It prints labels.
+const PROGRAM_LABELS: u32 = 64u;
 const PROGRAM_NONE: u32 = 0xFFFFFFFFu;
 
 const OP_INPUT: u32 = 1u;
@@ -74,6 +76,7 @@ const OP_WAVE: u32 = 26u;
 const OP_ATTRIBUTE: u32 = 27u;
 const OP_GABOR: u32 = 28u;
 const OP_POWER: u32 = 29u;
+const OP_LABEL: u32 = 30u;
 
 // RayKind, as the Light Path node reads it.
 const RAY_CAMERA: u32 = 0u;
@@ -123,6 +126,21 @@ var<private> prog_regs: array<vec4<f32>, 48>;
 var<private> prog_constants: u32;
 // The operands of the instruction being run.
 var<private> prog_operands: u32;
+// The point on the part as it is, wherever its material is placed: what a
+// label is printed by (shade.rs).
+var<private> prog_part: TexPoint;
+
+fn prog_tex_point(pt: ProgPoint) -> TexPoint {
+    return TexPoint(pt.object, pt.object_normal, pt.uv, pt.footprint, pt.scale, pt.uv_footprint, pt.has_uv_footprint != 0u);
+}
+
+// Whether a label prints on a face whose normal in the part's space is
+// `normal` (Decal::prints_on; program.rs's settings::label).
+fn prog_label_prints(settings: u32, normal: vec3<f32>) -> bool {
+    let side = (settings >> 7u) & 3u;
+    let along = tex_across((settings >> 5u) & 3u, normal).z;
+    return side == 0u || (side == 1u && along > 0.5) || (side == 2u && along < -0.5);
+}
 
 // An operand (program.rs): a register or a constant, as it is, one lane in
 // every lane, or a colour's luminance in every lane.
@@ -400,9 +418,25 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
                 let fac = cy_gradient_texture(settings, a0.xyz);
                 out = vec4<f32>(vec3<f32>(fac), fac);
             } }
-            case 24u: { if (prog_holds(24u)) {
-                let tp = TexPoint(pt.object, pt.object_normal, pt.uv, pt.footprint, pt.scale, pt.uv_footprint, pt.has_uv_footprint != 0u);
-                out = tex_instruction(settings, a0, a1, a2, a3, tp);
+            // A picture; or a label printed over what is under it, the one
+            // call for both.
+            case 24u, 30u: { if (prog_holds(24u) || prog_holds(30u)) {
+                let label = prog_holds(30u) && (!prog_holds(24u) || (head & 0xFFu) == 30u);
+                var tp = prog_tex_point(pt);
+                if (label) {
+                    tp = prog_part;
+                }
+                if (!label || prog_label_prints(settings, tp.normal)) {
+                    out = tex_instruction(settings, label, a0, a1, a2, a3, tp);
+                }
+                if (label) {
+                    let ink = cy_exact3(cy_exact3(out.xyz * a4.xyz) * a4.w);
+                    let alpha = cy_exact(out.w * a4.w);
+                    let left = 1.0 - alpha;
+//#aov                     prog_labels = vec4<f32>(cy_exact3(prog_labels.xyz * left) + ink, cy_exact(prog_labels.w * left) + alpha);
+                    out = vec4<f32>(cy_exact3(a6.xyz * left) + ink, cy_exact(a7.x * left) + select(0.0, alpha, a5.y > 0.5));
+                    out2 = vec4<f32>(a8.x * left, cy_exact(a9.x * left) + cy_exact(a5.x * alpha), 0.0, 0.0);
+                }
             } }
             case 25u: { if (prog_holds(25u)) { out = tq_instruction(settings, array<vec4<f32>, 10>(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9)); } }
             case 26u: { if (prog_holds(26u)) { out = cy_wave(settings, a0.xyz, a1.x, a2.x, a3.x); } }
@@ -633,6 +667,10 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
     let bumps = FEATURE_BUMPS && (p.flags & PROGRAM_BUMPS) != 0u;
     let runs = select(1u, 3u, bumps);
     prog_constants = p.constants;
+    if (prog_holds(30u)) {
+        prog_part = prog_tex_point(pt);
+//#aov         prog_labels = vec4<f32>(0.0);
+    }
     var heights = vec2<f32>(0.0);
     for (var run = 0u; run < runs; run++) {
         var at = pt;

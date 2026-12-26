@@ -4742,6 +4742,9 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     cut_known += 1u;
                 } else {
                     material = shaded;
+//#aov                     if (prog_holds(30u) && st.bounce == 0u && !st.in_floor && !st.reflected && !mirror && !product && (scene_programs[hit_material(seg_hit)].flags & PROGRAM_LABELS) != 0u) {
+//#aov                         pass_now.labels = prog_labels;
+//#aov                     }
                 }
                 want = WANT_NONE;
             }

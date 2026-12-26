@@ -92,6 +92,10 @@ fn pictures(frame: &Framebuffer, passes: &AovBuffers, set: &AovSet) -> Vec<(Stri
         });
         out.push(("Position".into(), far(&place), place));
     }
+    if set.data.labels {
+        out.push(("Labels".into(), 1.0, each(&|x, y| rgb(passes.mean_labels(x, y).0))));
+        out.push(("the labels' coverage".into(), 1.0, each(&|x, y| [passes.mean_labels(x, y).1; 3])));
+    }
     if set.data.ambient_occlusion {
         out.push(("AmbientOcclusion".into(), 1.0, each(&|x, y| [passes.mean_occlusion(x, y); 3])));
     }
@@ -188,11 +192,11 @@ fn every_scenes_passes_are_the_processors() {
 }
 
 /// Lamps of three groups and a floor's shadow of them, a glow through clear
-/// glass over a glossy floor, and parts with holes past which the camera
-/// sees: what the passes have rules of their own for.
+/// glass over a glossy floor, parts with holes past which the camera sees,
+/// and labels: what the passes have rules of their own for.
 #[test]
 fn a_renders_passes_are_the_processors() {
-    same_passes(&["studio_lamps", "glow_under_glass", "cutout_grille"]);
+    same_passes(&["studio_lamps", "glow_under_glass", "cutout_grille", "labelled_product"]);
 }
 
 /// A window of a frame, as a region is, has the whole frame's passes to the

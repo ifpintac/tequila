@@ -205,7 +205,7 @@ const INSTRUCTION: &str = "
     tp.scale = inf(26u);
     tp.uv_footprint = vec2<f32>(inf(27u), inf(28u));
     tp.has_uv_footprint = inp(29u) != 0u;
-    let r = tex_instruction(inp(0u), place, a1, a2, a3, tp);
+    let r = tex_instruction(inp(0u), false, place, a1, a2, a3, tp);
     outf(0u, r.x); outf(1u, r.y); outf(2u, r.z); outf(3u, r.w);";
 
 /// One instruction to run: its settings, the place (for `at`), the

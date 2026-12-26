@@ -22,14 +22,18 @@
 //!   the card evaluates twice more a step along the surface
 //!   (`surface_bump.rs`).
 //!
-//! What the card cannot run yet - textures, Tequila's procedurals, surface
-//! readers, layered surfaces, labels, a node not ported, a parameter the
-//! card's stack does not read - it refuses, with the reason: the material
+//! Its labels are instructions after the graph's own, each printing over
+//! what the one before it left of the colour, the metalness, the
+//! transmission and the roughness.
+//!
+//! What the card cannot run yet - layered surfaces, a node not ported, a
+//! parameter the card's stack does not read - it refuses, with the reason: the material
 //! then renders as its constants, and says so. Never silently wrong.
 
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use tequila_materials::graph::{CompiledGraph, CurvatureMode, Instruction, NodeKind, Register, SocketType, Value};
+use tequila_materials::decal::{Decal, DecalSide};
 use tequila_materials::material_type::Param;
 use tequila_materials::nodes::{MixData, PointInput, ShaderNode};
 use tequila_texture::cycles::noise::FractalKind;
@@ -42,7 +46,7 @@ use tequila_texture::noise::{Basis, Fractal, Metric};
 use tequila_texture::procedural::{CellOutput, HoleShape, Procedural, WeavePattern};
 use tequila_texture::projection::{Axis, Mapping, Projection};
 use tequila_texture::wear;
-use crate::textures::{Pictures, MAX_PYRAMIDS};
+use crate::textures::{CardLabel, Pictures, MAX_PYRAMIDS};
 
 /// The registers the card has: `program.wgsl`'s `prog_regs`.
 pub const REGISTERS: usize = 48;
@@ -113,6 +117,15 @@ pub const OP_GABOR: u32 = 28;
 /// Math node's powers share), of operand 0 to operand 1: for the walk's
 /// albedo of a driven subsurface colour (`walk_albedo_of`).
 pub const OP_POWER: u32 = 29;
+/// A label printed over the surface (`shade.rs`'s decals): the settings
+/// word `OP_TEXTURE`'s with the side it prints on where the wraps are
+/// ([`LABEL_SIDE_SHIFT`]) and the pyramid its premultiplied one; its
+/// operands an unused place and the mapping's three constants as there,
+/// the ink with the opacity, the label's roughness with 1 for foil, then
+/// the colour, the metalness, the transmission and the roughness under it.
+/// The first register takes the colour with the metalness, the second the
+/// transmission and the roughness.
+pub const OP_LABEL: u32 = 30;
 
 /// The write-back's slots past the floats a parameter is written to: the
 /// subsurface colour, and the walk's albedo made from it.
@@ -151,6 +164,7 @@ pub const OPCODES: &[(&str, u32)] = &[
     ("OP_ATTRIBUTE", OP_ATTRIBUTE),
     ("OP_GABOR", OP_GABOR),
     ("OP_POWER", OP_POWER),
+    ("OP_LABEL", OP_LABEL),
 ];
 
 /// The Gabor Texture's normalization, six of its deviations, worked out as
@@ -252,6 +266,10 @@ pub const TEXTURE_AT: u32 = 1 << 16;
 /// (`shade.rs`'s `colour_of`).
 pub const TEXTURE_MANAGED: u32 = 1 << 17;
 pub const TEXTURE_PYRAMID_SHIFT: u32 = 18;
+/// Where `OP_LABEL`'s settings word says which faces it prints on: every
+/// one (0), those along its axis (1) or against it (2). A label's artwork
+/// neither repeats nor clamps, so the wraps have nothing to say.
+pub const LABEL_SIDE_SHIFT: u32 = 7;
 
 /// `textures.wgsl`'s code for a projection.
 pub fn projection_code(projection: Projection) -> u32 {
@@ -422,6 +440,18 @@ pub mod settings {
             | flag(colour_managed, TEXTURE_MANAGED)
             | pyramid << TEXTURE_PYRAMID_SHIFT
     }
+    /// `OP_LABEL`'s.
+    pub fn label(label: &Decal, colour_managed: bool, pyramid: u32) -> u32 {
+        let mapping = Mapping { wrap_u: Wrap::Repeat, wrap_v: Wrap::Repeat, ..label.mapping };
+        // Only a planar label keeps to a side (Decal::prints_on).
+        let side = match label.side {
+            _ if mapping.projection != Projection::Planar => 0,
+            DecalSide::Both => 0,
+            DecalSide::Positive => 1,
+            DecalSide::Negative => 2,
+        };
+        texture(TEXTURE_COLOUR, &mapping, false, colour_managed, pyramid) | side << LABEL_SIDE_SHIFT
+    }
     /// `OP_WAVE`'s: the point (`value` false) or the value at it.
     pub fn wave(kind: WaveKind, direction: WaveDirection, profile: WaveProfile, value: bool) -> u32 {
         let d = match direction {
@@ -470,8 +500,6 @@ pub mod settings {
 pub enum Refusal {
     /// A Mix or Add Shader of unlike surfaces.
     Layered,
-    /// Labels.
-    Decals,
     /// An instruction of a kind the card has no port of yet.
     Instruction(&'static str),
     /// A node the card has no port of yet.
@@ -496,7 +524,6 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refusal::Layered => write!(f, "it mixes unlike surfaces (Mix or Add Shader)"),
-            Refusal::Decals => write!(f, "it carries labels"),
             Refusal::Instruction(what) => write!(f, "it reads {what}"),
             Refusal::Node(what) => write!(f, "its {what} node is not on the card yet"),
             Refusal::Procedural(what) => write!(f, "its {what} pattern is not on the card yet"),
@@ -546,6 +573,8 @@ pub struct CardProgram {
     /// rows of `Placement::inverse_rows` with the offset's component in each
     /// one's fourth lane, then the size. `None` where it is not placed.
     pub placement: Option<u32>,
+    /// Whether it prints labels.
+    pub labels: bool,
 }
 
 impl CardProgram {
@@ -594,6 +623,8 @@ pub const PROGRAM_AT_HIT: u32 = 16;
 /// It drives the cutout's opacity, which every ray crossing the surface
 /// asks of it (`SceneSnapshot::opacity_of` is `None`).
 pub const PROGRAM_CUTS: u32 = 32;
+/// It prints labels, which the Labels pass keeps on their own.
+pub const PROGRAM_LABELS: u32 = 64;
 
 /// [`PROGRAM_AT_HIT`] and [`PROGRAM_CUTS`] of a program's write-back pairs.
 fn hit_flags(writes: &[u32]) -> u32 {
@@ -668,7 +699,7 @@ impl ProgramTable {
                 bump_here: p.bump_here,
                 bump_height: p.bump_height,
                 tangent: p.tangent,
-                flags: PROGRAM_RUNS | if p.has_bump() { PROGRAM_BUMPS } else { 0 } | p.normal_map | hit_flags(&p.writes),
+                flags: PROGRAM_RUNS | if p.has_bump() { PROGRAM_BUMPS } else { 0 } | p.normal_map | if p.labels { PROGRAM_LABELS } else { 0 } | hit_flags(&p.writes),
                 placement: p.placement.map_or(NONE, |at| constants + at),
             });
         }
@@ -1225,6 +1256,46 @@ impl Builder<'_> {
         let [c1, c2, c3] = mapping_constants(mapping);
         let operands = vec![place, self.constant(c1), self.constant(c2), self.constant(c3)];
         self.push(OP_TEXTURE, settings::texture(mode, mapping, at, colour_managed, pyramid), operands, false)
+    }
+
+    /// `labels` printed one over another on what `writes` makes of the
+    /// surface, or on its `constants`: the colour, the metalness, the
+    /// transmission and the roughness, each written from the last label's.
+    fn print(&mut self, labels: &[(&Decal, CardLabel)], constants: &tequila_materials::openpbr::Material, writes: &mut Vec<(u32, Operand)>) -> Result<(), Refusal> {
+        let mut taken = |param: Param, constant: [f32; 4]| {
+            let (offset, colour) = material_slot(param).expect("a label prints over what the card's stack reads");
+            let slot = offset | (colour as u32) << 8;
+            let under = match writes.iter().position(|(s, _)| *s == slot) {
+                Some(at) => writes.swap_remove(at).1,
+                None => self.constant(constant),
+            };
+            (slot, under)
+        };
+        let c = constants.base_color;
+        let mut under = [
+            taken(Param::BaseColor, [c.r, c.g, c.b, 0.0]),
+            taken(Param::BaseMetalness, [constants.base_metalness; 4]),
+            taken(Param::TransmissionWeight, [constants.transmission_weight; 4]),
+            taken(Param::SpecularRoughness, [constants.specular_roughness; 4]),
+        ];
+        for (label, picture) in labels {
+            if picture.pyramid as usize >= MAX_PYRAMIDS {
+                return Err(Refusal::TooManyPictures);
+            }
+            let [c1, c2, c3] = mapping_constants(&label.mapping);
+            let mut operands = vec![self.constant([0.0; 4]), self.constant(c1), self.constant(c2), self.constant(c3)];
+            operands.push(self.constant([label.ink.r, label.ink.g, label.ink.b, label.opacity]));
+            operands.push(self.constant([label.roughness, if label.metallic { 1.0 } else { 0.0 }, 0.0, 0.0]));
+            operands.extend(under.iter().map(|(_, operand)| *operand));
+            let (over, second) = self.push(OP_LABEL, settings::label(label, picture.colour_managed, picture.pyramid), operands, true)?;
+            let second = second.expect("two registers were asked for");
+            let lane = |register: usize, mode: u32| Operand { source: Source::Virtual(register), mode };
+            for ((_, operand), made) in under.iter_mut().zip([lane(over, MODE_AS_IS), lane(over, MODE_LANE0 + 3), lane(second, MODE_LANE0), lane(second, MODE_LANE0 + 1)]) {
+                *operand = made;
+            }
+        }
+        writes.extend(under);
+        Ok(())
     }
 
     /// The walk's single-scattering albedo of the colour `colour`, channel
@@ -1858,6 +1929,23 @@ fn bump_of(program: &CompiledGraph, pictures: Pictures) -> Bump {
     }
 }
 
+/// Whether a label prints anywhere (`shade.rs`).
+pub fn prints(label: &Decal) -> bool {
+    label.enabled && label.opacity > 0.0
+}
+
+/// `program`'s labels that print, from the bottom up, with their pictures:
+/// one whose picture is not loaded is not there (`shade.rs`).
+fn labels_of<'a>(program: &'a CompiledGraph, pictures: Pictures) -> Result<Vec<(&'a Decal, CardLabel)>, Refusal> {
+    let printed: Vec<&Decal> = program.decals.iter().filter(|label| prints(label)).collect();
+    match pictures {
+        _ if printed.is_empty() => Ok(Vec::new()),
+        Pictures::On(pictures) => Ok(printed.into_iter().filter_map(|label| Some((label, pictures.label(label.texture)?))).collect()),
+        Pictures::Unknown => Err(Refusal::Instruction("a label's picture")),
+        Pictures::TooLarge { bytes, limit } => Err(Refusal::PicturesTooLarge { bytes, limit }),
+    }
+}
+
 /// `program` lowered for the card: `Ok(None)` where the processor's `shade`
 /// takes its fast path and the material is its constants, `Err` where the
 /// card cannot run it. With no pictures to read, as stage 1 lowered it: no
@@ -1871,10 +1959,8 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
     if program.layer.is_some() {
         return Err(Refusal::Layered);
     }
-    if !program.decals.is_empty() {
-        return Err(Refusal::Decals);
-    }
-    if program.instructions.is_empty() || program.driven.is_empty() {
+    let labels = labels_of(program, pictures)?;
+    if (program.instructions.is_empty() || program.driven.is_empty()) && labels.is_empty() {
         return Ok(None);
     }
     let shape = bump_of(program, pictures);
@@ -1940,14 +2026,15 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
             let albedo = builder.walk_albedo_of(colour, &tequila_materials::openpbr::WalkFit::of(g))?;
             writes.push((WRITE_SUBSURFACE_COLOUR, colour));
             writes.push((WRITE_SUBSURFACE_ALBEDO, albedo));
-            ends.push(colour);
-            ends.push(albedo);
         } else if let Some((offset, colour)) = material_slot(*param) {
             let operand = held.read_as(if colour { Ty::Color } else { Ty::Float });
             writes.push((offset | (colour as u32) << 8, operand));
-            ends.push(operand);
         }
     }
+    if !labels.is_empty() {
+        builder.print(&labels, &program.constants, &mut writes)?;
+    }
+    ends.extend(writes.iter().map(|(_, operand)| *operand));
     // A normal map laid down by a projection: the normal it gives, one more
     // instruction after the program.
     if let Bump::NormalProjected { pyramid, mapping } = &shape {
@@ -1974,6 +2061,7 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
             _ => 0,
         },
         placement,
+        labels: !labels.is_empty(),
         ..CardProgram::default()
     };
 

@@ -61,6 +61,23 @@ pub struct CardTexture {
     pub normal: bool,
 }
 
+/// A picture as a label reads it: its levels premultiplied, its alpha in
+/// their last channel (`Texture::decal_pyramid`), and whether its colour is
+/// one to bring into the rendering space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardLabel {
+    pub pyramid: u32,
+    pub colour_managed: bool,
+}
+
+/// What of a picture a program reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    Colour,
+    Alpha,
+    Label,
+}
+
 /// What the lowering of a program knows of the scene's pictures.
 #[derive(Clone, Copy, Debug)]
 pub enum Pictures<'a> {
@@ -84,6 +101,7 @@ pub struct CardPictures {
     /// Each pyramid's (first level index into `levels`, count, resolution).
     records: Vec<[u32; 3]>,
     textures: HashMap<TextureId, CardTexture>,
+    labels: HashMap<TextureId, CardLabel>,
     /// The words of texels there are, `texels`' own until they are let go
     /// of ([`CardPictures::let_go_of_texels`]) or were only measured
     /// ([`CardPictures::measured`]).
@@ -91,19 +109,20 @@ pub struct CardPictures {
 }
 
 /// The pictures `scene`'s programs read, in the order they are met: each by
-/// its id and whether its alpha is read, once.
-fn wanted(scene: &SceneSnapshot) -> Vec<(TextureId, bool, &Arc<Texture>)> {
-    let mut wanted: Vec<(TextureId, bool, &Arc<Texture>)> = Vec::new();
+/// its id and what of it is read, once.
+fn wanted(scene: &SceneSnapshot) -> Vec<(TextureId, Read, &Arc<Texture>)> {
+    let mut wanted: Vec<(TextureId, Read, &Arc<Texture>)> = Vec::new();
     for program in scene.programs.iter().flatten() {
-        for instruction in &program.instructions {
-            let (id, alpha) = match instruction {
-                Instruction::Sample { texture, .. } => (*texture, false),
-                Instruction::SampleAlpha { texture, .. } => (*texture, true),
-                _ => continue,
-            };
+        let sampled = program.instructions.iter().filter_map(|instruction| match instruction {
+            Instruction::Sample { texture, .. } => Some((*texture, Read::Colour)),
+            Instruction::SampleAlpha { texture, .. } => Some((*texture, Read::Alpha)),
+            _ => None,
+        });
+        let printed = program.decals.iter().filter(|label| crate::program::prints(label)).map(|label| (label.texture, Read::Label));
+        for (id, read) in sampled.chain(printed) {
             let Some(loaded) = scene.textures.get(id) else { continue };
-            if !wanted.iter().any(|(i, a, _)| (*i, *a) == (id, alpha)) {
-                wanted.push((id, alpha, loaded));
+            if !wanted.iter().any(|(i, r, _)| (*i, *r) == (id, read)) {
+                wanted.push((id, read, loaded));
             }
         }
     }
@@ -112,11 +131,11 @@ fn wanted(scene: &SceneSnapshot) -> Vec<(TextureId, bool, &Arc<Texture>)> {
 
 /// Which pictures some buffers were made from, held weakly, as `Shapes`
 /// holds its meshes.
-pub struct MadeOf(Vec<(TextureId, bool, Weak<Texture>)>);
+pub struct MadeOf(Vec<(TextureId, Read, Weak<Texture>)>);
 
 impl MadeOf {
     pub fn of(scene: &SceneSnapshot) -> MadeOf {
-        MadeOf(wanted(scene).into_iter().map(|(id, alpha, picture)| (id, alpha, Arc::downgrade(picture))).collect())
+        MadeOf(wanted(scene).into_iter().map(|(id, read, picture)| (id, read, Arc::downgrade(picture))).collect())
     }
 
     /// Whether `scene`'s programs read these very pictures, met in this
@@ -124,7 +143,7 @@ impl MadeOf {
     pub fn are(&self, scene: &SceneSnapshot) -> bool {
         let wanted = wanted(scene);
         wanted.len() == self.0.len()
-            && wanted.iter().zip(&self.0).all(|((id, alpha, picture), (i, a, made_of))| id == i && alpha == a && std::ptr::eq(made_of.as_ptr(), Arc::as_ptr(picture)))
+            && wanted.iter().zip(&self.0).all(|((id, read, picture), (i, r, made_of))| id == i && read == r && std::ptr::eq(made_of.as_ptr(), Arc::as_ptr(picture)))
     }
 }
 
@@ -162,8 +181,9 @@ pub fn header_tables() -> Vec<u32> {
 impl CardPictures {
     /// The pictures `scene`'s programs sample: each picture's colour levels
     /// where an image texture reads it, its alpha's where an image's alpha
-    /// does. A picture not loaded has nothing to upload (the program takes
-    /// its fallback).
+    /// does, its premultiplied ones where a label does. A picture not loaded
+    /// has nothing to upload (the program takes its fallback; the label is
+    /// not there).
     pub fn of(scene: &SceneSnapshot) -> CardPictures {
         CardPictures::gathered(scene, true)
     }
@@ -177,13 +197,18 @@ impl CardPictures {
 
     fn gathered(scene: &SceneSnapshot, packed: bool) -> CardPictures {
         let mut pictures = CardPictures::default();
-        for (id, alpha, loaded) in wanted(scene) {
+        for (id, read, loaded) in wanted(scene) {
+            let colour_managed = loaded.role == MapRole::Color && loaded.source_color_space != tequila_texture::image::ColorSpace::Raw;
+            if read == Read::Label {
+                let pyramid = pictures.gather(loaded.decal_pyramid(), packed);
+                pictures.labels.insert(id, CardLabel { pyramid, colour_managed });
+                continue;
+            }
             if !pictures.textures.contains_key(&id) {
                 let colour = pictures.gather(loaded.pyramid(), packed);
-                let colour_managed = loaded.role == MapRole::Color && loaded.source_color_space != tequila_texture::image::ColorSpace::Raw;
                 pictures.textures.insert(id, CardTexture { colour, alpha: None, colour_managed, normal: loaded.role == MapRole::Normal });
             }
-            if alpha {
+            if read == Read::Alpha {
                 if let Some(levels) = loaded.alpha_pyramid() {
                     let index = pictures.gather(levels, packed);
                     pictures.textures.get_mut(&id).expect("added above").alpha = Some(index);
@@ -247,6 +272,12 @@ impl CardPictures {
     /// How the card reads picture `id`, or `None` where it is not loaded.
     pub fn texture(&self, id: TextureId) -> Option<CardTexture> {
         self.textures.get(&id).copied()
+    }
+
+    /// How the card reads picture `id` as a label, or `None` where it is not
+    /// loaded.
+    pub fn label(&self, id: TextureId) -> Option<CardLabel> {
+        self.labels.get(&id).copied()
     }
 
     /// How many pyramids there are.
@@ -316,7 +347,7 @@ fn pack(level: &Level, words: &mut Vec<u32>) -> u32 {
 /// What of `scene`'s pictures the card renders otherwise than the processor
 /// does under `config`, one sentence each. The pictures themselves are the
 /// processor's; what is not on the card yet each material says, as a
-/// program refusal (labels, normal maps). `config` is for symmetry with the
+/// program refusal. `config` is for symmetry with the
 /// other `*_limits`: nothing here depends on it.
 pub fn texture_limits(scene: &SceneSnapshot, _config: &tequila_render_core::settings::IntegratorConfig) -> Vec<&'static str> {
     let mut limits = Vec::new();

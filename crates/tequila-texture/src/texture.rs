@@ -206,10 +206,11 @@ impl Texture {
         &self.pyramid
     }
 
-    /// Build premultiplied MIPs only for textures used as decals. Alpha never
-    /// goes through a color transfer function; invisible RGB cannot bleed.
-    pub fn sample_decal(&self, mapping: &Mapping, point: &SurfacePoint) -> (Vec3, f32) {
-        let pyramid = self.decal_pyramid.get_or_init(|| {
+    /// The picture as a label reads it, its colour multiplied by its alpha:
+    /// built only for textures used as decals. Alpha never goes through a
+    /// color transfer function; invisible RGB cannot bleed.
+    pub fn decal_pyramid(&self) -> &MipPyramid {
+        self.decal_pyramid.get_or_init(|| {
             let source = self.pyramid.base();
             let mut data = Vec::with_capacity(source.width * source.height * 4);
             for y in 0..source.height {
@@ -227,7 +228,13 @@ impl Texture {
                 data,
                 color_space: source.color_space,
             })
-        });
+        })
+    }
+
+    /// A label's colour, premultiplied, and its coverage at a point, through
+    /// the label's own mapping: nothing beyond the picture's edges.
+    pub fn sample_decal(&self, mapping: &Mapping, point: &SurfacePoint) -> (Vec3, f32) {
+        let pyramid = self.decal_pyramid();
         let mut color = Vec3::ZERO;
         let mut alpha = 0.0;
         for contribution in mapping.project(point) {
