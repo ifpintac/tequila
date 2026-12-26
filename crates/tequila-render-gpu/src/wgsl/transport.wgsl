@@ -599,6 +599,10 @@ fn media_walking_in(m: Media, solid: u32) -> bool {
 // How many steps a random walk may take before it is taken as absorbed
 // (ic:306).
 const MAX_WALK_STEPS: u32 = 16384u;
+// More turns than a path can take: four paths at the most, the camera's, the
+// first glass's reflection, the light the product sends onto a floor and the
+// floor's reflection, each a walk of MAX_WALK_STEPS and four turns a step.
+//#ends const MOST_TURNS: u32 = 524288u;
 
 // Whether a medium scatters as well as absorbs (Medium::scattering): a
 // volume that does (GLASS_SCATTERS, Material::volume_scattering).
@@ -4647,6 +4651,9 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
     // reflection then took its place.
     var floor_wavelength = 0.0;
     var floor_alone = false;
+    // The turns the path has taken, where the card's compiler is one that
+    // cannot be left to end it (shader.rs's with_a_last_turn).
+//#ends     var turns = 0u;
     // Where the segment set out, kept where a program drives a cutout: its
     // light sample's shadow rays meeting one whose opacity the pass does not
     // know, the segment is run again from there, what its walks have learnt
@@ -4805,6 +4812,10 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 break;
             }
 //#endif
+//#ends             turns += 1u;
+//#ends             if (turns > MOST_TURNS) {
+//#ends                 return out;
+//#ends             }
             var found: WalkEnd;
             // ---- The one place a material's program runs (docs/07 §7) ----
             // The material at the segment's hit (ic:1626-1710), or a cutout's

@@ -252,6 +252,34 @@ pub fn with_flags_as_numbers(source: &str) -> String {
     out
 }
 
+/// What marks a line that only a card whose compiler is not to be left to
+/// end a path runs ([`with_a_last_turn`]).
+const ENDS: &str = "//#ends ";
+
+/// The transport's joined source with a path's turns counted, and the path
+/// given up past more than any can take (`transport.wgsl`'s MOST_TURNS): for
+/// the cards [`with_flags_as_numbers`] is for. Intel's compiler takes some
+/// lanes out of the path's loops at the wrong place and leaves others in: on
+/// its UHD Graphics a walk through milk over a floor never ended, with
+/// orange juice in its place one pixel in twenty-five was dark, and while
+/// the chip was at it no other program could draw. With a way out of both
+/// loops at once every path ends, and ends right. (A bound that leaves the
+/// inner loop alone, as wgpu's own does, cures nothing.)
+pub fn with_a_last_turn(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for line in source.lines() {
+        out.push_str(line.strip_prefix(ENDS).unwrap_or(line));
+        out.push('\n');
+    }
+    out
+}
+
+/// A joined source as a card runs it whose maker's compiler and maths are
+/// not to be relied on (`crate::device::loose_maths`).
+pub fn made_over(source: &str) -> String {
+    with_a_last_turn(&with_flags_as_numbers(&with_own_maths(source)))
+}
+
 /// The buffers a joined source binds - its storage and uniform buffers and
 /// its acceleration structures - each a slot of the 29 a Metal pipeline has
 /// (`wgsl_modules.rs`' `the_transport_kernel_fits_metals_buffer_slots`
@@ -441,6 +469,19 @@ mod tests {
             let path = |text: &str| { let at = text.find("\nfn path(").unwrap(); text[at..at + text[at..].find("\n}\n").unwrap()].to_string() };
             assert!(path(&kernel).contains("var mirror = false;") && path(&made).contains("var mirror = select(0u, 1u, false);"));
             assert!(!path(&made).lines().any(|l| l.trim_start().starts_with("var ") && (l.contains("= false;") || l.contains("= true;") || l.contains(": bool"))), "a flag of path()'s is left");
+        }
+    }
+
+    /// Each kernel's path() counts its turns once made over, and not before:
+    /// another card's kernel is as it was.
+    #[test]
+    fn a_path_made_over_has_a_last_turn() {
+        for kernel in [source("transport"), split_source("transport"), passes_source("transport")] {
+            let uncovered = |text: &str| text.lines().filter(|l| !l.trim_start().starts_with("//") && (l.contains("turns") || l.contains("MOST_TURNS"))).count();
+            assert_eq!(uncovered(&kernel), 0);
+            let made = made_over(&walked_by_tree(&kernel));
+            assert_eq!(uncovered(&made), 4, "its bound, its count, a turn counted and the way out");
+            assert!(!made.contains(ENDS));
         }
     }
 

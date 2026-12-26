@@ -51,10 +51,11 @@ pub const INTEL: u32 = 0x8086;
 /// `device`'s card (`crate::shader::with_own_maths`), which may do so too
 /// loosely for its picture to be the processor's - and to hold the path's
 /// yes-or-no flags as numbers (`crate::shader::with_flags_as_numbers`),
-/// which its compiler may lose. NVIDIA's and Apple's hold
-/// the parity set's bar with their own; what Vulkan lets another's be is far
-/// looser. `TEQUILA_CARD_MATHS=own` asks for it on any card, to try, and
-/// `=card` for the card's.
+/// which its compiler may lose, and count its turns
+/// (`crate::shader::with_a_last_turn`), which it may never end. NVIDIA's and
+/// Apple's hold the parity set's bar with their own; what Vulkan lets
+/// another's be is far looser. `TEQUILA_CARD_MATHS=own` asks for it on any
+/// card, to try, and `=card` for the card's.
 pub fn loose_maths(device: &wgpu::Device) -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("TEQUILA_CARD_MATHS").ok()?.trim() {

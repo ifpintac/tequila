@@ -521,7 +521,7 @@ impl KernelCache {
         static SOURCES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let sources = SOURCES.get_or_init(|| {
             let source = crate::shader::split_source("transport");
-            let made_over = crate::shader::with_flags_as_numbers(&crate::shader::with_own_maths(&crate::shader::walked_by_tree(&source)));
+            let made_over = crate::shader::made_over(&crate::shader::walked_by_tree(&source));
             let mut hash = Fnv::default();
             hash.write(source.as_bytes());
             hash.write(made_over.as_bytes());

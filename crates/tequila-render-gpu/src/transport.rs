@@ -1442,13 +1442,14 @@ const SPLIT_SALT_SITE: &str = "if (lane == SPLIT_STAYS || frame.width == 0u) {";
 /// tried of. Intel's compiler gets the path's loop wrong while its yes-or-no
 /// flags are held as such - rays miss what is in their way, and with the
 /// counters some scenes' paths never end - so there they are numbers, and
-/// the loops go uncounted as on NVIDIA's (item 22).
+/// the loops go uncounted as on NVIDIA's (item 22), but for the path's own
+/// turns, which end it (`crate::shader::with_a_last_turn`).
 fn kernel_module(device: &wgpu::Device, label: &str, source: String) -> wgpu::ShaderModule {
     let source = match crate::device::Rays::of(device) {
         crate::device::Rays::Queries => source,
         crate::device::Rays::Tree => crate::shader::walked_by_tree(&source),
     };
-    let source = if crate::device::loose_maths(device) { crate::shader::with_flags_as_numbers(&crate::shader::with_own_maths(&source)) } else { source };
+    let source = if crate::device::loose_maths(device) { crate::shader::made_over(&source) } else { source };
     let mut checks = wgpu::ShaderRuntimeChecks::checked();
     let info = device.adapter_info();
     if info.backend == wgpu::Backend::Vulkan {
