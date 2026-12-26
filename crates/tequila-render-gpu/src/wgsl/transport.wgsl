@@ -1789,17 +1789,28 @@ fn cut_out(material: u32) -> bool {
 // ---- Cutouts a program drives ----------------------------------------------
 
 // What the one place a program runs is asked for (path()): nothing, the
-// material at the segment's hit, or a cutout's opacity where a walk
-// crossed it.
+// material at the segment's hit, a cutout's opacity where a walk crossed
+// it, or from WANT_ENTRY up, at the segment's hit, the entry of the scene's
+// materials that is so far past it (a mixed material's, FEATURE_LAYERS).
 const WANT_NONE: u32 = 0u;
 const WANT_MAIN: u32 = 1u;
 const WANT_CROSSING: u32 = 2u;
+const WANT_ENTRY: u32 = 3u;
+
+// The entry of the scene's materials `want` asks for at `hit`: one named,
+// or the material the hit shows.
+fn wanted_entry(want: u32, hit: RayIntersection) -> u32 {
+    if (FEATURE_LAYERS && want >= WANT_ENTRY) {
+        return want - WANT_ENTRY;
+    }
+    return hit_material(hit);
+}
 
 // Where a segment of a path stands (path()): asking which media the path
 // starts inside; setting out, its flight drawn; its ray traced; the lamps
 // met and the sky, the walk, the surface; a floor met; the medium crossed,
-// stand-ins and boundaries passed; the rounded edges and the program; at
-// the hit, its material known - the cutout and the camera's
+// stand-ins and boundaries passed; which of a mixed material's surfaces
+// the path sees; the rounded edges and the program; at the hit, its material known - the cutout and the camera's
 // coverage, the coverage known, the light past a part, a glow; then the
 // vertex and its light sample.
 const PH_MEDIA: u32 = 0u;
@@ -1808,15 +1819,16 @@ const PH_RAY: u32 = 2u;
 const PH_TRACED: u32 = 3u;
 const PH_FLOOR: u32 = 4u;
 const PH_BODY: u32 = 5u;
-const PH_BEVEL: u32 = 6u;
-const PH_HIT: u32 = 7u;
-const PH_COVERED: u32 = 8u;
-const PH_PAST: u32 = 9u;
-const PH_GLOW: u32 = 10u;
+const PH_LAYER: u32 = 6u;
+const PH_BEVEL: u32 = 7u;
+const PH_HIT: u32 = 8u;
+const PH_COVERED: u32 = 9u;
+const PH_PAST: u32 = 10u;
+const PH_GLOW: u32 = 11u;
 //#if split
 // The segment's vertex, its material known: the shade's, where the trace's
 // lane leaves for it (the split).
-const PH_VERTEX: u32 = 11u;
+const PH_VERTEX: u32 = 12u;
 //#endif
 
 // settings.rs's DEFAULT_PIXEL_SPREAD: the footprint a shadow ray's program
@@ -3328,12 +3340,12 @@ fn bevel_normal(slot: u32, position: vec3<f32>, normal: vec3<f32>, radius: f32, 
 // program reads (SceneSnapshot::shading_point_along), and prog_shade's
 // program, write-back and bump at it, the bump bending `rounded` - the
 // shading normal its edges round to (bevel_normal), the point's own where
-// they do not.
-fn material_at(hit: RayIntersection, surf: Surface, direction: vec3<f32>, ray: u32, spread: f32, rounded: vec3<f32>) -> ProgShaded {
+// they do not. The material is the scene's `entry`, the hit's or a surface
+// that one is mixed with.
+fn material_at(entry: u32, hit: RayIntersection, surf: Surface, direction: vec3<f32>, ray: u32, spread: f32, rounded: vec3<f32>) -> ProgShaded {
     let inst = scene_instances[hit.instance_custom_data];
-    let hit_mat = hit_material(hit);
-    let p = scene_programs[hit_mat];
-    let base = scene_materials[hit_mat];
+    let p = scene_programs[entry];
+    let base = scene_materials[entry];
     var s: ProgSurface;
     s.normal = rounded;
     s.geometric = surf.geometric;
@@ -3419,7 +3431,7 @@ fn program_at(want: u32, hit: RayIntersection, surf: Surface, direction: vec3<f3
         spread = DEFAULT_PIXEL_SPREAD;
         normal = s.shading;
     }
-    return material_at(at, s, along, r, spread, normal);
+    return material_at(wanted_entry(want, at), at, s, along, r, spread, normal);
 }
 
 //#endif
@@ -3558,7 +3570,13 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     if (boundary) {
         let media = (*st).media;
         let here = media_solid(media, media_top(media, NO_MEDIUM));
-        let there = media_beyond(media, inst.solid, material.medium_priority);
+        // The boundary is the material's own surface's, whichever of the two
+        // a path sees where it is mixed with another.
+        var priority = material.medium_priority;
+        if (FEATURE_LAYERS) {
+            priority = scene_materials[hit_material(hit)].medium_priority;
+        }
+        let there = media_beyond(media, inst.solid, priority);
         let n_here = media_ior_of(media, here, 1.0);
         let n_there = media_ior_of(media, there, material.specular_ior);
         if (n_there >= n_here) {
@@ -3800,7 +3818,12 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
             // Through a local: naga's SPIR-V writer cannot pass a pointer
             // to a member.
             var media = (*st).media;
-            media_cross_walk(&media, select(inst.solid, inst.instance, walking), material.medium_priority, material.specular_ior, hit_material(hit), walking, albedo);
+            // The medium is the shaded surface's (GpuMaterial::placed).
+            var of_material = hit_material(hit);
+            if (FEATURE_LAYERS) {
+                of_material = u32(material.volume_albedo.w);
+            }
+            media_cross_walk(&media, select(inst.solid, inst.instance, walking), material.medium_priority, material.specular_ior, of_material, walking, albedo);
             (*st).media = media;
             if (walking) {
                 (*st).guide = md_no_guide();
@@ -4647,6 +4670,12 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
         var mirror_dir = vec3<f32>(0.0);
         var mirror_rise = 0.0;
         var mirror_near = 1.0;
+        // The entry of the scene's materials the path sees at its hit, the
+        // material's own or a surface it is mixed with; what is left of the
+        // draw that chooses; and whether a mix's factor has been asked for.
+        var seg_entry = 0u;
+        var seg_pick = 0.0;
+        var seg_asked = false;
         // bevel_normal's place while its probes are walked.
         var bevel_at: BevelAt;
         var seg_st: PathState;
@@ -4735,14 +4764,14 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     spread = DEFAULT_PIXEL_SPREAD;
                     rounded = surf.shading;
                 }
-                let shaded = material_at(at, surf, along, ray, spread, rounded);
+                let shaded = material_at(wanted_entry(want, at), at, surf, along, ray, spread, rounded);
 //#endif
                 if (want == WANT_CROSSING) {
                     cut_known_opacity[cut_known] = shaded.material.geometry_opacity;
                     cut_known += 1u;
                 } else {
                     material = shaded;
-//#aov                     if (prog_holds(30u) && st.bounce == 0u && !st.in_floor && !st.reflected && !mirror && !product && (scene_programs[hit_material(seg_hit)].flags & PROGRAM_LABELS) != 0u) {
+//#aov                     if (prog_holds(30u) && phase == PH_HIT && st.bounce == 0u && !st.in_floor && !st.reflected && !mirror && !product && (scene_programs[hit_material(seg_hit)].flags & PROGRAM_LABELS) != 0u) {
 //#aov                         pass_now.labels = prog_labels;
 //#aov                     }
                 }
@@ -5394,6 +5423,48 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 bevel_at = fresh;
                 bevel_at.sum = seg_surf.shading * 1e-3;
                 phase = PH_BEVEL;
+                if (FEATURE_LAYERS) {
+                    seg_entry = seg_mat;
+                    if (scene_programs[seg_mat].layer != PROGRAM_NONE) {
+                        seg_pick = sampler_next_unstructured(&s);
+                        seg_asked = false;
+                        phase = PH_LAYER;
+                    }
+                }
+            }
+            // A material mixed with another (Mix and Add Shader): the
+            // surface this path sees here, by a draw of the open stream
+            // against each mix's factor, a program's opacity where one works
+            // it out; an added one is seen half the time and counted twice
+            // (shade.rs's choose_layer, ic:1734-1744).
+            if (FEATURE_LAYERS && SPLIT_STAGE != SPLIT_SHADE && phase == PH_LAYER) {
+                let mixed = scene_programs[seg_entry];
+                if (mixed.layer == PROGRAM_NONE) {
+                    phase = PH_BEVEL;
+                } else {
+                    if (mixed.factor != PROGRAM_NONE && !seg_asked) {
+                        want = WANT_ENTRY + mixed.factor;
+                        seg_asked = true;
+                        continue;
+                    }
+                    var share = mixed.share;
+                    if (seg_asked) {
+                        share = clamp(material.material.geometry_opacity, 0.0, 1.0);
+                        seg_asked = false;
+                    }
+                    if ((mixed.flags & PROGRAM_ADDS) != 0u) {
+                        st.throughput = st.throughput * 2.0;
+                        if (FEATURE_SPECTRAL && spectral_on) {
+                            st.tp4 = st.tp4 * 2.0;
+                        }
+                    }
+                    if (seg_pick < share) {
+                        seg_pick = min(cy_div(seg_pick, max(share, 1e-6)), 0.999999);
+                        seg_entry = mixed.layer;
+                        continue;
+                    }
+                    phase = PH_BEVEL;
+                }
             }
             // The material at this point (ic:1626-1710): its program run and
             // its bump applied, ahead of the cutout and the glow it may drive
@@ -5402,7 +5473,10 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             // before it.
             if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_BEVEL) {
                 let hit = seg_hit;
-                let seg_mat = hit_material(hit);
+                var seg_mat = hit_material(hit);
+                if (FEATURE_LAYERS) {
+                    seg_mat = seg_entry;
+                }
                 let base = scene_materials[seg_mat];
                 // Rounded edges on the surface a path meets first (ic:1680-1691):
                 // their draws after the material's program (which draws none)
@@ -5425,6 +5499,9 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 seg_turn = (FEATURE_PROGRAMS && (program.flags & (PROGRAM_BUMPS | PROGRAM_NORMAL_UV | PROGRAM_NORMAL_PROJECTED)) != 0u) || (FEATURE_BEVEL && base.edge_radius > 0.0);
                 if ((program.flags & PROGRAM_RUNS) != 0u && (st.bounce - st.glass_crossings < st.max_bounces || (program.flags & PROGRAM_AT_HIT) != 0u)) {
                     want = WANT_MAIN;
+                    if (FEATURE_LAYERS) {
+                        want = WANT_ENTRY + seg_mat;
+                    }
                 }
                 phase = PH_HIT;
                 hit_next = cut_next;

@@ -30,6 +30,14 @@ struct GpuProgram {
     // The first of the material's placement's four constants (program.rs's
     // CardProgram::placement), PROGRAM_NONE where it is not placed.
     placement: u32,
+    // The surface it is mixed with, an entry after the scene's materials
+    // (program.rs's ProgramTable::layers), PROGRAM_NONE where it is mixed
+    // with nothing; the entry of the program whose opacity is the chance a
+    // path sees that surface, PROGRAM_NONE where it is `share`.
+    layer: u32,
+    factor: u32,
+    share: f32,
+    _pad: u32,
 };
 
 const PROGRAM_RUNS: u32 = 1u;
@@ -45,6 +53,8 @@ const PROGRAM_AT_HIT: u32 = 16u;
 const PROGRAM_CUTS: u32 = 32u;
 // It prints labels.
 const PROGRAM_LABELS: u32 = 64u;
+// Its layer is added to it rather than mixed with it.
+const PROGRAM_ADDS: u32 = 128u;
 const PROGRAM_NONE: u32 = 0xFFFFFFFFu;
 
 const OP_INPUT: u32 = 1u;

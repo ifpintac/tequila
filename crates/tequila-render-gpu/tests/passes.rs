@@ -196,7 +196,7 @@ fn every_scenes_passes_are_the_processors() {
 /// and labels: what the passes have rules of their own for.
 #[test]
 fn a_renders_passes_are_the_processors() {
-    same_passes(&["studio_lamps", "glow_under_glass", "cutout_grille", "labelled_product"]);
+    same_passes(&["studio_lamps", "glow_under_glass", "cutout_grille", "labelled_product", "mixed_product"]);
 }
 
 /// A window of a frame, as a region is, has the whole frame's passes to the

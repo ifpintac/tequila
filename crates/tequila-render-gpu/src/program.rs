@@ -26,13 +26,18 @@
 //! what the one before it left of the colour, the metalness, the
 //! transmission and the roughness.
 //!
-//! What the card cannot run yet - layered surfaces, a node not ported, a
-//! parameter the card's stack does not read - it refuses, with the reason: the material
-//! then renders as its constants, and says so. Never silently wrong.
+//! A material mixed with another by a Mix or Add Shader has its layers'
+//! programs, each a surface or a mix's factor, after the scene's materials'
+//! own ([`ProgramTable::layers`]): the kernel runs the factor and shades the
+//! one surface the path sees.
+//!
+//! What the card cannot run yet - a node not ported, a parameter the card's
+//! stack does not read - it refuses, with the reason: the material then
+//! renders as its constants, and says so. Never silently wrong.
 
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
-use tequila_materials::graph::{CompiledGraph, CurvatureMode, Instruction, NodeKind, Register, SocketType, Value};
+use tequila_materials::graph::{CompiledGraph, CompiledLayer, CurvatureMode, Instruction, NodeKind, Register, SocketType, Value};
 use tequila_materials::decal::{Decal, DecalSide};
 use tequila_materials::material_type::Param;
 use tequila_materials::nodes::{MixData, PointInput, ShaderNode};
@@ -498,8 +503,6 @@ pub mod settings {
 /// constants instead.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refusal {
-    /// A Mix or Add Shader of unlike surfaces.
-    Layered,
     /// An instruction of a kind the card has no port of yet.
     Instruction(&'static str),
     /// A node the card has no port of yet.
@@ -523,7 +526,6 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refusal::Layered => write!(f, "it mixes unlike surfaces (Mix or Add Shader)"),
             Refusal::Instruction(what) => write!(f, "it reads {what}"),
             Refusal::Node(what) => write!(f, "its {what} node is not on the card yet"),
             Refusal::Procedural(what) => write!(f, "its {what} pattern is not on the card yet"),
@@ -575,12 +577,42 @@ pub struct CardProgram {
     pub placement: Option<u32>,
     /// Whether it prints labels.
     pub labels: bool,
+    /// The surface a Mix or Add Shader mixes this one with.
+    pub layer: Option<Box<CardLayer>>,
+}
+
+/// A surface's mix with another (`CompiledLayer`): a path sees the one or
+/// the other, chosen at each hit (`shade::choose_layer`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardLayer {
+    /// The chance a path sees the other surface: the opacity this program
+    /// drives, or where there is none, `share`.
+    pub factor: Option<CardProgram>,
+    pub share: f32,
+    /// Added rather than mixed: each seen half the time, counted twice.
+    pub add: bool,
+    /// The other surface's constants, and its program - with the material's
+    /// own bump and labels, which are on whichever surface a path sees -
+    /// which may have a layer of its own.
+    pub constants: tequila_materials::openpbr::Material,
+    pub program: CardProgram,
 }
 
 impl CardProgram {
+    /// A program that does nothing: a surface that is its constants, mixed
+    /// with another.
+    fn nothing() -> CardProgram {
+        CardProgram { bump_here: NONE, bump_height: NONE, tangent: NONE, ..CardProgram::default() }
+    }
+
     /// Whether it bumps the surface by a height.
     pub fn has_bump(&self) -> bool {
         self.bump_height != NONE
+    }
+
+    /// Whether there is anything of it to run.
+    pub fn runs(&self) -> bool {
+        !self.main.is_empty() || !self.writes.is_empty() || self.has_bump() || self.normal_map != 0 || self.tangent != NONE
     }
 }
 
@@ -608,6 +640,15 @@ pub struct GpuProgram {
     /// ([`CardProgram::placement`]), `NONE` for a material where it was
     /// made.
     pub placement: u32,
+    /// The surface it is mixed with ([`CardLayer`]): its entry among the
+    /// materials and the programs, after the scene's own
+    /// ([`ProgramTable::layers`]); `NONE` for one mixed with nothing.
+    pub layer: u32,
+    /// The entry of the program whose opacity is the chance a path sees
+    /// that surface, `NONE` where it is `share`.
+    pub factor: u32,
+    pub share: f32,
+    pub _pad: u32,
 }
 
 pub const PROGRAM_RUNS: u32 = 1;
@@ -625,6 +666,8 @@ pub const PROGRAM_AT_HIT: u32 = 16;
 pub const PROGRAM_CUTS: u32 = 32;
 /// It prints labels, which the Labels pass keeps on their own.
 pub const PROGRAM_LABELS: u32 = 64;
+/// Its layer is added to it (Add Shader) rather than mixed with it.
+pub const PROGRAM_ADDS: u32 = 128;
 
 /// [`PROGRAM_AT_HIT`] and [`PROGRAM_CUTS`] of a program's write-back pairs.
 fn hit_flags(writes: &[u32]) -> u32 {
@@ -658,15 +701,32 @@ impl GpuProgram {
         tangent: NONE,
         flags: 0,
         placement: NONE,
+        layer: NONE,
+        factor: NONE,
+        share: 0.0,
+        _pad: 0,
     };
 }
 
-/// Every material's program, laid one after another for the card.
+/// Every material's program, laid one after another for the card, and after
+/// them what mixed materials are mixed with.
 #[derive(Clone, Debug, Default)]
 pub struct ProgramTable {
     pub headers: Vec<GpuProgram>,
     pub words: Vec<u32>,
     pub constants: Vec<[f32; 4]>,
+    /// The entries past the materials' own, in the headers' order.
+    pub layers: Vec<LayerEntry>,
+}
+
+/// An entry of a mixed material's after the scene's materials: another
+/// surface, or the program of a mix's factor.
+#[derive(Clone, Debug)]
+pub struct LayerEntry {
+    /// The scene's material it is of.
+    pub material: usize,
+    /// The surface's constants; `None` for a factor's program.
+    pub surface: Option<Box<tequila_materials::openpbr::Material>>,
 }
 
 impl ProgramTable {
@@ -674,34 +734,28 @@ impl ProgramTable {
     pub fn new(programs: &[Option<CardProgram>]) -> ProgramTable {
         let mut table = ProgramTable::default();
         for program in programs {
-            let Some(p) = program else {
-                table.headers.push(GpuProgram::EMPTY);
-                continue;
-            };
-            let constants = table.constants.len() as u32;
-            table.constants.extend_from_slice(&p.constants);
-            let main_start = table.words.len() as u32;
-            table.words.extend_from_slice(&p.main);
-            let main_end = table.words.len() as u32;
-            let bump_start = table.words.len() as u32;
-            table.words.extend_from_slice(&p.bump);
-            let bump_end = table.words.len() as u32;
-            let writes_start = table.words.len() as u32;
-            table.words.extend_from_slice(&p.writes);
-            table.headers.push(GpuProgram {
-                main_start,
-                main_end,
-                bump_start,
-                bump_end,
-                constants,
-                writes_start,
-                writes_count: (p.writes.len() / 2) as u32,
-                bump_here: p.bump_here,
-                bump_height: p.bump_height,
-                tangent: p.tangent,
-                flags: PROGRAM_RUNS | if p.has_bump() { PROGRAM_BUMPS } else { 0 } | p.normal_map | if p.labels { PROGRAM_LABELS } else { 0 } | hit_flags(&p.writes),
-                placement: p.placement.map_or(NONE, |at| constants + at),
-            });
+            let header = program.as_ref().map_or(GpuProgram::EMPTY, |p| table.laid(p));
+            table.headers.push(header);
+        }
+        for (material, program) in programs.iter().enumerate() {
+            let mut at = material;
+            let mut layer = program.as_ref().and_then(|p| p.layer.as_deref());
+            while let Some(l) = layer {
+                // A walk's crossing asks a cutout's opacity of the material's
+                // own surface alone (`SceneSnapshot::opacity_of`), and a
+                // factor is no opacity.
+                let surface = table.entry(LayerEntry { material, surface: Some(Box::new(l.constants.clone())) }, &l.program, PROGRAM_CUTS);
+                let factor = l.factor.as_ref().map(|f| table.entry(LayerEntry { material, surface: None }, f, PROGRAM_CUTS | PROGRAM_AT_HIT));
+                let header = &mut table.headers[at];
+                header.layer = surface;
+                header.factor = factor.unwrap_or(NONE);
+                header.share = l.share;
+                if l.add {
+                    header.flags |= PROGRAM_ADDS;
+                }
+                at = surface as usize;
+                layer = l.program.layer.as_deref();
+            }
         }
         // A buffer may not be empty.
         if table.headers.is_empty() {
@@ -714,6 +768,44 @@ impl ProgramTable {
             table.constants.push([0.0; 4]);
         }
         table
+    }
+
+    /// `p`'s words and constants laid after those there are, and where.
+    fn laid(&mut self, p: &CardProgram) -> GpuProgram {
+        let constants = self.constants.len() as u32;
+        self.constants.extend_from_slice(&p.constants);
+        let main_start = self.words.len() as u32;
+        self.words.extend_from_slice(&p.main);
+        let main_end = self.words.len() as u32;
+        let bump_start = self.words.len() as u32;
+        self.words.extend_from_slice(&p.bump);
+        let bump_end = self.words.len() as u32;
+        let writes_start = self.words.len() as u32;
+        self.words.extend_from_slice(&p.writes);
+        GpuProgram {
+            main_start,
+            main_end,
+            bump_start,
+            bump_end,
+            constants,
+            writes_start,
+            writes_count: (p.writes.len() / 2) as u32,
+            bump_here: p.bump_here,
+            bump_height: p.bump_height,
+            tangent: p.tangent,
+            flags: if p.runs() { PROGRAM_RUNS } else { 0 } | if p.has_bump() { PROGRAM_BUMPS } else { 0 } | p.normal_map | if p.labels { PROGRAM_LABELS } else { 0 } | hit_flags(&p.writes),
+            placement: p.placement.map_or(NONE, |at| constants + at),
+            ..GpuProgram::EMPTY
+        }
+    }
+
+    /// An entry past the materials', its flags without `never`: its index.
+    fn entry(&mut self, layer: LayerEntry, p: &CardProgram, never: u32) -> u32 {
+        let mut header = self.laid(p);
+        header.flags &= !never;
+        self.headers.push(header);
+        self.layers.push(layer);
+        (self.headers.len() - 1) as u32
     }
 }
 
@@ -1956,14 +2048,36 @@ pub fn lower(program: &CompiledGraph) -> Result<Option<CardProgram>, Refusal> {
 
 /// [`lower`], reading the scene's `pictures`.
 pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<CardProgram>, Refusal> {
-    if program.layer.is_some() {
-        return Err(Refusal::Layered);
+    let own = lower_surface(program, program, pictures)?;
+    let Some(layer) = &program.layer else { return Ok(own) };
+    let mut card = own.unwrap_or_else(CardProgram::nothing);
+    card.layer = Some(Box::new(lower_layer(layer, program, pictures)?));
+    Ok(Some(card))
+}
+
+/// What `own`, or a surface it is mixed with, is mixed with by `layer`.
+fn lower_layer(layer: &CompiledLayer, own: &CompiledGraph, pictures: Pictures) -> Result<CardLayer, Refusal> {
+    let factor = if layer.add { None } else { lower_surface(&layer.factor, &layer.factor, pictures)? };
+    let mut program = lower_surface(&layer.shader, own, pictures)?.unwrap_or_else(CardProgram::nothing);
+    if let Some(next) = &layer.shader.layer {
+        program.layer = Some(Box::new(lower_layer(next, own, pictures)?));
     }
-    let labels = labels_of(program, pictures)?;
-    if (program.instructions.is_empty() || program.driven.is_empty()) && labels.is_empty() {
+    Ok(CardLayer { factor, share: if layer.add { 0.5 } else { layer.factor.constants.geometry_opacity.clamp(0.0, 1.0) }, add: layer.add, constants: layer.shader.constants.clone(), program })
+}
+
+/// One surface's program: `program`, bumped by `own`'s height or normal
+/// map - `program` itself, or the material's own surface where `program` is
+/// one it is mixed with, whichever a path sees being bumped by it
+/// (integrator.rs). The material's labels are printed on its own surface
+/// alone, but the Labels pass keeps them wherever a path meets the
+/// material: a surface it is mixed with reads them, and prints nothing.
+fn lower_surface(program: &CompiledGraph, own: &CompiledGraph, pictures: Pictures) -> Result<Option<CardProgram>, Refusal> {
+    let mixed_in = !std::ptr::eq(program, own);
+    let labels = labels_of(own, pictures)?;
+    let shape = bump_of(own, pictures);
+    if (program.instructions.is_empty() || program.driven.is_empty()) && labels.is_empty() && (!mixed_in || matches!(shape, Bump::None)) {
         return Ok(None);
     }
-    let shape = bump_of(program, pictures);
     let bump = match shape {
         Bump::Height(param) => Some(param),
         _ => None,
@@ -1975,8 +2089,9 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
             // A Bump that bumps nothing (its picture not loaded).
             || *param == Param::Bump
             // A displacement with detail moved the geometry when the scene
-            // was built, and shades no further.
-            || (*param == Param::Displacement && program.constants.displacement_detail > 0.0)
+            // was built, and shades no further; and one of a surface mixed in
+            // moves nothing.
+            || (*param == Param::Displacement && (mixed_in || program.constants.displacement_detail > 0.0))
             // The subsurface colour, and the walk's albedo made from it.
             || *param == Param::SubsurfaceColor;
         if !read {
@@ -2007,6 +2122,9 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
     let mut tangent = None;
     for (param, register) in &main.driven {
         let held = builder.held(*register)?;
+        if mixed_in && matches!(param, Param::Bump | Param::Displacement) {
+            continue;
+        }
         if Some(*param) == bump {
             let operand = held.read_as(Ty::Float);
             here = Some(operand);
@@ -2032,9 +2150,27 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
         }
     }
     if !labels.is_empty() {
-        builder.print(&labels, &program.constants, &mut writes)?;
+        let mut unprinted = Vec::new();
+        builder.print(&labels, &program.constants, if mixed_in { &mut unprinted } else { &mut writes })?;
     }
     ends.extend(writes.iter().map(|(_, operand)| *operand));
+    // Mixed in, the height here of the material's own surface, or its normal
+    // map's texel, worked out after this one's parameters.
+    let bumped_by = match shape {
+        Bump::Height(param) => Some(param),
+        Bump::NormalUv => Some(Param::Bump),
+        _ => None,
+    };
+    if let (true, Some(param)) = (mixed_in, bumped_by) {
+        let part = own.restricted_to(&[param]);
+        builder.held.clear();
+        builder.lower(&part.instructions)?;
+        let register = part.driven.iter().find(|(p, _)| *p == param).map(|(_, r)| *r).expect("the bump is driven");
+        let held = builder.held(register)?;
+        let operand = if bump.is_some() { held.read_as(Ty::Float) } else { held.operand };
+        here = Some(operand);
+        ends.push(operand);
+    }
     // A normal map laid down by a projection: the normal it gives, one more
     // instruction after the program.
     if let Bump::NormalProjected { pyramid, mapping } = &shape {
@@ -2066,7 +2202,7 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
     };
 
     if let Some(param) = bump {
-        let restricted = program.restricted_to(&[param]);
+        let restricted = own.restricted_to(&[param]);
         let mut builder = Builder { constants: &mut constants, pooled: &mut pooled, pictures, held: HashMap::new(), ops: Vec::new(), virtuals: 0 };
         builder.lower(&restricted.instructions)?;
         let register = restricted.driven.iter().find(|(p, _)| *p == param).map(|(_, r)| *r).expect("the bump is driven");

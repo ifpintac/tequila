@@ -127,6 +127,9 @@ pub struct GpuMaterial {
     /// crosses - its extinction per metre, and in `[3]` its phase
     /// function's anisotropy; and its single-scattering albedo.
     pub volume_extinction: [f32; 4],
+    /// In `[3]` the record's own place among the scene's materials
+    /// ([`Self::placed`]), which a medium entered through a mixed
+    /// material's surface remembers.
     pub volume_albedo: [f32; 4],
     /// `subsurface_color`, and in `[3]` `subsurface_weight`.
     pub subsurface_color: [f32; 4],
@@ -265,6 +268,12 @@ impl GpuMaterial {
             subsurface_extinction: walk.map_or([0.0; 4], |s| [s.extinction.r, s.extinction.g, s.extinction.b, s.anisotropy]),
             subsurface_albedo: walk.map_or([0.0; 4], |s| [s.albedo.r, s.albedo.g, s.albedo.b, 0.0]),
         }
+    }
+
+    /// The record at `index` of the scene's, which it knows itself by.
+    pub fn placed(mut self, index: usize) -> GpuMaterial {
+        self.volume_albedo[3] = index as f32;
+        self
     }
 
     /// Whether the card renders `m` as the processor does: every material's

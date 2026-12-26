@@ -112,7 +112,13 @@ pub struct CardPictures {
 /// its id and what of it is read, once.
 fn wanted(scene: &SceneSnapshot) -> Vec<(TextureId, Read, &Arc<Texture>)> {
     let mut wanted: Vec<(TextureId, Read, &Arc<Texture>)> = Vec::new();
-    for program in scene.programs.iter().flatten() {
+    // Each material's program, then what it is mixed with: a mix's factor,
+    // its other surface, and that one's own mix.
+    let programs = scene.programs.iter().flatten().flat_map(|program| {
+        let layers = std::iter::successors(program.layer.as_deref(), |layer| layer.shader.layer.as_deref());
+        std::iter::once(program.as_ref()).chain(layers.flat_map(|layer| [&layer.factor, &layer.shader]))
+    });
+    for program in programs {
         let sampled = program.instructions.iter().filter_map(|instruction| match instruction {
             Instruction::Sample { texture, .. } => Some((*texture, Read::Colour)),
             Instruction::SampleAlpha { texture, .. } => Some((*texture, Read::Alpha)),

@@ -763,6 +763,20 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "mixed_product",
+    covers: "R3 tier B, Mix and Add Shader: glass_ball with every part a mix - the body plastic and metal by a noise, \
+             bumped by its own grain on both and rounded by a radius each; the bezel metal under a paint itself mixed \
+             with felt by a checker; the screen black plastic with a glow added to it; the buttons two plain surfaces \
+             by a number; the lens plastic and skin; the glass ball with a film of opaque paint in patches, a label on \
+             it; the trim two metals brushed across one another; and the ground with a normal map, half polished",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: mixed_product,
+    lens: framed,
+    pictures: parity_pictures,
+}, ParityScene {
     name: "labelled_product",
     covers: "R3 tier B, labels: glass_ball with artwork printed on its parts - the body's front two deep and one-sided, a \
              turned logo under a foil sticker, and one round the back; the bezel's in a coloured ink over a driven \
@@ -777,6 +791,98 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: parity_pictures,
 }];
+
+/// Material `name` of `document` mixed with `other` by a Mix Shader (an Add
+/// Shader with `add`), by the number `factor` or the node `by` puts in the
+/// graph; `wired` wires what it likes into the other surface, whose node it
+/// is given.
+fn mixed(document: &mut SceneDocument, name: &str, other: Material, add: bool, by: Result<f32, GraphKind>, wired: &dyn Fn(&mut tequila_materials::graph::MaterialGraph, tequila_materials::graph::NodeId)) {
+    let key = document.materials.iter().find(|(_, m)| m.name == name).map(|(k, _)| k).expect("the material");
+    let graph = &mut document.materials.get_mut(key).expect("the material").graph;
+    let shader = graph.add_node(Node::new(GraphKind::Shader(Box::new(other))));
+    let mut mix = Node::new(GraphKind::MixShader { add });
+    if let Ok(factor) = by {
+        mix.literals.insert(Socket::Input(0), Value::Float(factor));
+    }
+    let mix = graph.add_node(mix);
+    if let Err(kind) = by {
+        let mut pattern = Node::new(kind);
+        pattern.literals.insert(Socket::Input(2), Value::Float(9.0));
+        let pattern = graph.add_node(pattern);
+        graph.connect(pattern, mix, Socket::Input(0));
+    }
+    graph.connect(shader, mix, Socket::Input(1));
+    graph.connect(mix, graph.output(), tequila_materials::graph::LAYER_INPUT);
+    wired(graph, shader);
+}
+
+/// glass_ball, each part's material mixed with another.
+fn mixed_product() -> SceneDocument {
+    use tequila_materials::decal::Decal;
+    use tequila_materials::fresnel::metals;
+    use tequila_materials::graph::{MaterialGraph, NodeId};
+    use tequila_materials::nodes::ShaderNode;
+    let mut document = glass_ball();
+    store_pictures(&mut document);
+    let nothing = |_: &mut MaterialGraph, _: NodeId| {};
+    let noise = || GraphKind::Node(ShaderNode::Noise { dims: 3, fractal: tequila_texture::cycles::noise::FractalKind::Fbm, normalize: true });
+    // The body: grained by its own program's height, its edges rounded, and
+    // the metal's by a wider radius.
+    repainted(&mut document, "Body", &|m| {
+        m.edge_radius = 0.01;
+        m.edge_samples = 4.0;
+    });
+    {
+        let key = document.materials.iter().find(|(_, m)| m.name == "Body").map(|(k, _)| k).expect("the body");
+        let graph = &mut document.materials.get_mut(key).expect("the body").graph;
+        let output = graph.output();
+        let mut grain = Node::new(noise());
+        grain.literals.insert(Socket::Input(2), Value::Float(45.0));
+        let grain = graph.add_node(grain);
+        let bump = graph.add_node(Node::new(GraphKind::Bump { depth: 0.0015 }));
+        graph.connect(grain, bump, Socket::Input(0));
+        graph.connect(bump, output, Socket::Param(Param::Bump));
+    }
+    let copper = Material { edge_radius: 0.03, edge_samples: 8.0, ..Material::metal(metals::COPPER, 0.3) };
+    mixed(&mut document, "Body", copper, false, Err(noise()), &|graph, shader| {
+        let mut rough = Node::new(noise());
+        rough.literals.insert(Socket::Input(2), Value::Float(6.0));
+        let rough = graph.add_node(rough);
+        graph.connect(rough, shader, Socket::Param(Param::SpecularRoughness));
+    });
+    // The bezel: a paint over it, felt on the paint.
+    let paint = Material { coat_weight: 1.0, coat_roughness: 0.05, ..Material::plastic(Spectrum { r: 0.1, g: 0.3, b: 0.12 }, 0.5) };
+    mixed(&mut document, "Bezel", paint, false, Ok(0.6), &|graph, paint| {
+        let felt = Material { fuzz_weight: 1.0, fuzz_color: Spectrum { r: 0.9, g: 0.7, b: 0.3 }, ..Material::diffuse(Spectrum { r: 0.3, g: 0.1, b: 0.05 }) };
+        let felt = graph.add_node(Node::new(GraphKind::Shader(Box::new(felt))));
+        let mut checker = Node::new(GraphKind::Node(ShaderNode::Checker));
+        checker.literals.insert(Socket::Input(3), Value::Float(7.0));
+        checker.literals.insert(Socket::Input(1), Value::Color(Spectrum::splat(0.85)));
+        checker.literals.insert(Socket::Input(2), Value::Color(Spectrum::splat(0.1)));
+        let checker = graph.add_node(checker);
+        let mix = graph.add_node(Node::new(GraphKind::MixShader { add: false }));
+        graph.connect_output(checker, 1, mix, Socket::Input(0));
+        graph.connect(felt, mix, Socket::Input(1));
+        graph.connect(mix, paint, tequila_materials::graph::LAYER_INPUT);
+    });
+    let glow = Material { emission_color: Spectrum { r: 0.4, g: 0.7, b: 1.0 }, emission_luminance: 0.6, ..Material::plastic(Spectrum::ZERO, 0.4) };
+    mixed(&mut document, "Screen", glow, true, Ok(1.0), &nothing);
+    mixed(&mut document, "Button", Material::metal(metals::GOLD, 0.2), false, Ok(0.35), &nothing);
+    let skin = Material { subsurface_weight: 1.0, subsurface_color: Spectrum { r: 0.9, g: 0.5, b: 0.35 }, subsurface_radius: Spectrum { r: 0.02, g: 0.008, b: 0.004 }, ..Material::plastic(Spectrum { r: 0.9, g: 0.5, b: 0.35 }, 0.4) };
+    mixed(&mut document, "Lens", skin, false, Ok(0.7), &nothing);
+    mixed(&mut document, "Glass Ball", Material::plastic(Spectrum { r: 0.7, g: 0.12, b: 0.08 }, 0.25), false, Err(noise()), &nothing);
+    {
+        let key = document.materials.iter().find(|(_, m)| m.name == "Glass Ball").map(|(k, _)| k).expect("the ball");
+        let mapping = Mapping { projection: Projection::Spherical, scale: vec3(2.0, 1.0, 1.0), offset: vec2(-0.8, 0.0), ..Mapping::default() };
+        document.materials.get_mut(key).expect("the ball").graph.decals = vec![Decal { mapping, ..Decal::new("Print", TextureId(4)) }];
+    }
+    let brushed = |m: Material, rotation: f32| Material { specular_roughness_anisotropy: 0.8, specular_rotation: rotation, ..m };
+    repainted(&mut document, "Trim", &|m| *m = brushed(m.clone(), 0.0));
+    mixed(&mut document, "Trim", Material { thin_film_weight: 1.0, ..brushed(Material::metal(metals::ALUMINIUM, 0.3), 0.5) }, false, Ok(0.5), &nothing);
+    texture_material(&mut document, "Ground", &[wire(6, Some(uv_repeats(12.0, 12.0)), Param::Bump)]);
+    mixed(&mut document, "Ground", Material { base_metalness: 1.0, ..Material::plastic(Spectrum::splat(0.5), 0.12) }, false, Err(GraphKind::Node(ShaderNode::Checker)), &nothing);
+    document
+}
 
 /// glass_ball, its parts printed with labels.
 fn labelled_product() -> SceneDocument {

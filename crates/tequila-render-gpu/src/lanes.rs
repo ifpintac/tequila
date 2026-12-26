@@ -49,10 +49,11 @@ const GROUPS: &[(u32, &str, bool)] = &[
     (8, "FEATURE_CUT_PROGRAMS && (frame.glass_flags & SCENE_CUT_PROGRAMS) != 0u", true),
     (16, "walking", false),
     (32, "colliding", false),
-    (64, "phase == PH_BEVEL", false),
+    (64, "phase == PH_LAYER || phase == PH_BEVEL", false),
     (128, "phase >= PH_HIT", false),
     (512, "seg_drawn", false),
     (1024, "spectral_on", true),
+    (2048, "FEATURE_LAYERS && (phase == PH_LAYER || phase == PH_BEVEL)", false),
 ];
 
 /// The lane's flag that it left as a segment set out, carrying `path()`'s
@@ -163,6 +164,11 @@ const KEPT: &[(Scope, &str, &str, u32)] = &[
     // surface's is set up and taken at its vertex, in the shade.
     (Scope::Vertex, "struck", "Struck", 32),
     (Scope::Segment, "bevel_at", "BevelAt", 64),
+    // Which of a mixed material's surfaces the path sees, while it is chosen
+    // and its edges rounded.
+    (Scope::Segment, "seg_entry", "u32", 2048),
+    (Scope::Segment, "seg_pick", "f32", 2048),
+    (Scope::Segment, "seg_asked", "bool", 2048),
     (Scope::Vertex, "material", "ProgShaded", 128),
     (Scope::Segment, "seg_pre_s", "Sampler", 512),
     (Scope::Segment, "seg_st", "PathState", 8),

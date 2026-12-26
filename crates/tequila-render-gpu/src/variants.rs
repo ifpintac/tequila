@@ -147,9 +147,12 @@ impl KernelFeatures {
     pub const CUTAWAYS: KernelFeatures = part(33);
     /// A program's height bump: its runs a step along the surface.
     pub const BUMPS: KernelFeatures = part(34);
+    /// A material mixed with another (Mix and Add Shader): the choice of
+    /// the surface a path sees.
+    pub const LAYERS: KernelFeatures = part(35);
 
     /// Each part, with its constant's name in `features.wgsl`.
-    pub const NAMED: [(KernelFeatures, &'static str); 35] = [
+    pub const NAMED: [(KernelFeatures, &'static str); 36] = [
         (Self::GLASS, "FEATURE_GLASS"),
         (Self::PANES, "FEATURE_PANES"),
         (Self::CUTOUTS, "FEATURE_CUTOUTS"),
@@ -185,6 +188,7 @@ impl KernelFeatures {
         (Self::PRODUCT_LIGHT, "FEATURE_PRODUCT_LIGHT"),
         (Self::CUTAWAYS, "FEATURE_CUTAWAYS"),
         (Self::BUMPS, "FEATURE_BUMPS"),
+        (Self::LAYERS, "FEATURE_LAYERS"),
     ];
 
     /// The instructions' constant in `features.wgsl`.
@@ -285,6 +289,8 @@ impl KernelFeatures {
         keep(true, KernelFeatures { parts: 0, ops: if ops.seen >> 32 != 0 { u32::MAX } else { ops.seen as u32 } });
         // prog_shade's bump runs (a header's PROGRAM_BUMPS).
         keep(any_header(PROGRAM_BUMPS), Self::BUMPS);
+        // The layer a hit's material has (a header's `layer`).
+        keep(headers.iter().any(|h| h.layer != crate::program::NONE), Self::LAYERS);
         // prog_shade's and material_at's normal maps (a header's flags).
         keep(any_header(PROGRAM_NORMAL_UV | PROGRAM_NORMAL_PROJECTED), Self::TEXTURES);
         // mesh_measures (a mesh's attribute_base).
@@ -687,7 +693,7 @@ mod tests {
     /// A program of one instruction `op` with `operands` operands, writing
     /// `writes` back.
     fn program(op: u32, writes: Vec<u32>) -> CardProgram {
-        CardProgram { main: vec![op | (0xFF << 16) | (1 << 24), 0, 0], bump: Vec::new(), constants: vec![[0.0; 4]], writes, bump_here: u32::MAX, bump_height: u32::MAX, tangent: u32::MAX, registers: 1, normal_map: 0, placement: None, labels: false }
+        CardProgram { main: vec![op | (0xFF << 16) | (1 << 24), 0, 0], bump: Vec::new(), constants: vec![[0.0; 4]], writes, bump_here: u32::MAX, bump_height: u32::MAX, tangent: u32::MAX, registers: 1, normal_map: 0, placement: None, labels: false, layer: None }
     }
 
     #[test]

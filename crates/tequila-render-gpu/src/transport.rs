@@ -490,6 +490,10 @@ impl GlassScene {
                 None => &scene.materials[i],
             })
             .collect();
+        // And the surfaces they are mixed with, which light may walk under.
+        let mixed_in = scene.programs.iter().flatten().flat_map(|program| {
+            std::iter::successors(program.layer.as_deref(), |layer| layer.shader.layer.as_deref()).map(|layer| &layer.shader.constants)
+        });
         // The integrator reads a medium's boundary, priority and volume off
         // the scene's own material, the card off one record for both.
         let folded = shaded.iter().zip(&scene.materials).any(|(m, own)| {
@@ -508,7 +512,7 @@ impl GlassScene {
             transmits: scene.has_transmissive(),
             panes: scene.has_panes(),
             dispersion: scene.has_dispersion(),
-            walks: shaded.iter().any(|m| m.subsurface_weight != 0.0 || (m.transmission_weight > 0.0 && m.volume_scattering().is_some())),
+            walks: shaded.iter().copied().chain(mixed_in).any(|m| m.subsurface_weight != 0.0 || (m.transmission_weight > 0.0 && m.volume_scattering().is_some())),
             volume_maps: (0..scene.instances.len()).any(|i| scene.density(tequila_core::ids::InstanceId(i as u32)).is_some()),
             folded_glass: folded,
             cutouts: scene.has_cutouts(),
@@ -981,6 +985,19 @@ impl Records {
                 let id = tequila_core::ids::MaterialId(i as u32);
                 crate::material::GpuMaterial::with_glass(m, scene.material(id), scene.pane(id))
             })
+            // The surfaces mixed materials are mixed with, after them, as the
+            // programs' headers are: each inside the material's own medium's
+            // boundary; and a factor's program's, which writes its opacity
+            // over a plain material's.
+            .chain(programs.layers.iter().map(|entry| {
+                let id = tequila_core::ids::MaterialId(entry.material as u32);
+                match &entry.surface {
+                    Some(m) => crate::material::GpuMaterial::with_glass(m, scene.material(id), scene.pane(id)),
+                    None => crate::material::GpuMaterial::from_material(&tequila_materials::openpbr::Material::default()),
+                }
+            }))
+            .enumerate()
+            .map(|(index, record)| record.placed(index))
             .collect();
         let unsupported = bases.iter().filter(|m| !crate::material::GpuMaterial::supports(m)).count();
         let materials = if records.is_empty() { vec![crate::material::GpuMaterial::default()] } else { records };

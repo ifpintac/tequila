@@ -72,7 +72,14 @@ fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Frame
             p.normal_sum.x.to_bits(), p.normal_sum.y.to_bits(), p.normal_sum.z.to_bits(), p.first_instance,
         ]
     };
-    let differing = card.pixels().iter().zip(whole.pixels()).filter(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).count();
+    let differs: Vec<bool> = card.pixels().iter().zip(whole.pixels()).map(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).collect();
+    let differing = differs.iter().filter(|d| **d).count();
+    // TEQUILA_PARITY_PNG=folder: which pixels, white.
+    if let (true, Ok(folder)) = (differing > 0, std::env::var("TEQUILA_PARITY_PNG")) {
+        let rgba = differs.iter().flat_map(|d| if *d { [255; 4] } else { [0, 0, 0, 255] }).collect();
+        let frame = tequila_texture::video::Frame { width: card.width, height: card.height, rgba, seconds: 0.0 };
+        tequila_texture::video::save_png(&frame, &std::path::Path::new(&folder).join(format!("{name}-kernels.png"))).expect("writes");
+    }
     let (mut sum, mut worst, mut mean_variant, mut mean_whole) = (0.0f64, 0.0f32, 0.0f64, 0.0f64);
     for (a, b) in card.pixels().iter().zip(whole.pixels()) {
         let (a, b) = (a.mean(), b.mean());
@@ -219,6 +226,14 @@ fn the_projected_product_is_the_processors_picture() {
 #[test]
 fn the_labelled_product_is_the_processors_picture() {
     same_picture("labelled_product");
+}
+
+/// Materials mixed with others: by a number, by a program, one on another,
+/// one added; on glass and over skin, grained, rounded, brushed and
+/// labelled.
+#[test]
+fn the_mixed_product_is_the_processors_picture() {
+    same_picture("mixed_product");
 }
 
 /// Bumps from pictures: a height map through a Bump node, a normal map

@@ -68,15 +68,15 @@ fn each_scene_keeps_the_parts_it_reaches() {
     // And only a scene with subsurface scattering keeps the walk under a
     // surface.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::SUBSURFACE), ["subsurface_product", "backlit_translucency"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::SUBSURFACE), ["subsurface_product", "backlit_translucency", "mixed_product"].contains(name), "{name}: {}", features.names());
     }
     // And only a scene that rounds its edges keeps the bevel.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::BEVEL), name.starts_with("bevel"), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::BEVEL), name.starts_with("bevel") || *name == "mixed_product", "{name}: {}", features.names());
     }
     // And only a scene whose programs drive a bump keeps the bump's runs.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::BUMPS), ["bumped_product", "bevelled_product", "headphones"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::BUMPS), ["bumped_product", "bevelled_product", "headphones", "mixed_product"].contains(name), "{name}: {}", features.names());
     }
     // Only a scene with a background colour or a backplate keeps the
     // background, and only the backplate's its picture; the camera's parts
@@ -86,7 +86,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
         assert_eq!(features.contains(F::BACKPLATE), *name == "backplate", "{name}: {}", features.names());
         assert_eq!(features.contains(F::DOME), *name == "finite_dome", "{name}: {}", features.names());
         assert_eq!(features.contains(F::FLAKES), *name == "metallic_paint", "{name}: {}", features.names());
-        assert_eq!(features.contains(F::FILM), *name == "thin_film", "{name}: {}", features.names());
+        assert_eq!(features.contains(F::FILM), ["thin_film", "mixed_product"].contains(name), "{name}: {}", features.names());
         assert_eq!(features.contains(F::DISPERSION), name.starts_with("dispersion") || *name == "spectral_floor", "{name}: {}", features.names());
         let frame_parts = F::THIN_LENS | F::BLADES | F::SHIFT | F::ORTHOGRAPHIC | F::EQUIRECTANGULAR | F::FILTER;
         assert!(F::of_frame(u32::MAX).contains(frame_parts) && !F::of_frame(u32::MAX).contains(F::DOME));
@@ -121,10 +121,12 @@ fn each_scene_keeps_the_parts_it_reaches() {
         assert_eq!(features.contains(F::PASSES_PARTS), ["shadow_links", "shadowless_parts", "spectral_options"].contains(name), "{name}: {}", features.names());
         assert_eq!(features.contains(F::IES), ["ies_lamps", "spectral_options"].contains(name), "{name}: {}", features.names());
         assert_eq!(features.contains(F::CUTAWAYS), *name == "cutaways", "{name}: {}", features.names());
+        assert_eq!(features.contains(F::LAYERS), *name == "mixed_product", "{name}: {}", features.names());
     }
-    // And no scene that is not glass keeps glass.
+    // And no scene that is not glass keeps glass. The labelled product and
+    // the mixed one have a glass ball.
     for (name, features) in &chosen {
-        if !["glass", "liquid", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways"].iter().any(|g| name.contains(g)) {
+        if !["glass", "liquid", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways", "labelled", "mixed"].iter().any(|g| name.contains(g)) {
             assert!(!features.contains(F::GLASS), "{name} keeps glass");
         }
     }

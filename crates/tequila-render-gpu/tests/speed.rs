@@ -82,8 +82,8 @@ const STAND_INS: &[(&str, &str, &str)] = &[
     // its constants.
     (
         "program",
-        "let shaded = material_at(at, surf, along, ray, spread, rounded);",
-        "var shaded = material; shaded.material.geometry_opacity = 1.0; if ({G}) { shaded = material_at(at, surf, along, ray, spread, rounded); }",
+        "let shaded = material_at(wanted_entry(want, at), at, surf, along, ray, spread, rounded);",
+        "var shaded = material; shaded.material.geometry_opacity = 1.0; if ({G}) { shaded = material_at(wanted_entry(want, at), at, surf, along, ray, spread, rounded); }",
     ),
     // The bump's two runs of the program.
     ("bump", "let bumps = FEATURE_BUMPS && (p.flags & PROGRAM_BUMPS) != 0u;", "let bumps = FEATURE_BUMPS && (p.flags & PROGRAM_BUMPS) != 0u && ({G});"),
@@ -511,7 +511,7 @@ fn counting(source: String) -> String {
         "let v = walk_ray(walk); dbg[3] += 1u;",
     );
     let s = swap(&s, "let direct = direct_light(&s, light);", "let direct = direct_light(&s, light); dbg[4] += 1u;");
-    let s = swap(&s, "let shaded = material_at(at, surf, along, ray, spread, rounded);", "let shaded = material_at(at, surf, along, ray, spread, rounded); dbg[5] += 1u;");
+    let s = swap(&s, "let shaded = material_at(wanted_entry(want, at), at, surf, along, ray, spread, rounded);", "let shaded = material_at(wanted_entry(want, at), at, surf, along, ray, spread, rounded); dbg[5] += 1u;");
     swap(
         &s,
         "    return out;\n}\n\n@compute",
@@ -635,7 +635,7 @@ fn how_full_the_warps_run() {
         );
         let s = swap(&s, "        var ended = true;\n", "        dbg_segment += 1u;\n        dbg_turn = 0xFFFFFFFFu;\n        var ended = true;\n");
         let s = swap(&s, "            var found: WalkEnd;\n", "            var found: WalkEnd;\n            dbg_turn += 1u;\n            dbg_mark(0u);\n");
-        let s = swap(&s, "let shaded = material_at(at, surf, along, ray, spread, rounded);", "let shaded = material_at(at, surf, along, ray, spread, rounded); dbg_mark(1u);");
+        let s = swap(&s, "let shaded = material_at(wanted_entry(want, at), at, surf, along, ray, spread, rounded);", "let shaded = material_at(wanted_entry(want, at), at, surf, along, ray, spread, rounded); dbg_mark(1u);");
         let s = swap(&s, "let direct = direct_light(&s, light);", "let direct = direct_light(&s, light); dbg_mark(2u);");
         let s = swap(&s, "                found = walk_ray(w);\n", "                found = walk_ray(w);\n                dbg_mark(3u);\n");
         swap(

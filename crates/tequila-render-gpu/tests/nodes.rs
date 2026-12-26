@@ -69,7 +69,7 @@ fn kernel_body() -> String {
     let row = |k: usize| format!("vec4<f32>(inf({k}u), inf({}u), inf({}u), inf({}u))", k + 1, k + 2, k + 3);
     format!(
         "
-    let p = GpuProgram(inp(0u), inp(1u), inp(2u), inp(3u), inp(4u), inp(5u), inp(6u), inp(7u), inp(8u), inp(9u), inp(10u), 0xFFFFFFFFu);
+    let p = GpuProgram(inp(0u), inp(1u), inp(2u), inp(3u), inp(4u), inp(5u), inp(6u), inp(7u), inp(8u), inp(9u), inp(10u), 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0.0, 0u);
     var pt: ProgPoint;
     pt.object = {};
     pt.scale = inf(14u);
