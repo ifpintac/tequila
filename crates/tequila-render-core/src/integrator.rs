@@ -54,6 +54,13 @@ pub struct PathResult {
     /// World position of the first hit, for §12's Position pass. Compositors
     /// want it and it costs a copy.
     pub position: Vec3,
+    /// How large the numbers `position` was worked out from were (its
+    /// [`Hit::magnitude`]), for a ray that starts from it.
+    pub magnitude: f32,
+    /// The way the first hit's own surface faces, as it is shaded, for the
+    /// occlusion pass. Not `normal`, a guide: at clear glass or a mirror
+    /// that is the way what shows in it faces.
+    pub facing: Vec3,
     /// The instance and material the camera ray landed on, for the ID passes
     /// and for Cryptomatte. `u32::MAX` where the ray hit nothing.
     pub object_id: u32,
@@ -820,6 +827,7 @@ fn trace<C: PathColour>(
     aovs.passes.clear();
     aovs.matcher.begin();
     let scene = intersector.scene();
+    let began = ray.origin;
     let mut out = unmet();
     // Reused across every vertex of this path, so shading a graph allocates
     // nothing after the first bounce that needs it. The materials are made
@@ -1435,9 +1443,14 @@ fn trace<C: PathColour>(
         }
 
         if bounce == 0 {
-            out.depth = hit.t;
+            // From the camera, past any hole on the way, whose crossing
+            // starts the ray again. A floor's reflection fades by the
+            // distance it always had (`floor_reflection`).
+            out.depth = if crossings == 0 || config.in_floor_reflection { hit.t } else { (hit.position - began).length() };
             out.coverage = settled_coverage.unwrap_or(1.0);
             out.position = hit.position;
+            out.magnitude = hit.magnitude;
+            out.facing = hit.facing_forward(ray.direction).1;
             out.object_id = hit.instance.0;
             out.material_id = hit.material.0;
             // Held out: a hole in the picture where the camera sees it,
@@ -2120,6 +2133,9 @@ fn trace<C: PathColour>(
         let bsdf = if blur > floor && bsdf.flags().contains(BsdfFlags::DELTA) { scattering(blur) } else { bsdf };
         let smooth_here = caustic_map.is_some() && caustics::caustic_surface(material, &bsdf);
 
+        if bounce == 0 {
+            out.facing = shading_normal;
+        }
         if !guides_captured && !bsdf.flags().is_pure_delta() {
             out.albedo = bsdf.albedo(wo);
             out.normal = shading_normal;

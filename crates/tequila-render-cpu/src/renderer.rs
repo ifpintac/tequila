@@ -513,6 +513,8 @@ fn result_from(sample: preview::PreviewSample) -> PathResult {
         coverage: if sample.escaped { 0.0 } else { 1.0 },
         clamped_energy: 0.0,
         position: sample.position,
+        facing: sample.normal,
+        magnitude: 0.0,
         object_id: sample.object_id,
         material_id: sample.material_id,
         direct_unshadowed: sample.radiance,
@@ -545,10 +547,10 @@ fn ambient_occlusion(
     radius: f32,
     sampler: &mut Sampler,
 ) -> f32 {
-    if !result.depth.is_finite() || result.normal.length_squared() < 1e-6 {
+    if !result.depth.is_finite() || result.facing.length_squared() < 1e-6 {
         return 0.0;
     }
-    let normal = result.normal.normalize();
+    let normal = result.facing.normalize();
     let onb = tequila_core::math::Onb::from_normal(normal);
     let direction = onb.to_world(tequila_core::sampling::sample_cosine_hemisphere(
         sampler.light_sample(),
@@ -557,10 +559,8 @@ fn ambient_occlusion(
     // reach the whole scene turns a contact mask into a second, wrong shadow.
     let reach = radius.max(1e-4);
     let target = result.position + direction * reach;
-    // Off the surface first: a shadow ray starts where it is put. The pass
-    // keeps the first hit's place, not what it was worked out from, so the
-    // step is the one for its coordinates.
-    let from = tequila_core::math::offset_ray_origin(result.position, normal);
+    // Off the surface first: a shadow ray starts where it is put.
+    let from = tequila_core::math::offset_ray_origin_at(result.position, normal, result.magnitude);
     if intersector.occluded(from, normal, target, -direction) {
         1.0
     } else {
