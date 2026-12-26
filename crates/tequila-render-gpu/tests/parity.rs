@@ -314,6 +314,20 @@ fn a_cut_out_grille_is_the_processors_picture() {
     same_picture("cutout_grille");
 }
 
+/// Cutouts by sums on the position, as the library's: worked out by the
+/// walks that cross them.
+#[test]
+fn perforated_sheets_are_the_processors_picture() {
+    same_picture("perforated_sheets");
+}
+
+/// A cutout a walk works out itself and one it has to ask about, along the
+/// same rays.
+#[test]
+fn both_kinds_of_cutout_are_the_processors_picture() {
+    same_picture("mixed_cutouts");
+}
+
 /// Glass with a cutout's holes: crossed, refracted, cast through.
 #[test]
 fn cut_glass_is_the_processors_picture() {

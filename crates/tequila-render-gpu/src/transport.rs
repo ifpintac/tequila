@@ -216,8 +216,9 @@ pub const SCENE_EMITTERS: u32 = 8;
 /// `IntegratorConfig::light_source_materials`: a glow a diffuse bounce meets
 /// lights what the bounce left.
 pub const SCENE_LIGHT_MATERIALS: u32 = 16;
-/// A program on the card drives some material's opacity
-/// (`crate::program::PROGRAM_CUTS`): a walk crossing it asks the program.
+/// A program on the card drives some material's opacity by more than a walk
+/// works out itself (`crate::program::GpuProgram::asks_to_cut`): a walk
+/// crossing it asks the program.
 pub const SCENE_CUT_PROGRAMS: u32 = 32;
 /// Some material rounds its edges (`edge_radius`, Cycles' Bevel): the
 /// surface a path meets first has its normal rounded by probes
@@ -1004,7 +1005,7 @@ impl Records {
         let emitter_records = crate::emitters::EmitterRecords::of(scene, &|n| slots.get(n as usize).copied().unwrap_or(crate::emitters::EMITTER_NONE));
         let has_emitters = !emitter_records.is_empty();
         let glass_scene = GlassScene::of(scene);
-        let cut_programs = programs.headers.iter().any(|h| h.flags & crate::program::PROGRAM_CUTS != 0);
+        let cut_programs = programs.headers.iter().any(|h| h.asks_to_cut());
         let background_flags = match &scene.background {
             Background::Environment => 0,
             Background::Color(_) => SCENE_BACKGROUND_COLOUR,

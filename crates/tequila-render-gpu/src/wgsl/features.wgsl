@@ -35,6 +35,9 @@ override FEATURE_CUTOUTS: bool = true;
 // Cutouts whose opacity a program drives: a walk asking the program, and a
 // segment run again once it knows.
 override FEATURE_CUT_PROGRAMS: bool = true;
+// Cutouts whose opacity a program drives by numbers and the point alone: a
+// walk works it out where it crosses them (program.wgsl's prog_run_here).
+override FEATURE_CUTS_HERE: bool = true;
 // The glowing triangles as lights: their light sample down the tree, and
 // the weight of a glow a bounce hits against it.
 override FEATURE_EMITTERS: bool = true;

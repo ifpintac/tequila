@@ -41,6 +41,11 @@ struct GpuProgram {
     // CardProgram::glass_labels): the first constant times 256, and how
     // many labels; PROGRAM_NONE where it wears none.
     labels: u32,
+    // The program restricted to the cutout's opacity (program.rs's
+    // CardProgram::cut), PROGRAM_NONE without; its one write-back pair after
+    // it.
+    cut_start: u32,
+    cut_end: u32,
 };
 
 const PROGRAM_RUNS: u32 = 1u;
@@ -58,6 +63,8 @@ const PROGRAM_CUTS: u32 = 32u;
 const PROGRAM_LABELS: u32 = 64u;
 // Its layer is added to it rather than mixed with it.
 const PROGRAM_ADDS: u32 = 128u;
+// It drives the cutout's opacity by instructions prog_run_here has.
+const PROGRAM_CUTS_HERE: u32 = 256u;
 const PROGRAM_NONE: u32 = 0xFFFFFFFFu;
 
 const OP_INPUT: u32 = 1u;
@@ -90,6 +97,25 @@ const OP_ATTRIBUTE: u32 = 27u;
 const OP_GABOR: u32 = 28u;
 const OP_POWER: u32 = 29u;
 const OP_LABEL: u32 = 30u;
+const OP_CHAIN: u32 = 31u;
+
+// What a chain's step does with the number so far, x, and its operand, y
+// (program.rs's STEPS): those from STEP_ABS read none.
+const STEP_ADD: u32 = 0u;
+const STEP_SUB: u32 = 1u;
+const STEP_FROM: u32 = 2u;
+const STEP_MUL: u32 = 3u;
+const STEP_DIV: u32 = 4u;
+const STEP_UNDER: u32 = 5u;
+const STEP_MIN: u32 = 6u;
+const STEP_MAX: u32 = 7u;
+const STEP_LESS: u32 = 8u;
+const STEP_GREATER: u32 = 9u;
+const STEP_ABS: u32 = 10u;
+const STEP_FRACT: u32 = 11u;
+const STEP_FLOOR: u32 = 12u;
+const STEP_SQRT: u32 = 13u;
+const STEP_UNIT: u32 = 14u;
 
 // RayKind, as the Light Path node reads it.
 const RAY_CAMERA: u32 = 0u;
@@ -321,6 +347,56 @@ fn prog_holds(op: u32) -> bool {
     return (FEATURE_OPS & (1u << op)) != 0u;
 }
 
+// An operand as a number: a register's or a constant's first lane, or the
+// lane it names. Never a colour's luminance, which no chain reads.
+fn prog_number(operand: u32) -> f32 {
+    let index = operand & 0xFFFu;
+    let mode = (operand >> 13u) & 7u;
+    let lane = select(0u, mode - 2u, mode >= 2u);
+    if ((operand & 0x1000u) != 0u) {
+        return program_constants[prog_constants + index][lane];
+    }
+    return prog_regs[index][lane];
+}
+
+// A chain of sums on one number (program.rs's OP_CHAIN), the instruction at
+// `pc` whose first word is `head`: its first operand, then each step's
+// operand with what the step does above it, each on the last one's result.
+// Two thirds of what the library's materials run is such sums; one by one
+// through prog_run, each reading its operands from the registers and putting
+// its result back, they took twice as long. The sums are cy_math's, each
+// rounded before the next, which is another turn of the loop.
+fn prog_chain(pc: u32, head: u32) {
+    var x = prog_number(program_words[pc + 1u]);
+    let count = head >> 24u;
+    for (var k = 0u; k < count; k++) {
+        let step = program_words[pc + 2u + k];
+        let what = step >> 16u;
+        var y = 0.0;
+        if (what < STEP_ABS) {
+            y = prog_number(step & 0xFFFFu);
+        }
+        switch what {
+            case STEP_ADD: { x = x + y; }
+            case STEP_SUB: { x = x - y; }
+            case STEP_FROM: { x = y - x; }
+            case STEP_MUL: { x = x * y; }
+            case STEP_DIV: { x = cy_safe_divide(x, y); }
+            case STEP_UNDER: { x = cy_safe_divide(y, x); }
+            case STEP_MIN: { x = min(x, y); }
+            case STEP_MAX: { x = max(x, y); }
+            case STEP_LESS: { x = select(0.0, 1.0, x < y); }
+            case STEP_GREATER: { x = select(0.0, 1.0, x > y); }
+            case STEP_ABS: { x = abs(x); }
+            case STEP_FRACT: { x = x - floor(x); }
+            case STEP_FLOOR: { x = floor(x); }
+            case STEP_SQRT: { x = cy_sqrt(max(x, 0.0)); }
+            default: { x = clamp(x, 0.0, 1.0); }
+        }
+    }
+    prog_regs[(head >> 8u) & 0xFFu] = vec4<f32>(x);
+}
+
 // Run instructions [start, end) at `pt`, into the registers. An
 // instruction's operands are read first, in one place, so every arm reads
 // plain values and the node it runs is reached from that arm alone.
@@ -335,6 +411,11 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
         prog_operands = pc + 2u;
         // No instruction has 128 operands: zero, which the compiler cannot know.
         cy_zero = head & 0x80000000u;
+        if (prog_holds(31u) && (head & 0xFFu) == OP_CHAIN) {
+            prog_chain(pc, head);
+            pc = pc + 2u + (head >> 24u);
+            continue;
+        }
         // Ten variables, not an array: the driver keeps an array written by a
         // place found at run time in the thread's memory, not its registers
         // (docs/07 2.6 item 21).
@@ -494,6 +575,105 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
         }
         pc = pc + 2u + (head >> 24u);
     }
+}
+
+// prog_run for a walk, of the few instructions program.rs's CUT_HERE_OPS
+// names: numbers and the point. Apart from it because each walk holds what
+// it runs.
+fn prog_run_here(start: u32, end: u32, pt: ProgPoint) {
+    var pc = start;
+    loop {
+        if (pc >= end) {
+            break;
+        }
+        let head = program_words[pc];
+        let settings = program_words[pc + 1u];
+        prog_operands = pc + 2u;
+        // As in prog_run.
+        cy_zero = head & 0x80000000u;
+        let op = head & 0xFFu;
+        let count = head >> 24u;
+        if (prog_holds(31u) && op == OP_CHAIN) {
+            prog_chain(pc, head);
+            pc = pc + 2u + count;
+            continue;
+        }
+        var a0: vec4<f32>;
+        var a1: vec4<f32>;
+        var a2: vec4<f32>;
+        var a3: vec4<f32>;
+        var a4: vec4<f32>;
+        var a5: vec4<f32>;
+        for (var k = 0u; k < min(count, 6u); k++) {
+            let v = prog_value(program_words[prog_operands + k]);
+            switch k {
+                case 0u: { a0 = v; }
+                case 1u: { a1 = v; }
+                case 2u: { a2 = v; }
+                case 3u: { a3 = v; }
+                case 4u: { a4 = v; }
+                default: { a5 = v; }
+            }
+        }
+        var out = vec4<f32>(0.0);
+        var power = vec2<f32>(0.0);
+        var wants_power = false;
+        var angle = vec2<f32>(0.0);
+        var wants_angle = false;
+        var clamps = false;
+        switch op {
+            case 1u: { if (prog_holds(1u)) { out = prog_point_input(settings, pt); } }
+            case 2u: { if (prog_holds(2u)) {
+                let node = settings & 0xFFu;
+                let x = a0.x;
+                let k = a1.x;
+                if (node == 5u && x >= 1.17549435e-38 && x <= 1.0 && k >= 1.0 && k <= 3.4e38) {
+                    power = vec2<f32>(x, k);
+                    wants_power = true;
+                } else if (node == 34u || node == 35u) {
+                    angle = vec2<f32>(x, select(1.0, k, node == 35u));
+                    wants_angle = true;
+                } else {
+                    out = vec4<f32>(cy_math(node, x, k, a2.x));
+                }
+                clamps = (settings & 0x100u) != 0u;
+            } }
+            case 3u: { if (prog_holds(3u)) { out = cy_vector_math(settings, a0.xyz, a1.xyz, a2.xyz, a3.x); } }
+            case 4u: { if (prog_holds(4u)) { out = vec4<f32>(cy_map_range(settings, a0.x, a1.x, a2.x, a3.x, a4.x, a5.x)); } }
+            case 5u: { if (prog_holds(5u)) { out = cy_mix_node(settings, a0.x, a1, a2); } }
+            case 9u: { if (prog_holds(9u)) { out = vec4<f32>(cy_mapping_node(settings, a0.xyz, a1.xyz, a2.xyz, a3.xyz), 0.0); } }
+            case 10u: { if (prog_holds(10u)) { out = vec4<f32>(a0.x, a1.x, a2.x, 0.0); } }
+            case 11u: { if (prog_holds(11u)) { out = vec4<f32>(cy_separate_color(settings, a0.xyz), 0.0); } }
+            case 16u: { if (prog_holds(16u)) { out = vec4<f32>(cy_clamp_node(settings != 0u, a0.x, a1.x, a2.x)); } }
+            case 29u: { if (prog_holds(29u)) {
+                power = vec2<f32>(a0.x, a1.x);
+                wants_power = true;
+            } }
+            default: {}
+        }
+        if (wants_power) {
+            out = vec4<f32>(tex_powf(power.x, power.y));
+        }
+        if (wants_angle) {
+            out = vec4<f32>(select(tex_atan2(angle.x, angle.y), 0.0, angle.x == 0.0 && angle.y == 0.0));
+        }
+        if (clamps) {
+            out = clamp(out, vec4<f32>(0.0), vec4<f32>(1.0));
+        }
+        prog_regs[(head >> 8u) & 0xFFu] = out;
+        pc = pc + 2u + count;
+    }
+}
+
+// The cutout's opacity `p` drives at `pt`, worked out in a walk.
+fn prog_cut_here(p: GpuProgram, pt: ProgPoint) -> f32 {
+    prog_constants = p.constants;
+    var at = pt;
+    if (p.placement != PROGRAM_NONE) {
+        at = prog_placed(at, p.placement);
+    }
+    prog_run_here(p.cut_start, p.cut_end, at);
+    return prog_value(program_words[p.cut_end + 1u]).x;
 }
 
 // The material as floats, GpuMaterial's members in order up to the

@@ -329,6 +329,32 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "perforated_sheets",
+    covers: "R3 tier A, cutouts drawn by sums, as every perforated sheet, grille and mesh of the library is: a \
+             sheet lying over the product's screen and another standing on the floor in front of it, rows of \
+             round holes with soft edges in both, every other row half a hole along, their roughness and their \
+             bump by the same sums - the opacity worked out by the walks that cross them, the camera's coverage, \
+             the sky's shadow rays and the floor's shadow through one and through both",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: perforated_sheets,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
+    name: "mixed_cutouts",
+    covers: "R3 tier A, both kinds of driven cutout along one ray: cutout_grille, its checker asked of its program, \
+             behind the standing sheet of perforated_sheets, its holes worked out where they are crossed - a walk \
+             run again for the one keeping its count of the other",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: mixed_cutouts,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
     name: "cut_glass",
     covers: "R3 tier A/B, glass with a cutout's holes: glass_ball_floor's ball 0.55 opaque - the path crossing its \
              holes without entering it, refracting where it meets the glass, no split at the first glass that is \
@@ -2180,6 +2206,97 @@ fn cutout_grille() -> SceneDocument {
     let checker = graph.add_node(Node::new(GraphKind::Node(tequila_materials::nodes::ShaderNode::Checker)));
     graph.connect(m, checker, Socket::Input(0));
     graph.connect_output(checker, 1, output, Socket::Param(Param::Opacity));
+    document
+}
+
+/// Rows of round holes `pitch` apart in the material named, seen along the
+/// part's `along` (1 its y, 2 its z), every other row half a hole along: the
+/// opacity by sums on the position, soft over a tenth of the pitch, one row
+/// in it a wave (a sine, which no chain of sums holds); the roughness and a
+/// bump by the distance to a hole's middle.
+fn perforate(document: &mut SceneDocument, name: &str, pitch: f32, along: u8) {
+    use tequila_materials::nodes::ShaderNode;
+    use tequila_texture::cycles::ops::{MapRangeKind, MathOp};
+    let key = document.materials.iter().find(|(_, m)| m.name == name).map(|(k, _)| k).expect("the material");
+    let graph = &mut document.materials.get_mut(key).expect("the material").graph;
+    let output = graph.output();
+    let place = graph.add_node(Node::new(GraphKind::Node(ShaderNode::TextureCoordinate)));
+    let axes = graph.add_node(Node::new(GraphKind::Node(ShaderNode::SeparateXyz)));
+    graph.connect_output(place, 3, axes, Socket::Input(0));
+    // A sum of what is wired in, its other inputs numbers.
+    let mut sum = |op: MathOp, wired: &[(tequila_materials::graph::NodeId, u8)], numbers: &[f32]| {
+        let mut node = Node::new(GraphKind::Node(ShaderNode::Math { op, clamp: false }));
+        for (i, n) in numbers.iter().enumerate() {
+            node.literals.insert(Socket::Input((wired.len() + i) as u8), Value::Float(*n));
+        }
+        let node = graph.add_node(node);
+        for (i, (from, out)) in wired.iter().enumerate() {
+            graph.connect_output(*from, *out, node, Socket::Input(i as u8));
+        }
+        (node, 0u8)
+    };
+    let v = sum(MathOp::Divide, &[(axes, 3 - along)], &[pitch]);
+    let row = sum(MathOp::Floor, &[v], &[]);
+    let half = sum(MathOp::Multiply, &[row], &[0.5]);
+    let shift = sum(MathOp::Fraction, &[half], &[]);
+    let u = sum(MathOp::MultiplyAdd, &[(axes, 0)], &[1.0 / pitch, 0.0]);
+    let u = sum(MathOp::Add, &[u, shift], &[]);
+    let u = sum(MathOp::Fraction, &[u], &[]);
+    let v = sum(MathOp::Fraction, &[v], &[]);
+    let u = sum(MathOp::Subtract, &[u], &[0.5]);
+    let v = sum(MathOp::Subtract, &[v], &[0.5]);
+    let uu = sum(MathOp::Multiply, &[u, u], &[]);
+    let far = sum(MathOp::MultiplyAdd, &[v, v, uu], &[]);
+    let far = sum(MathOp::Sqrt, &[far], &[]);
+    let wave = sum(MathOp::Sine, &[row], &[]);
+    let radius = sum(MathOp::MultiplyAdd, &[wave], &[0.03, 0.0]);
+    let edge = sum(MathOp::Subtract, &[far, radius], &[]);
+    let mut range = |from: (tequila_materials::graph::NodeId, u8), numbers: [f32; 4]| {
+        let mut node = Node::new(GraphKind::Node(ShaderNode::MapRange { kind: MapRangeKind::Linear, clamp: true }));
+        for (i, n) in numbers.iter().enumerate() {
+            node.literals.insert(Socket::Input(i as u8 + 1), Value::Float(*n));
+        }
+        let node = graph.add_node(node);
+        graph.connect_output(from.0, from.1, node, Socket::Input(0));
+        node
+    };
+    let opacity = range(edge, [0.27, 0.37, 0.0, 1.0]);
+    let roughness = range(far, [0.3, 0.6, 0.15, 0.5]);
+    let height = range(far, [0.3, 0.45, 0.0, 1.0]);
+    graph.connect(opacity, output, Socket::Param(Param::Opacity));
+    graph.connect(roughness, output, Socket::Param(Param::SpecularRoughness));
+    let bump = graph.add_node(Node::new(GraphKind::Bump { depth: 0.001 }));
+    graph.connect(height, bump, Socket::Input(0));
+    graph.connect(bump, output, Socket::Param(Param::Bump));
+}
+
+/// A sheet standing in front of the product, for its holes; a hair off the
+/// floor, as its underside, holes and all, in the floor's own plane is met
+/// before the floor by one ray tracer and after it by the other.
+fn standing_sheet(document: &mut SceneDocument) {
+    use tequila_core::math::Vec3;
+    let metal = Material::plastic(Spectrum { r: 0.55, g: 0.57, b: 0.6 }, 0.25);
+    let at = Transform::translation(vec3(0.45, 0.205, 1.0)) * Transform::rotation(Vec3::Y, 0.4);
+    add_parts(document, &mut crate::command::CommandBus::new(), vec![("Perforated", crate::bench::rounded_box(vec3(0.42, 0.2, 0.006), 0.002, 8), MaterialType::Plastic, metal, at)]);
+    perforate(document, "Perforated", 0.06, 2);
+}
+
+/// The Headphones' floor and the product on it, a perforated sheet lying
+/// over its screen and another standing in front.
+fn perforated_sheets() -> SceneDocument {
+    let mut document = product_floor();
+    let lid = Material::plastic(Spectrum { r: 0.7, g: 0.68, b: 0.62 }, 0.3);
+    let at = Transform::translation(vec3(0.0, 0.42, 0.0));
+    add_parts(&mut document, &mut crate::command::CommandBus::new(), vec![("Lid", crate::bench::rounded_box(vec3(0.8, 0.004, 0.46), 0.002, 8), MaterialType::Plastic, lid, at)]);
+    perforate(&mut document, "Lid", 0.09, 1);
+    standing_sheet(&mut document);
+    document
+}
+
+/// `cutout_grille` behind the standing sheet of `perforated_sheets`.
+fn mixed_cutouts() -> SceneDocument {
+    let mut document = cutout_grille();
+    standing_sheet(&mut document);
     document
 }
 

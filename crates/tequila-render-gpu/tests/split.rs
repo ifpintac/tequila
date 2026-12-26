@@ -278,6 +278,8 @@ same! {
     // Cutouts a program drives: a shadow ray of the shade meeting one sends
     // the lane back to set its segment out again, the crossing asked about.
     a_cut_out_grille_split: "cutout_grille",
+    both_kinds_of_cutout_split: "mixed_cutouts",
+    perforated_sheets_split: "perforated_sheets",
     cut_glass_split: "cut_glass",
     // Cutaways: hits that are a cutter's cap, carried with their cap.
     cutaways_split: "cutaways",

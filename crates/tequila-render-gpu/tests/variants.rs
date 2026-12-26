@@ -46,9 +46,10 @@ fn each_scene_keeps_the_parts_it_reaches() {
     chosen.push(("headphones", features));
     let of = |name: &str| chosen.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("no {name}")).1;
     // Exactly what each needs: the Headphones' programs hold Point Input,
-    // Math, Vector Math, Map Range, Mix, Noise, Voronoi, Mapping, Gradient
-    // and Tequila's own nodes, the textured product's only pictures.
-    let headphones_ops = [1, 2, 3, 4, 5, 6, 7, 9, 12, 13].into_iter().fold(F::NONE, |f, op| f | F::op(op));
+    // Vector Math, Map Range, Mix, Noise, Voronoi, Mapping, Gradient,
+    // Tequila's own nodes and chains of sums, which all their Math is in;
+    // the textured product's only pictures.
+    let headphones_ops = [1, 3, 4, 5, 6, 7, 9, 12, 13, 31].into_iter().fold(F::NONE, |f, op| f | F::op(op));
     for (name, wanted) in [
         ("grey_product", F::NONE),
         ("product_materials", F::NONE),
@@ -76,7 +77,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
     }
     // And only a scene whose programs drive a bump keeps the bump's runs.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::BUMPS), ["bumped_product", "bevelled_product", "headphones", "mixed_product"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::BUMPS), ["bumped_product", "bevelled_product", "headphones", "mixed_product", "perforated_sheets", "mixed_cutouts"].contains(name), "{name}: {}", features.names());
     }
     // Only a scene with a background colour or a backplate keeps the
     // background, and only the backplate's its picture; the camera's parts
@@ -96,6 +97,8 @@ fn each_scene_keeps_the_parts_it_reaches() {
     for (name, wanted) in [
         ("bumped_product", F::PROGRAMS | F::TEXTURES | F::BUMPS | F::op(24)),
         ("cutout_grille", F::CUTOUTS | F::CUT_PROGRAMS | F::PROGRAMS),
+        ("perforated_sheets", F::CUTOUTS | F::CUTS_HERE | F::PROGRAMS | F::BUMPS),
+        ("mixed_cutouts", F::CUTOUTS | F::CUTS_HERE | F::CUT_PROGRAMS | F::PROGRAMS),
         ("glowing_screen", F::EMITTERS | F::GLOW),
         ("glowing_volume", F::GLASS | F::VOLUME_GLOW),
         ("glow_under_glass", F::GLASS | F::PANES | F::EMITTERS | F::GLOW),
@@ -123,11 +126,13 @@ fn each_scene_keeps_the_parts_it_reaches() {
         assert_eq!(features.contains(F::IES), ["ies_lamps", "spectral_options"].contains(name), "{name}: {}", features.names());
         assert_eq!(features.contains(F::CUTAWAYS), *name == "cutaways", "{name}: {}", features.names());
         assert_eq!(features.contains(F::LAYERS), *name == "mixed_product", "{name}: {}", features.names());
-        // A label on clear glass is looked up where a walk crosses it; only
-        // a cutout a program drives has every segment keep a copy of its
-        // path to be run again with, which took half as long again.
+        // A label on clear glass is looked up where a walk crosses it, and
+        // a cutout whose program is sums is worked out there; only one that
+        // asks for more has every segment keep a copy of its path to be run
+        // again with, which took a grille ten times Cycles' time.
         assert_eq!(features.contains(F::GLASS_LABELS), *name == "labelled_product", "{name}: {}", features.names());
-        assert_eq!(features.contains(F::CUT_PROGRAMS), *name == "cutout_grille", "{name}: {}", features.names());
+        assert_eq!(features.contains(F::CUT_PROGRAMS), ["cutout_grille", "mixed_cutouts"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::CUTS_HERE), ["perforated_sheets", "mixed_cutouts"].contains(name), "{name}: {}", features.names());
     }
     // And no scene that is not glass keeps glass. The labelled product and
     // the mixed one have a glass ball.

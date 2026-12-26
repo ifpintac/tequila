@@ -1927,8 +1927,14 @@ var<private> cut_direction: vec3<f32>;
 // the material's own number, or for a cutout a program drives, the
 // program's at the point - known from an earlier pass of this segment, or
 // asked for, when this pass is thrown away and run again once it is known
-// (path()); solid for now.
+// (path()); solid for now. One of numbers alone the walk works out itself.
 fn crossing_opacity(hit: RayIntersection, direction: vec3<f32>, material: u32) -> f32 {
+    if (FEATURE_CUTS_HERE && (scene_programs[material].flags & PROGRAM_CUTS_HERE) != 0u) {
+        // One of numbers and the point alone, worked out here and now.
+        let inst = scene_instances[hit.instance_custom_data];
+        let surf = crossing_surface(hit, direction);
+        return prog_cut_here(scene_programs[material], point_of(hit, inst, hit_mesh(hit, inst), surf, direction, RAY_SHADOW, DEFAULT_PIXEL_SPREAD));
+    }
     if (!FEATURE_CUT_PROGRAMS || (scene_programs[material].flags & PROGRAM_CUTS) == 0u) {
         return scene_materials[material].geometry_opacity;
     }
@@ -3479,29 +3485,14 @@ fn bevel_normal(slot: u32, position: vec3<f32>, normal: vec3<f32>, radius: f32, 
     return rounded;
 }
 
-// The material at `hit`, seen along `direction` by a ray of kind `ray`
-// whose footprint widens by `spread` (ic:1626-1710): the shading point its
-// program reads (SceneSnapshot::shading_point_along), and prog_shade's
-// program, write-back and bump at it, the bump bending `rounded` - the
-// shading normal its edges round to (bevel_normal), the point's own where
-// they do not. The material is the scene's `entry`, the hit's or a surface
-// that one is mixed with.
-fn material_at(entry: u32, hit: RayIntersection, surf: Surface, direction: vec3<f32>, ray: u32, spread: f32, rounded: vec3<f32>) -> ProgShaded {
-    let inst = scene_instances[hit.instance_custom_data];
-    let p = scene_programs[entry];
-    let base = scene_materials[entry];
-    var s: ProgSurface;
-    s.normal = rounded;
-    s.geometric = surf.geometric;
+// The shading point at `hit`, `surf` its surface and `mesh` its mesh, seen
+// along `direction` by a ray of kind `ray` whose footprint widens by
+// `spread` (SceneSnapshot::shading_point_along), but for what was measured at
+// the mesh's corners and the footprint in UV, which material_at adds.
+fn point_of(hit: RayIntersection, inst: GpuInstance, mesh: GpuMesh, surf: Surface, direction: vec3<f32>, ray: u32, spread: f32) -> ProgPoint {
     var pt: ProgPoint;
-    if ((p.flags & PROGRAM_RUNS) == 0u) {
-        return prog_shade(p, pt, base, s);
-    }
-    let mesh = hit_mesh(hit, inst);
-    let c = corners_of(mesh, hit.primitive_index);
     let u = hit.barycentrics.x;
     let v = hit.barycentrics.y;
-    let w = 1.0 - u - v;
     pt.object = rows_point(inst.world_to_object, surf.position);
     pt.scale = inst.scale;
     let on = rows_normal(inst.object_to_world, surf.shading);
@@ -3512,7 +3503,8 @@ fn material_at(entry: u32, hit: RayIntersection, surf: Surface, direction: vec3<
     if (mesh.uv_base == NO_DATA) {
         pt.uv = vec2<f32>(u, v);
     } else {
-        pt.uv = mesh_uv(mesh, c.x) * w + mesh_uv(mesh, c.y) * u + mesh_uv(mesh, c.z) * v;
+        let c = corners_of(mesh, hit.primitive_index);
+        pt.uv = mesh_uv(mesh, c.x) * (1.0 - u - v) + mesh_uv(mesh, c.y) * u + mesh_uv(mesh, c.z) * v;
     }
     pt.object_random = inst.object_random;
     pt.object_number = inst.object_number;
@@ -3524,6 +3516,42 @@ fn material_at(entry: u32, hit: RayIntersection, surf: Surface, direction: vec3<
     pt.generated = generated_at(mesh, pt.object);
     pt.object_location = vec3<f32>(inst.object_to_world[0].w, inst.object_to_world[1].w, inst.object_to_world[2].w);
     pt.object_color = inst.object_color.xyz;
+    // No ray differentials: the footprint widens with the distance alone.
+    pt.footprint = hit.t * spread * inst.inv_length_scale;
+    return pt;
+}
+
+// The material at `hit`, seen along `direction` by a ray of kind `ray`
+// whose footprint widens by `spread` (ic:1626-1710): the shading point its
+// program reads (SceneSnapshot::shading_point_along), and prog_shade's
+// program, write-back and bump at it, the bump bending `rounded` - the
+// shading normal its edges round to (bevel_normal), the point's own where
+// they do not. The material is the scene's `entry`, the hit's or a surface
+// that one is mixed with. A shadow ray asks a cutout's opacity and no more,
+// by the program that works out that alone.
+fn material_at(entry: u32, hit: RayIntersection, surf: Surface, direction: vec3<f32>, ray: u32, spread: f32, rounded: vec3<f32>) -> ProgShaded {
+    let inst = scene_instances[hit.instance_custom_data];
+    var p = scene_programs[entry];
+    if (FEATURE_CUT_PROGRAMS && ray == RAY_SHADOW && p.cut_start != PROGRAM_NONE) {
+        p.main_start = p.cut_start;
+        p.main_end = p.cut_end;
+        p.writes_start = p.cut_end;
+        p.writes_count = 1u;
+        p.bump_here = PROGRAM_NONE;
+        p.tangent = PROGRAM_NONE;
+        p.flags = PROGRAM_RUNS;
+    }
+    let base = scene_materials[entry];
+    var s: ProgSurface;
+    s.normal = rounded;
+    s.geometric = surf.geometric;
+    var pt: ProgPoint;
+    if ((p.flags & PROGRAM_RUNS) == 0u) {
+        return prog_shade(p, pt, base, s);
+    }
+    let mesh = hit_mesh(hit, inst);
+    let c = corners_of(mesh, hit.primitive_index);
+    pt = point_of(hit, inst, mesh, surf, direction, ray, spread);
     let measures = mesh_measures(inst, mesh, c, pt.object);
     pt.curvature = measures.curvature;
     pt.occlusion = measures.occlusion;
@@ -3531,8 +3559,7 @@ fn material_at(entry: u32, hit: RayIntersection, surf: Surface, direction: vec3<
     pt.vertex_color = measures.colour;
     // No ray differentials: the footprint widens with the distance alone.
     let world = hit.t * spread;
-    s.footprint = world * inst.inv_length_scale;
-    pt.footprint = s.footprint;
+    s.footprint = pt.footprint;
     let derivatives = uv_derivatives(inst, mesh, c);
     // The same footprint in UV: its length over how far the surface moves
     // per unit of u, and of v.
