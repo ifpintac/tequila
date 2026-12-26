@@ -207,10 +207,9 @@ fn the_labels_pass_holds_the_artwork_alone() {
         &ProgressiveSchedule::default(),
         samples,
     );
-    let samples = framebuffer.min_samples();
 
     // The middle is under the opaque red of the artwork: red, and covered.
-    let (colour, alpha) = aovs.mean_labels(32, 32, samples);
+    let (colour, alpha) = aovs.mean_labels(32, 32);
     let rgb = colour.to_linear_srgb();
     assert!(alpha > 0.95, "the label covers {alpha} of the middle");
     assert!(rgb.x > 0.9 && rgb.y < 0.05 && rgb.z < 0.05, "the middle's label colour is {rgb:?}");
@@ -218,7 +217,7 @@ fn the_labels_pass_holds_the_artwork_alone() {
     // The part's corners are outside the artwork: nothing there, and nothing
     // of the surface underneath leaks in.
     for (x, y) in [(6usize, 6usize), (57, 57)] {
-        let (colour, alpha) = aovs.mean_labels(x, y, samples);
+        let (colour, alpha) = aovs.mean_labels(x, y);
         assert!(alpha < 1e-4 && colour.to_linear_srgb().x.abs() < 1e-4, "({x}, {y}): {alpha}");
     }
 }

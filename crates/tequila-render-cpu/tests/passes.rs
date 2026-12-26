@@ -314,7 +314,7 @@ fn every_component_pass_has_something_in_it() {
 fn the_cryptomatte_selects_objects_and_finds_edges() {
     let set = AovSet::standard();
     let (framebuffer, mut aovs) = render(&set, 64);
-    aovs.finish(framebuffer.min_samples());
+    aovs.finish();
 
     let objects = aovs.objects.as_ref().expect("an object Cryptomatte");
     let mut edge_pixels = 0usize;

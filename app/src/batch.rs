@@ -718,7 +718,7 @@ fn run(
     if stopped && samples == 0 { return Err("Cancelled before any samples were rendered".into()); }
     let _ = events.send(BatchEvent::Stage { id: job.id, label: if settings.denoise { "Denoising" } else { "Saving image" } });
     if let Some(buffers) = &mut aovs {
-        buffers.finish(samples);
+        buffers.finish();
     }
 
     // ---- The file ------------------------------------------------------
@@ -738,7 +738,7 @@ fn run(
         height: settings.height,
         color,
         alpha,
-        layers: if want_passes { layers_of(aovs.as_ref(), &set, samples, settings) } else { Vec::new() },
+        layers: if want_passes { layers_of(aovs.as_ref(), &set, settings) } else { Vec::new() },
         style: job.style,
         display: job.display.clone(),
         alpha_mode: output_alpha(settings),
@@ -1956,7 +1956,7 @@ impl Relight {
             .map(|(index, pass)| {
                 let mut image: Vec<tequila_core::spectrum::Spectrum> = (0..height)
                     .flat_map(|y| (0..width).map(move |x| (x, y)))
-                    .map(|(x, y)| buffers.passes.mean(index, x, y, samples))
+                    .map(|(x, y)| buffers.mean(index, x, y))
                     .collect();
                 // Each group denoised on its own, against the same guides as
                 // the image, so a recombination is as clean as the render.
@@ -2204,7 +2204,6 @@ pub(crate) fn smooth_alpha(width: usize, height: usize, alpha: Vec<f32>, denoise
 fn layers_of(
     aovs: Option<&AovBuffers>,
     set: &AovSet,
-    samples: u32,
     settings: &RenderSettings,
 ) -> Vec<(String, Vec<tequila_core::spectrum::Spectrum>, Option<Vec<f32>>)> {
     use tequila_core::spectrum::Spectrum;
@@ -2226,7 +2225,7 @@ fn layers_of(
         .iter()
         .enumerate()
         .filter(|(_, pass)| pass.name != "Beauty")
-        .map(|(index, pass)| (pass.name.clone(), each(&|x, y| aovs.passes.mean(index, x, y, samples)), None))
+        .map(|(index, pass)| (pass.name.clone(), each(&|x, y| aovs.mean(index, x, y)), None))
         .collect();
 
     // The data passes a compositor reaches for, which a PSD had none of:
@@ -2235,7 +2234,7 @@ fn layers_of(
     if set.data.ambient_occlusion {
         layers.push((
             "AmbientOcclusion".into(),
-            each(&|x, y| Spectrum::splat(aovs.mean_occlusion(x, y, samples))),
+            each(&|x, y| Spectrum::splat(aovs.mean_occlusion(x, y))),
             None,
         ));
     }
@@ -2245,13 +2244,13 @@ fn layers_of(
     if set.data.labels {
         // Straight colour, as a layer's pixels are, with the coverage beside it.
         let straight = each(&|x, y| {
-            let (colour, alpha) = aovs.mean_labels(x, y, samples);
+            let (colour, alpha) = aovs.mean_labels(x, y);
             if alpha > 1e-4 { colour * (1.0 / alpha) } else { Spectrum::ZERO }
         });
         let mut coverage = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
-                coverage.push(aovs.mean_labels(x, y, samples).1.clamp(0.0, 1.0));
+                coverage.push(aovs.mean_labels(x, y).1.clamp(0.0, 1.0));
             }
         }
         layers.push(("Labels".into(), straight, Some(coverage)));
@@ -9012,9 +9011,23 @@ mod tests {
     /// turning one off takes away exactly its light.
     #[test]
     fn a_relightable_render_recombines_into_itself() {
+        recombines("tequila-batch-relight", 16);
+    }
+
+    /// The same where pixels settled at different counts, as adaptive
+    /// sampling leaves them: every group was divided by the most any pixel
+    /// had, so the light was up to eight times too dark where a pixel had
+    /// settled early, and moving any slider in Relight darkened the picture
+    /// in patches.
+    #[test]
+    fn a_relightable_render_recombines_where_pixels_settled_early() {
+        recombines("tequila-batch-relight-settled", 128);
+    }
+
+    fn recombines(folder: &str, max_samples: u32) {
         use tequila_core::spectrum::Spectrum;
         use tequila_render_core::light::{Light, LightKind, LightSet, PointLight};
-        let directory = scratch("tequila-batch-relight");
+        let directory = scratch(folder);
         let renderer = BatchRenderer::new();
         let mut relit = job(
             4,
@@ -9022,7 +9035,9 @@ mod tests {
             RenderSettings {
                 width: 32,
                 height: 24,
-                max_samples: 16,
+                max_samples,
+                adaptive: true,
+                adaptive_threshold: Some(0.05),
                 // Off, so the check is exact: the image is the mean of the
                 // samples and the groups are the same samples, split.
                 denoise: false,
@@ -9102,7 +9117,7 @@ mod tests {
             }
         }
         let settings = RenderSettings { width: 2, height: 2, ..Default::default() };
-        let layers = layers_of(Some(&aovs), &set, 1, &settings);
+        let layers = layers_of(Some(&aovs), &set, &settings);
         let named = |name: &str| layers.iter().find(|(n, _, _)| n == name);
         assert!(named("AmbientOcclusion").is_some() && named("Shadow").is_some(), "no data passes");
         let (_, colour, alpha) = named("Labels").expect("no Labels layer");

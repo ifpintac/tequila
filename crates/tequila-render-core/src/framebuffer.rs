@@ -31,6 +31,11 @@ pub struct AovBuffers {
     pub width: usize,
     pub height: usize,
     pub passes: crate::aov::PassBuffers,
+    /// The samples each pixel's sums are of. A pixel's own: with adaptive
+    /// sampling on, one that settled holds fewer than those that went on,
+    /// and dividing every pixel by one count left its passes too dark - by
+    /// eight times where it settled at 16 samples of 128.
+    pub samples: Vec<u32>,
     pub position_sum: Vec<tequila_core::math::Vec3>,
     pub object_id: Vec<u32>,
     pub material_id: Vec<u32>,
@@ -62,6 +67,7 @@ impl AovBuffers {
             width,
             height,
             passes: crate::aov::PassBuffers::new(width, height, set.light_paths.len()),
+            samples: vec![0; count],
             position_sum: vec![tequila_core::math::Vec3::ZERO; count],
             object_id: vec![u32::MAX; count],
             material_id: vec![u32::MAX; count],
@@ -150,6 +156,7 @@ impl AovBuffers {
             return;
         }
         let index = y * self.width + x;
+        self.samples[index] += 1;
         self.passes.accumulate(x, y, passes);
         self.position_sum[index] = self.position_sum[index] + result.position;
         self.direct_unshadowed[index] = self.direct_unshadowed[index] + result.direct_unshadowed;
@@ -182,39 +189,41 @@ impl AovBuffers {
         (1.0 - visible / unshadowed).clamp(0.0, 1.0)
     }
 
-    pub fn mean_position(&self, x: usize, y: usize, samples: u32) -> tequila_core::math::Vec3 {
-        if samples == 0 {
-            return tequila_core::math::Vec3::ZERO;
-        }
-        self.position_sum[y.min(self.height - 1) * self.width + x.min(self.width - 1)]
-            / samples as f32
+    /// The mean of light-path pass `pass` at a pixel, over its own samples.
+    pub fn mean(&self, pass: usize, x: usize, y: usize) -> Spectrum {
+        self.passes.mean(pass, x, y, self.samples[y.min(self.height - 1) * self.width + x.min(self.width - 1)])
     }
 
-    pub fn mean_occlusion(&self, x: usize, y: usize, samples: u32) -> f32 {
-        if samples == 0 {
+    pub fn mean_position(&self, x: usize, y: usize) -> tequila_core::math::Vec3 {
+        let index = y.min(self.height - 1) * self.width + x.min(self.width - 1);
+        if self.samples[index] == 0 {
+            return tequila_core::math::Vec3::ZERO;
+        }
+        self.position_sum[index] / self.samples[index] as f32
+    }
+
+    pub fn mean_occlusion(&self, x: usize, y: usize) -> f32 {
+        let index = y.min(self.height - 1) * self.width + x.min(self.width - 1);
+        if self.samples[index] == 0 {
             return 0.0;
         }
-        self.occlusion_sum[y.min(self.height - 1) * self.width + x.min(self.width - 1)]
-            / samples as f32
+        self.occlusion_sum[index] / self.samples[index] as f32
     }
 
     /// The labels alone at a pixel, premultiplied, and their coverage.
-    pub fn mean_labels(&self, x: usize, y: usize, samples: u32) -> (Spectrum, f32) {
-        if samples == 0 || self.labels_sum.is_empty() {
+    pub fn mean_labels(&self, x: usize, y: usize) -> (Spectrum, f32) {
+        let index = y.min(self.height - 1) * self.width + x.min(self.width - 1);
+        if self.samples[index] == 0 || self.labels_sum.is_empty() {
             return (Spectrum::ZERO, 0.0);
         }
-        let index = y.min(self.height - 1) * self.width + x.min(self.width - 1);
-        let n = samples as f32;
+        let n = self.samples[index] as f32;
         (self.labels_sum[index] * (1.0 / n), self.labels_alpha_sum[index] / n)
     }
 
     /// Rank the Cryptomattes. Called once, before writing.
-    pub fn finish(&mut self, samples: u32) {
-        if let Some(objects) = &mut self.objects {
-            objects.finish(samples);
-        }
-        if let Some(materials) = &mut self.materials {
-            materials.finish(samples);
+    pub fn finish(&mut self) {
+        for matte in [&mut self.objects, &mut self.materials].into_iter().flatten() {
+            matte.finish_each(&self.samples);
         }
     }
 }

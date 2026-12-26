@@ -34,7 +34,6 @@ pub fn exr_from_render(
 ) -> ExrImage {
     let (width, height) = (framebuffer.width, framebuffer.height);
     let mut image = ExrImage::new(width, height);
-    let samples = framebuffer.min_samples();
     let pixels = width * height;
     let each = |f: &dyn Fn(usize, usize) -> Spectrum| -> Vec<Spectrum> {
         let mut out = Vec::with_capacity(pixels);
@@ -75,7 +74,7 @@ pub fn exr_from_render(
         }
         image.push(Layer {
             name: pass.name.clone(),
-            channels: Channels::Color(each(&|x, y| aovs.passes.mean(index, x, y, samples))),
+            channels: Channels::Color(each(&|x, y| aovs.mean(index, x, y))),
             precision: Precision::Half,
         });
     }
@@ -119,7 +118,7 @@ pub fn exr_from_render(
             name: "Position".into(),
             channels: Channels::Vector(
                 (0..pixels)
-                    .map(|i| aovs.mean_position(i % width, i / width, samples))
+                    .map(|i| aovs.mean_position(i % width, i / width))
                     .collect(),
             ),
             precision: Precision::Full,
@@ -164,7 +163,7 @@ pub fn exr_from_render(
             name: "AmbientOcclusion".into(),
             channels: Channels::Scalar(
                 (0..pixels)
-                    .map(|i| aovs.mean_occlusion(i % width, i / width, samples))
+                    .map(|i| aovs.mean_occlusion(i % width, i / width))
                     .collect(),
             ),
             precision: Precision::Half,
@@ -179,7 +178,7 @@ pub fn exr_from_render(
             channels: Channels::Rgba(
                 (0..pixels)
                     .map(|i| {
-                        let (colour, alpha) = aovs.mean_labels(i % width, i / width, samples);
+                        let (colour, alpha) = aovs.mean_labels(i % width, i / width);
                         let rgb = colour.to_rendering_rgb();
                         [rgb.x, rgb.y, rgb.z, alpha]
                     })
@@ -342,7 +341,7 @@ mod tests {
                 }
             }
         }
-        aovs.finish(framebuffer.min_samples());
+        aovs.finish();
         (framebuffer, aovs, set)
     }
 
