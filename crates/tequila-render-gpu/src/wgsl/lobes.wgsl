@@ -314,17 +314,31 @@ fn conductor_film(l: Conductor, cos_theta: f32) -> vec4<f32> {
     return vec4<f32>(0.0);
 }
 
+// The tint on a microfacet seen at `cos_theta` (conductor.rs's tint_at): the
+// whole of it straight on, none of it at a grazing angle.
+fn conductor_tint_at(l: Conductor, cos_theta: f32) -> vec3<f32> {
+    let away = 1.0 - clamp(cos_theta, 0.0, 1.0);
+    let squared = away * away;
+    return l.tint + (vec3<f32>(1.0) - l.tint) * (squared * squared * away);
+}
+
 // The reflectance at a microfacet: the film's, where `filmed` holds it,
-// else the bare metal's.
+// else the bare metal's; tinted.
 fn conductor_reflectance_given(l: Conductor, cos_theta: f32, filmed: vec4<f32>) -> vec3<f32> {
+    let tint = conductor_tint_at(l, cos_theta);
     if (filmed.w != 0.0) {
-        return filmed.xyz;
+        return filmed.xyz * tint;
     }
-    return fresnel_conductor(cos_theta, l.n, l.k);
+    return fresnel_conductor(cos_theta, l.n, l.k) * tint;
+}
+
+// The reflectance straight on, tinted.
+fn conductor_normal_incidence(l: Conductor) -> vec3<f32> {
+    return fresnel_conductor(1.0, l.n, l.k) * l.tint;
 }
 
 // The reflectance at a microfacet, bare or under the film, over the metal's
-// complex index n - ik.
+// complex index n - ik; tinted.
 fn conductor_reflectance(l: Conductor, cos_theta: f32) -> vec3<f32> {
     return conductor_reflectance_given(l, cos_theta, conductor_film(l, cos_theta));
 }
@@ -335,7 +349,7 @@ fn conductor_compensation_probability(l: Conductor, wo: vec3<f32>) -> f32 {
 }
 
 fn conductor_compensation_scale(l: Conductor, e_avg: f32) -> vec3<f32> {
-    let f_avg = fresnel_conductor_average(fresnel_conductor(1.0, l.n, l.k));
+    let f_avg = fresnel_conductor_average(conductor_normal_incidence(l));
     return multiple_scattering_scale(f_avg, e_avg);
 }
 
@@ -367,7 +381,7 @@ fn conductor_eval_given(l: Conductor, wo: vec3<f32>, wi: vec3<f32>, filmed: vec4
     let e_i = energy_white_directional(wi.z, alpha);
     let e_avg = energy_white_average(alpha);
     let multi = conductor_compensation_scale(l, e_avg) * multiple_scattering_value(e_o, e_i, e_avg);
-    return (single + multi) * l.tint;
+    return single + multi;
 }
 
 fn conductor_pdf(l: Conductor, wo: vec3<f32>, wi: vec3<f32>) -> f32 {
@@ -390,7 +404,7 @@ fn conductor_draw_given(l: Conductor, wo: vec3<f32>, u: vec2<f32>, uc: f32, film
     if (ggx_is_smooth(l.distribution)) {
         let wi = vec3<f32>(-wo.x, -wo.y, wo.z);
         let f = conductor_reflectance_given(l, wo.z, filmed);
-        return LobeSample(true, wi, f * l.tint / abs(wi.z), 1.0, true, false, 1.0);
+        return LobeSample(true, wi, f / abs(wi.z), 1.0, true, false, 1.0);
     }
     let p_comp = conductor_compensation_probability(l, wo);
     var wi: vec3<f32>;
@@ -424,14 +438,14 @@ fn conductor_sample(l: Conductor, wo: vec3<f32>, u: vec2<f32>, uc: f32) -> LobeS
 fn conductor_albedo(l: Conductor, wo: vec3<f32>) -> vec3<f32> {
     let mu = abs(wo.z);
     if (ggx_is_smooth(l.distribution)) {
-        return clamp(conductor_reflectance(l, mu) * l.tint, vec3<f32>(0.0), vec3<f32>(1.0));
+        return clamp(conductor_reflectance(l, mu), vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    let f0 = fresnel_conductor(1.0, l.n, l.k);
+    let f0 = conductor_normal_incidence(l);
     let alpha = ggx_average_alpha(l.distribution);
     let single = energy_conductor_directional(mu, alpha, f0);
     let e_o = energy_white_directional(mu, alpha);
     let e_avg = energy_white_average(alpha);
-    return clamp((single + conductor_compensation_scale(l, e_avg) * (1.0 - e_o)) * l.tint, vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(single + conductor_compensation_scale(l, e_avg) * (1.0 - e_o), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // --- DielectricTransmission --------------------------------------------

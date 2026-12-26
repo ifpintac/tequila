@@ -123,7 +123,7 @@ geometry. It is also the only version that does anything on a metal.
 |---|---|---|
 | Diffuse | Oren-Nayar (reduces to Lambert at roughness 0); use the energy-preserving formulation | Cosine-weighted hemisphere |
 | Specular dielectric | GGX/Trowbridge-Reitz microfacet, Smith height-correlated masking-shadowing, exact Fresnel (not Schlick — Schlick errs visibly at high IOR and for the gem case) | VNDF sampling [Heitz 2018] |
-| Metal | GGX with **conductor Fresnel** from complex IOR (n, k). Provide measured n/k spectra for common metals (Al, Ag, Au, Cu, Cr, Fe, Ni, Ti, W, Pt) and an artist-friendly `base_color` + `specular_color` (edge tint) parameterization [Gulbrandsen 2014] that maps to n/k | VNDF |
+| Metal | GGX with **conductor Fresnel** from complex IOR (n, k). Provide measured n/k spectra for common metals (Al, Ag, Au, Cu, Cr, Fe, Ni, Ti, W, Pt) and an artist-friendly `base_color` + `specular_color` (edge tint) parameterization [Gulbrandsen 2014] that maps to n/k | VNDF *As built:* the colour is the reflectance seen straight on, and fades to none at grazing angles as Schlick's does (`Conductor::tint_at`), so black anodising has the bright rim a real one has. |
 | Transmission | GGX with dielectric Fresnel and refraction; medium attached for volumetric absorption/scattering | VNDF + Fresnel-weighted reflect/refract choice |
 | Subsurface | Random walk (§01 §6.4) | Medium sampling |
 | Coat | GGX dielectric layer with albedo-scaled attenuation of layers beneath | VNDF |
