@@ -552,8 +552,17 @@ fn run(
         });
     }
     let device = Device::shared().map_err(|e| e.to_string())?;
-    let intersector =
-        EmbreeIntersector::build(&device, (*job.scene).clone()).map_err(|e| e.to_string())?;
+    // The scene as the processor traces it, built the first time it is asked
+    // for: a render the card makes whole never asks (0.17 s of the 2.1 s of a
+    // model of 2,000 parts, and the memory of its trees).
+    let built = std::cell::OnceCell::new();
+    let intersector = || -> Result<&EmbreeIntersector, String> {
+        if let Some(intersector) = built.get() {
+            return Ok(intersector);
+        }
+        let intersector = EmbreeIntersector::build(&device, (*job.scene).clone()).map_err(|e| e.to_string())?;
+        Ok(built.get_or_init(|| intersector))
+    };
 
     let mut framebuffer = Framebuffer::new(settings.width, settings.height);
     let want_passes = settings.effective_write_passes();
@@ -613,9 +622,8 @@ fn run(
     let (mut card, mut note) = match engine {
         RenderEngine::TequilaGpu => {
             let _ = events.send(BatchEvent::Stage { id: job.id, label: "Preparing the graphics card" });
-            let scene = tequila_render_core::intersect::Intersector::scene(&intersector);
             let begun = Instant::now();
-            match crate::card::CardPass::start(scene, &context, (settings.width, settings.height), aovs.is_some().then_some(&set), &job.devices, &name) {
+            match crate::card::CardPass::start(&job.scene, &context, (settings.width, settings.height), aovs.is_some().then_some(&set), &job.devices, &name) {
                 Ok(pass) => {
                     eprintln!("Tequila: the scene on {} in {:.2} s", pass.card, begun.elapsed().as_secs_f64());
                     let note = format!("on {}", pass.card);
@@ -629,6 +637,10 @@ fn run(
         }
         _ => (None, None),
     };
+    // Before the clock starts, as the card's setting up is.
+    if card.is_none() {
+        intersector()?;
+    }
     // The rendering's own time, which the time limit is measured on.
     let started = Clock::start(hold);
     // In batches rather than one sample at a time, so the progress report and
@@ -685,7 +697,7 @@ fn run(
             None => {
                 let remaining = settings.max_samples.saturating_sub(samples).min(BATCH).max(1);
                 render_pass_with_aovs(
-                    &intersector,
+                    intersector()?,
                     &mut framebuffer,
                     aovs.as_mut().map(|buffers| (buffers, &set)),
                     &context,
@@ -735,7 +747,7 @@ fn run(
     let (color, alpha) = develop(&framebuffer, settings, settings.alpha_mode.transparent_background(), card.is_some());
     let (color, alpha) = if settings.alpha_mode == AlphaMode::Silhouette {
         let _ = events.send(BatchEvent::Stage { id: job.id, label: "Cutting out" });
-        tequila_render_cpu::Silhouette::trace(&intersector, &context.camera, settings.width, settings.height, SILHOUETTE_SAMPLES, context.scene_seed)
+        tequila_render_cpu::Silhouette::trace(intersector()?, &context.camera, settings.width, settings.height, SILHOUETTE_SAMPLES, context.scene_seed)
             .cut(&color)
     } else {
         (color, alpha)
