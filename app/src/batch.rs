@@ -9945,8 +9945,9 @@ mod tests {
     /// x 1080, 256 samples, denoised, its own adaptive sampling, from its
     /// camera - on each engine `TEQUILA_TIMED` names (`card`; `card-every`,
     /// the card without adaptive sampling; `cycles`; `processor`; the first
-    /// three by default), its picture written into `TEQUILA_PICTURES`, and
-    /// the job's seconds and samples said. Run by hand.
+    /// three by default; `card+passes`, an EXR with its passes, as any of
+    /// them) - its picture written into `TEQUILA_PICTURES`, and the job's
+    /// seconds and samples said. Run by hand.
     #[test]
     #[ignore = "times the Headphones sample's final render, for a person to read"]
     fn the_headphones_final_render_timed() {
@@ -9962,7 +9963,8 @@ mod tests {
         let runs = std::env::var("TEQUILA_TIMED").unwrap_or_else(|_| "card,card-every,cycles".to_string());
         for run in runs.split(',').map(str::trim) {
             let own = project.render_settings().clone();
-            let (engine, adaptive) = match run {
+            let (made_by, passes) = run.strip_suffix("+passes").map_or((run, false), |made_by| (made_by, true));
+            let (engine, adaptive) = match made_by {
                 "card" => (RenderEngine::TequilaGpu, own.adaptive),
                 "card-every" => (RenderEngine::TequilaGpu, false),
                 "cycles" => (RenderEngine::CyclesGpu, own.adaptive),
@@ -9977,7 +9979,8 @@ mod tests {
                 max_seconds: None,
                 denoise: true,
                 adaptive,
-                format: OutputFormat::Png,
+                format: if passes { OutputFormat::Exr } else { OutputFormat::Png },
+                write_passes: passes,
                 filename_template: run.into(),
                 output_directory: folder.display().to_string(),
                 ..own
