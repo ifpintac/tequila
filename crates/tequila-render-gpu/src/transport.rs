@@ -1090,7 +1090,13 @@ impl Layouts {
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene"),
             entries: &[
-                entry(0, wgpu::BindingType::AccelerationStructure { vertex_return: false }),
+                entry(
+                    0,
+                    match crate::device::Rays::of(device) {
+                        crate::device::Rays::Queries => wgpu::BindingType::AccelerationStructure { vertex_return: false },
+                        crate::device::Rays::Tree => storage(true),
+                    },
+                ),
                 entry(1, storage(true)),
                 entry(2, storage(true)),
                 entry(3, storage(true)),
@@ -1330,6 +1336,10 @@ const SPLIT_SALT_SITE: &str = "if (lane == SPLIT_STAYS || frame.width == 0u) {";
 /// what they may be, which costs nothing measurable. Metal keeps them all
 /// until a Mac has measured it.
 fn kernel_module(device: &wgpu::Device, label: &str, source: String) -> wgpu::ShaderModule {
+    let source = match crate::device::Rays::of(device) {
+        crate::device::Rays::Queries => source,
+        crate::device::Rays::Tree => crate::shader::walked_by_tree(&source),
+    };
     let mut checks = wgpu::ShaderRuntimeChecks::checked();
     if device.adapter_info().backend == wgpu::Backend::Vulkan {
         checks.force_loop_bounding = false;
@@ -1343,7 +1353,9 @@ fn kernel_module(device: &wgpu::Device, label: &str, source: String) -> wgpu::Sh
     // in that order in each pass of its loop; its geometry is opaque, so one
     // step forward finishes it; and a ray that is not finite, or reaches
     // back past its start, is swapped for one that meets nothing before the
-    // query is started with it.
+    // query is started with it. A tree's walk (tree.wgsl) visits each node
+    // once at the most, and sets aside no more than tree.rs has made room
+    // for.
     unsafe { device.create_shader_module_trusted(descriptor, checks) }
 }
 
@@ -1770,7 +1782,7 @@ impl GpuRenderer {
             label: Some("scene"),
             layout: &scene_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::AccelerationStructure(&uploaded.tlas) },
+                wgpu::BindGroupEntry { binding: 0, resource: uploaded.met_by_rays() },
                 wgpu::BindGroupEntry { binding: 1, resource: uploaded.shapes.positions.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: uploaded.shapes.normals.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: uploaded.shapes.indices.as_entire_binding() },
@@ -1942,7 +1954,7 @@ impl GpuRenderer {
                 label: Some("scene, with the spectral tables"),
                 layout: &self.scene_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::AccelerationStructure(&s.tlas) },
+                    wgpu::BindGroupEntry { binding: 0, resource: s.met_by_rays() },
                     wgpu::BindGroupEntry { binding: 1, resource: s.shapes.positions.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: s.shapes.normals.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: s.shapes.indices.as_entire_binding() },

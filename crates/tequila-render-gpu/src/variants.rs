@@ -489,7 +489,8 @@ impl KernelCache {
     /// The cache in `dir` (made when first written) for the kernels the
     /// device `info` describes builds from this crate's source.
     pub fn new(dir: impl Into<std::path::PathBuf>, info: &wgpu::AdapterInfo) -> KernelCache {
-        let card = format!("{} / {} / {} / {:?} {} {}", info.name, info.driver, info.driver_info, info.backend, info.vendor, info.device);
+        let rays = if crate::device::tree_asked_for() { " / walking a tree" } else { "" };
+        let card = format!("{} / {} / {} / {:?} {} {}{rays}", info.name, info.driver, info.driver_info, info.backend, info.vendor, info.device);
         KernelCache::for_card(dir, &card)
     }
 
@@ -500,6 +501,7 @@ impl KernelCache {
         let card = hash.0;
         let mut hash = Fnv::default();
         hash.write(crate::shader::split_source("transport").as_bytes());
+        hash.write(crate::shader::module("tree").expect("a module").as_bytes());
         if let Some(salt) = cold_salt() {
             hash.write(&salt.to_le_bytes());
         }

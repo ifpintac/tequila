@@ -13,6 +13,9 @@ use bytemuck::{Pod, Zeroable};
 use tequila_render_core::scene::{Mesh, SceneSnapshot};
 use wgpu::util::DeviceExt;
 
+use crate::device::Rays;
+use crate::tree;
+
 /// Where one mesh lives in the shared buffers.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable, PartialEq)]
@@ -222,7 +225,11 @@ pub struct Shapes {
     /// Every mesh's per-vertex measures, two vec4s a vertex, from its
     /// `attribute_base`.
     pub attributes: wgpu::Buffer,
+    /// The driver's structure of each mesh, none for one without triangles
+    /// or on a card that walks a tree.
     pub blases: Vec<Option<wgpu::Blas>>,
+    /// The trees such a card walks instead (`crate::tree`).
+    trees: Option<Trees>,
     /// What the meshes' records say, kept for tests and for the next upload.
     pub mesh_records: Vec<GpuMesh>,
     /// The meshes these are, by the scene's order, and whether the
@@ -235,11 +242,27 @@ pub struct Shapes {
     structure_bytes: u64,
 }
 
+/// The trees of a scene's meshes in one buffer, after room for the tree of
+/// its instances, which goes in when they are placed.
+struct Trees {
+    buffer: wgpu::Buffer,
+    /// The vec4s before the meshes' trees.
+    room: usize,
+    /// Each mesh's, by its first vec4 after them; none for one without
+    /// triangles.
+    planted: Vec<Option<tree::Planted>>,
+}
+
 /// The meshes whose structures are made and still to be built, by index, and
 /// their sizes and what building each takes beside it: built with the
-/// instances ([`GpuScene::place`]).
+/// instances ([`GpuScene::place`]). On a card that walks a tree, the trees
+/// to be copied out of the buffer of the scene before: from where, to where
+/// and how much, in bytes.
 #[derive(Default)]
-pub struct Unbuilt(Vec<(usize, wgpu::BlasTriangleGeometrySizeDescriptor, u64)>);
+pub struct Unbuilt {
+    structures: Vec<(usize, wgpu::BlasTriangleGeometrySizeDescriptor, u64)>,
+    moved: Option<(wgpu::Buffer, Vec<(u64, u64, u64)>)>,
+}
 
 /// A snapshot uploaded.
 pub struct GpuScene {
@@ -247,7 +270,9 @@ pub struct GpuScene {
     pub instances: wgpu::Buffer,
     /// The shadow catchers' records, by [`GpuInstance::catcher`].
     pub catchers: wgpu::Buffer,
-    pub tlas: wgpu::Tlas,
+    /// The driver's structure of the instances; none on a card that walks a
+    /// tree, which is with the meshes'.
+    tlas: Option<wgpu::Tlas>,
     /// What the records say, kept for tests and for the next upload.
     pub instance_records: Vec<GpuInstance>,
     pub catcher_records: Vec<GpuCatcher>,
@@ -320,7 +345,9 @@ impl Shapes {
         // A structure is built from the positions and the triangles alone,
         // and is its mesh's whatever the scene around it.
         let mut built: std::collections::HashMap<*const Mesh, (Weak<Mesh>, wgpu::Blas)> = std::collections::HashMap::new();
-        if let Some(Shapes { made_of, blases, .. }) = before {
+        let mut standing = None;
+        if let Some(Shapes { made_of, blases, trees, .. }) = before {
+            standing = trees.map(|trees| (made_of.clone(), trees));
             for (mesh, blas) in made_of.into_iter().zip(blases) {
                 if let Some(blas) = blas {
                     built.insert(mesh.as_ptr(), (mesh, blas));
@@ -419,7 +446,8 @@ impl Shapes {
             indices.extend_from_slice(&[0; 3]);
         }
 
-        let input = wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE;
+        let queries = Rays::of(device) == Rays::Queries;
+        let input = if queries { wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::STORAGE };
         let init = |label: &str, contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
         };
@@ -437,17 +465,22 @@ impl Shapes {
         let counts: Vec<(u32, u32)> = scene.meshes.iter().map(|m| (m.positions.len() as u32, m.indices.len() as u32)).collect();
         let (structures, _) = crate::memory::structures(device, &counts, 0);
         let mut unbuilt = Unbuilt::default();
+        let trees = (!queries).then(|| {
+            let (trees, moved) = Trees::planted(device, scene, standing);
+            unbuilt.moved = moved;
+            trees
+        });
         let blases: Vec<Option<wgpu::Blas>> = scene
             .meshes
             .iter()
             .zip(&sizes)
             .enumerate()
             .map(|(i, (mesh, size))| {
-                (!mesh.indices.is_empty()).then(|| {
+                (queries && !mesh.indices.is_empty()).then(|| {
                     if let Some((_, blas)) = built.get(&Arc::as_ptr(mesh)) {
                         return blas.clone();
                     }
-                    unbuilt.0.push((i, size.clone(), structures[i].beside));
+                    unbuilt.structures.push((i, size.clone(), structures[i].beside));
                     device.create_blas(
                         &wgpu::CreateBlasDescriptor {
                             label: None,
@@ -468,13 +501,104 @@ impl Shapes {
             tangents: init("tangents", bytemuck::cast_slice(&tangents), wgpu::BufferUsages::STORAGE),
             attributes: init("attributes", bytemuck::cast_slice(&attributes), wgpu::BufferUsages::STORAGE),
             blases,
+            structure_bytes: match &trees {
+                Some(trees) => trees.buffer.size(),
+                None => structures.iter().map(|s| s.structure).sum(),
+            },
+            trees,
             mesh_records,
             made_of: scene.meshes.iter().map(Arc::downgrade).collect(),
             measures,
-            structure_bytes: structures.iter().map(|s| s.structure).sum(),
         };
         (shapes, unbuilt)
     }
+}
+
+impl Trees {
+    /// The trees of `scene`'s meshes in a buffer, those of `before`'s meshes
+    /// still in it to be copied out of `before`'s, by the ranges handed back
+    /// with it, and the rest made.
+    #[allow(clippy::type_complexity)]
+    fn planted(device: &wgpu::Device, scene: &SceneSnapshot, before: Option<(Vec<Weak<Mesh>>, Trees)>) -> (Trees, Option<(wgpu::Buffer, Vec<(u64, u64, u64)>)>) {
+        use rayon::prelude::*;
+        let kept: std::collections::HashMap<*const Mesh, tree::Planted> = before
+            .iter()
+            .flat_map(|(made_of, trees)| made_of.iter().zip(&trees.planted))
+            .filter_map(|(mesh, planted)| Some((mesh.as_ptr(), (*planted)?)))
+            .collect();
+        let new: Vec<Option<&Mesh>> = scene.meshes.iter().map(|m| (!m.indices.is_empty() && !kept.contains_key(&Arc::as_ptr(m))).then_some(&**m)).collect();
+        let made: Vec<Option<tree::MeshTree>> = new.par_iter().map(|mesh| mesh.map(|m| tree::MeshTree::of(&m.positions, &m.indices))).collect();
+        let room = tree::room_for(scene.instances.len());
+        let mut after = 0;
+        let mut moves = Vec::new();
+        let planted: Vec<Option<tree::Planted>> = scene
+            .meshes
+            .iter()
+            .zip(&made)
+            .map(|(mesh, made)| {
+                let there = match (made, kept.get(&Arc::as_ptr(mesh))) {
+                    (Some(tree), _) => tree::Planted { first: after, words: tree.words.len(), nodes: tree.nodes, depth: tree.depth, bounds: tree.bounds },
+                    (None, Some(old)) => {
+                        let from = before.as_ref().map_or(0, |(_, trees)| trees.room) + old.first;
+                        moves.push((from as u64 * 16, (room + after) as u64 * 16, old.words as u64 * 16));
+                        tree::Planted { first: after, ..*old }
+                    }
+                    (None, None) => return None,
+                };
+                after += there.words;
+                Some(there)
+            })
+            .collect();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("trees"),
+            size: (room + after) as u64 * 16,
+            usage: TREE_USAGES,
+            mapped_at_creation: true,
+        });
+        {
+            let mut view = buffer.slice(..).get_mapped_range_mut().expect("mapped as it was made");
+            for (tree, there) in made.iter().zip(&planted) {
+                if let (Some(tree), Some(there)) = (tree, there) {
+                    let at = (room + there.first) * 16;
+                    view.slice(at..at + tree.words.len() * 16).copy_from_slice(bytemuck::cast_slice(&tree.words));
+                }
+            }
+        }
+        buffer.unmap();
+        let moved = before.filter(|_| !moves.is_empty()).map(|(_, trees)| (trees.buffer, moves));
+        (Trees { buffer, room, planted }, moved)
+    }
+
+    /// The tree of the instances in front of the meshes', in the room kept
+    /// for it, or where there are more than that holds, in a larger buffer.
+    fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, standing: &[tree::Standing]) {
+        let mut words = tree::over_instances(standing, self.room);
+        if words.len() > self.room {
+            let room = tree::room_for(standing.len());
+            let meshes = self.buffer.size() - self.room as u64 * 16;
+            let larger = device.create_buffer(&wgpu::BufferDescriptor { label: Some("trees"), size: room as u64 * 16 + meshes, usage: TREE_USAGES, mapped_at_creation: false });
+            if meshes > 0 {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("trees moved") });
+                encoder.copy_buffer_to_buffer(&self.buffer, self.room as u64 * 16, &larger, room as u64 * 16, meshes);
+                queue.submit(Some(encoder.finish()));
+            }
+            (self.buffer, self.room) = (larger, room);
+            words = tree::over_instances(standing, room);
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&words));
+    }
+}
+
+const TREE_USAGES: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC).union(wgpu::BufferUsages::COPY_DST);
+
+/// The rays' masks an instance answers.
+fn mask_of(instance: &tequila_render_core::scene::Instance) -> u8 {
+    let shadow = match (instance.casts_shadows, instance.shadow_catcher.as_ref().is_some_and(|c| c.bounce.is_none())) {
+        (false, _) => 0,
+        (true, false) => MASK_SHADOW,
+        (true, true) => MASK_FLOOR,
+    };
+    MASK_SURFACE | shadow
 }
 
 impl Placed {
@@ -547,9 +671,19 @@ impl GpuScene {
         GpuScene::place(device, queue, scene, Placed::of(scene), shapes, unbuilt)
     }
 
+    /// What a kernel's rays are traced through: the driver's structure, or
+    /// the trees it walks itself.
+    pub fn met_by_rays(&self) -> wgpu::BindingResource<'_> {
+        match (&self.tlas, &self.shapes.trees) {
+            (Some(tlas), _) => wgpu::BindingResource::AccelerationStructure(tlas),
+            (None, Some(trees)) => trees.buffer.as_entire_binding(),
+            (None, None) => unreachable!("a scene on the card has one or the other"),
+        }
+    }
+
     /// The instances `placed` of `scene` put where they are, over its
     /// shapes, whose structures not built yet are built.
-    pub fn place(device: &wgpu::Device, queue: &wgpu::Queue, scene: &SceneSnapshot, placed: Placed, shapes: Shapes, unbuilt: Unbuilt) -> GpuScene {
+    pub fn place(device: &wgpu::Device, queue: &wgpu::Queue, scene: &SceneSnapshot, placed: Placed, mut shapes: Shapes, unbuilt: Unbuilt) -> GpuScene {
         let Placed { traced, instance_records, catcher_records } = placed;
         let mut catcher_buffer_records = catcher_records.clone();
         if catcher_buffer_records.is_empty() {
@@ -560,6 +694,27 @@ impl GpuScene {
         };
         let instances = init("instances", bytemuck::cast_slice(&instance_records));
         let catchers = init("catchers", bytemuck::cast_slice(&catcher_buffer_records));
+        if let Some(trees) = &mut shapes.trees {
+            if let Some((from, moves)) = &unbuilt.moved {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("trees kept") });
+                for &(at, to, bytes) in moves {
+                    encoder.copy_buffer_to_buffer(from, at, &trees.buffer, to, bytes);
+                }
+                queue.submit(Some(encoder.finish()));
+            }
+            let standing: Vec<tree::Standing> = traced
+                .iter()
+                .zip(&instance_records)
+                .map(|(&n, record)| tree::Standing {
+                    mesh: trees.planted[record.mesh as usize].expect("a traced instance's mesh has triangles"),
+                    mask: mask_of(&scene.instances[n]) as u32,
+                    object_to_world: record.object_to_world,
+                })
+                .collect();
+            trees.place(device, queue, &standing);
+            shapes.structure_bytes = trees.buffer.size();
+            return GpuScene { shapes, instances, catchers, tlas: None, instance_records, catcher_records };
+        }
         let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: Some("scene"),
             max_instances: traced.len().max(1) as u32,
@@ -572,20 +727,14 @@ impl GpuScene {
                 r[0][0], r[0][1], r[0][2], r[0][3], r[1][0], r[1][1], r[1][2], r[1][3], r[2][0], r[2][1], r[2][2], r[2][3],
             ];
             let blas = shapes.blases[record.mesh as usize].as_ref().expect("a traced instance's mesh has triangles");
-            let traced_instance = &scene.instances[traced[slot]];
-            let shadow = match (traced_instance.casts_shadows, traced_instance.shadow_catcher.as_ref().is_some_and(|c| c.bounce.is_none())) {
-                (false, _) => 0,
-                (true, false) => MASK_SHADOW,
-                (true, true) => MASK_FLOOR,
-            };
-            tlas[slot] = Some(wgpu::TlasInstance::new(blas, transform, slot as u32, MASK_SURFACE | shadow));
+            tlas[slot] = Some(wgpu::TlasInstance::new(blas, transform, slot as u32, mask_of(&scene.instances[traced[slot]])));
         }
         // Built in turns where building them all at once would take much of
         // the card beside them: each turn's memory is given back before the
         // next asks for its own. The scene's over them goes with the last.
         let mut turns: Vec<Vec<wgpu::BlasBuildEntry>> = vec![Vec::new()];
         let mut beside = 0;
-        for (i, size, takes) in &unbuilt.0 {
+        for (i, size, takes) in &unbuilt.structures {
             if beside > 0 && beside + takes > crate::memory::BUILT_AT_ONCE.load(std::sync::atomic::Ordering::Acquire) {
                 turns.push(Vec::new());
                 beside = 0;
@@ -615,6 +764,6 @@ impl GpuScene {
             }
         }
         drop(turns);
-        GpuScene { shapes, instances, catchers, tlas, instance_records, catcher_records }
+        GpuScene { shapes, instances, catchers, tlas: Some(tlas), instance_records, catcher_records }
     }
 }

@@ -61,6 +61,7 @@ pub mod shader;
 pub mod tables;
 pub mod textures;
 pub mod transport;
+pub mod tree;
 pub mod variants;
 
 pub use device::{GpuDevice, Needs};

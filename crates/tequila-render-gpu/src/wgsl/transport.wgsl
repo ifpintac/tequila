@@ -1486,7 +1486,9 @@ fn walk_ray(w: Walk) -> WalkEnd {
     // Declared once, before the loop: a ray query declared in the loop is
     // set back to nothing on each pass, which Metal refuses (its queries
     // cannot be assigned). Each pass starts it afresh.
+    //#query
     var rq: ray_query;
+    //#query end
     for (var crossing = 0u; crossing < limit; crossing++) {
         if (FEATURE_CUTOUTS && mode == WALK_COVERAGE && through.x < 1e-4) {
             out.through = vec3<f32>(1.0);
@@ -1496,6 +1498,7 @@ fn walk_ray(w: Walk) -> WalkEnd {
         // - meets nothing: one in its place that no part answers, as the
         // query may not be started with it (transport.rs's kernel_module).
         let sound = is_finite3(origin) && is_finite3(direction) && remaining >= 0.0;
+        //#query
         rayQueryInitialize(&rq, scene_tlas, RayDesc(
             flags,
             select(0u, mask, sound),
@@ -1506,6 +1509,8 @@ fn walk_ray(w: Walk) -> WalkEnd {
         ));
         rayQueryProceed(&rq);
         var hit = rayQueryGetCommittedIntersection(&rq);
+        //#tree         var hit = tree_walk(flags, select(0u, mask, sound), select(0.0, min(t_min, remaining), cutting), remaining, origin, direction);
+        //#query end
         if (cutting) {
             // A step past the reach leaves nothing, as Embree finds nothing
             // past a ray's far end.

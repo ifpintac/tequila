@@ -173,6 +173,11 @@ pub struct StructureSize {
 /// scene of `instances`, as the card's driver sizes them; guessed where the
 /// device is of neither backend.
 pub fn structures(device: &wgpu::Device, meshes: &[(u32, u32)], instances: u32) -> (Vec<StructureSize>, StructureSize) {
+    // A tree is made on the processor, with nothing beside it on the card.
+    if crate::device::Rays::of(device) == crate::device::Rays::Tree {
+        let of_meshes = meshes.iter().map(|&(_, indices)| StructureSize { structure: crate::tree::about(indices as usize / 3), beside: 0 }).collect();
+        return (of_meshes, StructureSize { structure: crate::tree::room_for(instances as usize) as u64 * 16, beside: 0 });
+    }
     // SAFETY: the device is only asked for sizes.
     #[cfg(not(target_vendor = "apple"))]
     if let Some(device) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {

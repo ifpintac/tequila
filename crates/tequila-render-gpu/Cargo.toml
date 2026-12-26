@@ -15,6 +15,7 @@ authors.workspace = true
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
+rayon = "1"
 tequila-core = { path = "../tequila-core" }
 tequila-materials = { path = "../tequila-materials" }
 tequila-render-core = { path = "../tequila-render-core" }

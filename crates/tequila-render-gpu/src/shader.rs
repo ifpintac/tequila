@@ -40,6 +40,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("transport", include_str!("wgsl/transport.wgsl")),
     ("lanes", include_str!("wgsl/lanes.wgsl")),
     ("settle", include_str!("wgsl/settle.wgsl")),
+    ("tree", include_str!("wgsl/tree.wgsl")),
 ];
 
 const INCLUDE: &str = "//#include ";
@@ -72,6 +73,46 @@ pub fn split_source(name: &str) -> String {
     let mut out = String::new();
     join(name, &mut done, &mut Vec::new(), &mut out);
     crate::lanes::expand(&split_lines(&hoist_enables(&out), true))
+}
+
+/// A joined source as a card without ray queries runs it (`docs/07` R5.1):
+/// the scene's structure a buffer of trees (`crate::tree`), its one query
+/// their walk (`tree.wgsl`), and a hit the walk's own record with the same
+/// members. One that asks no rays is handed back as it is.
+pub fn walked_by_tree(source: &str) -> String {
+    const ENABLE: &str = "enable wgpu_ray_query;";
+    const STRUCTURE: &str = "var scene_tlas: acceleration_structure;";
+    if !source.contains(ENABLE) {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(source.len() + 16_000);
+    let mut in_query = false;
+    for line in source.lines() {
+        match line.trim() {
+            ENABLE => continue,
+            "//#query" => {
+                in_query = true;
+                continue;
+            }
+            "//#query end" => {
+                in_query = false;
+                continue;
+            }
+            trimmed => match trimmed.strip_prefix("//#tree ") {
+                Some(tree) => out.push_str(tree),
+                None if in_query => continue,
+                None => out.push_str(line),
+            },
+        }
+        out.push('\n');
+    }
+    assert!(!in_query, "a //#query that is never ended");
+    assert!(out.contains(STRUCTURE), "the scene's structure is declared another way");
+    out.push_str(module("tree").expect("it is above"));
+    out.replace(STRUCTURE, "var<storage, read> scene_tree: array<vec4<u32>>;")
+        .replace("RayIntersection", "TreeHit")
+        .replace("RAY_QUERY_INTERSECTION_NONE", "TREE_NOTHING")
+        .replace("RAY_FLAG_", "TREE_FLAG_")
 }
 
 /// The buffers a joined source binds - its storage and uniform buffers and

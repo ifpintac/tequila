@@ -4474,6 +4474,7 @@ dependencies = [
  "libloading",
  "naga 30.0.1",
  "pollster 1.0.1",
+ "rayon",
  "tequila-core",
  "tequila-format",
  "tequila-materials",

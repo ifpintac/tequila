@@ -10,7 +10,28 @@ use tequila_render_gpu::variants::KernelFeatures;
 #[test]
 fn every_module_compiles_for_vulkan_and_metal() {
     for (name, _) in shader::MODULES {
-        translate(name, &shader::source(name), None);
+        // The walk of a tree is only ever part of a scene's kernel.
+        let source = if *name == "tree" { shader::walked_by_tree(&shader::source("scene")) } else { shader::source(name) };
+        translate(name, &source, None);
+    }
+}
+
+/// The transport kernel as a card without ray queries runs it (`docs/07`
+/// R5.1), whole and split, with every part and with none: it asks for no ray
+/// queries, and binds as many buffers as the other.
+#[test]
+fn the_walk_of_a_tree_compiles_for_vulkan_and_metal() {
+    let (whole, split) = (shader::source("transport"), shader::split_source("transport"));
+    let walked = [shader::walked_by_tree(&whole), shader::walked_by_tree(&split)];
+    for (walked, queries) in walked.iter().zip([&whole, &split]) {
+        assert!(!walked.contains("rayQuery") && !walked.contains("ray_query;") && !walked.contains("RAY_QUERY") && !walked.contains("RAY_FLAG"), "a ray query is left in the walk's kernel");
+        assert_eq!(shader::bound_buffers(walked), shader::bound_buffers(queries));
+    }
+    for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
+        translate(&format!("transport-tree-{label}"), &walked[0], Some((kernel, 0, "transport_main")));
+        for (stage, entry) in [(1, "stage_main"), (2, "program_main"), (3, "stage_main")] {
+            translate(&format!("transport-tree-{label}-split{stage}"), &walked[1], Some((kernel, stage, entry)));
+        }
     }
 }
 
@@ -77,7 +98,11 @@ fn translate(name: &str, source: &str, kernel: Option<(KernelFeatures, u32, &str
     let out = std::env::temp_dir().join("tequila-wgsl");
     std::fs::create_dir_all(&out).expect("a folder for the translations");
     let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}.wgsl does not parse:\n{}", e.emit_to_string(source)));
-    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+    let mut capabilities = naga::valid::Capabilities::all();
+    if !source.contains("ray_query") {
+        capabilities.remove(naga::valid::Capabilities::RAY_QUERY);
+    }
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}.wgsl does not validate:\n{}", e.emit_to_string(source)));
     let mut constants: naga::back::PipelineConstants = kernel.map(|(k, _, _)| k.constants()).unwrap_or_default().into_iter().map(|(n, v)| (n.to_string(), v)).collect();
