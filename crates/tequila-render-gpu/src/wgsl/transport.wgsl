@@ -406,11 +406,20 @@ fn seen_view(position: vec3<f32>, magnitude: f32, normal: vec3<f32>, direction: 
     return SeenFrom(true, position, magnitude, normal, false, direction, instance, camera, false, PDF_INFINITE, vec3<f32>(1.0), vec3<f32>(0.0), false);
 }
 
+// Whether a lamp's stand-in shows where a path meets it (stand_in_shows,
+// ic:1406): where the camera sees it straight on (`straight`), or along
+// mirrors where no lamp shows in them itself; not on the path towards the
+// product from the camera's floor (`gathering`), which has its light from
+// the lamp.
+fn stand_in_shows(specular_chain: bool, straight: bool, gathering: bool) -> bool {
+    return specular_chain && !gathering && ((frame.lamp_flags & LAMPS_IN_MIRRORS) == 0u || straight);
+}
+
 // SeenFrom::meets: as the bounce or the mirror it is (met_by_bounces), or,
-// for the camera's view through glass, a panel it sees at all.
+// for the camera's view through glass, a panel or a bulb it sees at all.
 fn seen_meets(seen: SeenFrom, light: GpuLight) -> bool {
     if (seen.camera) {
-        return (light.flags & (LF_CAN_BE_MET | LF_CAMERA)) == (LF_CAN_BE_MET | LF_CAMERA) && light.kind == LIGHT_AREA;
+        return (light.flags & (LF_CAN_BE_MET | LF_CAMERA)) == (LF_CAN_BE_MET | LF_CAMERA) && light.kind != LIGHT_DISTANT;
     }
     if (seen.instance == NO_INSTANCE) {
         return (light.flags & (LF_CAN_BE_MET | LF_SPECULAR)) == (LF_CAN_BE_MET | LF_SPECULAR);
@@ -4791,6 +4800,10 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
     // reflection).
     var product = false;
     var product_open = 0.0;
+    // Where the floor's ray towards the product goes on from, past the
+    // lamps' stand-ins it met, and how many those were.
+    var product_from = vec3<f32>(0.0);
+    var product_passed = 0u;
     var floor_resume = false;
     var floor_raw: Surface;
     var floor_slot = 0u;
@@ -5338,7 +5351,13 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     if (st.bounce == 0u) {
                         if (mirror) {
                             escaped = true;
-                        } else if (!st.reflected && !product) {
+                        } else if (FEATURE_PRODUCT_LIGHT && product) {
+                            // Out through a hole of what the floor's ray
+                            // towards the product met: the open light, which
+                            // is the shadow's (ic:3140).
+                            st.radiance = vec3<f32>(0.0);
+                            st.rad4 = vec4<f32>(0.0);
+                        } else if (!st.reflected) {
                             background = sky;
                             // Past cutouts, the coverage they settled; else
                             // none (ic:1308).
@@ -5350,8 +5369,16 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 // A part this kind of ray does not see (ic:1344-1369) is
                 // passed as through a hole, nothing else changed.
                 let seen_flags = scene_instances[hit.instance_custom_data].flags;
-                if (FEATURE_UNSEEN && (seen_flags & (INSTANCE_NO_CAMERA | INSTANCE_NO_DIFFUSE | INSTANCE_NO_GLOSSY | INSTANCE_NO_TRANSMISSION)) != 0u
-                    && st.crossings < MAX_CUTOUT_CROSSINGS && unseen_by(st.ray, st.bounce, st.in_floor, seen_flags)) {
+                // So is a lamp's stand-in where the lamp sends no light this
+                // way: from behind, outside its beam, past a disc's edge.
+                var unlit = false;
+                if (FEATURE_LAMPS && (seen_flags & INSTANCE_STAND_IN) != 0u && stand_in_shows(st.specular_chain, st.bounce == 0u && !st.reflected, product)) {
+                    let lamp = scene_instances[hit.instance_custom_data].light;
+                    unlit = lamp != NO_LIGHT && !(light_shown_at(scene_lights[lamp], st.origin, raw.position, st.direction) > 0.0);
+                }
+                if (st.crossings < MAX_CUTOUT_CROSSINGS && (unlit
+                    || (FEATURE_UNSEEN && (seen_flags & (INSTANCE_NO_CAMERA | INSTANCE_NO_DIFFUSE | INSTANCE_NO_GLOSSY | INSTANCE_NO_TRANSMISSION)) != 0u
+                        && unseen_by(st.ray, st.bounce, st.in_floor, seen_flags)))) {
                     st.crossings += 1u;
                     let place = hit_place(hit);
                     let g = select(place.geometric, -place.geometric, dot(st.direction, place.geometric) > 0.0);
@@ -5385,8 +5412,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 // which its collision's light sample did not see past; a
                 // lamp's stand-in passed below it did (ic:1338).
                 if (FEATURE_SCATTERING && st.lit_from != NO_SOLID && st.lit_from != inst.solid) {
-                    let stand_in_shows = st.specular_chain && ((frame.lamp_flags & LAMPS_IN_MIRRORS) == 0u || (st.bounce == 0u && !st.reflected));
-                    if (stand_in_shows || (inst.flags & INSTANCE_STAND_IN) == 0u) {
+                    if ((inst.flags & INSTANCE_STAND_IN) == 0u || stand_in_shows(st.specular_chain, st.bounce == 0u && !st.reflected, product)) {
                         st.lit_from = NO_SOLID;
                     }
                 }
@@ -5472,7 +5498,9 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                             let u0 = sampler_next_unstructured(&s);
                             let u1 = sampler_next_unstructured(&s);
                             mirror_dir = to_world(frame_of(normal), sample_cosine_hemisphere(vec2<f32>(u0, u1)));
-                            w = walk_new(WALK_FIRST, offset_at(raw.position, normal, raw.magnitude), mirror_dir, 3.0e38);
+                            product_from = offset_at(raw.position, normal, raw.magnitude);
+                            product_passed = 0u;
+                            w = walk_new(WALK_FIRST, product_from, mirror_dir, 3.0e38);
                             w.asks = true;
                             walking = true;
                             at_step = 7u;
@@ -5484,14 +5512,28 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         let first = found.hit;
                         if (first.kind != RAY_QUERY_INTERSECTION_NONE) {
                             let met = scene_instances[first.instance_custom_data];
-                            if (met.catcher == NO_CATCHER && ((scene_materials[hit_material(first)].glass & GLASS_PANE) == 0u || found.stopped)) {
+                            if ((met.flags & INSTANCE_STAND_IN) != 0u) {
+                                // A lamp's stand-in is passed: its light is
+                                // the shadow's to account for.
+                                if (product_passed < MAX_CUTOUT_CROSSINGS) {
+                                    product_passed += 1u;
+                                    let place = hit_place(first);
+                                    let g = select(place.geometric, -place.geometric, dot(mirror_dir, place.geometric) > 0.0);
+                                    product_from = offset_at(place.position, -g, place.magnitude);
+                                    w = walk_new(WALK_FIRST, product_from, mirror_dir, 3.0e38);
+                                    w.asks = true;
+                                    walking = true;
+                                    at_step = 7u;
+                                    continue;
+                                }
+                            } else if (met.catcher == NO_CATCHER && ((scene_materials[hit_material(first)].glass & GLASS_PANE) == 0u || found.stopped)) {
                                 floor_raw = raw;
                                 floor_slot = seg_hit.instance_custom_data;
                                 floor_max_bounces = st.max_bounces;
                                 floor_reflected = st.reflected;
                                 floor_alone_at = st.alone;
                                 floor_wavelength_at = st.wavelength;
-                                st = path_start(offset_at(raw.position, normal, raw.magnitude), mirror_dir, min(st.max_bounces, 4u), st.reflected, true);
+                                st = path_start(product_from, mirror_dir, min(st.max_bounces, 4u), st.reflected, true);
                                 product = true;
                                 next = first;
 //#aov                                 pass_now.off = true;
@@ -5645,7 +5687,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 // is met (meet_and_escape), and any other path passes the stand-in,
                 // as shadow rays do (ic:1568).
                 let stand_in = (inst.flags & INSTANCE_STAND_IN) != 0u;
-                if (stand_in && !(st.specular_chain && ((frame.lamp_flags & LAMPS_IN_MIRRORS) == 0u || (st.bounce == 0u && !st.reflected)))) {
+                if (stand_in && !stand_in_shows(st.specular_chain, st.bounce == 0u && !st.reflected, product)) {
                     if (st.crossings < MAX_CUTOUT_CROSSINGS) {
                         st.crossings += 1u;
                         let g = select(raw.geometric, -raw.geometric, dot(st.direction, raw.geometric) > 0.0);
@@ -5837,7 +5879,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 let raw = seg_raw;
                 let inst = scene_instances[hit.instance_custom_data];
                 let lit = (frame.glass_flags & SCENE_LIGHT_MATERIALS) != 0u || st.ray != RAY_DIFFUSE;
-                if (!colliding && FEATURE_GLOW && material_is_emissive(material.material) && dot(st.direction, raw.geometric) <= 0.0 && lit) {
+                if (!colliding && FEATURE_GLOW && material_is_emissive(material.material) && (dot(st.direction, raw.geometric) <= 0.0 || (inst.flags & INSTANCE_STAND_IN) != 0u) && lit) {
                     // The light sample it is weighed against: the one taken where
                     // the path last scattered, of this point; or past glass a
                     // glossy bounce saw, the one taken there, of the glowing
@@ -5877,10 +5919,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     }
                     var face = 1.0;
                     if (FEATURE_LAMPS && inst.light != NO_LIGHT) {
-                        let lamp = scene_lights[inst.light];
-                        if (lamp.kind == LIGHT_AREA) {
-                            face = light_face_at(lamp, raw.position);
-                        }
+                        face = light_shown_at(scene_lights[inst.light], st.origin, raw.position, st.direction);
                     }
                     let found_at = select(st.bounce - 1u, 0u, st.bounce == 0u);
                     if (FEATURE_SPECTRAL && spectral_on) {

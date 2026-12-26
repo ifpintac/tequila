@@ -34,7 +34,7 @@ pub struct GpuLight {
     /// way a sun's light travels; `[3]` an area lamp's area.
     pub normal: [f32; 4],
     /// Radiance (nits), intensity (cd) or illuminance (lux); `[3]` a sun's
-    /// `1 / (pi sin² half_angle)`.
+    /// `1 / (pi sin² half_angle)`, a bulb's `1 / (pi radius²)`.
     pub radiance: [f32; 4],
     /// The spherical rectangle's frame (`SphericalRectangle::build`): its
     /// x and y with the edge lengths in `[3]`, its z, and the corner.
@@ -194,7 +194,8 @@ pub fn light_record(light: &Light) -> GpuLight {
         LightKind::Point(point) => {
             r.kind = KIND_POINT;
             r.position = v4(point.position, point.radius);
-            r.radiance = s4(point.intensity, 0.0);
+            // PointLight::radiance over its intensity, for one with a radius.
+            r.radiance = s4(point.intensity, if point.radius > 0.0 { 1.0 / (std::f32::consts::PI * point.radius * point.radius) } else { 0.0 });
         }
         LightKind::Spot(spot) => {
             r.kind = KIND_SPOT;

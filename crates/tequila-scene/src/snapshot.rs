@@ -388,6 +388,52 @@ impl MeshCache {
         Some(mesh)
     }
 
+    /// A ball standing where a round bulb is, its facets just outside the
+    /// bulb's sphere: a ray that meets the sphere meets them first, and the
+    /// renderer asks the sphere itself what of it shows.
+    fn bulb_proxy(&mut self, node: NodeId, light: &tequila_render_core::light::PointLight) -> Arc<RenderMesh> {
+        let p = light.position;
+        let key = [p.x, p.y, p.z, light.radius, 0.0, 0.0, 0.0, 0.0, 0.0];
+        if let Some((cached, mesh)) = self.proxies.get(&node) {
+            if *cached == key {
+                return mesh.clone();
+            }
+        }
+        const SIDES: u32 = 48;
+        const RINGS: u32 = 24;
+        // Out far enough that the middle of a facet, the nearest it comes to
+        // the middle of the ball, is still outside the sphere.
+        let half = |n: f32| (std::f32::consts::PI / n).cos();
+        let radius = light.radius / (half(SIDES as f32) * half(2.0 * RINGS as f32)) * (1.0 + 1e-4);
+        let mut out = Vec::new();
+        for ring in 0..=RINGS {
+            let (sin, cos) = (std::f32::consts::PI * ring as f32 / RINGS as f32).sin_cos();
+            for side in 0..SIDES {
+                let (s, c) = (std::f32::consts::TAU * side as f32 / SIDES as f32).sin_cos();
+                out.push(tequila_core::math::vec3(sin * c, cos, sin * s));
+            }
+        }
+        let mut indices = Vec::new();
+        for ring in 0..RINGS {
+            for side in 0..SIDES {
+                let next = (side + 1) % SIDES;
+                let (a, b) = (ring * SIDES + side, ring * SIDES + next);
+                let (c, d) = (a + SIDES, b + SIDES);
+                if ring > 0 {
+                    indices.extend([a, b, c]);
+                }
+                if ring + 1 < RINGS {
+                    indices.extend([b, d, c]);
+                }
+            }
+        }
+        let mut mesh = RenderMesh::new(out.iter().map(|n| p + *n * radius).collect(), indices);
+        mesh.normals = out;
+        let mesh = Arc::new(mesh);
+        self.proxies.insert(node, (key, mesh.clone()));
+        mesh
+    }
+
     /// Forget everything: for another document.
     pub fn clear(&mut self) {
         self.converted.clear();
@@ -505,20 +551,26 @@ pub fn snapshot_with(
                 .as_ref()
                 .and_then(|photometry| cache.photometry(&photometry.path));
             if let Some(light) = settings.to_render_light_with(&world, profile) {
-                // A light the camera can see needs something to see. Only an
-                // area light gets one: a point has no extent to draw, and a
-                // spot's cone is a helper rather than a surface.
+                // A light the camera can see needs something to see: a panel,
+                // or a bulb with a radius. A point has no extent to draw, and
+                // a spot's cone is a helper rather than a surface.
                 if settings.visibility.camera {
-                    if let tequila_render_core::light::LightKind::Area(area) = &light.kind {
-                        if let Some(mesh) = cache.light_proxy(node.id, area) {
+                    use tequila_render_core::light::LightKind;
+                    let shown = match &light.kind {
+                        LightKind::Area(area) => cache.light_proxy(node.id, area).map(|mesh| (mesh, area.radiance)),
+                        LightKind::Point(bulb) if bulb.radius > 0.0 => Some((cache.bulb_proxy(node.id, bulb), bulb.radiance())),
+                        _ => None,
+                    };
+                    {
+                        if let Some((mesh, radiance)) = shown {
                             let mesh_id = MeshId(meshes.len() as u32);
                             meshes.push(mesh);
                             let material_id = MaterialId(materials.len() as u32);
                             // Its colour at a luminance of one, times its
                             // luminance: the lamp's radiance. The radiance
                             // itself as the colour glowed at its square.
-                            let luminance = area.radiance.luminance().max(0.0);
-                            let colour = if luminance > 0.0 { area.radiance * (1.0 / luminance) } else { area.radiance };
+                            let luminance = radiance.luminance().max(0.0);
+                            let colour = if luminance > 0.0 { radiance * (1.0 / luminance) } else { radiance };
                             materials.push(Material::emissive(colour, luminance));
                             programs.push(None);
                             instances.push(

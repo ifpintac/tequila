@@ -74,6 +74,10 @@ pub struct IntegratorConfig {
     /// as a ratio of the backdrop, so on a black one nothing shows). Never
     /// saved.
     pub floor_reflection_only: bool,
+    /// Set on the path traced for the light the product sends onto a shadow
+    /// catcher (`integrator::light_from_the_product`): it passes the lamps'
+    /// stand-ins, whose light the floor has from the lamps. Never saved.
+    pub gathering_for_floor: bool,
     /// Set on the path traced for what plain glass the camera sees reflects,
     /// split off the camera's path there (`integrator::trace`): it splits
     /// no glass of its own, and the sky it reaches is a reflection's, not
@@ -518,6 +522,7 @@ impl IntegratorConfig {
             pixel_spread: DEFAULT_PIXEL_SPREAD,
             in_floor_reflection: false,
             floor_reflection_only: false,
+            gathering_for_floor: false,
             reflected: false,
             cycles: CyclesTransport::NONE,
             pixel_filter: PixelFilter::BOX,

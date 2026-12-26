@@ -1400,8 +1400,9 @@ fn trace<C: PathColour>(
         // Whether a light's stand-in shows here: where the camera sees it
         // straight on. Past the first surface the camera sees, through glass
         // and in mirrors, the lamp itself shows (`SeenFrom`), and the
-        // stand-in is passed as by every other path.
-        let stand_in_shows = specular_chain && (!lamps_in_mirrors || (bounce == 0 && !config.reflected));
+        // stand-in is passed as by every other path, and by the one that
+        // looks for light on the camera's floor (`light_from_the_product`).
+        let stand_in_shows = specular_chain && !config.gathering_for_floor && (!lamps_in_mirrors || (bounce == 0 && !config.reflected));
         // The density with which a lit medium's last event sent the path
         // here, if it did: what the sky past a part that casts no shadow is
         // weighed by (`light_past`).
@@ -1432,7 +1433,10 @@ fn trace<C: PathColour>(
             Seen::Glossy => !i.seen_by_glossy,
             Seen::Transmission => !i.seen_by_transmission,
         };
-        if crossings < MAX_CUTOUT_CROSSINGS && scene.instances.get(hit.instance.0 as usize).is_some_and(unseen) {
+        // So is a lamp's stand-in where the lamp sends no light this way:
+        // seen from behind, outside its beam, past a disc's edge.
+        let unlit = |i: &crate::scene::Instance| i.light_proxy && stand_in_shows && !(shown_of_lamp(scene, i, &hit, &ray) > 0.0);
+        if crossings < MAX_CUTOUT_CROSSINGS && scene.instances.get(hit.instance.0 as usize).is_some_and(|i| unseen(i) || unlit(i)) {
             crossings += 1;
             let (geometric, _) = hit.facing_forward(ray.direction);
             ray = Ray::new(
@@ -1924,7 +1928,10 @@ fn trace<C: PathColour>(
         // With Light source materials off, a glowing surface lights nothing
         // round it: met by a diffuse bounce, its light is left out. Seen
         // directly, through glass or in a reflection it still glows.
-        if material.is_emissive() && fibre.is_none() && !hit.is_backface(ray.direction) && (config.light_source_materials || seen_as != Seen::Diffuse) {
+        // A stand-in glows on both its sides: from behind it is passed above,
+        // but for a lamp that lights both ways.
+        let glows_this_way = !hit.is_backface(ray.direction) || is_light_proxy(scene, hit.instance);
+        if material.is_emissive() && fibre.is_none() && glows_this_way && (config.light_source_materials || seen_as != Seen::Diffuse) {
             // A glow the last vertex also aimed a light sample at
             // (`sample_emissive_surfaces`) is weighed against it. Any other is
             // found by bounces alone: a glow seen straight on, through
@@ -1949,14 +1956,8 @@ fn trace<C: PathColour>(
                 _ => 1.0,
             };
             // A softbox's stand-in shows its face as the softbox lights,
-            // falling off to its edges.
-            let face = match scene.instances.get(hit.instance.0 as usize).and_then(|i| i.light) {
-                Some(light) => match scene.lights.lights().get(light as usize).map(|l| &l.kind) {
-                    Some(crate::light::LightKind::Area(area)) => area.face_at(hit.position),
-                    _ => 1.0,
-                },
-                None => 1.0,
-            };
+            // falling off to its edges, and into its beam.
+            let face = scene.instances.get(hit.instance.0 as usize).map_or(1.0, |i| shown_of_lamp(scene, i, &hit, &ray));
             let contribution = clamp_light(
                 colour,
                 throughput * colour.unbounded(material.emission()) * (weight * face),
@@ -2905,7 +2906,7 @@ impl SeenFrom {
 
 /// Whether a seeing bounce off `instance` looks for `light`, and the light
 /// samples there share it with such bounces (`left_to_bounces`): a light a
-/// ray can meet (a panel, a sun with a disc), which lights `instance` and
+/// ray can meet (a panel, a bulb, a sun with a disc), which lights `instance` and
 /// shows in reflections. The bounce passes what the light's shadow rays
 /// pass (`lamps_past`): a part that casts no shadow, one its shadows are
 /// linked away from, everything for a lamp that casts none. A point, a spot
@@ -2918,11 +2919,12 @@ fn met_by_bounces(light: &crate::light::Light, instance: InstanceId) -> bool {
 impl SeenFrom {
     /// Whether this view meets `light`: as the bounce or the mirror it
     /// is ([`met_by_bounces`]), or as the camera sees a lamp through glass
-    /// - one it sees at all, and a panel, which is what a stand-in shows; a
-    /// sun the camera does not see straight on, and does not through glass.
+    /// - one it sees at all, and a panel or a bulb, which is what a stand-in
+    /// shows; a sun the camera does not see straight on, and does not
+    /// through glass.
     fn meets(&self, light: &crate::light::Light) -> bool {
         if self.camera {
-            return light.can_be_met() && light.visibility.camera && matches!(light.kind, crate::light::LightKind::Area(_));
+            return light.can_be_met() && light.visibility.camera && !matches!(light.kind, crate::light::LightKind::Distant(_));
         }
         match self.instance {
             Some(instance) => met_by_bounces(light, instance),
@@ -3111,7 +3113,11 @@ fn catch_shadow(
 /// One direction from the floor in proportion to its cosine; where it meets
 /// the product, the light coming back along it is a path of its own, traced
 /// as the floor's reflection's is. A direction that meets the sky or the
-/// floor brings nothing here: that light is the shadow's to account for.
+/// floor brings nothing here: that light is the shadow's to account for. So
+/// is a lamp's, whose stand-in for the camera is passed, and the sky's
+/// through a cutout's holes. Taken for a part that glows, a softbox the
+/// camera sees lit the floor a second time, with the hard edges of what
+/// stood in the way of these rays.
 ///
 /// Smooth glass is left out: what passes it straight on is already the
 /// shadow's transmittance (a pane, `Pane::of`), and what it focuses is the
@@ -3131,9 +3137,20 @@ fn light_from_the_product(
     }
     let local = tequila_core::sampling::sample_cosine_hemisphere(sampler.next_unstructured2());
     let direction = Onb::from_normal(normal).to_world(local);
-    let ray = Ray::new(hit.offset(normal), direction);
-    let Some(seen) = intersector.intersect(&ray) else {
-        return Spectrum::ZERO;
+    let mut ray = Ray::new(hit.offset(normal), direction);
+    let mut passed = 0;
+    let seen = loop {
+        let Some(seen) = intersector.intersect(&ray) else {
+            return Spectrum::ZERO;
+        };
+        if !is_light_proxy(scene, seen.instance) {
+            break seen;
+        }
+        if passed >= MAX_CUTOUT_CROSSINGS {
+            return Spectrum::ZERO;
+        }
+        passed += 1;
+        ray = carried_past(&seen, &ray);
     };
     if scene.instances.get(seen.instance.0 as usize).is_some_and(|i| i.shadow_catcher.is_some()) {
         return Spectrum::ZERO;
@@ -3151,9 +3168,14 @@ fn light_from_the_product(
     child.max_bounces = config.max_bounces.min(4);
     child.in_floor_reflection = true;
     child.floor_reflection_only = false;
-    let back = trace_path(intersector, &child, ray, Vec2::ZERO, sampler).radiance;
+    child.gathering_for_floor = true;
+    let back = trace_path(intersector, &child, ray, Vec2::ZERO, sampler);
+    // Out through a hole of what it met: the open light again.
+    if back.escaped {
+        return Spectrum::ZERO;
+    }
     // Irradiance from a cosine-weighted draw is pi times the radiance.
-    back * (std::f32::consts::PI / open)
+    back.radiance * (std::f32::consts::PI / open)
 }
 
 /// The light, as luminance, the environment and the lamps bring onto a
@@ -3811,6 +3833,18 @@ fn is_light_proxy(scene: &crate::scene::SceneSnapshot, instance: InstanceId) -> 
         .instances
         .get(instance.0 as usize)
         .is_some_and(|i| i.light_proxy)
+}
+
+/// How bright the lamp `instance` stands in for shows at `hit`, seen along
+/// `ray`, against its radiance ([`crate::light::AreaLight::shown_at`]); a
+/// bulb's is its sphere, whole, where the ray meets it and not only the
+/// facets that stand round it. One for what is no lamp's stand-in.
+fn shown_of_lamp(scene: &crate::scene::SceneSnapshot, instance: &crate::scene::Instance, hit: &Hit, ray: &Ray) -> f32 {
+    match instance.light.and_then(|light| scene.lights.lights().get(light as usize)).map(|light| &light.kind) {
+        Some(crate::light::LightKind::Area(area)) => area.shown_at(hit.position, ray.direction),
+        Some(crate::light::LightKind::Point(bulb)) => f32::from(u8::from(bulb.met_along(ray.origin, ray.direction).is_some())),
+        _ => 1.0,
+    }
 }
 
 /// The same ray carried on past the surface it just met, undeviated.

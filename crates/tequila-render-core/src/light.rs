@@ -177,6 +177,28 @@ impl AreaLight {
         )
     }
 
+    /// How bright it shows at `point` on its plane, seen along `direction`,
+    /// against its radiance: its face there, by what its spread sends that
+    /// way. Nought from behind, and past a disc's edge: what
+    /// [`AreaLight::met_along`] finds, for its stand-in where the camera
+    /// sees it.
+    pub fn shown_at(&self, point: Vec3, direction: Vec3) -> f32 {
+        let cos_light = -direction.dot(self.normal());
+        let cos_light = if self.two_sided { cos_light.abs() } else { cos_light };
+        if cos_light <= 1e-6 {
+            return 0.0;
+        }
+        let offset = point - self.position;
+        let (su, sv) = (
+            offset.dot(self.half_u) / self.half_u.length_squared().max(1e-12),
+            offset.dot(self.half_v) / self.half_v.length_squared().max(1e-12),
+        );
+        if self.disc && su * su + sv * sv > 1.0 {
+            return 0.0;
+        }
+        self.spread_attenuation(cos_light) * self.face(su, sv)
+    }
+
     /// The brightest [`AreaLight::face`] can be: no more than its peak
     /// against its average, which is one over the average.
     fn face_peak(&self) -> f32 {
@@ -563,24 +585,96 @@ impl PointLight {
         self.intensity.luminance() * 4.0 * PI
     }
 
-    pub fn sample(&self, from: Vec3, u: Vec2) -> Option<LightSample> {
-        let offset = if self.radius > 0.0 {
-            // A point on the sphere's surface, facing the shading point.
-            let towards = (from - self.position).try_normalize()?;
-            let frame = Onb::from_normal(towards);
-            let z = 1.0 - 2.0 * u.x;
-            let r = (1.0 - z * z).max(0.0).sqrt();
-            let phi = TAU * u.y;
-            let local = Vec3 {
-                x: r * phi.cos(),
-                y: r * phi.sin(),
-                z,
-            };
-            self.position + frame.to_world(local) * self.radius - from
-        } else {
-            self.position - from
-        };
+    /// The radiance of one with a radius, alike all over and every way: its
+    /// intensity over the disc its sphere shows from any side.
+    pub fn radiance(&self) -> Spectrum {
+        self.intensity * (1.0 / (PI * self.radius * self.radius))
+    }
 
+    /// The directions from `from` its sphere fills: the way to its middle
+    /// and one less the cosine of the angle about it, which is two - every
+    /// direction - from inside.
+    fn cone(&self, from: Vec3) -> (Vec3, f32) {
+        let offset = self.position - from;
+        let distance_squared = offset.length_squared();
+        let axis = offset.try_normalize().unwrap_or(Vec3::Y);
+        let sine_squared = self.radius * self.radius / distance_squared.max(1e-30);
+        if sine_squared < 1.0 {
+            // Not 1 - cos, which has no digits left for a small bulb.
+            (axis, sine_squared / (1.0 + (1.0 - sine_squared).sqrt()))
+        } else {
+            (axis, 2.0)
+        }
+    }
+
+    /// How far from `from` along `direction` its sphere is met: its near
+    /// side, or from inside its far one.
+    fn reach_along(&self, from: Vec3, direction: Vec3) -> Option<f32> {
+        let offset = self.position - from;
+        let middle = offset.dot(direction);
+        // How far off its middle the ray passes, by the vector there, which
+        // keeps the digits the squares of the distances lose.
+        let off = offset - direction * middle;
+        let inside = self.radius * self.radius - off.length_squared();
+        if inside < 0.0 {
+            return None;
+        }
+        let half = inside.sqrt();
+        let t = if middle - half > 1e-6 { middle - half } else { middle + half };
+        (t > 1e-6).then_some(t)
+    }
+
+    /// What a ray meets of it: the radiance of its sphere and how far along
+    /// that is. A point has nothing to meet.
+    pub fn met_along(&self, from: Vec3, direction: Vec3) -> Option<(Spectrum, f32)> {
+        if self.radius <= 0.0 {
+            return None;
+        }
+        self.reach_along(from, direction).map(|t| (self.radiance(), t))
+    }
+
+    /// The density [`PointLight::sample`] draws `direction` with.
+    pub fn pdf(&self, from: Vec3, direction: Vec3) -> f32 {
+        if self.radius <= 0.0 || self.reach_along(from, direction).is_none() {
+            return 0.0;
+        }
+        1.0 / (TAU * self.cone(from).1)
+    }
+
+    /// A point drawn evenly over its whole sphere.
+    pub fn point_on(&self, u: Vec2) -> Vec3 {
+        let z = 1.0 - 2.0 * u.x;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let phi = TAU * u.y;
+        self.position + Vec3 { x: r * phi.cos(), y: r * phi.sin(), z } * self.radius
+    }
+
+    /// A point is where it is. One with a radius is a sphere, drawn evenly
+    /// over the directions it fills, so its samples differ by nothing but
+    /// what is in their way. Its light used to be drawn over its whole
+    /// surface, each point of it sending the whole intensity by its own
+    /// distance - through the bulb, for the half turned away.
+    pub fn sample(&self, from: Vec3, u: Vec2) -> Option<LightSample> {
+        if self.radius > 0.0 {
+            let (axis, spread) = self.cone(from);
+            let away = u.x * spread;
+            let (cos, sin) = (1.0 - away, (away * (2.0 - away)).max(0.0).sqrt());
+            let phi = TAU * u.y;
+            let direction = Onb::from_normal(axis).to_world(Vec3 { x: sin * phi.cos(), y: sin * phi.sin(), z: cos });
+            // The cone's own edge, where rounding passes the sphere by, is as
+            // far as its silhouette.
+            let distance = self.reach_along(from, direction).unwrap_or_else(|| {
+                ((self.position - from).length_squared() - self.radius * self.radius).max(0.0).sqrt()
+            });
+            return Some(LightSample {
+                direction,
+                radiance: self.radiance(),
+                distance,
+                pdf: 1.0 / (TAU * spread),
+                is_delta: false,
+            });
+        }
+        let offset = self.position - from;
         let distance_squared = offset.length_squared();
         if distance_squared < 1e-12 {
             return None;
@@ -594,7 +688,7 @@ impl PointLight {
             radiance: self.intensity / distance_squared,
             distance,
             pdf: 1.0,
-            is_delta: self.radius <= 0.0,
+            is_delta: true,
         })
     }
 }
@@ -915,8 +1009,9 @@ impl Light {
     pub fn pdf(&self, from: Vec3, direction: Vec3) -> f32 {
         match &self.kind {
             LightKind::Area(l) => l.pdf(from, direction),
+            LightKind::Point(l) => l.pdf(from, direction),
             // Nothing in the scene a BSDF ray could meet, the sun included.
-            LightKind::Point(_) | LightKind::Spot(_) | LightKind::Ies(_) | LightKind::Distant(_) => 0.0,
+            LightKind::Spot(_) | LightKind::Ies(_) | LightKind::Distant(_) => 0.0,
         }
     }
 
@@ -929,15 +1024,16 @@ impl Light {
         }
     }
 
-    /// Whether a ray can meet this light ([`Light::met_along`]): a panel,
-    /// or a sun with a disc. A point, a spot and an IES light have no
-    /// extent to meet, and a point with a radius is sampled as a point.
+    /// Whether a ray can meet this light ([`Light::met_along`]): a panel, a
+    /// bulb with a radius, or a sun with a disc. A point, a spot and an IES
+    /// light have no extent to meet.
     pub fn can_be_met(&self) -> bool {
         self.enabled
             && match &self.kind {
                 LightKind::Area(_) => true,
                 LightKind::Distant(l) => !l.is_delta(),
-                LightKind::Point(_) | LightKind::Spot(_) | LightKind::Ies(_) => false,
+                LightKind::Point(l) => l.radius > 0.0,
+                LightKind::Spot(_) | LightKind::Ies(_) => false,
             }
     }
 
@@ -952,8 +1048,9 @@ impl Light {
         }
         match &self.kind {
             LightKind::Area(l) => l.met_along(from, direction),
+            LightKind::Point(l) => l.met_along(from, direction),
             LightKind::Distant(l) => l.met_along(direction).map(|radiance| (radiance, f32::INFINITY)),
-            LightKind::Point(_) | LightKind::Spot(_) | LightKind::Ies(_) => None,
+            LightKind::Spot(_) | LightKind::Ies(_) => None,
         }
     }
 
@@ -963,8 +1060,9 @@ impl Light {
     pub fn density_along(&self, from: Vec3, direction: Vec3) -> f32 {
         match &self.kind {
             LightKind::Area(l) => l.pdf(from, direction),
+            LightKind::Point(l) => l.pdf(from, direction),
             LightKind::Distant(l) => l.pdf_along(direction),
-            LightKind::Point(_) | LightKind::Spot(_) | LightKind::Ies(_) => 0.0,
+            LightKind::Spot(_) | LightKind::Ies(_) => 0.0,
         }
     }
 
@@ -990,14 +1088,10 @@ impl Light {
             LightKind::Ies(l) => point(l.sample(from, Vec2::ZERO)),
             LightKind::Distant(l) => l.irradiance.luminance().max(0.0) * cone_cosine(normal, -l.direction, l.half_angle.sin()),
             LightKind::Point(l) => {
-                let offset = l.position - from;
-                let distance = offset.length();
-                if distance <= 0.0 {
-                    return 0.0;
-                }
-                let nearest = (distance - l.radius).max(distance * 1e-3);
-                l.intensity.luminance().max(0.0) * cone_cosine(normal, offset / distance, l.radius / distance)
-                    / (nearest * nearest)
+                // Drawn evenly over the cone its sphere fills.
+                let (axis, spread) = l.cone(from);
+                let sine = l.radius / (l.position - from).length().max(1e-15);
+                l.radiance().luminance().max(0.0) * cone_cosine(normal, axis, sine) * (TAU * spread)
             }
             LightKind::Area(l) => {
                 let to_light = l.position - from;
@@ -2315,6 +2409,49 @@ mod tests {
             far.radiance.luminance()
         );
         assert!(near.is_delta, "a zero-radius point light is a delta");
+    }
+
+    /// A bulb lights what a point of its intensity does - a sphere that glows
+    /// alike all over sends out what a point does, whatever its size - from
+    /// next to it to far off; its samples are met by the ray they are drawn
+    /// along, at the density they say; and a ray past it meets nothing.
+    #[test]
+    fn a_round_bulb_lights_as_a_point_and_is_met_where_it_is() {
+        let point = PointLight { position: vec3(0.3, 2.0, -0.1), intensity: Spectrum::splat(20.0), radius: 0.0 };
+        for (radius, from) in [(0.4, vec3(0.3, 1.5, -0.1)), (0.4, vec3(0.0, 0.0, 0.0)), (0.05, vec3(1.0, 0.0, 2.0)), (0.002, vec3(-3.0, 0.0, 4.0))] {
+            let bulb = PointLight { radius, ..point };
+            let light = Light::new(LightKind::Point(bulb));
+            assert!(light.can_be_met() && !light.is_delta());
+            // On a surface facing it, straight on, all of it above the
+            // surface: exactly the inverse square of its middle's distance.
+            let to = bulb.position - from;
+            let normal = to.normalize();
+            let mut sum = 0.0f64;
+            let n = 64;
+            for i in 0..n * n {
+                let u = vec2(((i % n) as f32 + 0.5) / n as f32, ((i / n) as f32 + 0.5) / n as f32);
+                let sample = light.sample(from, u).expect("lit from everywhere");
+                sum += f64::from(sample.radiance.luminance() * sample.direction.dot(normal) / sample.pdf);
+                let (met, t) = light.met_along(from, sample.direction).expect("met along its own sample");
+                assert_eq!(met, sample.radiance);
+                assert!((t - sample.distance).abs() <= 1e-4 * t, "met {t} along, sampled {}", sample.distance);
+                let density = light.density_along(from, sample.direction);
+                assert!((density - sample.pdf).abs() <= 1e-4 * sample.pdf, "a density of {density} against {}", sample.pdf);
+            }
+            let expected = f64::from(point.sample(from, Vec2::ZERO).expect("lit").radiance.luminance());
+            let got = sum / f64::from(n * n);
+            assert!((got / expected - 1.0).abs() < 2e-3, "radius {radius} from {from:?}: {got} against a point's {expected}");
+            let aside = (to + normal.cross(vec3(0.6, 0.1, 0.8)).normalize() * (radius * 1.2)).normalize();
+            assert!(light.met_along(from, aside).is_none() || to.length() < 2.0 * radius, "met past its edge");
+            assert!(light.met_along(from, -normal).is_none(), "met behind");
+        }
+        // From inside it is met whichever way, and drawn over every way.
+        let light = Light::new(LightKind::Point(PointLight { radius: 0.5, ..point }));
+        let inside = point.position + vec3(0.1, 0.2, 0.0);
+        for i in 0..32 {
+            let sample = light.sample(inside, vec2((i as f32 + 0.5) / 32.0, (i * 13 % 32) as f32 / 32.0)).expect("lit");
+            assert!((sample.pdf - 0.25 / PI).abs() < 1e-6 && light.met_along(inside, sample.direction).is_some());
+        }
     }
 
     /// A point light with a radius is no longer a delta, because a BSDF sample

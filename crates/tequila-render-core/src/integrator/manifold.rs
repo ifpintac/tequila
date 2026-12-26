@@ -713,13 +713,11 @@ fn lamp<'a>(scene: &'a SceneSnapshot, at: Vec3, normal: Vec3, two_sided: bool, r
                 sun: Spectrum::ZERO,
             })
         }
-        // A point light with a radius is a point drawn on its sphere, as
-        // its own sample draws one; a spot's and a profile's light leaves
-        // from where they are, whichever way the path turns out to leave.
-        LightKind::Point(p) if p.radius > 0.0 => {
-            let sample = light.sample(at, u)?;
-            point(at + sample.direction * sample.distance)
-        }
+        // A point light with a radius is a point drawn anywhere on its
+        // sphere: the path may leave it any way, not only towards here. A
+        // spot's and a profile's light leaves from where they are, whichever
+        // way the path turns out to leave.
+        LightKind::Point(p) if p.radius > 0.0 => point(p.point_on(u)),
         LightKind::Point(p) => point(p.position),
         LightKind::Spot(spot) => point(spot.position),
         LightKind::Ies(ies) => point(ies.position),

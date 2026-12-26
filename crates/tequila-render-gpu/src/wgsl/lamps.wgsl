@@ -234,12 +234,9 @@ fn light_irradiance_bound(l: GpuLight, at: vec3<f32>, normal: vec3<f32>) -> f32 
     }
     let offset = l.position.xyz - at;
     if (l.kind == LIGHT_POINT && l.position.w > 0.0) {
-        let distance = sqrt(dot(offset, offset));
-        if (distance <= 0.0) {
-            return 0.0;
-        }
-        let nearest = max(distance - l.position.w, distance * 1e-3);
-        return max(lt_luminance(l.radiance.xyz), 0.0) * light_cone_cosine(normal, offset / distance, l.position.w / distance) / (nearest * nearest);
+        let cone = bulb_cone(l, at);
+        let sine = l.position.w / max(sqrt(dot(offset, offset)), 1e-15);
+        return max(lt_luminance(l.radiance.xyz * l.radiance.w), 0.0) * light_cone_cosine(normal, cone.xyz, sine) * (LT_TAU * cone.w);
     }
     // A point, a spot, an IES lamp: its one sample.
     let distance_squared = dot(offset, offset);
