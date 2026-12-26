@@ -508,10 +508,20 @@ impl KernelCache {
         hash.write(card.as_bytes());
         let card = hash.0;
         let mut hash = Fnv::default();
-        hash.write(crate::shader::split_source("transport").as_bytes());
-        for part in ["tree", "maths"] {
-            hash.write(crate::shader::module(part).expect("a module").as_bytes());
-        }
+        // The source, and as it is made over for a card that walks a tree
+        // and one whose maths or compiler cannot be left to it: a change to
+        // any of the three is another kernel, whose verdict the one before
+        // does not give.
+        static SOURCES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let sources = SOURCES.get_or_init(|| {
+            let source = crate::shader::split_source("transport");
+            let made_over = crate::shader::with_flags_as_numbers(&crate::shader::with_own_maths(&crate::shader::walked_by_tree(&source)));
+            let mut hash = Fnv::default();
+            hash.write(source.as_bytes());
+            hash.write(made_over.as_bytes());
+            hash.0
+        });
+        hash.write(&sources.to_le_bytes());
         if let Some(salt) = cold_salt() {
             hash.write(&salt.to_le_bytes());
         }

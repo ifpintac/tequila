@@ -187,6 +187,71 @@ pub fn with_own_maths(source: &str) -> String {
     out
 }
 
+/// The transport's joined source with the flags `path()` keeps from one turn
+/// of its loops to the next held as numbers, 0 and 1: for a card that is not
+/// NVIDIA's or Apple's (`crate::device::loose_maths`). Intel's compiler loses
+/// them where the lanes of a group part: on its UHD Graphics the floor's
+/// shadow and reflection met nothing, or, the loop a line different, its path
+/// never ended and the card was lost. Written as numbers, both are right.
+pub fn with_flags_as_numbers(source: &str) -> String {
+    const PATH: &str = "\nfn path(";
+    let Some(start) = source.find(PATH) else {
+        return source.to_string();
+    };
+    let end = start + source[start..].find("\n}\n").expect("path() ends");
+    let part_of_a_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let body = &source[start..end];
+    // `var name = false;`
+    let flags: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("var ")?.strip_suffix(';')?.split_once(" = "))
+        .filter(|(_, value)| ["false", "true"].contains(value))
+        .map(|(name, _)| name)
+        .collect();
+    let mut out = String::with_capacity(source.len() + 8_000);
+    out.push_str(&source[..start]);
+    // Within a flag's assignment, whose end closes its `select`.
+    let mut assigned = false;
+    for line in body.split_inclusive('\n') {
+        let (code, comment) = line.split_at(line.find("//").unwrap_or(line.len()));
+        let mut rest = code;
+        while let Some(c) = rest.chars().next() {
+            let length = rest.find(|c| !part_of_a_name(c)).unwrap_or(rest.len());
+            if length == 0 {
+                if c == ';' && std::mem::take(&mut assigned) {
+                    out.push(')');
+                }
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+            let word = &rest[..length];
+            rest = &rest[length..];
+            // A member of the same name is another thing.
+            if !flags.contains(&word) || out.ends_with('.') {
+                out.push_str(word);
+                continue;
+            }
+            match rest.strip_prefix(" = ") {
+                Some(value) => {
+                    out.push_str(word);
+                    out.push_str(" = select(0u, 1u, ");
+                    assigned = true;
+                    rest = value;
+                }
+                None => {
+                    out.push('(');
+                    out.push_str(word);
+                    out.push_str(" != 0u)");
+                }
+            }
+        }
+        out.push_str(comment);
+    }
+    out.push_str(&source[end..]);
+    out
+}
+
 /// The buffers a joined source binds - its storage and uniform buffers and
 /// its acceleration structures - each a slot of the 29 a Metal pipeline has
 /// (`wgsl_modules.rs`' `the_transport_kernel_fits_metals_buffer_slots`
@@ -360,6 +425,23 @@ mod tests {
         }
         assert!(own.contains("own_cos(") && own.contains("fn own_cos("));
         assert_eq!(with_own_maths("fn a() -> f32 { return sin(1.0); }"), "fn a() -> f32 { return sin(1.0); }");
+    }
+
+    /// Each kernel's path() has no flag of its own left, and what is not
+    /// path()'s is as it was.
+    #[test]
+    fn the_paths_flags_become_numbers() {
+        let small = "\nfn path() -> bool {\n    var on = false;\n    // on = off\n    on = a.on &&\n        !on;\n    return on;\n}\nfn b() { var on = true; }\n";
+        assert_eq!(
+            with_flags_as_numbers(small),
+            "\nfn path() -> bool {\n    var on = select(0u, 1u, false);\n    // on = off\n    on = select(0u, 1u, a.on &&\n        !(on != 0u));\n    return (on != 0u);\n}\nfn b() { var on = true; }\n",
+        );
+        for kernel in [source("transport"), split_source("transport"), passes_source("transport")] {
+            let made = with_flags_as_numbers(&kernel);
+            let path = |text: &str| { let at = text.find("\nfn path(").unwrap(); text[at..at + text[at..].find("\n}\n").unwrap()].to_string() };
+            assert!(path(&kernel).contains("var mirror = false;") && path(&made).contains("var mirror = select(0u, 1u, false);"));
+            assert!(!path(&made).lines().any(|l| l.trim_start().starts_with("var ") && (l.contains("= false;") || l.contains("= true;") || l.contains(": bool"))), "a flag of path()'s is left");
+        }
     }
 
     #[test]

@@ -42,13 +42,13 @@ fn the_walk_of_a_tree_compiles_for_vulkan_and_metal() {
 }
 
 /// The kernel with its own sines, arcs and powers, for a card whose own are
-/// loose: whole, split and with a render's passes, by a tree and not.
+/// loose, and its path's flags as numbers: whole, split and with a render's passes, by a tree and not.
 #[test]
 fn the_kernel_with_its_own_maths_compiles_for_vulkan_and_metal() {
     let sources = [("whole", shader::source("transport"), 0, "transport_main"), ("shade", shader::split_source("transport"), 3, "stage_main"), ("passes", shader::passes_source("transport"), 0, "transport_main")];
     for (label, source, stage, entry) in sources {
         for (rays, source) in [("queries", source.clone()), ("tree", shader::walked_by_tree(&source))] {
-            translate(&format!("transport-own-maths-{label}-{rays}"), &shader::with_own_maths(&source), Some((KernelFeatures::ALL, stage, entry)));
+            translate(&format!("transport-own-maths-{label}-{rays}"), &shader::with_flags_as_numbers(&shader::with_own_maths(&source)), Some((KernelFeatures::ALL, stage, entry)));
         }
     }
 }

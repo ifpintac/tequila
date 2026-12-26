@@ -1432,20 +1432,22 @@ const SPLIT_SALT_SITE: &str = "if (lane == SPLIT_STAYS || frame.width == 0u) {";
 ///
 /// The rest stay: an array's index and a whole number's division are held to
 /// what they may be, which costs nothing measurable. Metal keeps them all
-/// until a Mac has measured it, and so does every card but NVIDIA's: without
-/// the counters Intel's compiler gets the kernel's loops wrong, and rays
-/// miss what is in their way (item 22).
+/// until a Mac has measured it, and so does a card of a maker none has been
+/// tried of. Intel's compiler gets the path's loop wrong while its yes-or-no
+/// flags are held as such - rays miss what is in their way, and with the
+/// counters some scenes' paths never end - so there they are numbers, and
+/// the loops go uncounted as on NVIDIA's (item 22).
 fn kernel_module(device: &wgpu::Device, label: &str, source: String) -> wgpu::ShaderModule {
     let source = match crate::device::Rays::of(device) {
         crate::device::Rays::Queries => source,
         crate::device::Rays::Tree => crate::shader::walked_by_tree(&source),
     };
-    let source = if crate::device::loose_maths(device) { crate::shader::with_own_maths(&source) } else { source };
+    let source = if crate::device::loose_maths(device) { crate::shader::with_flags_as_numbers(&crate::shader::with_own_maths(&source)) } else { source };
     let mut checks = wgpu::ShaderRuntimeChecks::checked();
     let info = device.adapter_info();
-    if info.backend == wgpu::Backend::Vulkan && info.vendor == crate::device::NVIDIA {
-        checks.force_loop_bounding = false;
-        checks.ray_query_initialization_tracking = false;
+    if info.backend == wgpu::Backend::Vulkan {
+        checks.force_loop_bounding = ![crate::device::NVIDIA, crate::device::INTEL].contains(&info.vendor);
+        checks.ray_query_initialization_tracking = info.vendor != crate::device::NVIDIA;
     }
     let descriptor = wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) };
     // SAFETY: the source is this crate's own, and it keeps what the two

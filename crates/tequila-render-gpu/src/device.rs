@@ -44,10 +44,14 @@ pub fn tree_asked_for() -> bool {
 
 /// NVIDIA's number among the makers of cards.
 pub const NVIDIA: u32 = 0x10DE;
+/// Intel's.
+pub const INTEL: u32 = 0x8086;
 
 /// Whether the kernel is to work out sines, arcs and powers itself on
 /// `device`'s card (`crate::shader::with_own_maths`), which may do so too
-/// loosely for its picture to be the processor's. NVIDIA's and Apple's hold
+/// loosely for its picture to be the processor's - and to hold the path's
+/// yes-or-no flags as numbers (`crate::shader::with_flags_as_numbers`),
+/// which its compiler may lose. NVIDIA's and Apple's hold
 /// the parity set's bar with their own; what Vulkan lets another's be is far
 /// looser. `TEQUILA_CARD_MATHS=own` asks for it on any card, to try, and
 /// `=card` for the card's.
