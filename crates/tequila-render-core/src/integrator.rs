@@ -1783,18 +1783,31 @@ fn trace<C: PathColour>(
         // Bump and normal maps (§02 §5.4) bend the normal the BSDF is built
         // around; the geometric one, which offsets rays and guards against
         // leaks, stays as it was.
+        // A mixed material's is its own surface's, whichever of them the path
+        // sees, as Cycles' translation bumps them all: its height here is
+        // read from its own program, not from the one that shaded, whose
+        // registers hold other things.
         let shading_normal = match (scene.bump(hit.material), &point) {
-            (Some(bump), Some(point)) => crate::surface_bump::bumped_normal(
-                bump,
-                scene,
-                &hit,
-                point,
-                shading_normal,
-                geometric_normal,
-                &shading_registers,
-                &mut bump_registers,
-                bump_scratch.get_or_insert_with(Default::default),
-            ),
+            (Some(bump), Some(point)) => {
+                let bump_scratch = bump_scratch.get_or_insert_with(Default::default);
+                let own = scene.program(hit.material).filter(|own| !program.is_some_and(|shaded| std::ptr::eq(shaded, own.as_ref())));
+                let own_registers = own.map(|own| {
+                    let mut registers = shade::Registers::new();
+                    shade::shade(own, &scene.textures, point, &mut registers, bump_scratch);
+                    registers
+                });
+                crate::surface_bump::bumped_normal(
+                    bump,
+                    scene,
+                    &hit,
+                    point,
+                    shading_normal,
+                    geometric_normal,
+                    own_registers.as_ref().unwrap_or(&shading_registers),
+                    &mut bump_registers,
+                    bump_scratch,
+                )
+            }
             _ => shading_normal,
         };
         // Turned again, now it is bent: Cycles makes its reflection valid on

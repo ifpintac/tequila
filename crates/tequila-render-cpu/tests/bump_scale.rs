@@ -50,8 +50,9 @@ fn math(graph: &mut MaterialGraph, op: MathOp, a: (NodeId, u8), b: Option<f32>, 
 }
 
 /// Polished metal cut with a grid of square pyramids, PITCH apart, a third
-/// of PITCH tall, as the library's Clous de Paris draws them.
-fn hobnail() -> (Material, tequila_materials::graph::CompiledGraph) {
+/// of PITCH tall, as the library's Clous de Paris draws them; mixed by a Mix
+/// Shader with a plain plastic, as much of it as `plastic` says.
+fn hobnail(plastic: Option<f32>) -> (Material, tequila_materials::graph::CompiledGraph) {
     let mut graph = MaterialGraph::from_material(Material {
         base_color: Spectrum::splat(0.9),
         base_metalness: 1.0,
@@ -77,13 +78,18 @@ fn hobnail() -> (Material, tequila_materials::graph::CompiledGraph) {
     graph.connect(height, bump, Socket::Input(0));
     let output = graph.output();
     graph.connect(bump, output, Socket::Param(Param::Bump));
+    if let Some(factor) = plastic {
+        let shader = graph.add_node(Node::new(NodeKind::Shader(Box::new(MaterialType::Plastic.defaults()))));
+        let mix = graph.add_node(Node::new(NodeKind::MixShader { add: false }).with_literal(Socket::Input(0), Value::Float(factor)));
+        graph.connect(shader, mix, Socket::Input(1));
+        graph.connect(mix, output, tequila_materials::graph::LAYER_INPUT);
+    }
     let program = graph.compile().expect("compiles");
     (graph.material().clone(), program)
 }
 
-/// The middle of the frame, from `elevation` degrees above the tile.
-fn brightness(elevation: f32, size: usize, samples: u32) -> f32 {
-    let (material, program) = hobnail();
+/// The tile from `elevation` degrees above it.
+fn seen((material, program): (Material, tequila_materials::graph::CompiledGraph), elevation: f32, size: usize, samples: u32) -> Framebuffer {
     let scene = SceneSnapshot::new(
         vec![Arc::new(tile())],
         vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0))],
@@ -99,6 +105,12 @@ fn brightness(elevation: f32, size: usize, samples: u32) -> f32 {
     let up = if elevation > 80.0 { vec3(0.0, 0.0, -1.0) } else { Vec3::Y };
     let context = RenderContext { camera: Camera::look_at(eye, Vec3::ZERO, up), reject_fireflies: false, ..RenderContext::default() };
     render_pass(&intersector, &mut framebuffer, &context, &ProgressiveSchedule::default(), samples);
+    framebuffer
+}
+
+/// The middle of the frame, from `elevation` degrees above the tile.
+fn brightness(elevation: f32, size: usize, samples: u32) -> f32 {
+    let framebuffer = seen(hobnail(None), elevation, size, samples);
     // The middle half: whole pixels at every size here, so each size
     // measures exactly the same part of the tile.
     let (lo, hi) = (size / 4, size * 3 / 4);
@@ -121,5 +133,19 @@ fn tiny_relief_is_as_bright_far_off_as_close_up() {
             (far / near - 1.0).abs() < 0.05,
             "seen from {elevation} degrees, the pyramids read {far:.4} at 32 pixels across and {near:.4} at 256"
         );
+    }
+}
+
+/// A material mixed with another keeps its own bump on both: where a path
+/// saw the plastic, the height at the point was read from the plastic's
+/// registers, which hold other things, and the pyramids' faces leaned any
+/// way.
+#[test]
+fn a_mixed_surface_is_bumped_by_its_own() {
+    let alone = seen(hobnail(None), 60.0, 128, 4);
+    for factor in [0.0, 0.5, 1.0] {
+        let mixed = seen(hobnail(Some(factor)), 60.0, 128, 4);
+        let apart = alone.pixels().iter().zip(mixed.pixels()).filter(|(a, b)| (a.normal_sum - b.normal_sum).length() > 1e-3).count();
+        assert_eq!(apart, 0, "with {factor} of plastic mixed in, {apart} of {} pixels are bumped another way", 128 * 128);
     }
 }
