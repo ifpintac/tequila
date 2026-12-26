@@ -1876,7 +1876,7 @@ fn trace<C: PathColour>(
         if passes_parts {
             let passed_pane = scene
                 .pane(hit.material)
-                .filter(|_| !media.walking_in(hit.instance) && fibre.is_none())
+                .filter(|pane| pane.bare(material.transmission_weight) && !media.walking_in(hit.instance) && fibre.is_none())
                 .is_some_and(|pane| pane.passes(through_glass) || (through_glass == ShadowGlass::Unbent && !scene.casts_shadows(hit.instance)));
             if !passed_pane {
                 if let Some(from) = &seen_from {
@@ -2091,8 +2091,9 @@ fn trace<C: PathColour>(
         // Clear glass the last light sample was taken through, met on the
         // way on from there by a bounce that passes it. A bounce that sees
         // glass passes what casts no shadow, which the light sample passed
-        // as if it were not there.
-        let pane = scene.pane(hit.material).filter(|_| !exiting_walk && fibre.is_none());
+        // as if it were not there. Not where a label's ink lies over it,
+        // which stopped the light sample too.
+        let pane = scene.pane(hit.material).filter(|pane| pane.bare(shaded.transmission_weight) && !exiting_walk && fibre.is_none());
         let passing = pane.is_some_and(|pane| {
             pane.passes(through_glass) || (through_glass == ShadowGlass::Unbent && !scene.casts_shadows(hit.instance))
         });
@@ -2105,7 +2106,7 @@ fn trace<C: PathColour>(
         // Glass met as glass by a seeing bounce (`SeenFrom`).
         let seeing = meets_glass && seen_from.is_some_and(|from| from.sees_glass) && pane.is_some() && !passing;
         // Glass that bends light, met on the way on from a manifold sample.
-        let bent = after_manifold && !exiting_walk && fibre.is_none() && scene.pane(hit.material).is_some_and(|pane| pane.bends());
+        let bent = after_manifold && pane.is_some_and(|pane| pane.bends());
         // Past the photons, glass stays glass: roughened by the floor it
         // would stop being mirror-smooth, and light through it would be
         // counted here as well as by the photons. So too past a light sample
@@ -2392,7 +2393,8 @@ fn trace<C: PathColour>(
         // followed, each weighted by its share - the reflection as a path of
         // its own, the camera's carrying on through - which is how a product
         // renderer shows the glass in front of it. Not while passes are kept,
-        // which the reflection's path does not route.
+        // which the reflection's path does not route; nor at a label on the
+        // glass, whose ink is what the camera sees there.
         // What the path carries to here, as a filter on the reflection's RGB:
         // the RGB itself, or for wavelengths the one weight they all share,
         // since the reflection's own wavelengths are these and a filter read
@@ -2413,7 +2415,7 @@ fn trace<C: PathColour>(
             && fibre.is_none()
         {
             let eta = if from_inside { 1.0 / relative_ior } else { relative_ior };
-            carried.and_then(|carried| scene.pane(hit.material).and_then(|pane| pane.split(wo, eta)).map(|split| (carried, split)))
+            carried.and_then(|carried| pane.and_then(|pane| pane.split(wo, eta)).map(|split| (carried, split)))
         } else {
             None
         };
@@ -2857,6 +2859,7 @@ impl SeenFrom {
         };
         let scene = intersector.scene();
         let mut ray = Ray::new(offset_ray_origin_at(self.position, self.normal, self.magnitude), self.direction);
+        let mut scratch = None;
         for _ in 0..MAX_CUTOUT_CROSSINGS {
             let Some(hit) = intersector.intersect(&ray) else {
                 return 1.0;
@@ -2864,7 +2867,7 @@ impl SeenFrom {
             // Past what a shadow ray passes: what casts no shadow, clear
             // glass, a cutout.
             let passed = !scene.casts_shadows(hit.instance)
-                || scene.pane(hit.material).is_some()
+                || scene.pane(hit.material).is_some_and(|pane| bare_at(scene, pane, &hit, self.direction, &mut scratch))
                 || scene.opacity_of(hit.material).is_none_or(|opacity| opacity < 0.999);
             if passed {
                 ray = carried_past(&hit, &ray);
@@ -3120,7 +3123,7 @@ fn light_from_the_product(
     if scene.instances.get(seen.instance.0 as usize).is_some_and(|i| i.shadow_catcher.is_some()) {
         return Spectrum::ZERO;
     }
-    if scene.pane(seen.material).is_some() {
+    if scene.pane(seen.material).is_some_and(|pane| bare_at(scene, pane, &seen, direction, &mut None)) {
         return Spectrum::ZERO;
     }
     let material = scene.material(seen.material);
@@ -3602,6 +3605,30 @@ fn shadow_transmittance_through(
     cutout_transmittance(intersector, glass, from, from_normal, to, to_normal, blockers, past_floors)
 }
 
+/// Shading scratch a walk along a shadow ray makes once, where a surface on
+/// it needs its program run.
+type WalkScratch = Option<(shade::Registers, crate::material::Material)>;
+
+/// Whether the clear glass `pane` a shadow ray going `direction` meets at
+/// `hit` is clear there ([`crate::scene::Pane::bare`]): its labels read as
+/// the ray's program reads a cutout, and nothing read where it has none.
+#[inline]
+pub(crate) fn bare_at(scene: &crate::scene::SceneSnapshot, pane: &crate::scene::Pane, hit: &Hit, direction: Vec3, scratch: &mut WalkScratch) -> bool {
+    !pane.labelled || pane.bare(shaded_past(scene, hit, direction, scratch).transmission_weight)
+}
+
+/// The material a shadow ray going `direction` meets at `hit`, its program
+/// run there as that ray sees it.
+#[inline(never)]
+fn shaded_past<'a>(scene: &'a crate::scene::SceneSnapshot, hit: &Hit, direction: Vec3, scratch: &'a mut WalkScratch) -> &'a crate::material::Material {
+    let (registers, material) = scratch.get_or_insert_with(|| (shade::Registers::new(), crate::material::Material::default()));
+    let (_, shading_normal) = hit.facing_forward(direction);
+    let mut point = scene.shading_point_along(hit, shading_normal, crate::settings::DEFAULT_PIXEL_SPREAD, direction);
+    point.world.ray = tequila_texture::projection::RayKind::Shadow;
+    let program = scene.program(hit.material).expect("what varies over a surface comes from a program");
+    shade::shade(program, &scene.textures, &point, registers, material)
+}
+
 /// [`shadow_transmittance`] in a scene with cutouts or glass: every surface
 /// on the segment visited, and the light through their holes and panes
 /// multiplied up.
@@ -3637,7 +3664,7 @@ fn cutout_transmittance(
     // it. A material whose opacity is a number rather than a map — which is
     // every cutout until someone wires one in the editor — is answered from
     // the parameter block, so the usual walk allocates nothing.
-    let mut scratch: Option<(shade::Registers, crate::material::Material)> = None;
+    let mut scratch: WalkScratch = None;
 
     for _ in 0..MAX_CUTOUT_CROSSINGS {
         let mut segment = Ray::new(origin, ray.direction);
@@ -3652,7 +3679,7 @@ fn cutout_transmittance(
         // where this ray passes them too.
         let open = !scene.casts_shadows(hit.instance) || !blockers.lights(hit.instance.0) || (past_floors && scene.floor_passes(hit.instance));
         let at = along + hit.t;
-        if let Some(pane) = scene.pane(hit.material).filter(|pane| pane.passes(glass) && !open) {
+        if let Some(pane) = scene.pane(hit.material).filter(|pane| pane.passes(glass) && !open && bare_at(scene, pane, &hit, segment.direction, &mut scratch)) {
             through *= pane.crossing(ray.direction.dot(hit.geometric_normal));
             bent |= pane.bends();
             if pane.has_volume() {
@@ -3684,22 +3711,7 @@ fn cutout_transmittance(
         let opacity = match scene.opacity_of(hit.material) {
             _ if open => 0.0,
             Some(constant) => constant,
-            None => {
-                let (registers, material) = scratch.get_or_insert_with(|| {
-                    (
-                        shade::Registers::new(),
-                        crate::material::Material::default(),
-                    )
-                });
-                let (_, shading_normal) = hit.facing_forward(segment.direction);
-                let mut point = scene.shading_point_along(&hit, shading_normal, crate::settings::DEFAULT_PIXEL_SPREAD, segment.direction);
-                point.world.ray = tequila_texture::projection::RayKind::Shadow;
-                let program = scene
-                    .program(hit.material)
-                    .expect("a varying opacity comes from a program");
-                shade::shade(program, &scene.textures, &point, registers, material)
-                    .geometry_opacity
-            }
+            None => shaded_past(scene, &hit, segment.direction, &mut scratch).geometry_opacity,
         };
 
         // Transmittance is what is *not* solid. `geometry_opacity` is the
@@ -3748,7 +3760,7 @@ fn camera_coverage(intersector: &dyn Intersector, start: Vec3, direction: Vec3, 
     let scene = intersector.scene();
     let mut through = 1.0 - first.clamp(0.0, 1.0);
     let mut origin = start;
-    let mut scratch: Option<(shade::Registers, crate::material::Material)> = None;
+    let mut scratch: WalkScratch = None;
     for _ in 0..MAX_CUTOUT_CROSSINGS {
         if through < 1e-4 {
             return (1.0, false);
@@ -3760,7 +3772,7 @@ fn camera_coverage(intersector: &dyn Intersector, start: Vec3, direction: Vec3, 
         if instance.is_some_and(|i| i.shadow_catcher.is_some()) {
             return (1.0 - through, true);
         }
-        let (geometric, shading_normal) = hit.facing_forward(direction);
+        let (geometric, _) = hit.facing_forward(direction);
         let next = hit.offset(-geometric);
         if instance.is_some_and(|i| !i.visible_to_camera) {
             origin = next;
@@ -3768,15 +3780,7 @@ fn camera_coverage(intersector: &dyn Intersector, start: Vec3, direction: Vec3, 
         }
         let opacity = match scene.opacity_of(hit.material) {
             Some(constant) => constant,
-            None => {
-                let (registers, material) = scratch.get_or_insert_with(|| {
-                    (shade::Registers::new(), crate::material::Material::default())
-                });
-                let mut point = scene.shading_point_along(&hit, shading_normal, crate::settings::DEFAULT_PIXEL_SPREAD, direction);
-                point.world.ray = tequila_texture::projection::RayKind::Shadow;
-                let program = scene.program(hit.material).expect("a varying opacity comes from a program");
-                shade::shade(program, &scene.textures, &point, registers, material).geometry_opacity
-            }
+            None => shaded_past(scene, &hit, direction, &mut scratch).geometry_opacity,
         };
         through *= 1.0 - opacity.clamp(0.0, 1.0);
         origin = next;
@@ -3863,7 +3867,7 @@ fn walk_past(
     // the glass with a volume the walk is inside, and where it went in.
     let mut along = 0.0f32;
     let mut inside: Option<(InstanceId, f32)> = None;
-    let mut scratch: Option<(shade::Registers, crate::material::Material)> = None;
+    let mut scratch: WalkScratch = None;
     for _ in 0..MAX_CUTOUT_CROSSINGS {
         let mut segment = Ray::new(origin, direction);
         segment.t_max = remaining;
@@ -3875,7 +3879,7 @@ fn walk_past(
         }
         let open = !scene.casts_shadows(next.instance) || !blockers.lights(next.instance.0);
         let at = along + next.t;
-        if let Some(pane) = scene.pane(next.material).filter(|pane| pane.passes(glass) && !open) {
+        if let Some(pane) = scene.pane(next.material).filter(|pane| pane.passes(glass) && !open && bare_at(scene, pane, &next, direction, &mut scratch)) {
             through *= pane.crossing(direction.dot(next.geometric_normal));
             bent |= pane.bends();
             if pane.has_volume() {
@@ -3891,14 +3895,7 @@ fn walk_past(
         } else if !open {
             let opacity = match scene.opacity_of(next.material) {
                 Some(constant) => constant,
-                None => {
-                    let (registers, material) = scratch.get_or_insert_with(|| (shade::Registers::new(), crate::material::Material::default()));
-                    let (_, shading_normal) = next.facing_forward(direction);
-                    let mut point = scene.shading_point_along(&next, shading_normal, crate::settings::DEFAULT_PIXEL_SPREAD, direction);
-                    point.world.ray = tequila_texture::projection::RayKind::Shadow;
-                    let program = scene.program(next.material).expect("a varying opacity comes from a program");
-                    shade::shade(program, &scene.textures, &point, registers, material).geometry_opacity
-                }
+                None => shaded_past(scene, &next, direction, &mut scratch).geometry_opacity,
             };
             if opacity >= 0.999 {
                 return (Spectrum::ZERO, Some(next), bent);

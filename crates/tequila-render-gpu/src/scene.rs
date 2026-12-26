@@ -131,6 +131,8 @@ pub const INSTANCE_UNSEEN: u32 = INSTANCE_NO_CAMERA | INSTANCE_NO_DIFFUSE | INST
 /// the sky's shadow ray passes it too where it sees past such floors
 /// (`lights::LAMPS_SKY_PAST_FLOORS`).
 pub const INSTANCE_FLOOR_PASSES: u32 = 128;
+/// A solid wound inside out (`SceneSnapshot::inside_out`).
+pub const INSTANCE_INSIDE_OUT: u32 = 256;
 
 /// The top-level structure's instance masks, as Embree's geometry masks are
 /// (`tequila-render-cpu`'s `embree.rs`): every instance a surface, and the
@@ -643,6 +645,7 @@ impl Placed {
                         (!inst.seen_by_transmission, INSTANCE_NO_TRANSMISSION),
                         (inst.holdout, INSTANCE_HOLDOUT),
                         (inst.shadow_catcher.as_ref().is_some_and(|c| c.bounce.is_none()), INSTANCE_FLOOR_PASSES),
+                        (scene.inside_out(tequila_core::ids::InstanceId(n as u32)), INSTANCE_INSIDE_OUT),
                     ]
                     .into_iter()
                     .filter(|(on, _)| *on)

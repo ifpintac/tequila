@@ -55,6 +55,9 @@ override FEATURE_BUMPS: bool = true;
 // A material mixed with another (Mix and Add Shader): the choice of the
 // surface a path sees at a hit.
 override FEATURE_LAYERS: bool = true;
+// Labels printed on clear glass: the ink a walk meets where it crosses the
+// glass (crossing_inked).
+override FEATURE_GLASS_LABELS: bool = true;
 // Which of the interpreter's instructions the programs hold, a bit each by
 // opcode (program.wgsl's prog_holds): an arm of prog_run that no program
 // holds is left out.

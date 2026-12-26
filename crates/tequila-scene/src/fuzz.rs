@@ -441,6 +441,7 @@ impl<'a> Paint<'a> {
                 true_normal: self.transform.normal(root.face).try_normalize().unwrap_or(world_normal),
                 incoming: world_normal,
                 backfacing: false,
+                from_behind: false,
                 generated: (root.at - centre) / tequila_core::math::vec3(size(half.x), size(half.y), size(half.z)) * 0.5 + Vec3::splat(0.5),
                 object_location: self.transform.point(Vec3::ZERO),
                 object_random: self.object_random,

@@ -71,6 +71,8 @@ const INSTANCE_NO_TRANSMISSION: u32 = 32u;
 const INSTANCE_HOLDOUT: u32 = 64u;
 // A shadow-catching floor the bounces pass (scene.rs's INSTANCE_FLOOR_PASSES).
 const INSTANCE_FLOOR_PASSES: u32 = 128u;
+// A solid wound inside out (SceneSnapshot::inside_out).
+const INSTANCE_INSIDE_OUT: u32 = 256u;
 // The top-level structure's masks (scene.rs's MASK_*): every instance is a
 // surface, and those that cast shadows are in the shadow rays' mask too - a
 // floor the bounces pass in a mask of its own, which every shadow ray but

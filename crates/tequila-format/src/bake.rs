@@ -304,6 +304,7 @@ impl Part<'_> {
                 true_normal: world_normal,
                 incoming: world_normal,
                 backfacing: false,
+                from_behind: false,
                 generated,
                 object_location: self.world.point(Vec3::ZERO),
                 object_random: 0.0,

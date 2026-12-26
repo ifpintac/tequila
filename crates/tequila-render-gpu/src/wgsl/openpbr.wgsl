@@ -180,6 +180,11 @@ const GLASS_BENDS: u32 = 32u;
 const GLASS_PANE_VOLUME: u32 = 64u;
 const GLASS_SCATTERS: u32 = 128u;
 const GLASS_TINTED: u32 = 256u;
+const GLASS_LABELLED: u32 = 512u;
+
+// scene.rs's INK_SHOWS: the most of a point of clear glass a label may cover
+// for the glass still to be clear there.
+const INK_SHOWS: f32 = 0.01;
 
 // The tint a spectral path takes a crossing of `m`'s glass at, where
 // GLASS_TINTED (material.rs's GpuMaterial::specular_color).

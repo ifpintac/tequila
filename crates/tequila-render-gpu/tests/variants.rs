@@ -123,6 +123,11 @@ fn each_scene_keeps_the_parts_it_reaches() {
         assert_eq!(features.contains(F::IES), ["ies_lamps", "spectral_options"].contains(name), "{name}: {}", features.names());
         assert_eq!(features.contains(F::CUTAWAYS), *name == "cutaways", "{name}: {}", features.names());
         assert_eq!(features.contains(F::LAYERS), *name == "mixed_product", "{name}: {}", features.names());
+        // A label on clear glass is looked up where a walk crosses it; only
+        // a cutout a program drives has every segment keep a copy of its
+        // path to be run again with, which took half as long again.
+        assert_eq!(features.contains(F::GLASS_LABELS), *name == "labelled_product", "{name}: {}", features.names());
+        assert_eq!(features.contains(F::CUT_PROGRAMS), *name == "cutout_grille", "{name}: {}", features.names());
     }
     // And no scene that is not glass keeps glass. The labelled product and
     // the mixed one have a glass ball.

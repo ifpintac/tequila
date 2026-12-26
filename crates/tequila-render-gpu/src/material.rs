@@ -182,6 +182,9 @@ pub const GLASS_SCATTERS: u32 = 128;
 /// spectral path through it takes its crossing tint
 /// ([`GpuMaterial::specular_color`]) rather than its weight's spectrum.
 pub const GLASS_TINTED: u32 = 256;
+/// Labels are printed on the clear glass (`Pane::labelled`): where their ink
+/// lies the material's program takes its [`GLASS_PANE`] away.
+pub const GLASS_LABELLED: u32 = 512;
 
 fn colour(s: Spectrum) -> [f32; 4] {
     [s.r, s.g, s.b, 0.0]
@@ -225,6 +228,7 @@ impl GpuMaterial {
             (pane.is_some_and(|p| p.has_volume()), GLASS_PANE_VOLUME),
             (scattering.is_some(), GLASS_SCATTERS),
             (tinted, GLASS_TINTED),
+            (pane.is_some_and(|p| p.labelled), GLASS_LABELLED),
         ] {
             if on {
                 glass |= flag;

@@ -346,6 +346,10 @@ pub struct PointWorld {
     pub incoming: Vec3,
     /// Seen from behind its geometric normal.
     pub backfacing: bool,
+    /// Seen from behind the face itself: from inside a solid, whichever way
+    /// its mesh is wound. Known of what a see-through part's labels are
+    /// printed on, and of nothing else.
+    pub from_behind: bool,
     /// Object space normalized to the mesh's bounding box, 0 to 1.
     pub generated: Vec3,
     /// The part's origin, in world space.

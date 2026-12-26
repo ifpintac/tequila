@@ -150,9 +150,12 @@ impl KernelFeatures {
     /// A material mixed with another (Mix and Add Shader): the choice of
     /// the surface a path sees.
     pub const LAYERS: KernelFeatures = part(35);
+    /// Labels printed on clear glass: the ink a walk meets where it crosses
+    /// the glass.
+    pub const GLASS_LABELS: KernelFeatures = part(36);
 
     /// Each part, with its constant's name in `features.wgsl`.
-    pub const NAMED: [(KernelFeatures, &'static str); 36] = [
+    pub const NAMED: [(KernelFeatures, &'static str); 37] = [
         (Self::GLASS, "FEATURE_GLASS"),
         (Self::PANES, "FEATURE_PANES"),
         (Self::CUTOUTS, "FEATURE_CUTOUTS"),
@@ -189,6 +192,7 @@ impl KernelFeatures {
         (Self::CUTAWAYS, "FEATURE_CUTAWAYS"),
         (Self::BUMPS, "FEATURE_BUMPS"),
         (Self::LAYERS, "FEATURE_LAYERS"),
+        (Self::GLASS_LABELS, "FEATURE_GLASS_LABELS"),
     ];
 
     /// The instructions' constant in `features.wgsl`.
@@ -234,7 +238,7 @@ impl KernelFeatures {
     /// The parts a scene's records reach (see the module's notes): each
     /// kept wherever a record the kernel reads could send a path into it.
     pub fn of(r: &SceneRecords) -> KernelFeatures {
-        use crate::material::{GLASS_BOUNDARY, GLASS_PANE, GLASS_SCATTERS};
+        use crate::material::{GLASS_BOUNDARY, GLASS_LABELLED, GLASS_PANE, GLASS_SCATTERS};
         use crate::program::{PROGRAM_AT_HIT, PROGRAM_BUMPS, PROGRAM_CUTS, PROGRAM_NORMAL_PROJECTED, PROGRAM_NORMAL_UV, PROGRAM_RUNS};
         use crate::transport::{SCENE_BACKGROUND_COLOUR, SCENE_BACKPLATE, SCENE_CUTOUTS, SCENE_CUT_PROGRAMS, SCENE_FINITE_DOME, SCENE_PANES, SCENE_PRODUCT_LIGHT, SCENE_TRANSMITS};
         let mut f = KernelFeatures::NONE;
@@ -269,6 +273,8 @@ impl KernelFeatures {
         // crossing_opacity (a header's PROGRAM_CUTS), the replays (the
         // frame's SCENE_CUT_PROGRAMS).
         keep(r.glass_flags & SCENE_CUT_PROGRAMS != 0 || any_header(PROGRAM_CUTS), Self::CUT_PROGRAMS);
+        // crossing_inked (a material's GLASS_LABELLED).
+        keep(any_material(&|m| m.glass & GLASS_LABELLED != 0), Self::GLASS_LABELS);
         // The frame's SCENE_EMITTERS, which is the tree's having leaves
         // (and a configuration's light_source_materials).
         keep(r.emitters, Self::EMITTERS);
@@ -693,7 +699,7 @@ mod tests {
     /// A program of one instruction `op` with `operands` operands, writing
     /// `writes` back.
     fn program(op: u32, writes: Vec<u32>) -> CardProgram {
-        CardProgram { main: vec![op | (0xFF << 16) | (1 << 24), 0, 0], bump: Vec::new(), constants: vec![[0.0; 4]], writes, bump_here: u32::MAX, bump_height: u32::MAX, tangent: u32::MAX, registers: 1, normal_map: 0, placement: None, labels: false, layer: None }
+        CardProgram { main: vec![op | (0xFF << 16) | (1 << 24), 0, 0], bump: Vec::new(), constants: vec![[0.0; 4]], writes, bump_here: u32::MAX, bump_height: u32::MAX, tangent: u32::MAX, registers: 1, normal_map: 0, placement: None, glass_labels: None, labels: false, layer: None }
     }
 
     #[test]

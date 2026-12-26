@@ -423,6 +423,7 @@ fn random_point(rng: &mut Pcg32, reach: f32) -> SurfacePoint {
             true_normal: if rng.next_f32() < 0.5 { normal } else { unit(rng) },
             incoming: unit(rng),
             backfacing: rng.next_f32() < 0.2,
+            from_behind: false,
             generated: vec3(rng.next_f32(), rng.next_f32(), rng.next_f32()),
             object_location: vec3(wide(rng), wide(rng), wide(rng)),
             object_random: rng.next_f32(),

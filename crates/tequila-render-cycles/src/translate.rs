@@ -2079,8 +2079,11 @@ impl Builder<'_> {
 
     /// Where a planar label keeps to one side: one on faces whose object-space
     /// normal looks that way along its axis, else none. `None` for a label
-    /// on both sides, which needs nothing.
-    fn label_side(&mut self, shader: Shader, decal: &tequila_materials::decal::Decal) -> Result<Option<Slot>, String> {
+    /// on both sides, which needs nothing. The normal is the one turned to
+    /// the viewer, but on glass (`behind`, whether its mesh is wound inside
+    /// out) the face's own, whichever side it is met from, as Tequila's
+    /// shading has it (`shade.rs`'s `printed_face`).
+    fn label_side(&mut self, shader: Shader, decal: &tequila_materials::decal::Decal, behind: Option<bool>) -> Result<Option<Slot>, String> {
         use tequila_materials::decal::DecalSide;
         if decal.side == DecalSide::Both || decal.mapping.projection != tequila_texture::projection::Projection::Planar {
             return Ok(None);
@@ -2099,7 +2102,14 @@ impl Builder<'_> {
         } else {
             -tequila_materials::decal::ONE_SIDED_COSINE
         };
-        Ok(Some(self.float_op(shader, op, Slot::Link(normal, axis), Slot::Value(Value::Float(threshold)))?))
+        let mut along = Slot::Link(normal, axis);
+        if let Some(inside_out) = behind {
+            let geometry = self.session.node(shader, "geometry")?;
+            let (front, back) = if inside_out { (-1.0, 1.0) } else { (1.0, -1.0) };
+            let turn = self.float_mix(shader, num(front), num(back), Slot::Link(geometry, "Backfacing"))?;
+            along = self.mul(shader, along, turn)?;
+        }
+        Ok(Some(self.float_op(shader, op, along, Slot::Value(Value::Float(threshold)))?))
     }
 
     /// How much each of the tri-planar planes counts at a point: its axis's
@@ -4248,12 +4258,17 @@ impl Builder<'_> {
         let mut transmission = value(Param::TransmissionWeight, Value::Float(m.transmission_weight));
         let mut roughness = value(Param::SpecularRoughness, Value::Float(m.specular_roughness));
         let decals: &[tequila_materials::decal::Decal] = program.map(|p| p.decals.as_slice()).unwrap_or(&[]);
+        let on_glass = program.filter(|p| tequila_render_core::shade::see_through(p)).map(|_| {
+            // One shader for every part that wears it: the first one's way.
+            let worn = self.scene.instances.iter().position(|i| i.material.index() == index);
+            worn.is_some_and(|i| self.scene.inside_out(tequila_core::ids::InstanceId(i as u32)))
+        });
         for decal in decals.iter().filter(|d| d.enabled && d.opacity > 0.0) {
             let Some(label) = self.texture_node_with(shader, decal.texture, &decal.mapping, true)? else {
                 continue;
             };
             let mut alpha = self.float_op(shader, "multiply", label.alpha, Slot::Value(Value::Float(decal.opacity)))?;
-            if let Some(side) = self.label_side(shader, decal)? {
+            if let Some(side) = self.label_side(shader, decal, on_glass)? {
                 alpha = self.float_op(shader, "multiply", alpha, side)?;
             }
             let ink = if decal.ink == tequila_core::spectrum::Spectrum::ONE {
@@ -4537,7 +4552,12 @@ impl Builder<'_> {
                 None => surface,
             };
             let surface = match self.scene.pane(tequila_core::ids::MaterialId(index as u32)) {
-                Some(pane) if pane.passes(self.shadow_glass) => self.shadows_through(shader, *pane, surface)?,
+                Some(pane) if pane.passes(self.shadow_glass) => {
+                    // What the labels over the glass leave of it, one less
+                    // their ink's cover: the rest is ink to a shadow ray too.
+                    let bare = if pane.labelled { Some(self.float_op(shader, "divide", transmission, num(m.transmission_weight))?) } else { None };
+                    self.shadows_through(shader, *pane, bare, surface)?
+                }
                 _ => surface,
             };
             // Where the surface is inside a medium that wins over it - a
@@ -4650,12 +4670,14 @@ impl Builder<'_> {
     /// straight on - its tint, less what its face and its coat reflect at
     /// the angle the ray meets it, and its holes clear - to shadow rays and
     /// to the diffuse bounces that are weighed against them. The camera,
-    /// glossy bounces, and rays off mirrors and glass meet `surface`.
+    /// glossy bounces, and rays off mirrors and glass meet `surface`. Only
+    /// `bare` of it, where labels are printed on it: under their ink every
+    /// ray meets `surface`, and a label casts its shadow.
     /// Cycles' glass stopped every shadow ray, and what was under a glass
     /// cover went black but for the light that happened to refract onto it,
     /// as specks. A volume behind the surface still absorbs on the way, as
     /// Cycles' transparent shadows go through it.
-    fn shadows_through(&mut self, shader: Shader, pane: tequila_render_core::scene::Pane, surface: (Node, &'static str)) -> Result<(Node, &'static str), String> {
+    fn shadows_through(&mut self, shader: Shader, pane: tequila_render_core::scene::Pane, bare: Option<Slot>, surface: (Node, &'static str)) -> Result<(Node, &'static str), String> {
         let facing = self.session.node(shader, "geometry")?;
         // What a face lets by at an index: one less its Fresnel, by the same
         // index from either side, since a ray straight through meets the far
@@ -4706,6 +4728,10 @@ impl Builder<'_> {
         // too.
         let path = self.session.node(shader, "light_path")?;
         let passes = self.float_op(shader, "maximum", Slot::Link(path, "Is Shadow Ray"), Slot::Link(path, "Is Diffuse Ray"))?;
+        let passes = match bare {
+            Some(bare) => self.mul(shader, passes, bare)?,
+            None => passes,
+        };
         let mix = self.session.node(shader, "mix_closure")?;
         self.feed(shader, mix, "Fac", passes, false)?;
         self.session.connect(shader, surface.0, surface.1, mix, "Closure1")?;

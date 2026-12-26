@@ -369,7 +369,7 @@ pub fn shade<'a>(
         write_param(scratch, *param, *value);
     }
     for decal in &program.decals {
-        if !decal.enabled || decal.opacity <= 0.0 || !decal.prints_on(point.normal) { continue; }
+        if !decal.enabled || decal.opacity <= 0.0 || !decal.prints_on(printed_face(program, point)) { continue; }
         let Some(texture) = textures.get(decal.texture) else { continue; };
         let (color, coverage) = texture.sample_decal(&decal.mapping, point);
         let color = colour_of(texture, color) * decal.ink;
@@ -381,6 +381,32 @@ pub fn shade<'a>(
         scratch.specular_roughness = scratch.specular_roughness * (1.0 - alpha) + decal.roughness * alpha;
     }
     scratch
+}
+
+/// Whether `program`'s surface lets light through, and so is met from
+/// inside as well as from outside.
+pub fn see_through(program: &CompiledGraph) -> bool {
+    program.constants.transmission_weight > 0.0 || program.driven.iter().any(|(param, _)| *param == Param::TransmissionWeight)
+}
+
+/// The normal, in the part's space, of the face a label kept to one side of
+/// the part goes by ([`Decal::prints_on`]).
+///
+/// It is the one turned to whoever looks: an opaque part shows its outside
+/// alone, however its mesh is wound, and a bare sheet has two sides to
+/// print. Glass is met from behind too - its front face by the light and the
+/// eye that come through it from the back - and the ink on a face is there
+/// from either side: turned, the label on a bottle's front was not there for
+/// a lamp in front of it to cast behind the bottle, nor to be seen through
+/// the back.
+///
+/// [`Decal::prints_on`]: tequila_materials::decal::Decal::prints_on
+fn printed_face(program: &CompiledGraph, point: &SurfacePoint) -> tequila_core::math::Vec3 {
+    if point.world.from_behind && see_through(program) {
+        -point.normal
+    } else {
+        point.normal
+    }
 }
 
 /// The labels alone at a point, over nothing (`docs/01` §12's Labels pass):
@@ -395,7 +421,7 @@ pub fn labels_at(
     let mut colour = tequila_core::spectrum::Spectrum::ZERO;
     let mut coverage = 0.0f32;
     for decal in &program.decals {
-        if !decal.enabled || decal.opacity <= 0.0 || !decal.prints_on(point.normal) {
+        if !decal.enabled || decal.opacity <= 0.0 || !decal.prints_on(printed_face(program, point)) {
             continue;
         }
         let Some(texture) = textures.get(decal.texture) else { continue };
@@ -474,6 +500,7 @@ mod tests {
                 true_normal: vec3(0.0, 1.0, 0.0),
                 incoming: vec3(0.0, 0.0, 1.0),
                 backfacing: false,
+                from_behind: false,
                 generated: vec3(0.1, 0.2, 0.3),
                 object_location: vec3(1.0, 0.0, 0.0),
                 object_random: 0.42,

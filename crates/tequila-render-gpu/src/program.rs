@@ -275,6 +275,10 @@ pub const TEXTURE_PYRAMID_SHIFT: u32 = 18;
 /// one (0), those along its axis (1) or against it (2). A label's artwork
 /// neither repeats nor clamps, so the wraps have nothing to say.
 pub const LABEL_SIDE_SHIFT: u32 = 7;
+/// And that it is printed on a see-through part, so that its side is its
+/// face's own, seen from inside too (`shade.rs`'s `printed_face`): in the
+/// place of a wrap, which a label's artwork never does.
+pub const LABEL_ON_GLASS: u32 = 0x200;
 
 /// `textures.wgsl`'s code for a projection.
 pub fn projection_code(projection: Projection) -> u32 {
@@ -446,7 +450,7 @@ pub mod settings {
             | pyramid << TEXTURE_PYRAMID_SHIFT
     }
     /// `OP_LABEL`'s.
-    pub fn label(label: &Decal, colour_managed: bool, pyramid: u32) -> u32 {
+    pub fn label(label: &Decal, on_glass: bool, colour_managed: bool, pyramid: u32) -> u32 {
         let mapping = Mapping { wrap_u: Wrap::Repeat, wrap_v: Wrap::Repeat, ..label.mapping };
         // Only a planar label keeps to a side (Decal::prints_on).
         let side = match label.side {
@@ -455,7 +459,7 @@ pub mod settings {
             DecalSide::Positive => 1,
             DecalSide::Negative => 2,
         };
-        texture(TEXTURE_COLOUR, &mapping, false, colour_managed, pyramid) | side << LABEL_SIDE_SHIFT
+        texture(TEXTURE_COLOUR, &mapping, false, colour_managed, pyramid) | side << LABEL_SIDE_SHIFT | if on_glass { LABEL_ON_GLASS } else { 0 }
     }
     /// `OP_WAVE`'s: the point (`value` false) or the value at it.
     pub fn wave(kind: WaveKind, direction: WaveDirection, profile: WaveProfile, value: bool) -> u32 {
@@ -577,6 +581,14 @@ pub struct CardProgram {
     pub placement: Option<u32>,
     /// Whether it prints labels.
     pub labels: bool,
+    /// The labels of a see-through surface, for a walk to ask what ink lies
+    /// where it crosses the glass (`transport.wgsl`'s `crossing_inked`),
+    /// which runs no program: the first of their constants, three a label -
+    /// the mapping's scale and offset; its turn; its blend's sharpness, the
+    /// label's opacity, and the settings word in two, the picture's number
+    /// apart, each a number a float holds - and how many labels there are.
+    /// `None` for any other surface.
+    pub glass_labels: Option<(u32, u32)>,
     /// The surface a Mix or Add Shader mixes this one with.
     pub layer: Option<Box<CardLayer>>,
 }
@@ -648,8 +660,13 @@ pub struct GpuProgram {
     /// that surface, `NONE` where it is `share`.
     pub factor: u32,
     pub share: f32,
-    pub _pad: u32,
+    /// [`CardProgram::glass_labels`]: the first constant times
+    /// [`GLASS_LABELS_MOST`]` + 1`, and the count; `NONE` without.
+    pub labels: u32,
 }
+
+/// The most labels a see-through material can wear on the card.
+pub const GLASS_LABELS_MOST: u32 = 255;
 
 pub const PROGRAM_RUNS: u32 = 1;
 pub const PROGRAM_BUMPS: u32 = 2;
@@ -704,7 +721,7 @@ impl GpuProgram {
         layer: NONE,
         factor: NONE,
         share: 0.0,
-        _pad: 0,
+        labels: NONE,
     };
 }
 
@@ -795,6 +812,7 @@ impl ProgramTable {
             tangent: p.tangent,
             flags: if p.runs() { PROGRAM_RUNS } else { 0 } | if p.has_bump() { PROGRAM_BUMPS } else { 0 } | p.normal_map | if p.labels { PROGRAM_LABELS } else { 0 } | hit_flags(&p.writes),
             placement: p.placement.map_or(NONE, |at| constants + at),
+            labels: p.glass_labels.map_or(NONE, |(first, count)| (constants + first) * (GLASS_LABELS_MOST + 1) + count),
             ..GpuProgram::EMPTY
         }
     }
@@ -1353,7 +1371,7 @@ impl Builder<'_> {
     /// `labels` printed one over another on what `writes` makes of the
     /// surface, or on its `constants`: the colour, the metalness, the
     /// transmission and the roughness, each written from the last label's.
-    fn print(&mut self, labels: &[(&Decal, CardLabel)], constants: &tequila_materials::openpbr::Material, writes: &mut Vec<(u32, Operand)>) -> Result<(), Refusal> {
+    fn print(&mut self, labels: &[(&Decal, CardLabel)], on_glass: bool, constants: &tequila_materials::openpbr::Material, writes: &mut Vec<(u32, Operand)>) -> Result<(), Refusal> {
         let mut taken = |param: Param, constant: [f32; 4]| {
             let (offset, colour) = material_slot(param).expect("a label prints over what the card's stack reads");
             let slot = offset | (colour as u32) << 8;
@@ -1379,7 +1397,7 @@ impl Builder<'_> {
             operands.push(self.constant([label.ink.r, label.ink.g, label.ink.b, label.opacity]));
             operands.push(self.constant([label.roughness, if label.metallic { 1.0 } else { 0.0 }, 0.0, 0.0]));
             operands.extend(under.iter().map(|(_, operand)| *operand));
-            let (over, second) = self.push(OP_LABEL, settings::label(label, picture.colour_managed, picture.pyramid), operands, true)?;
+            let (over, second) = self.push(OP_LABEL, settings::label(label, on_glass, picture.colour_managed, picture.pyramid), operands, true)?;
             let second = second.expect("two registers were asked for");
             let lane = |register: usize, mode: u32| Operand { source: Source::Virtual(register), mode };
             for ((_, operand), made) in under.iter_mut().zip([lane(over, MODE_AS_IS), lane(over, MODE_LANE0 + 3), lane(second, MODE_LANE0), lane(second, MODE_LANE0 + 1)]) {
@@ -2149,9 +2167,12 @@ fn lower_surface(program: &CompiledGraph, own: &CompiledGraph, pictures: Picture
             writes.push((offset | (colour as u32) << 8, operand));
         }
     }
+    // Whether they are on glass is asked of the material's own surface, on
+    // which they are printed, for the Labels pass over what it is mixed with.
+    let on_glass = tequila_render_core::shade::see_through(own);
     if !labels.is_empty() {
         let mut unprinted = Vec::new();
-        builder.print(&labels, &program.constants, if mixed_in { &mut unprinted } else { &mut writes })?;
+        builder.print(&labels, on_glass, &program.constants, if mixed_in { &mut unprinted } else { &mut writes })?;
     }
     ends.extend(writes.iter().map(|(_, operand)| *operand));
     // Mixed in, the height here of the material's own surface, or its normal
@@ -2212,6 +2233,17 @@ fn lower_surface(program: &CompiledGraph, own: &CompiledGraph, pictures: Picture
         card.bump = words;
         card.bump_height = encode_operand(height, &map);
         card.registers = card.registers.max(registers);
+    }
+    if on_glass && !labels.is_empty() {
+        if labels.len() > GLASS_LABELS_MOST as usize {
+            return Err(Refusal::Instruction("more labels on glass than the card can tell apart"));
+        }
+        card.glass_labels = Some((constants.len() as u32, labels.len() as u32));
+        for (label, picture) in &labels {
+            let [scale_offset, turn, [sharpness, ..]] = mapping_constants(&label.mapping);
+            let settings = settings::label(label, true, picture.colour_managed, 0);
+            constants.extend([scale_offset, turn, [sharpness, label.opacity, settings as f32, picture.pyramid as f32]]);
+        }
     }
     card.constants = constants;
     Ok(Some(card))

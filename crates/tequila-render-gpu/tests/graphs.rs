@@ -86,7 +86,8 @@ fn kernel_body() -> String {
     pt.object = {};
     pt.scale = inf(14u);
     pt.object_normal = {};
-    pt.backfacing = inf(18u);
+    pt.backfacing = f32(u32(inf(18u)) & 1u);
+    pt.from_behind = u32(inf(18u)) >> 1u;
     pt.uv = vec2<f32>(inf(19u), inf(20u));
     pt.object_random = inf(21u);
     pt.object_number = inf(22u);
@@ -242,7 +243,7 @@ fn card(harness: &Harness, cases: &[Case], lowered: &[CardProgram], pictures: &C
         let s = &case.surface;
         let (dpdu, dpdv) = s.derivatives.unwrap_or((Vec3::ZERO, Vec3::ZERO));
         let mut f: Vec<f32> = vec![p.position.x, p.position.y, p.position.z, p.scale, p.normal.x, p.normal.y, p.normal.z];
-        f.push(if w.backfacing { 1.0 } else { 0.0 });
+        f.push((w.backfacing as u32 | (w.from_behind as u32) << 1) as f32);
         f.extend_from_slice(&[p.uv.x, p.uv.y, w.object_random, w.object_number, w.position.x, w.position.y, w.position.z]);
         inputs.extend(f.iter().map(|v| v.to_bits()));
         inputs.push(ray_code(w.ray));
@@ -455,6 +456,7 @@ fn random_point(rng: &mut Pcg32, reach: f32) -> SurfacePoint {
             true_normal: if rng.next_f32() < 0.5 { normal } else { unit(rng) },
             incoming: unit(rng),
             backfacing: rng.next_f32() < 0.2,
+            from_behind: rng.next_f32() < 0.5,
             generated: vec3(rng.next_f32(), rng.next_f32(), rng.next_f32()),
             object_location: vec3(wide(rng), wide(rng), wide(rng)),
             object_random: rng.next_f32(),

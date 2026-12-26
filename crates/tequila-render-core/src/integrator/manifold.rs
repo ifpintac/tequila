@@ -184,6 +184,8 @@ struct Surface {
 #[derive(Clone, Copy, Debug)]
 struct Crossing {
     at: Surface,
+    /// The hit `at` was made of, for what lies on the glass there.
+    hit: Option<Hit>,
     instance: InstanceId,
     material: MaterialId,
     /// The index on the lamp's side over the index on the receiver's.
@@ -213,6 +215,7 @@ impl Crossing {
             dn_dv: Vec3::ZERO,
             magnitude: 0.0,
         },
+        hit: None,
         instance: InstanceId(0),
         material: MaterialId(0),
         eta: 1.0,
@@ -555,12 +558,12 @@ fn walk(intersector: &dyn Intersector, receiver: Vec3, normal: Vec3, end: End, c
                 p = current.at.p + along * beta;
             }
             let (from, from_normal) = if i == 0 { (receiver, normal) } else { (crossings[i - 1].at.p, crossings[i - 1].at.ng) };
-            let Some(at) = project(intersector, from, from_normal, p, current.instance).and_then(|hit| surface(scene, &hit)) else {
+            let Some((at, hit)) = project(intersector, from, from_normal, p, current.instance).and_then(|hit| Some((surface(scene, &hit)?, hit))) else {
                 reduce = true;
                 break;
             };
             moved = moved.max((at.p - current.at.p).length());
-            tentative[i] = Crossing { at, ..current };
+            tentative[i] = Crossing { at, hit: Some(hit), ..current };
         }
         // None of them moving as far as asked: stuck against the edge of the
         // mesh, most likely. Measured against the step, which gets as small
@@ -886,6 +889,7 @@ pub(super) fn solve(
                 let at = surface(scene, &hit)?;
                 crossings[count] = Crossing {
                     at,
+                    hit: Some(hit),
                     instance: hit.instance,
                     material: hit.material,
                     eta,
@@ -968,7 +972,11 @@ pub(super) fn solve(
     for crossing in crossings.iter() {
         let wi = (previous - crossing.at.p).try_normalize()?;
         let eta = crossing.eta_towards(wi);
+        // Clear glass where the path crosses it, not a label printed there.
         let pane = scene.pane(crossing.material)?;
+        if pane.labelled && !crossing.hit.is_some_and(|hit| super::bare_at(scene, pane, &hit, -wi, &mut None)) {
+            return None;
+        }
         through *= pane.refracted(wi.dot(crossing.at.n), eta) * (1.0 / (eta * eta));
         previous = crossing.at.p;
     }

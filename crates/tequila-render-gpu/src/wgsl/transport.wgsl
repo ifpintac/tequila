@@ -1425,6 +1425,9 @@ struct Walk {
     // A shadow ray that passes the shadow-catching floors the bounces pass:
     // the sky's light sample where it sees past them (sky_past_floors).
     past_floors: bool,
+    // WALK_FIRST: whether `stopped` is to say that a label's ink lies over
+    // the clear glass it meets.
+    asks: bool,
 };
 
 // What a walk found: the light it lets through (a shadow ray's, the light
@@ -1444,7 +1447,7 @@ struct WalkEnd {
 };
 
 fn walk_new(mode: u32, origin: vec3<f32>, direction: vec3<f32>, reach: f32) -> Walk {
-    return Walk(mode, origin, direction, reach, GLASS_SOLID, NO_LIGHT, false, NO_SOLID, vec3<f32>(0.0), false, 0.0, false);
+    return Walk(mode, origin, direction, reach, GLASS_SOLID, NO_LIGHT, false, NO_SOLID, vec3<f32>(0.0), false, 0.0, false, false);
 }
 
 // A shadow ray's walk (WALK_SHADOW) along `ray`.
@@ -1585,7 +1588,15 @@ fn walk_ray(w: Walk) -> WalkEnd {
             cut_steps = 0u;
         }
         out.hit = hit;
+        // Whether a label's ink lies over the clear glass met, for the walks
+        // that ask it (one place, for the code's size): it is no pane there.
+        var inked = false;
+        if (FEATURE_GLASS_LABELS && hit.kind != RAY_QUERY_INTERSECTION_NONE
+            && (mode == WALK_GLOW || (lets_by && glass != GLASS_SOLID && !in_medium) || (FEATURE_PRODUCT_LIGHT && mode == WALK_FIRST && w.asks))) {
+            inked = crossing_inked(hit, direction, hit_material(hit));
+        }
         if (mode == WALK_FIRST) {
+            out.stopped = inked;
             return out;
         }
         if (in_medium && in_part && majorant > 0.0) {
@@ -1643,7 +1654,7 @@ fn walk_ray(w: Walk) -> WalkEnd {
             continue;
         }
         if (FEATURE_EMITTERS && mode == WALK_GLOW) {
-            if ((inst.flags & INSTANCE_CASTS_SHADOWS) == 0u || (scene_materials[hit_mat].glass & GLASS_PANE) != 0u || cut_out(hit_mat)) {
+            if ((inst.flags & INSTANCE_CASTS_SHADOWS) == 0u || ((scene_materials[hit_mat].glass & GLASS_PANE) != 0u && !inked) || cut_out(hit_mat)) {
                 origin = beyond;
                 continue;
             }
@@ -1701,7 +1712,7 @@ fn walk_ray(w: Walk) -> WalkEnd {
             if (inst.solid == w.part) {
                 in_part = !in_part;
             }
-        } else if ((m.glass & GLASS_PANE) != 0u && pane_passes(glass, bends) && !open) {
+        } else if ((m.glass & GLASS_PANE) != 0u && pane_passes(glass, bends) && !open && !inked) {
             through *= pane_crossing(m, dot(direction, raw.geometric));
             bent = bent || bends;
             if ((m.glass & GLASS_PANE_VOLUME) != 0u) {
@@ -1923,6 +1934,57 @@ fn crossing_opacity(hit: RayIntersection, direction: vec3<f32>, material: u32) -
         cut_direction = direction;
     }
     return 1.0;
+}
+
+// Whether a label's ink lies over the clear glass a walk crosses along
+// `direction` (integrator.rs's bare_at): what its labels leave of the glass's
+// transmission there, as its program works it out (OP_LABEL) for a shadow
+// ray (shading_point_along with the default spread). Worked out here and not
+// asked of the program as a cutout's opacity is: every segment of such a
+// scene would keep a copy of its path to be run again with.
+fn crossing_inked(hit: RayIntersection, direction: vec3<f32>, material: u32) -> bool {
+    if (!FEATURE_GLASS_LABELS || (scene_materials[material].glass & GLASS_LABELLED) == 0u) {
+        return false;
+    }
+    let labels = scene_programs[material].labels;
+    if (labels == PROGRAM_NONE) {
+        return false;
+    }
+    let inst = scene_instances[hit.instance_custom_data];
+    let surf = crossing_surface(hit, direction);
+    let behind = surf.backfacing != ((inst.flags & INSTANCE_INSIDE_OUT) != 0u);
+    let world = hit.t * DEFAULT_PIXEL_SPREAD;
+    var pt: TexPoint;
+    pt.position = rows_point(inst.world_to_object, surf.position);
+    pt.normal = normalize(rows_normal(inst.object_to_world, surf.shading));
+    pt.footprint = world * inst.inv_length_scale;
+    pt.scale = inst.scale;
+    pt.uv = hit.barycentrics;
+    var left = 1.0;
+    for (var k = 0u; k < (labels & 255u); k++) {
+        let at = (labels >> 8u) + 3u * k;
+        let rest = program_constants[at + 2u];
+        let settings = u32(rest.z);
+        if (!prog_label_prints(settings, pt.normal, behind)) {
+            continue;
+        }
+        if (((settings >> 2u) & 7u) == 0u && !pt.has_uv_footprint) {
+            // Laid by the UVs: them, and the footprint among them.
+            let mesh = hit_mesh(hit, inst);
+            let c = corners_of(mesh, hit.primitive_index);
+            let derivatives = uv_derivatives(inst, mesh, c);
+            if (mesh.uv_base != NO_DATA) {
+                pt.uv = mesh_uv(mesh, c.x) * (1.0 - hit.barycentrics.x - hit.barycentrics.y) + mesh_uv(mesh, c.y) * hit.barycentrics.x + mesh_uv(mesh, c.z) * hit.barycentrics.y;
+            }
+            let moves = vec2<f32>(length(derivatives.dpdu), length(derivatives.dpdv));
+            if (derivatives.ok && all(moves > vec2<f32>(1e-12))) {
+                pt.uv_footprint = world / moves;
+                pt.has_uv_footprint = true;
+            }
+        }
+        left *= 1.0 - tex_label_ink(settings, u32(rest.w), program_constants[at], program_constants[at + 1u], rest.x, pt) * rest.y;
+    }
+    return !(left >= 1.0 - INK_SHOWS);
 }
 
 // The surface a walk crossed, as a shadow ray's program reads it
@@ -3436,6 +3498,7 @@ fn material_at(entry: u32, hit: RayIntersection, surf: Surface, direction: vec3<
     let on = rows_normal(inst.object_to_world, surf.shading);
     pt.object_normal = vec_over(on, sqrt(cy_dot3(on, on)));
     pt.backfacing = select(0.0, 1.0, surf.backfacing);
+    pt.from_behind = select(0u, 1u, surf.backfacing != ((inst.flags & INSTANCE_INSIDE_OUT) != 0u));
     // Embree's resolve: the corners' UVs, or the barycentrics without.
     if (mesh.uv_base == NO_DATA) {
         pt.uv = vec2<f32>(u, v);
@@ -5406,6 +5469,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                             let u1 = sampler_next_unstructured(&s);
                             mirror_dir = to_world(frame_of(normal), sample_cosine_hemisphere(vec2<f32>(u0, u1)));
                             w = walk_new(WALK_FIRST, offset_at(raw.position, normal, raw.magnitude), mirror_dir, 3.0e38);
+                            w.asks = true;
                             walking = true;
                             at_step = 7u;
                             continue;
@@ -5416,7 +5480,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         let first = found.hit;
                         if (first.kind != RAY_QUERY_INTERSECTION_NONE) {
                             let met = scene_instances[first.instance_custom_data];
-                            if (met.catcher == NO_CATCHER && (scene_materials[hit_material(first)].glass & GLASS_PANE) == 0u) {
+                            if (met.catcher == NO_CATCHER && ((scene_materials[hit_material(first)].glass & GLASS_PANE) == 0u || found.stopped)) {
                                 floor_raw = raw;
                                 floor_slot = seg_hit.instance_custom_data;
                                 floor_max_bounces = st.max_bounces;

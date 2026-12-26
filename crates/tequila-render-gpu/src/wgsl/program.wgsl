@@ -37,7 +37,10 @@ struct GpuProgram {
     layer: u32,
     factor: u32,
     share: f32,
-    _pad: u32,
+    // Where a see-through surface's labels lie (program.rs's
+    // CardProgram::glass_labels): the first constant times 256, and how
+    // many labels; PROGRAM_NONE where it wears none.
+    labels: u32,
 };
 
 const PROGRAM_RUNS: u32 = 1u;
@@ -103,6 +106,9 @@ struct ProgPoint {
     scale: f32,
     object_normal: vec3<f32>,
     backfacing: f32,
+    // Seen from behind the face itself, whichever way the mesh is wound
+    // (PointWorld::from_behind).
+    from_behind: u32,
     uv: vec2<f32>,
     object_random: f32,
     object_number: f32,
@@ -139,16 +145,21 @@ var<private> prog_operands: u32;
 // The point on the part as it is, wherever its material is placed: what a
 // label is printed by (shade.rs).
 var<private> prog_part: TexPoint;
+// Whether that point is seen from behind its face.
+var<private> prog_behind: bool;
 
 fn prog_tex_point(pt: ProgPoint) -> TexPoint {
     return TexPoint(pt.object, pt.object_normal, pt.uv, pt.footprint, pt.scale, pt.uv_footprint, pt.has_uv_footprint != 0u);
 }
 
-// Whether a label prints on a face whose normal in the part's space is
-// `normal` (Decal::prints_on; program.rs's settings::label).
-fn prog_label_prints(settings: u32, normal: vec3<f32>) -> bool {
+// Whether a label prints on a face whose normal in the part's space, turned
+// to whoever looks, is `normal` (Decal::prints_on; program.rs's
+// settings::label): on a see-through part by the face's own (shade.rs's
+// printed_face).
+fn prog_label_prints(settings: u32, normal: vec3<f32>, behind: bool) -> bool {
     let side = (settings >> 7u) & 3u;
-    let along = tex_across((settings >> 5u) & 3u, normal).z;
+    let turned = behind && (settings & TEX_LABEL_ON_GLASS) != 0u;
+    let along = tex_across((settings >> 5u) & 3u, select(normal, -normal, turned)).z;
     return side == 0u || (side == 1u && along > 0.5) || (side == 2u && along < -0.5);
 }
 
@@ -436,7 +447,7 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
                 if (label) {
                     tp = prog_part;
                 }
-                if (!label || prog_label_prints(settings, tp.normal)) {
+                if (!label || prog_label_prints(settings, tp.normal, prog_behind)) {
                     out = tex_instruction(settings, label, a0, a1, a2, a3, tp);
                 }
                 if (label) {
@@ -506,7 +517,7 @@ fn prog_material_floats(m: GpuMaterial) -> array<f32, 48> {
 }
 
 // The floats back into a material; the glass after them, which no program
-// writes, as `base` has it.
+// writes, as `base` has it (a label's ink over it takes its flags: prog_shade).
 fn prog_material_from(f: array<f32, 48>, base: GpuMaterial) -> GpuMaterial {
     return GpuMaterial(
         vec4<f32>(f[0], f[1], f[2], f[3]),
@@ -679,6 +690,7 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
     prog_constants = p.constants;
     if (prog_holds(30u)) {
         prog_part = prog_tex_point(pt);
+        prog_behind = pt.from_behind != 0u;
 //#aov         prog_labels = vec4<f32>(0.0);
     }
     var heights = vec2<f32>(0.0);
@@ -707,6 +719,10 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
         prog_run(start, end, at);
         if (run == 0u) {
             shaded.material = prog_write_back(p, base);
+            // Pane::bare: no clear glass where a label's ink lies over it.
+            if (FEATURE_PANES && (base.glass & GLASS_LABELLED) != 0u && !(shaded.material.transmission_color.w >= base.transmission_color.w * (1.0 - INK_SHOWS))) {
+                shaded.material.glass = base.glass & ~(GLASS_PANE | GLASS_PLAIN);
+            }
             if (p.bump_here != PROGRAM_NONE) {
                 shaded.here = prog_value(p.bump_here).x;
             }

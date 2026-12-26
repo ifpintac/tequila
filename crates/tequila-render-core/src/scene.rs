@@ -547,6 +547,7 @@ pub struct SceneSnapshot {
     /// pass ([`Pane`]). Empty when there is none, which is what keeps a
     /// scene without glass on the one any-hit query per shadow ray.
     panes: PaneCache,
+    inside_out: InsideOutCache,
     /// Where the glass that bends light is ([`SceneSnapshot::bending_bounds`]).
     bending: BendingCache,
     /// Whether a part casts no shadow ([`SceneSnapshot::has_shadowless_parts`]).
@@ -603,6 +604,17 @@ struct PaneCache(std::sync::OnceLock<Vec<Option<Pane>>>);
 impl Clone for PaneCache {
     fn clone(&self) -> Self {
         PaneCache::default()
+    }
+}
+
+/// [`SceneSnapshot::inside_out`]'s table, worked out the first time it is
+/// asked for, as [`PaneCache`] is.
+#[derive(Debug, Default)]
+struct InsideOutCache(std::sync::OnceLock<Vec<bool>>);
+
+impl Clone for InsideOutCache {
+    fn clone(&self) -> Self {
+        InsideOutCache::default()
     }
 }
 
@@ -692,7 +704,19 @@ pub struct Pane {
     /// light is the interface's Fresnel alone, which [`Pane::split`] can
     /// then do without the surface's BSDF.
     pub plain: bool,
+    /// Whether labels are printed on it. Ink stops light where it lies, so
+    /// what is at a point of this glass is the material shaded there
+    /// ([`Pane::bare`]).
+    pub labelled: bool,
+    /// The least transmission weight the material shaded at a point has
+    /// where next to no ink lies over the glass.
+    least: f32,
 }
+
+/// The most of a point of clear glass a label may cover for the glass still
+/// to be clear there ([`Pane::bare`]): less than the faintest anyone prints,
+/// and no more than an error of a few steps in a picture's alpha.
+const INK_SHOWS: f32 = 0.01;
 
 impl Pane {
     /// The glass a parameter block is, if it is glass a shadow ray can pass:
@@ -740,7 +764,18 @@ impl Pane {
             volume: has_depth.then(|| (material.transmission_color, material.volume_depth())),
             thin: material.geometry_thin_walled,
             plain,
+            labelled: false,
+            least: material.transmission_weight * (1.0 - INK_SHOWS),
         })
+    }
+
+    /// Whether a point of this glass whose shaded material lets by
+    /// `transmission_weight` is clear glass: no label's ink lies over it.
+    /// Where some does, the point is a surface like any other - what light
+    /// it lets by is its BSDF's to find, as frosted glass's is.
+    #[inline]
+    pub fn bare(&self, transmission_weight: f32) -> bool {
+        !self.labelled || transmission_weight >= self.least
     }
 
     /// The two ways light leaves plain glass ([`Self::plain`]) met from
@@ -813,7 +848,17 @@ impl Pane {
         if varies || program.layer.is_some() {
             return None;
         }
-        Pane::of(&program.constants)
+        // Clear glass still where one of these is computed per point, but
+        // not glass and nothing else.
+        let dressed = program.driven.iter().any(|(param, _)| {
+            matches!(
+                param,
+                Param::SpecularWeight | Param::SpecularColor | Param::ThinFilmWeight | Param::FuzzWeight | Param::FlakeWeight | Param::Abbe
+            )
+        });
+        let labelled = program.decals.iter().any(|decal| decal.enabled && decal.opacity > 0.0);
+        let pane = Pane::of(&program.constants)?;
+        Some(Pane { plain: pane.plain && !dressed, labelled, ..pane })
     }
 
     /// The light through the surface, met at `cos` to its normal: what the
@@ -879,6 +924,16 @@ impl Pane {
         let coat = 1.0 - self.coat * tequila_materials::fresnel::dielectric(cos, self.coat_ior);
         self.tint * (self.weight * surface * coat)
     }
+}
+
+/// Whether a closed mesh's triangles, as their winding has them, look into
+/// it: the volume they enclose comes out negative.
+fn wound_inside_out(mesh: &Mesh) -> bool {
+    let bounds = mesh.bounds();
+    let middle = (bounds.min + bounds.max) * 0.5;
+    let corner = |i: u32| mesh.positions[i as usize] - middle;
+    let volume: f64 = mesh.indices.chunks_exact(3).map(|t| corner(t[0]).dot(corner(t[1]).cross(corner(t[2]))) as f64).sum();
+    volume < 0.0
 }
 
 /// The panes by material, or none at all when no material is one.
@@ -1027,6 +1082,7 @@ impl SceneSnapshot {
             transmissive: materials.iter().any(Material::is_transmissive),
             dispersive: DispersionCache::default(),
             panes: PaneCache::default(),
+            inside_out: InsideOutCache::default(),
             bending: BendingCache::default(),
             shadowless: ShadowlessCache::default(),
             solids: SolidCache::default(),
@@ -1115,6 +1171,28 @@ impl SceneSnapshot {
     /// the palma P8's clear lime shell rendered an opaque dark green.
     pub fn solid(&self, instance: InstanceId) -> InstanceId {
         self.solids.0.get_or_init(|| solids(self)).get(instance.index()).copied().unwrap_or(instance)
+    }
+
+    /// Whether the part `id` is a solid wound inside out: its triangles, as
+    /// their winding has them, look into it (`Hit::is_backface` says of its
+    /// outside that it is seen from behind). Asked, and answered, of
+    /// see-through parts with a label kept to one side, whose faces the
+    /// label tells apart from inside too; false of any other.
+    #[inline]
+    pub fn inside_out(&self, id: InstanceId) -> bool {
+        let table = self.inside_out.0.get_or_init(|| {
+            let sided = |material: MaterialId| {
+                self.program(material).is_some_and(|program| {
+                    let kept = |d: &tequila_materials::decal::Decal| d.enabled && d.side != tequila_materials::decal::DecalSide::Both;
+                    program.decals.iter().any(kept) && crate::shade::see_through(program)
+                })
+            };
+            if !(0..self.materials.len()).any(|i| sided(MaterialId(i as u32))) {
+                return Vec::new();
+            }
+            self.instances.iter().map(|i| sided(i.material) && wound_inside_out(self.mesh(i.mesh))).collect()
+        });
+        table.get(id.index()).copied().unwrap_or(false)
     }
 
     fn panes(&self) -> &[Option<Pane>] {
@@ -1216,6 +1294,7 @@ impl SceneSnapshot {
             }
         });
         self.panes = PaneCache::default();
+        self.inside_out = InsideOutCache::default();
         self.bending = BendingCache::default();
         self.solids = SolidCache::default();
         self.bumps = programs
@@ -1520,6 +1599,7 @@ impl SceneSnapshot {
         // Cycles turns both normals to face the ray, as `facing_forward`
         // does; the shading normal arrives here turned already.
         point.world.backfacing = hit.is_backface(direction);
+        point.world.from_behind = point.world.backfacing != self.inside_out(hit.instance);
         point.world.true_normal = hit.facing_forward(direction).0;
         point
     }
@@ -1570,6 +1650,7 @@ impl SceneSnapshot {
                 // the ray, says otherwise.
                 incoming: shading_normal,
                 backfacing: false,
+                from_behind: false,
                 generated: self.generated_at(hit, object),
                 object_location: transform.point(Vec3::ZERO),
                 object_random: Self::object_random(hit.instance.index()),

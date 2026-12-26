@@ -934,7 +934,14 @@ fn labelled_product() -> SceneDocument {
     let around = Mapping { projection: Projection::Cylindrical, axis: Axis::Y, scale: vec3(3.0, 25.0, 1.0), offset: vec2(-1.0, 0.5), ..Mapping::default() };
     print("Button", vec![label(1, around)]);
     print("Lens", vec![label(4, uv_repeats(1.0, 1.0))]);
-    print("Glass Ball", vec![label(4, Mapping { projection: Projection::Spherical, scale: vec3(2.0, 1.0, 1.0), offset: vec2(-0.8, 0.0), ..Mapping::default() })]);
+    print(
+        "Glass Ball",
+        vec![
+            label(4, Mapping { projection: Projection::Spherical, scale: vec3(2.0, 1.0, 1.0), offset: vec2(-0.8, 0.0), ..Mapping::default() }),
+            // On its back alone, seen and lit through the ball.
+            Decal { side: DecalSide::Negative, ..label(1, flat(Axis::Z, (0.12, 0.12), (0.05, 0.08))) },
+        ],
+    );
     print("Ground", vec![Decal { opacity: 0.7, ..label(3, flat(Axis::Y, (1.2, 0.9), (-0.7, 1.2))) }]);
     // The screen's checker, moved and turned on the part, its label not.
     let key = document.materials.iter().find(|(_, m)| m.name == "Screen").map(|(k, _)| k).expect("the screen");
