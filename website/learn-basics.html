@@ -75,19 +75,19 @@
           <li><strong>Scene</strong>: the list of parts. Select, hide, group and move them here.</li>
           <li><strong>Material</strong>: the surface of the selected part.</li>
           <li><strong>Environment</strong>: the light and the background.</li>
-          <li><strong>Lighting</strong>: the render's quality and how light travels (not where the lights are; that's Environment).</li>
+          <li><strong>Lighting</strong>: softboxes, strips and cards to add in a click, and how light travels.</li>
           <li><strong>Camera</strong>: the lens and focus.</li>
           <li><strong>Image</strong>: exposure and the look of the picture.</li>
-          <li><strong>Studios</strong>: saved shots, colourways and turntables.</li>
+          <li><strong>Snapshots</strong>: saved shots, turntables, exploded views and colourways.</li>
           <li><strong>Scripting</strong>: for scripts and AI apps.</li>
         </ul>
         <p>Clicking the tab you're already on closes the Inspector. <kbd>Space</kbd> shows or hides it, <kbd>M</kbd> the library and <kbd>Tab</kbd> everything but the picture. The <strong>Workspace</strong> menu arranges the panels for a job in one go: <strong>Materials</strong> opens the library beside the Material tab, for example.</p>
-        <div class="tip"><p><strong>Tip.</strong> The first few times Tequila opens, a welcome card at the bottom of the viewport walks through the same steps as these lessons. <strong>Help › Show the welcome card</strong> brings it back.</p></div>
+        <div class="tip"><p><strong>On a Mac,</strong> press <kbd>Cmd</kbd> where these lessons say <kbd>Ctrl</kbd>, and <kbd>Option</kbd> for <kbd>Alt</kbd>. The one exception is hiding a part, which is <kbd>Control</kbd>+<kbd>H</kbd>.</p></div>
 
         <h2 id="import">2. Open a sample, or bring in a model</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe246;</i>Start screen · File menu</span></p>
         <p>The start screen appears when Tequila opens. Its <strong>Samples</strong> are finished scenes to look around in: open one, and it arrives as a new project, so you can change anything without spoiling the original.</p>
-        <figure><img src="assets/img/app-start.jpg" alt="Tequila's welcome card over the headphones sample" loading="lazy" data-zoom><figcaption>The headphones sample, with the welcome card.</figcaption></figure>
+        <figure><img src="assets/img/app-start.jpg" alt="Tequila's start screen, with New project, Open project, Import model, recent projects and the three samples" loading="lazy" data-zoom><figcaption>The start screen. <strong>Help › Start screen</strong> brings it back.</figcaption></figure>
         <p>To bring in your own model:</p>
         <ol class="steps">
           <li><strong>Choose File › Import model…</strong> (<kbd>Ctrl</kbd>+<kbd>I</kbd>), press <strong>Import</strong> in the toolbar, or drop the file on the window. Tequila reads STEP, IGES, Rhino <code>.3dm</code>, Blender <code>.blend</code> (read by Blender, so it needs Blender installed), glTF and GLB, FBX, OBJ, STL, 3MF, PLY, USD (<code>.usda</code>, <code>.usdc</code> and <code>.usdz</code>), IFC, and the model from a KeyShot scene.</li>
@@ -109,26 +109,37 @@
           <li><strong>Frame it:</strong> <kbd>F</kbd> fits the selection in view, <kbd>Shift</kbd>+<kbd>F</kbd> everything.</li>
           <li><strong>Standard views:</strong> click an axis on the legend at the bottom left, or the centre dot for the isometric view. <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>1</kbd> to <kbd>7</kbd> do the same: front, back, left, right, top, bottom, isometric.</li>
         </ul>
-        <p>The four buttons at the top right of the viewport switch how it's drawn:</p>
+        <p>The buttons at the top right of the viewport switch how it's drawn:</p>
         <ul>
-          <li><strong>Wireframe:</strong> the triangles, for checking a mesh.</li>
-          <li><strong>Solid:</strong> plain grey, the fastest for arranging things.</li>
+          <li><strong>Wireframe:</strong> every edge of the model, the hidden ones faint, for checking a mesh.</li>
+          <li><strong>Solid:</strong> the parts' own colours under a plain light, the fastest for arranging things.</li>
           <li><strong>Material Preview:</strong> a quick guess at the materials and light.</li>
           <li><strong>Rendered:</strong> the real picture, path traced and getting cleaner as you watch. It's exactly what a render will look like.</li>
         </ul>
-        <p><kbd>Z</kbd> steps through them, and <kbd>D</kbd> jumps to Rendered and back. <kbd>P</kbd> pauses the Rendered view if you want the computer for something else.</p>
-        <figure class="tall"><img src="assets/img/learn-shortcuts.jpg" alt="The Shortcuts window: navigation, view, edit, panels and files" loading="lazy" data-zoom><figcaption><strong>Help › Navigation and shortcuts</strong>, or the <strong>?</strong> at the bottom of the tab rail.</figcaption></figure>
+        <p><kbd>Z</kbd> steps through them, and <kbd>D</kbd> jumps to Rendered and back. <kbd>Shift</kbd>+<kbd>P</kbd> pauses the Rendered view if you want the computer for something else, and <kbd>P</kbd> on its own saves a screenshot of the view.</p>
+        <p>The ones worth learning first:</p>
+        <table class="keys">
+          <tr><td>Left drag / middle drag / scroll</td><td>Orbit, pan, zoom</td></tr>
+          <tr><td><kbd>F</kbd> / <kbd>Shift</kbd> + <kbd>F</kbd></td><td>Frame the selection / everything</td></tr>
+          <tr><td><kbd>D</kbd></td><td>Rendered, and back</td></tr>
+          <tr><td><kbd>Space</kbd> / <kbd>M</kbd> / <kbd>Tab</kbd></td><td>Inspector / library / picture only</td></tr>
+          <tr><td><kbd>Ctrl</kbd> + <kbd>Z</kbd></td><td>Undo</td></tr>
+        </table>
+        <p>The rest are in <a href="learn.html#shortcuts">the full list</a>, and in Tequila under <strong>Help › Navigation and shortcuts</strong>.</p>
+        <div class="tip"><p><strong>Used to another program?</strong> <strong>Edit › Preferences… › Navigation</strong> gives the mouse the buttons of Blender, Maya, Cinema 4D, 3ds Max, SolidWorks, Rhino or Fusion 360.</p></div>
 
         <h2 id="select">4. Select parts</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe065;</i>Viewport · Scene tab</span></p>
         <ul>
           <li><strong>Click a part</strong> to select it. Click empty space, or press <kbd>Esc</kbd>, to select nothing.</li>
           <li><kbd>Shift</kbd>+click adds a part; <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click takes one away. <kbd>Ctrl</kbd>+<kbd>A</kbd> selects everything.</li>
+          <li><strong>Select with a box:</strong> hold <kbd>Shift</kbd> and drag, as in a CAD program. Drag to the right for a blue box that takes only the parts wholly inside it, or to the left for a green box that takes every part it touches. With <kbd>Ctrl</kbd> held as well, the box takes parts away.</li>
           <li><strong>Double-click</strong> selects the part's whole group; double-click again for the group it's in.</li>
           <li><strong>Right-click</strong> a part for a menu: select its group, select every part with the same material, hide, isolate, delete, and more.</li>
         </ul>
+        <figure><img src="assets/img/app-box-select.jpg" alt="The drone twice: a solid blue box over one motor, labelled Parts wholly inside, and a dashed green box over half of the drone, labelled Parts it touches" loading="lazy" data-zoom><figcaption>Dragged to the right, and dragged to the left.</figcaption></figure>
         <p>The <strong>Scene</strong> tab lists every part. Click a row to select it, the eye to hide it, the arrow to open a group. Its search box finds parts by name as you type.</p>
-        <figure><img src="assets/img/app-scene.jpg" alt="The Scene tab listing the headphones' parts" loading="lazy" data-zoom><figcaption>The Scene tab: search, Add, Group, the selection level, and the parts.</figcaption></figure>
+        <figure><img src="assets/img/app-scene.jpg" alt="The Scene tab listing an FPV drone's parts, with its top plate selected" loading="lazy" data-zoom><figcaption>The Scene tab: search, + Add, the buttons to duplicate, group and delete, what a click picks, and the parts.</figcaption></figure>
         <p>To get parts out of the way: <kbd>Ctrl</kbd>+<kbd>H</kbd> hides the selection, <kbd>/</kbd> isolates it (hides everything else) and <kbd>Alt</kbd>+<kbd>H</kbd> shows everything again.</p>
         <div class="tip"><p><strong>Tip.</strong> If a model came in as one piece but has separate bits in it, right-click it: <strong>Split into N parts</strong> makes each loose piece a part of its own, so each can have its own material.</p></div>
 
@@ -141,7 +152,8 @@
         </ol>
         <figure><img src="assets/img/app-library.jpg" alt="The material library beside the viewport" loading="lazy" data-zoom><figcaption>The library. A green dot on a ball means that material is already in the project.</figcaption></figure>
         <ul>
-          <li>Dropped on a part that's <em>selected</em>, a material dresses the whole selection. Dropped on a group, the whole group.</li>
+          <li>Dropped on a part that's <em>selected</em>, a material dresses the whole selection.</li>
+          <li>Hold <kbd>Shift</kbd> as you drop to dress the part's whole group, <kbd>Ctrl</kbd> for every part with the same material, or <kbd>Alt</kbd> for this part alone.</li>
           <li>Or select the parts first and <strong>double-click</strong> the ball.</li>
           <li>To dress parts like one you've already done, right-click it and choose <strong>Copy material</strong> (<kbd>Alt</kbd>+<kbd>C</kbd>), then select the others, right-click and choose <strong>Paste material</strong> (<kbd>Alt</kbd>+<kbd>V</kbd>). Its textures and labels come too.</li>
           <li>The shelves above the balls narrow the list: <strong>Mine</strong> (your own), <strong>Favorites</strong> (click a ball's star), <strong>Recent</strong>, and <strong>In project</strong>.</li>
@@ -165,13 +177,14 @@
         <p>Tequila lights the product with an <strong>environment</strong>: the world around it, which lights it and shows in its reflections. The built-in studio is a good start. The quickest way to something better is a studio preset:</p>
         <ol class="steps">
           <li><strong>Open the library</strong> and switch it from <strong>Materials</strong> to <strong>Studios</strong>.</li>
-          <li><strong>Pick a studio</strong> and press <strong>Apply</strong>. It brings its lighting, camera and look, scaled to your product. The one marked <strong>Suggested</strong> suits your product's size best.</li>
+          <li><strong>Pick a studio</strong> and press <strong>Apply</strong>. It brings its lighting, camera and look, scaled to your product. Hold the pointer over a studio to see its name.</li>
         </ol>
+        <figure><img src="assets/img/learn-library-studios.jpg" alt="The library switched to Studios, with the seven studios that come with Tequila" loading="lazy" data-zoom><figcaption>The seven studios that come with Tequila, on the library's Studios side.</figcaption></figure>
         <p>Or set the light yourself in the <strong>Environment</strong> tab:</p>
         <ul>
-          <li><strong>HDRI › Load…</strong> lights the scene with a photographed environment, an <code>.hdr</code> or <code>.exr</code> file. <strong>Use built-in</strong> goes back to the studio.</li>
+          <li><strong>Light from › Image › Choose…</strong> lights the scene with a photographed environment, an <code>.hdr</code> or <code>.exr</code> file. The <strong>×</strong> beside it goes back to the built-in studio.</li>
           <li><strong>Brightness</strong> makes it all brighter or darker.</li>
-          <li><strong>Transform › Rotation</strong> turns the environment round the product. This is how you move the highlights: turn it until they fall where you want.</li>
+          <li><strong>Turn and size › Rotation</strong> (click the heading to open it) turns the environment round the product. This is how you move the highlights: turn it until they fall where you want.</li>
           <li><strong>Background</strong> picks what shows behind the product: the <strong>Environment</strong> itself, a plain <strong>Color</strong>, or a <strong>Backplate</strong> picture.</li>
         </ul>
         <figure><img src="assets/img/app-environment.jpg" alt="The Environment tab with its map of the lights" loading="lazy" data-zoom><figcaption>The Environment tab. The map at the top is the whole environment flattened out; the lights on it can be dragged.</figcaption></figure>
@@ -179,25 +192,26 @@
 
         <h2 id="frame">8. Frame the shot</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe068;</i>Camera tab · View menu</span></p>
-        <p>The viewport <em>is</em> the camera: frame the product as you want the picture. The darker border is the <strong>render frame</strong>, the shape your picture will be, with its size beside it.</p>
+        <p>The viewport <em>is</em> the camera: frame the product as you want the picture. The darker border is the <strong>render frame</strong>, the shape your picture will be, with its size at the bottom right.</p>
         <ol class="steps">
-          <li><strong>Set the shape first.</strong> The frame follows the picture size you choose in the Render window (next lesson), so a square picture shows a square frame.</li>
+          <li><strong>Set the shape first.</strong> Click the size at the bottom right of the view and choose one: a square picture shows a square frame. It's the same size the Render window uses (next lesson).</li>
           <li><strong>Choose a focal length</strong> in the <strong>Camera</strong> tab. Product shots usually look best with a long lens, 70 to 135 mm: it flattens the product the way catalogue photos do. <kbd>Alt</kbd>+scroll changes it in the viewport.</li>
-          <li><strong>Keep the view.</strong> Orbiting moves the camera you're looking through. When a view is right, press <strong>Save current view as a camera</strong>, and click its name in the list to come back to it.</li>
+          <li><strong>Keep the view.</strong> Orbiting moves the camera you're looking through. When a view is right, press <strong>+ Save this view as a camera</strong>, and click its name in the list to come back to it.</li>
         </ol>
-        <figure><img src="assets/img/learn-camera.jpg" alt="The Camera tab: cameras, lens, focal length and depth of field" loading="lazy" data-zoom><figcaption>The Camera tab, with depth of field on.</figcaption></figure>
+        <figure><img src="assets/img/learn-camera.jpg" alt="The Camera tab: cameras, lens, focal length and depth of field" loading="lazy" data-zoom><figcaption>The Camera tab, with depth of field on: the near motor is sharp and the rest falls away.</figcaption></figure>
+        <div class="tip"><p><strong>Tip.</strong> <kbd>O</kbd> draws composition guides over the view, such as thirds and the golden section. They never show in the picture you render.</p></div>
 
         <h2 id="render">9. Render a picture</h2>
         <p class="lesson-meta"><span><i class="icon" aria-hidden="true">&#xe0f9;</i>Render button</span></p>
         <ol class="steps">
-          <li><strong>Press Render</strong>, the green button at the top right (<kbd>Ctrl</kbd>+<kbd>R</kbd>). The Render window opens.</li>
+          <li><strong>Press Render</strong>, the filled button at the top right (<kbd>Ctrl</kbd>+<kbd>R</kbd>). The Render window opens.</li>
           <li><strong>Pick a size</strong> under <strong>Image size</strong>: HD 1080p, 4K UHD, Square, Portrait 4:5, Story 9:16, a web banner, A4 at 300 DPI, or your own width and height.</li>
           <li><strong>Pick the quality</strong> under <strong>Quality</strong>. <strong>Draft</strong> is quick for checking, <strong>Good</strong> is the usual choice, and <strong>High</strong> and <strong>Final</strong> are for pictures that matter. Each takes longer.</li>
           <li><strong>Check where it saves.</strong> The line at the bottom says the folder and file name; <strong>File</strong> changes them and the format: PNG, JPEG, TIFF, EXR or PSD.</li>
-          <li><strong>Press Render.</strong> The picture appears as it finishes. You can close the window and keep working: renders carry on in the background and wait in a queue.</li>
+          <li><strong>Press Render.</strong> The picture appears as it finishes. You can close the window and keep working: renders carry on in the background. While one is rendering, the button says <strong>Add to queue</strong>.</li>
         </ol>
         <figure><img src="assets/img/learn-render-window.jpg" alt="The Render window mid-render: image size, quality and denoise on the left, the drone rendering on the right with zoom, fit, 1:1, pause and stop buttons under it" loading="lazy" data-zoom><figcaption>The Render window. Renders line up along the bottom.</figcaption></figure>
-        <p>The buttons under the picture help while it renders: <strong>−</strong> and <strong>+</strong> zoom (so does the wheel, about the pointer), <strong>Fit</strong> (the four corners) shows the whole picture, and <strong>1:1</strong> shows it at 100%, one pixel of the render to one pixel of the screen. <strong>Pause</strong> holds the render and the queue behind it, and nothing is lost. <strong>Stop</strong> ends it and saves the picture as it is.</p>
+        <p>The buttons under the picture help while it renders: the two magnifiers zoom (so does the wheel, about the pointer), <strong>Fit</strong> (the four corners) shows the whole picture, and <strong>1:1</strong> shows it at 100%, one pixel of the render to one pixel of the screen. <strong>Pause</strong> holds the render and the queue behind it, and nothing is lost. <strong>Stop</strong> ends it and saves the picture as it is.</p>
         <div class="tip"><p><strong>Good to know.</strong> A render never overwrites a file. If the name is taken, it adds <code>_2</code>, and the line at the bottom already shows the name it will use.</p></div>
 
         <h2 id="save">10. Save, and come back later</h2>
