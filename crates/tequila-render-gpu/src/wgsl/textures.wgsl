@@ -649,7 +649,9 @@ fn tex_label_ink(settings: u32, pyramid: u32, scale_offset: vec4<f32>, turn: vec
     let planes = projection > 3u;
     var weights = vec3<f32>(1.0, 0.0, 0.0);
     if (planes) {
-        weights = pow(abs(pt.normal), vec3<f32>(sharpness));
+        // One at a time: the kernel with its own maths has a power of one number.
+        let along = abs(pt.normal);
+        weights = vec3<f32>(pow(along.x, sharpness), pow(along.y, sharpness), pow(along.z, sharpness));
         weights = weights / max(weights.x + weights.y + weights.z, 1e-12);
     }
     var ink = 0.0;
