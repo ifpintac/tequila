@@ -319,6 +319,11 @@ impl KeptPixels {
         }
     }
 
+    /// The bytes they take on the card.
+    pub fn bytes(&self) -> u64 {
+        self.held.as_ref().map_or(0, |held| held.pixels.size())
+    }
+
     /// The samples each pixel holds on the card, where it holds the
     /// framebuffer's sums.
     pub fn samples(&self) -> Option<u32> {
@@ -615,6 +620,12 @@ struct Settled {
 /// The frame's 8 x 8 blocks, for `settle.wgsl`'s `list`.
 fn blocks(width: usize, height: usize) -> usize {
     width.div_ceil(8) * height.div_ceil(8)
+}
+
+/// The bytes a `width` by `height` frame's sums and lists take on the card
+/// (`GpuRenderer::render_pass_kept`).
+pub(crate) fn frame_bytes(width: usize, height: usize) -> u64 {
+    (width * height * std::mem::size_of::<PixelSums>()) as u64 + list_bytes(width, height)
 }
 
 /// The bytes `settle.wgsl`'s `list` takes for a `width` by `height` frame:
@@ -1656,6 +1667,12 @@ impl GpuRenderer {
         features == self.features || self.gpu.kept.kernel(features).is_some() || (self.pipeline_now().is_some() && self.kernel_now().contains(features))
     }
 
+    /// The bytes of the card's memory the scene holds there: its shapes and
+    /// their structures, its sky and its pictures.
+    pub fn held(&self) -> u64 {
+        self.scene.shapes.bytes() + self.environment.bytes() + self.pictures.texels.size() + self.pictures.header.size()
+    }
+
     /// What the renderer of an edited scene takes over.
     fn gives_up(self) -> Before {
         Before {
@@ -2030,7 +2047,9 @@ impl GpuRenderer {
         let device = &self.gpu.device;
         let stride = 4 + self.lane_words.0 + self.lane_words.1;
         let per_lane = stride as u64 * 4;
-        let most = LANE_BUDGET.min(device.limits().max_storage_buffer_binding_size as u64).min(device.limits().max_buffer_size) - 128;
+        // On a card with little left, fewer lanes and more turns.
+        let budget = crate::memory::free(&self.gpu).map_or(LANE_BUDGET, |free| (free / 2).clamp(crate::memory::FEWEST_LANES, LANE_BUDGET));
+        let most = budget.min(device.limits().max_storage_buffer_binding_size as u64).min(device.limits().max_buffer_size) - 128;
         let capacity = (pixels as u64).min(most / per_lane).max(1) as u32;
         let mut kept = self.lane_buffers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(buffers) = kept.as_ref() {

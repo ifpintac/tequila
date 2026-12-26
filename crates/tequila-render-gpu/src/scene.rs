@@ -231,12 +231,15 @@ pub struct Shapes {
     /// its vertices.
     made_of: Vec<Weak<Mesh>>,
     measures: bool,
+    /// What their structures take on the card.
+    structure_bytes: u64,
 }
 
 /// The meshes whose structures are made and still to be built, by index, and
-/// their sizes: built with the instances ([`GpuScene::place`]).
+/// their sizes and what building each takes beside it: built with the
+/// instances ([`GpuScene::place`]).
 #[derive(Default)]
-pub struct Unbuilt(Vec<(usize, wgpu::BlasTriangleGeometrySizeDescriptor)>);
+pub struct Unbuilt(Vec<(usize, wgpu::BlasTriangleGeometrySizeDescriptor, u64)>);
 
 /// A snapshot uploaded.
 pub struct GpuScene {
@@ -269,7 +272,30 @@ fn reads_measures(scene: &SceneSnapshot) -> bool {
     scene.programs.iter().flatten().any(|p| crate::program::reads_attributes(p))
 }
 
+/// The bytes [`Shapes::upload`] makes of `scene`'s meshes, their structures
+/// aside.
+pub fn shape_bytes(scene: &SceneSnapshot) -> u64 {
+    let measures = reads_measures(scene);
+    let whole = |len: usize, positions: usize| if len == positions { len } else { 0 };
+    scene
+        .meshes
+        .iter()
+        .map(|m| {
+            let vertices = m.positions.len();
+            let measured = measures && [m.curvature.len(), m.occlusion.len(), m.closeness.len(), m.colors.len()].iter().any(|&len| len == vertices);
+            let floats = 6 * vertices + 2 * whole(m.uvs.len(), vertices) + 4 * whole(m.tangents.len(), vertices) + if measured { 8 * vertices } else { 0 };
+            ((floats + m.indices.len()) * 4 + std::mem::size_of::<GpuMesh>()) as u64
+        })
+        .sum()
+}
+
 impl Shapes {
+    /// The bytes they take on the card, their structures' with them.
+    pub fn bytes(&self) -> u64 {
+        let buffers = [&self.positions, &self.normals, &self.indices, &self.meshes, &self.uvs, &self.tangents, &self.attributes];
+        buffers.iter().map(|b| b.size()).sum::<u64>() + self.structure_bytes
+    }
+
     /// Whether these are `scene`'s meshes, every one, with all its programs
     /// read of them.
     pub fn hold(&self, scene: &SceneSnapshot) -> bool {
@@ -408,6 +434,8 @@ impl Shapes {
                 flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
             })
             .collect();
+        let counts: Vec<(u32, u32)> = scene.meshes.iter().map(|m| (m.positions.len() as u32, m.indices.len() as u32)).collect();
+        let (structures, _) = crate::memory::structures(device, &counts, 0);
         let mut unbuilt = Unbuilt::default();
         let blases: Vec<Option<wgpu::Blas>> = scene
             .meshes
@@ -419,7 +447,7 @@ impl Shapes {
                     if let Some((_, blas)) = built.get(&Arc::as_ptr(mesh)) {
                         return blas.clone();
                     }
-                    unbuilt.0.push((i, size.clone()));
+                    unbuilt.0.push((i, size.clone(), structures[i].beside));
                     device.create_blas(
                         &wgpu::CreateBlasDescriptor {
                             label: None,
@@ -443,6 +471,7 @@ impl Shapes {
             mesh_records,
             made_of: scene.meshes.iter().map(Arc::downgrade).collect(),
             measures,
+            structure_bytes: structures.iter().map(|s| s.structure).sum(),
         };
         (shapes, unbuilt)
     }
@@ -551,28 +580,41 @@ impl GpuScene {
             };
             tlas[slot] = Some(wgpu::TlasInstance::new(blas, transform, slot as u32, MASK_SURFACE | shadow));
         }
-        let entries: Vec<wgpu::BlasBuildEntry> = unbuilt
-            .0
-            .iter()
-            .map(|(i, size)| (*i, size))
-            .map(|(i, size)| wgpu::BlasBuildEntry {
-                blas: shapes.blases[i].as_ref().expect("made above"),
+        // Built in turns where building them all at once would take much of
+        // the card beside them: each turn's memory is given back before the
+        // next asks for its own. The scene's over them goes with the last.
+        let mut turns: Vec<Vec<wgpu::BlasBuildEntry>> = vec![Vec::new()];
+        let mut beside = 0;
+        for (i, size, takes) in &unbuilt.0 {
+            if beside > 0 && beside + takes > crate::memory::BUILT_AT_ONCE.load(std::sync::atomic::Ordering::Acquire) {
+                turns.push(Vec::new());
+                beside = 0;
+            }
+            beside += takes;
+            turns.last_mut().expect("one at least").push(wgpu::BlasBuildEntry {
+                blas: shapes.blases[*i].as_ref().expect("made above"),
                 geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
                     size,
                     vertex_buffer: &shapes.positions,
-                    first_vertex: shapes.mesh_records[i].base_vertex,
+                    first_vertex: shapes.mesh_records[*i].base_vertex,
                     vertex_stride: 12,
                     index_buffer: Some(&shapes.indices),
-                    first_index: Some(shapes.mesh_records[i].first_index),
+                    first_index: Some(shapes.mesh_records[*i].first_index),
                     transform_buffer: None,
                     transform_buffer_offset: None,
                 }]),
-            })
-            .collect();
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("build") });
-        encoder.build_acceleration_structures(entries.iter(), std::iter::once(&tlas));
-        queue.submit(Some(encoder.finish()));
-        drop(entries);
+            });
+        }
+        let last = turns.len() - 1;
+        for (turn, entries) in turns.iter().enumerate() {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("build") });
+            encoder.build_acceleration_structures(entries.iter(), (turn == last).then_some(&tlas));
+            queue.submit(Some(encoder.finish()));
+            if turn != last {
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+        }
+        drop(turns);
         GpuScene { shapes, instances, catchers, tlas, instance_records, catcher_records }
     }
 }

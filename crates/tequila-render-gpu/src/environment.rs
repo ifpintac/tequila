@@ -92,6 +92,14 @@ impl Images {
     }
 }
 
+/// The bytes [`GpuEnvironment::upload`] makes of `environment`'s tables.
+pub fn table_bytes(environment: &Environment) -> u64 {
+    let t = environment.tables();
+    let floats = t.luminance.len() + t.conditional_cdf.len() + t.power.len() + t.rows.len() + t.choice.len() + t.marginal_cdf.len() + t.upward_cdf.len();
+    let words = t.tile_of_column.len() + t.tile_of_row.len() + t.row_start.len();
+    ((floats + words).max(1) * 4) as u64
+}
+
 fn rows(m: &tequila_core::math::Mat4) -> [[f32; 4]; 3] {
     [m.m[0], m.m[1], m.m[2]]
 }
@@ -112,6 +120,11 @@ fn texels(image: &Image) -> Vec<[f32; 4]> {
 }
 
 impl GpuEnvironment {
+    /// The bytes it takes on the card.
+    pub fn bytes(&self) -> u64 {
+        self.image.size() + self.camera_image.size() + self.words.size()
+    }
+
     /// Whether these are `environment`'s images and tables, and
     /// `background`'s: all that is left to change is how it is turned, how
     /// bright it is and its dome.

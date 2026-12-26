@@ -812,8 +812,10 @@ fn the_variant_kept() {
 
 /// What an edit costs before its first picture (`docs/07` R4.3): the scene
 /// after a material's colour changed, and after a part moved, made anew by
-/// the application's caches, set up on the card and drawn at one sample, by
-/// parts; `TEQUILA_ROUNDS` (3) of each.
+/// the application's caches, set up on the card from nothing and drawn at one
+/// sample, by parts; and taken up by the renderer the scene had
+/// (`GpuRenderer::edited`) and drawn, as the view does it. `TEQUILA_ROUNDS`
+/// (3) of each.
 #[test]
 #[ignore]
 fn what_an_edit_costs() {
@@ -827,7 +829,7 @@ fn what_an_edit_costs() {
     renderer.wait_for_aside();
     let mut framebuffer = Framebuffer::new(WIDTH, HEIGHT);
     renderer.render_pass(&mut framebuffer, &settings, 4);
-    drop(renderer);
+    let mut live = Some(renderer);
     let triangles: usize = scene.meshes.iter().map(|m| m.indices.len() / 3).sum();
     let edges = scene.meshes.len();
     eprintln!("{label}: {} parts, {edges} meshes, {triangles} triangles", scene.instances.len());
@@ -858,6 +860,14 @@ fn what_an_edit_costs() {
                 gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap_or_else(|e| panic!("{what}: {e}"));
             };
             let t = std::time::Instant::now();
+            let renderer = live.take().expect("there throughout").edited(&scene, &cache);
+            let taken_up = ms(t);
+            let renderer = renderer.unwrap_or_else(|_| panic!("{edit} was not taken up"));
+            let t = std::time::Instant::now();
+            renderer.render_pass(&mut framebuffer, &settings, 1);
+            let drawn = ms(t);
+            live = Some(renderer);
+            let t = std::time::Instant::now();
             drop(tequila_render_gpu::scene::GpuScene::upload(&gpu.device, &gpu.queue, &scene));
             done("shapes");
             let shapes = ms(t);
@@ -874,7 +884,7 @@ fn what_an_edit_costs() {
             let t = std::time::Instant::now();
             renderer.render_pass(&mut framebuffer, &settings, 1);
             eprintln!(
-                "  {edit}: the scene {made:.1} ms (shapes shared {shared}, sky {sky}); set up {set_up:.1} ms, of which about: shapes {shapes:.1}, environment {environment:.1}, pictures read {pictures:.1}, kernel {:.1}; the first pass {:.1} ms",
+                "  {edit}: the scene {made:.1} ms (shapes shared {shared}, sky {sky}); taken up in {taken_up:.1} ms, the first pass {drawn:.1}; from nothing, set up {set_up:.1} ms, of which about: shapes {shapes:.1}, environment {environment:.1}, pictures read {pictures:.1}, kernel {:.1}; the first pass {:.1} ms",
                 renderer.kernel_seconds * 1000.0,
                 ms(t)
             );

@@ -14,6 +14,7 @@ use tequila_render_core::devices::{Choice, PROCESSOR};
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_cpu::RenderContext;
+use tequila_render_gpu::memory;
 use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, KeptPixels};
 use tequila_render_gpu::variants::KernelCache;
 use tequila_render_gpu::{GpuDevice, Needs};
@@ -114,14 +115,26 @@ impl CardPass {
     /// `scene` set up on the card for a `width` by `height` render from
     /// `context` on the card `choice` takes, or why the processor renders it
     /// instead: no card it can use, one the person chose that is not here,
-    /// or a picture the card would make otherwise than the processor (each
-    /// way, `name` naming the materials).
-    pub fn start(scene: &SceneSnapshot, context: &RenderContext, (width, height): (usize, usize), choice: &Choice, name: &dyn Fn(usize) -> String) -> Result<CardPass, String> {
+    /// a picture the card would make otherwise than the processor (each
+    /// way, `name` naming the materials), or one its memory has no room for
+    /// (`docs/07` R4.5).
+    pub fn start(scene: &SceneSnapshot, context: &RenderContext, size: (usize, usize), choice: &Choice, name: &dyn Fn(usize) -> String) -> Result<CardPass, String> {
+        CardPass::start_with(scene, context, size, choice, name, &memory::free)
+    }
+
+    /// [`CardPass::start`] on a card with `free` of its memory free, where
+    /// that is known.
+    fn start_with(scene: &SceneSnapshot, context: &RenderContext, (width, height): (usize, usize), choice: &Choice, name: &dyn Fn(usize) -> String, free: &dyn Fn(&GpuDevice) -> Option<u64>) -> Result<CardPass, String> {
         let wanted = card_for(choice)?;
         let gpu = device(wanted)?;
         let differences = tequila_render_gpu::differences::differences(scene, &context.camera, &context.config, &gpu.device.limits(), width, height);
         if !differences.is_empty() {
             return Err(said(&differences, name));
+        }
+        // What was let go of for this render given back before it is asked.
+        gpu.wait();
+        if let Some(short) = free(&gpu).and_then(|free| memory::no_room(&gpu, scene, width, height, free)) {
+            return Err(short.why);
         }
         let card = gpu.info.name.trim().to_string();
         let cache = KernelCache::new(kernels(), &gpu.info);
@@ -232,25 +245,67 @@ pub struct CardView {
     ready_on: Option<(Choice, KernelCache)>,
     /// The scene being set up, since when, and the thread setting it up.
     preparing: Option<Preparing>,
-    /// The scene the card does not draw, and why.
-    refused: Option<(Weak<SceneSnapshot>, String)>,
+    /// The scene the card does not draw, why, and what it waits for where
+    /// the card would once it has room.
+    refused: Option<(Weak<SceneSnapshot>, String, Option<Room>)>,
     /// The card, by name, once one is open.
     card: String,
-    /// The samples a still view's next call draws: as many as the card
-    /// makes in about [`VIEW_CALL_SECONDS`], as the calls so far timed it.
-    batch: u32,
+    /// The samples of a pixel the card makes in about [`VIEW_CALL_SECONDS`],
+    /// all the frame's pixels together, as the calls so far timed it: what a
+    /// still view's next call draws. By the pixel, since the view goes up
+    /// through its sizes: counted in samples of the frame, the pace of a
+    /// quarter of the size had the first calls of the whole take 0.4 s, and
+    /// an edit waited for them.
+    pace: f64,
     /// The view's pixels' sums, kept on the card between calls (`docs/07`
     /// R4.6).
     kept: KeptPixels,
     /// The card has been got ready once ([`CardView::get_ahead`]).
     ahead: bool,
+    /// The most pixels a frame of the ready scene has been found room for.
+    room_for: usize,
+}
+
+/// Memory a scene waits for on a card that had none for it: other programs
+/// come and go, and the card draws the view once they have.
+struct Room {
+    gpu: GpuDevice,
+    needs: u64,
+    looked: Instant,
+}
+
+/// How often a view waiting for room on its card looks again.
+const ROOM_AGAIN: Duration = Duration::from_secs(2);
+
+/// What is free of the view's card, where that is known.
+fn view_free(gpu: &GpuDevice) -> Option<u64> {
+    #[cfg(test)]
+    {
+        let pretended = VIEW_FREE.load(std::sync::atomic::Ordering::Acquire);
+        if pretended != u64::MAX {
+            return Some(pretended);
+        }
+    }
+    memory::free(gpu)
+}
+
+/// Why the card's thread did not set a scene up.
+struct NotReady {
+    why: String,
+    room: Option<Room>,
+}
+
+impl From<String> for NotReady {
+    fn from(why: String) -> NotReady {
+        NotReady { why, room: None }
+    }
 }
 
 struct Preparing {
     scene: Weak<SceneSnapshot>,
     devices: Choice,
     since: Instant,
-    thread: std::thread::JoinHandle<Result<(GpuRenderer, String, KernelCache), String>>,
+    thread: std::thread::JoinHandle<Result<(GpuRenderer, String, KernelCache), NotReady>>,
 }
 
 /// Who draws a frame of the view.
@@ -279,7 +334,7 @@ fn same(kept: &Weak<SceneSnapshot>, scene: &Arc<SceneSnapshot>) -> bool {
 
 impl CardView {
     pub fn new() -> CardView {
-        CardView { ready: None, ready_on: None, preparing: None, refused: None, card: String::new(), batch: 1, kept: KeptPixels::new(), ahead: false }
+        CardView { ready: None, ready_on: None, preparing: None, refused: None, card: String::new(), pace: 0.0, kept: KeptPixels::new(), ahead: false, room_for: 0 }
     }
 
     /// The card drawing the view, by name, while it does.
@@ -344,14 +399,31 @@ impl CardView {
     /// card `devices` chooses (Preferences › Rendering's view devices)
     /// getting ready for it if it is not yet.
     pub fn state(&mut self, scene: &Arc<SceneSnapshot>, context: &RenderContext, (width, height): (usize, usize), devices: &Choice) -> ViewCard {
-        if let Some((kept, why)) = &self.refused {
+        if let Some((kept, why, room)) = &mut self.refused {
             if same(kept, scene) {
-                return ViewCard::Refused(why.clone());
+                let room_now = room.as_mut().is_some_and(|room| {
+                    room.looked.elapsed() >= ROOM_AGAIN && {
+                        room.looked = Instant::now();
+                        view_free(&room.gpu).is_none_or(|free| free >= room.needs)
+                    }
+                });
+                if !room_now {
+                    return ViewCard::Refused(why.clone());
+                }
             }
             self.refused = None;
         }
         if let Some((kept, renderer)) = &self.ready {
             if same(kept, scene) {
+                // A frame larger than any there was room for: the view's
+                // sums at 3840 x 2160 are 660 MB.
+                if width * height > self.room_for {
+                    let needs = memory::frame(width, height) + memory::LEFT_FREE;
+                    if let Some(free) = view_free(&renderer.gpu).map(|free| free + self.kept.bytes()).filter(|&free| free < needs) {
+                        return ViewCard::Refused(memory::said(needs, free));
+                    }
+                    self.room_for = width * height;
+                }
                 let found = tequila_render_gpu::differences::of_frame(renderer, &context.camera, &context.config, width, height);
                 return match found.is_empty() {
                     true => ViewCard::Draws,
@@ -365,7 +437,7 @@ impl CardView {
             }
             let preparing = self.preparing.take().expect("looked at above");
             let ours = same(&preparing.scene, scene);
-            match preparing.thread.join().unwrap_or_else(|why| Err(failure("setting the scene up", why))) {
+            match preparing.thread.join().unwrap_or_else(|why| Err(failure("setting the scene up", why).into())) {
                 // This scene's, or one since replaced, which this is an edit
                 // of: a scene changed again and again, as a colour dragged
                 // is, would else be set up from nothing each time the last
@@ -374,14 +446,15 @@ impl CardView {
                     self.ahead = true;
                     self.ready = Some((preparing.scene, renderer));
                     self.ready_on = Some((preparing.devices, cache));
+                    self.room_for = 0;
                     self.card = card;
                     if ours {
                         return self.state(scene, context, (width, height), devices);
                     }
                 }
-                Err(why) if ours => {
+                Err(NotReady { why, room }) if ours => {
                     self.ahead = true;
-                    self.refused = Some((preparing.scene, why.clone()));
+                    self.refused = Some((preparing.scene, why.clone(), room));
                     return ViewCard::Refused(why);
                 }
                 Err(_) => {}
@@ -405,7 +478,7 @@ impl CardView {
                     Err(why) => {
                         let why = failure("taking the edit up", why);
                         self.kept = KeptPixels::new();
-                        self.refused = Some((Arc::downgrade(scene), why.clone()));
+                        self.refused = Some((Arc::downgrade(scene), why.clone(), None));
                         return ViewCard::Refused(why);
                     }
                 }
@@ -417,6 +490,8 @@ impl CardView {
         };
         let (scene, context, devices) = (scene.clone(), context.clone(), devices.clone());
         let (weak, chosen) = (Arc::downgrade(&scene), devices.clone());
+        // The view's sums stay where they are for the next scene.
+        let kept = self.kept.bytes();
         let thread = std::thread::Builder::new()
             .name("tequila-card-view".into())
             .spawn(move || {
@@ -440,7 +515,15 @@ impl CardView {
                 let opened = begun.elapsed().as_secs_f64();
                 let found = tequila_render_gpu::differences::differences(&scene, &context.camera, &context.config, &gpu.device.limits(), width, height);
                 if !found.is_empty() {
-                    return Err(said(&found, &|_| "a material".to_string()));
+                    return Err(said(&found, &|_| "a material".to_string()).into());
+                }
+                // Room for the scene, in what is free and what the scene
+                // before it holds; else the processor's until there is.
+                let there = before.as_ref().filter(|before| before.gpu.device == gpu.device).map_or(0, |before| before.held()) + kept;
+                gpu.wait();
+                if let Some(short) = view_free(&gpu).and_then(|free| memory::no_room(&gpu, &scene, width, height, free + there)) {
+                    drop(before);
+                    return Err(NotReady { why: short.why, room: Some(Room { gpu, needs: short.needs, looked: Instant::now() }) });
                 }
                 let card = gpu.info.name.trim().to_string();
                 let cache = KernelCache::new(kernels(), &gpu.info);
@@ -472,13 +555,16 @@ impl CardView {
         ViewCard::Preparing(Duration::ZERO)
     }
 
-    /// How many samples the view's next call draws, its pixels holding
-    /// `held`, at most `most`: one while the view moves and for a size's
+    /// How many samples the next call of a view of `pixels` draws, each
+    /// holding `held`, at most `most`: one while the view moves and for a size's
     /// first few, as the processor draws them, so the first picture comes
     /// after one; then as many as the card makes in about
     /// [`VIEW_CALL_SECONDS`].
-    pub fn next_samples(&self, held: u32, moving: bool, most: u32) -> u32 {
-        if moving || held < 4 { 1 } else { self.batch.min(most).max(1) }
+    pub fn next_samples(&self, pixels: usize, held: u32, moving: bool, most: u32) -> u32 {
+        if moving || held < 4 {
+            return 1;
+        }
+        ((self.pace / pixels.max(1) as f64) as u32).clamp(1, VIEW_CALL_SAMPLES).min(most.max(1))
     }
 
     /// `samples` more samples into every pixel of the view, for `scene` from
@@ -519,7 +605,7 @@ impl CardView {
         });
         if let Err(why) = done {
             let why = failure("drawing the view", why);
-            self.refused = Some((kept_scene.clone(), why.clone()));
+            self.refused = Some((kept_scene.clone(), why.clone(), None));
             self.ready = None;
             self.kept = KeptPixels::new();
             return Err(why);
@@ -528,9 +614,8 @@ impl CardView {
         // Paced by the calls that bring nothing back, which take the time
         // their samples take.
         if !read_back && samples > 0 {
-            let seconds = begun.elapsed().as_secs_f64();
-            let wanted = (samples as f64 * VIEW_CALL_SECONDS / seconds.max(1e-4)) as u32;
-            self.batch = wanted.clamp((self.batch / 2).max(1), self.batch * 2).clamp(1, VIEW_CALL_SAMPLES);
+            let pixels = framebuffer.width * framebuffer.height;
+            self.pace = paced(pixels, samples, begun.elapsed().as_secs_f64());
         }
         Ok(())
     }
@@ -551,6 +636,11 @@ pub static VIEW_SETUP_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::A
 #[cfg(test)]
 pub static VIEW_GOT_AHEAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// A test's: how much of the view's card is free, whatever is; none at
+/// `u64::MAX`.
+#[cfg(test)]
+pub static VIEW_FREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// A test's: how many edits the card took up at once, the view never
 /// waiting on it.
 #[cfg(test)]
@@ -559,6 +649,15 @@ pub static VIEW_EDITED: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 /// A test's: the view's next call to the card fails as a lost card does.
 #[cfg(test)]
 pub static VIEW_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The pace a call of `samples` for each of `pixels` that took `seconds`
+/// tells: the samples of a pixel made in [`VIEW_CALL_SECONDS`], at most
+/// twice what the call drew and at least half of it, so one odd call does
+/// not set it.
+fn paced(pixels: usize, samples: u32, seconds: f64) -> f64 {
+    let drew = pixels as f64 * samples as f64;
+    (drew * VIEW_CALL_SECONDS / seconds.max(1e-4)).clamp(drew / 2.0, drew * 2.0)
+}
 
 /// Why the processor makes a picture the card would make otherwise, each
 /// way said, `name` naming the materials.
@@ -581,5 +680,62 @@ fn failure(doing: &str, why: Box<dyn std::any::Any + Send>) -> String {
         .map(|s| s.to_string())
         .or_else(|| why.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "no reason given".to_string());
+    // Taken by something else since it was asked for (`memory::no_room`).
+    let lowered = said.to_ascii_lowercase();
+    if lowered.contains("out of memory") || lowered.contains("not enough memory") {
+        return format!("the graphics card ran out of memory {doing}");
+    }
     format!("the graphics card failed {doing}: {said}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A final render the card's memory has no room for is not started on
+    /// it, and the reason is what the render says; with room, it is.
+    #[test]
+    fn a_render_the_card_has_no_room_for_is_not_started() {
+        if let Err(why) = card_here() {
+            if std::env::var("TEQUILA_REQUIRE_RAY_QUERIES").is_ok_and(|v| v == "1") {
+                panic!("TEQUILA_REQUIRE_RAY_QUERIES is set and {why}");
+            }
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let scene = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.2);
+        let context = RenderContext { config: tequila_render_core::settings::IntegratorConfig::product(), ..Default::default() };
+        let with = |free: Option<u64>| CardPass::start_with(&scene, &context, (3840, 2160), &Choice::default(), &|_| "a material".to_string(), &|_| free).map(|_| ());
+        assert_eq!(with(Some(1 << 40)), Ok(()));
+        assert_eq!(with(None), Ok(()), "a card that does not say what is free is tried");
+        let why = with(Some(512 << 20)).expect_err("half a gigabyte for a picture that needs more");
+        assert!(why.contains("graphics card's memory, and 0.5 GB is free"), "{why}");
+    }
+
+    /// A view's call takes about as long at every size it goes up through:
+    /// the pace of a small one, 16 samples in 40 ms, is a sample a call at
+    /// 16 times the pixels, not 16.
+    #[test]
+    fn a_views_calls_keep_their_time_as_it_grows() {
+        let (small, whole) = (480 * 270, 1920 * 1080);
+        let mut view = CardView::new();
+        assert_eq!(view.next_samples(small, 8, false, 100), 1, "nothing timed yet");
+        view.pace = paced(small, 16, VIEW_CALL_SECONDS);
+        assert_eq!(view.next_samples(small, 8, false, 100), 16);
+        assert_eq!(view.next_samples(small, 8, false, 5), 5);
+        assert_eq!(view.next_samples(small, 8, true, 100), 1);
+        assert_eq!(view.next_samples(small, 2, false, 100), 1);
+        assert_eq!(view.next_samples(whole, 8, false, 100), 1);
+        assert_eq!(paced(small, 4, 1e-9), 8.0 * small as f64, "twice at the most");
+        assert_eq!(paced(small, 4, 10.0), 2.0 * small as f64, "half at the least");
+    }
+
+    /// Memory that runs out all the same is said in words.
+    #[test]
+    fn a_card_out_of_memory_says_so() {
+        for said in ["wgpu error: Out of Memory", "Error in create_buffer: Not enough memory left."] {
+            assert_eq!(failure("setting the scene up", Box::new(said.to_string())), "the graphics card ran out of memory setting the scene up");
+        }
+        assert_eq!(failure("drawing", Box::new("lost".to_string())), "the graphics card failed drawing: lost");
+    }
 }

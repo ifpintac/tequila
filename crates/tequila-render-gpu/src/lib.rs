@@ -54,6 +54,7 @@ pub mod harness;
 pub mod lanes;
 pub mod lights;
 pub mod material;
+pub mod memory;
 pub mod program;
 pub mod scene;
 pub mod shader;

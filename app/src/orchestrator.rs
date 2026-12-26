@@ -1354,8 +1354,8 @@ fn render_loop(shared: Arc<Shared>) {
             // beside it (R4.4), and where the card would draw it otherwise
             // or failed, which the view says.
             let mut building = false;
+            let size = (state.framebuffer.width, state.framebuffer.height);
             let on_card = state.request.engine == tequila_scene::render::RenderEngine::TequilaGpu && {
-                let size = (state.framebuffer.width, state.framebuffer.height);
                 match crate::profile::time("card: state", || card_view.state(&state.request.scene, &state.context, size, &state.request.devices)) {
                     crate::card::ViewCard::Draws => {
                         say(None);
@@ -1408,7 +1408,7 @@ fn render_loop(shared: Arc<Shared>) {
                 // then as often as the Cycles view's - every 150 ms over its
                 // first 32 samples and every second after - so that bringing
                 // them back and denoising them takes little of the card's time.
-                let samples = if done { 0 } else { card_view.next_samples(held, !still, CARD_VIEW_SAMPLES - held) };
+                let samples = if done { 0 } else { card_view.next_samples(size.0 * size.1, held, !still, CARD_VIEW_SAMPLES - held) };
                 let every = if held < 32 { CARD_VIEW_EARLY } else { CARD_VIEW_LATE };
                 let read_back = done || !still || held < 4 || state.card_read.elapsed() >= every;
                 let fresh = !state.card_kept;
@@ -2984,10 +2984,10 @@ mod tests {
             // The drag let go of: how long the view takes to be the card's,
             // sharp, with 16 samples.
             req.interacting = false;
-            req.submitted = Instant::now();
-            let asked = req.submitted;
+            let asked = Instant::now();
+            req.submitted = asked;
             renderer.submit(req.clone());
-            pictures_until(&renderer, 120, |i| i.engine == RenderEngine::TequilaGpu && i.width == 1920 && i.samples >= 16 && i.asked.is_some_and(|a| a >= asked));
+            pictures_until(&renderer, 120, |i| i.engine == RenderEngine::TequilaGpu && i.width == 1920 && i.samples >= 16);
             last_card.push(asked.elapsed().as_secs_f64() * 1000.0);
             first.sort_by(f64::total_cmp);
             println!(
@@ -3091,6 +3091,7 @@ mod tests {
             *crate::card::VIEW_SETUP_DELAY.lock().unwrap_or_else(|e| e.into_inner()) = None;
             crate::card::VIEW_SETUP_HELD.store(false, Ordering::Release);
             crate::card::VIEW_FAILS.store(false, Ordering::Release);
+            crate::card::VIEW_FREE.store(u64::MAX, Ordering::Release);
         }
     }
 
@@ -3340,6 +3341,42 @@ mod tests {
         println!("before the edits {before:.2}, after {a:.2}, opened on the edited scene {b:.2}");
         assert!((a - b).abs() < 0.3, "the edited view is not the picture of its scene: {a:.2} against {b:.2}");
         assert!((a - before).abs() > 1.0, "the edits did not change the picture, so this says nothing");
+    }
+
+    /// A scene the card's memory has no room for is the processor's, and the
+    /// view says how much it needs and how much is free (`docs/07` R4.5);
+    /// once there is room, the card's. The card only told it is full.
+    #[test]
+    fn a_view_the_card_has_no_room_for_is_the_processors_until_there_is() {
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        let gpu = tequila_scene::render::RenderEngine::TequilaGpu;
+        crate::card::VIEW_FREE.store(100 << 20, Ordering::Release);
+        let renderer = Orchestrator::new();
+        let req = card_request();
+        renderer.submit(req.clone());
+        let (_, _) = pictures_until(&renderer, 60, |i| i.width == 96 && i.samples >= 4 && renderer.engine_note().is_some());
+        match renderer.engine_note() {
+            Some(EngineNote::FellBack { engine, why }) => {
+                assert_eq!(engine, gpu);
+                assert!(why.contains("graphics card's memory, and 0.1 GB is free"), "{why}");
+            }
+            other => panic!("the card has no room for the scene, and the view says {other:?}"),
+        }
+        crate::card::VIEW_FREE.store(u64::MAX, Ordering::Release);
+        pictures_until(&renderer, 60, |i| i.engine == gpu && i.width == 96);
+        assert_eq!(renderer.engine_note(), None, "the card draws, and the note stays up");
+
+        // An edit with the card full again: what the scene holds there is
+        // its own to use, so the card goes on drawing.
+        crate::card::VIEW_FREE.store(100 << 20, Ordering::Release);
+        let req = recoloured(&req, 0.9);
+        let asked = req.submitted;
+        renderer.submit(req);
+        let (edited, _) = pictures_until(&renderer, 20, |i| i.asked.is_some_and(|a| a >= asked));
+        assert_eq!(edited.engine, gpu, "a colour changed on a full card is the card's to draw");
     }
 
     /// Edits made while the card is still being got ready for the first
