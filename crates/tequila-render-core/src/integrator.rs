@@ -296,7 +296,12 @@ fn enclosing_media(intersector: &dyn Intersector, ray: &Ray) -> MediumStack {
 
     for (instance, material, n) in &counts[..used] {
         if n % 2 == 1 {
-            media.push(Medium::with_field(*instance, scene.material(*material), scene.density(*instance)));
+            // One that is all hole has nothing in it.
+            media.push(if scene.opacity_of(*material).is_some_and(|opacity| opacity <= 0.0) {
+                Medium::hollow(*instance)
+            } else {
+                Medium::with_field(*instance, scene.material(*material), scene.density(*instance))
+            });
         }
     }
     media
@@ -307,6 +312,36 @@ fn enclosing_media(intersector: &dyn Intersector, ray: &Ray) -> MediumStack {
 #[inline]
 fn is_boundary(material: &crate::material::Material) -> bool {
     material.is_transmissive() && !material.geometry_thin_walled
+}
+
+/// Whether a part has an inside a path can be in by a hole of its surface
+/// ([`MediumStack`]): glass, whose surface is a `boundary`, and what light
+/// walks under the surface of. Anything else is its surface alone.
+#[inline]
+fn has_inside(material: &crate::material::Material, boundary: bool) -> bool {
+    boundary || (material.subsurface_weight > 1e-4 && !material.geometry_thin_walled)
+}
+
+/// What a surface is to a path that went in by a hole of it and meets it
+/// from inside: a thin wall of the same, with nothing behind it. The colour
+/// glass with a depth takes on in that depth is not its skin's.
+fn skin(material: &crate::material::Material) -> crate::material::Material {
+    let deep = !material.geometry_thin_walled && material.transmission_depth > 0.0;
+    crate::material::Material {
+        geometry_thin_walled: true,
+        transmission_color: if deep { Spectrum::ONE } else { material.transmission_color },
+        ..material.clone()
+    }
+}
+
+/// Whether a path crossing a surface of `solid` that is no interface, its
+/// medium outranked by the one present, goes into it by a hole: by the draw
+/// a cutout takes, of the opacity it has all over; one a map drives counts
+/// as whole.
+fn enters_by_hole(scene: &crate::scene::SceneSnapshot, hit: &Hit, media: &MediumStack, solid: InstanceId, sampler: &mut Sampler) -> bool {
+    scene.has_cutouts()
+        && media.position(solid).is_none()
+        && scene.opacity_of(hit.material).is_some_and(|opacity| opacity < 0.999 && sampler.next_unstructured() >= opacity)
 }
 
 /// How many steps a random walk may take before it is taken as absorbed.
@@ -512,6 +547,27 @@ impl Medium {
         }
     }
 
+    /// The inside of a part the path went into by a hole of its surface
+    /// (`geometry_opacity`): empty, whatever the part is made of. Known by
+    /// its priority, below any medium's.
+    fn hollow(instance: InstanceId) -> Medium {
+        Medium {
+            instance,
+            priority: f32::NEG_INFINITY,
+            ior: 1.0,
+            volume: None,
+            scattering: None,
+            doorway: false,
+            density: None,
+            index_matched: false,
+            recipe: None,
+        }
+    }
+
+    fn is_hollow(&self) -> bool {
+        self.priority == f32::NEG_INFINITY
+    }
+
     /// The medium under a subsurface material's surface, which a path enters
     /// through its subsurface lobe.
     fn walk(instance: InstanceId, material: &crate::material::Material) -> Option<Medium> {
@@ -577,6 +633,15 @@ pub(crate) fn valid_for_reflection(geometric: Vec3, wo: Vec3, shading: Vec3) -> 
 /// be with one medium — and a surface that does not change which medium is
 /// present is not an interface at all: the glass's inner wall, inside the
 /// liquid, is crossed without scattering.
+///
+/// A path that went into a part by a hole of its surface, rather than
+/// through the surface, is in the part and in none of what it is made of:
+/// the part is hollow to it ([`Medium::hollow`]). It is in the stack so that
+/// its way out is known for one, and is never the medium present. So a part
+/// half there is what it is made of to the half of the light that meets it
+/// and a skin round nothing to the rest, whose far side is a thin wall of
+/// it ([`skin`]); one that is all hole is not there at all, and what lies
+/// inside it is as it would be without it.
 #[derive(Clone, Default)]
 struct MediumStack {
     media: [Option<Medium>; MAX_MEDIA],
@@ -590,12 +655,34 @@ impl MediumStack {
             .position(|m| m.as_ref().is_some_and(|m| m.instance == instance))
     }
 
+    /// Whether the path is in `instance` by a hole of its surface.
+    fn hollow_in(&self, instance: InstanceId) -> bool {
+        self.position(instance).is_some_and(|i| self.media[i].as_ref().is_some_and(Medium::is_hollow))
+    }
+
+    /// Record crossing a surface of `instance` by a hole of it: out of what
+    /// the path was in, or into the part and nothing it is made of.
+    fn cross_hole(&mut self, instance: InstanceId) {
+        match self.position(instance) {
+            Some(i) => self.leave(i),
+            None => self.push(Medium::hollow(instance)),
+        }
+    }
+
+    fn leave(&mut self, at: usize) {
+        for j in at..self.len - 1 {
+            self.media[j] = self.media[j + 1].take();
+        }
+        self.len -= 1;
+        self.media[self.len] = None;
+    }
+
     /// The medium present, leaving out the entry at `skip`.
     fn top(&self, skip: Option<usize>) -> Option<&Medium> {
         let mut best: Option<&Medium> = None;
         for (i, medium) in self.media[..self.len].iter().enumerate() {
             let Some(medium) = medium else { continue };
-            if Some(i) != skip && best.map_or(true, |b| medium.priority >= b.priority) {
+            if !medium.is_hollow() && Some(i) != skip && best.map_or(true, |b| medium.priority >= b.priority) {
                 best = Some(medium);
             }
         }
@@ -604,9 +691,11 @@ impl MediumStack {
 
     /// The medium present on the far side of a surface of `instance`, whose
     /// priority is `priority`: crossing it enters the instance if the path
-    /// is outside it and leaves it if the path is in it.
+    /// is outside it and leaves it if the path is in it. Of a part hollow to
+    /// the path, the part: its skin is an interface, unless what the path is
+    /// in outranks it.
     fn beyond(&self, instance: InstanceId, priority: f32) -> Option<InstanceId> {
-        match self.position(instance) {
+        match self.position(instance).filter(|_| !self.hollow_in(instance)) {
             Some(i) => self.top(Some(i)).map(|m| m.instance),
             None => match self.top(None) {
                 Some(top) if top.priority > priority => Some(top.instance),
@@ -639,17 +728,8 @@ impl MediumStack {
         field: Option<&std::sync::Arc<crate::density::DensityField>>,
     ) {
         match self.position(instance) {
-            Some(i) => {
-                for j in i..self.len - 1 {
-                    self.media[j] = self.media[j + 1].take();
-                }
-                self.len -= 1;
-                self.media[self.len] = None;
-            }
-            None if self.len < MAX_MEDIA => {
-                self.media[self.len] = Some(Medium::with_field(instance, material, field));
-                self.len += 1;
-            }
+            Some(i) => self.leave(i),
+            None if self.len < MAX_MEDIA => self.push(Medium::with_field(instance, material, field)),
             None => {}
         }
     }
@@ -663,11 +743,7 @@ impl MediumStack {
     /// surface through the subsurface lobe.
     fn cross_walk(&mut self, instance: InstanceId, material: &crate::material::Material) {
         if let Some(at) = self.position(instance) {
-            for j in at..self.len - 1 {
-                self.media[j] = self.media[j + 1].take();
-            }
-            self.len -= 1;
-            self.media[self.len] = None;
+            self.leave(at);
         } else if let Some(medium) = Medium::walk(instance, material) {
             self.push(medium);
         }
@@ -1685,7 +1761,13 @@ fn trace<C: PathColour>(
             && media.beyond(solid, base.medium_priority) == media.top(None).map(|m| m.instance)
         {
             crossings += 1;
-            media.cross_with(solid, base, scene.density(hit.instance));
+            // Into one that is not all there, as at a surface that is an
+            // interface: by a hole of it or not.
+            if enters_by_hole(scene, &hit, &media, solid, sampler) {
+                media.cross_hole(solid);
+            } else {
+                media.cross_with(solid, base, scene.density(hit.instance));
+            }
             let (geometric, _) = hit.facing_forward(ray.direction);
             ray = Ray::new(hit.offset(-geometric), ray.direction);
             continue;
@@ -1838,7 +1920,11 @@ fn trace<C: PathColour>(
         // `next_unstructured` rather than a numbered dimension, for the reason
         // its own documentation gives: the number of crossings along a ray is
         // unbounded, so it cannot have a fixed place in the sample sequence.
-        if scene.has_cutouts() && material.geometry_opacity < 0.999 {
+        //
+        // A random walk under the surface meets it from inside whatever its
+        // holes, as Cycles' does: let out by one, it would wander on in the
+        // air.
+        if scene.has_cutouts() && material.geometry_opacity < 0.999 && !media.walking_in(hit.instance) {
             // The pixel's coverage, from the first cutout the camera sees:
             // the light through every surface along the ray, averaged
             // rather than sampled, as a shadow ray's is.
@@ -1853,6 +1939,12 @@ fn trace<C: PathColour>(
                 && sampler.next_unstructured() >= material.geometry_opacity
             {
                 crossings += 1;
+                // Out of what the part is made of, or into the part and none
+                // of it (`MediumStack`). It went on being in the glass it had
+                // left by a hole, tinted all the way to what it met next.
+                if fibre.is_none() && (has_inside(material, boundary) || media.hollow_in(solid)) {
+                    media.cross_hole(solid);
+                }
                 // Offset along the ray, past the surface just crossed. The
                 // geometric normal points back towards where the ray came
                 // from, so the offset is away from it.
@@ -1867,6 +1959,17 @@ fn trace<C: PathColour>(
                 continue;
             }
         }
+
+        // What a path that came in by a hole meets from inside: a skin.
+        let hollow = media.hollow_in(solid) && fibre.is_none();
+        let boundary = boundary && !hollow;
+        let of_skin;
+        let material = if hollow {
+            of_skin = skin(material);
+            &of_skin
+        } else {
+            material
+        };
 
         // ---- Light past a part its shadow rays pass --------------------
         //
@@ -2246,6 +2349,7 @@ fn trace<C: PathColour>(
                     colour.rgb(throughput),
                     passes,
                     seen,
+                    sky_facing,
                 )
             };
             // The glowing surfaces too, unless light source materials are
@@ -2271,6 +2375,7 @@ fn trace<C: PathColour>(
                     colour.rgb(throughput),
                     passes,
                     seen,
+                    sky_facing,
                 ),
                 None => Lit::default(),
             };
@@ -2534,7 +2639,7 @@ fn trace<C: PathColour>(
                     .top(None)
                     .filter(|m| m.doorway && m.instance == hit.instance)
                     .and_then(|m| WalkGuide::new(hit.instance, hit.position, geometric_normal, &m.scattering?));
-            } else if boundary {
+            } else if boundary || hollow {
                 media.cross_with(solid, shaded, scene.density(hit.instance));
             }
         }
@@ -4785,6 +4890,17 @@ fn left_to_bounces(pdf: f32, seen: f32) -> (f32, f32, f32) {
     ((pdf - seen) / pdf, pdf - seen, seen)
 }
 
+/// Whether a surface is lit from the side it faces alone, by where it draws
+/// the sky from (`sky_facing`): so is one whose only way through is a walk's
+/// doorway. What lies behind that lights the walk, not the surface. The
+/// part's own far side stood between the two, but not where that has holes,
+/// nor before a lamp set in the part: its light came straight through the
+/// doorway as well as by the walk.
+#[inline]
+fn faces_alone(facing: Option<Vec3>, geometric_normal: Vec3) -> bool {
+    facing.is_some_and(|facing| facing.dot(geometric_normal) > 0.0)
+}
+
 /// One next-event-estimation sample against the scene's glowing surfaces
 /// ([`crate::emitters`]) from `from`: a point on one, weighed by MIS against
 /// the bounce that could hit the same point, as the environment's sample is.
@@ -4803,6 +4919,7 @@ fn sample_emissive_surfaces(
     throughput: Spectrum,
     passes: bool,
     seen: Option<&dyn Fn(Vec3) -> f32>,
+    facing: Option<Vec3>,
 ) -> Lit {
     let scene = intersector.scene();
     let Some(light) = scene.emitters().sample(scene, from, sampler.light_select(), sampler.light_sample()) else {
@@ -4829,7 +4946,7 @@ fn sample_emissive_surfaces(
     // Lit from behind only through a surface that transmits, as in
     // `sample_environment_light`.
     let below = direction.dot(geometric_normal) <= 0.0;
-    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION);
+    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION) && !faces_alone(facing, geometric_normal);
     if below && !transmissive {
         return Lit::default();
     }
@@ -4906,6 +5023,7 @@ fn sample_analytic_lights(
     throughput: Spectrum,
     passes: bool,
     seen: Option<&dyn Fn(Vec3) -> f32>,
+    facing: Option<Vec3>,
 ) -> (Lit, crate::lpe::LightGroup) {
     let scene = intersector.scene();
     if scene.lights.is_empty() {
@@ -4953,7 +5071,7 @@ fn sample_analytic_lights(
     // out — so such a light is chosen rarely and weighted heavily, which is
     // noisy but not dark.
     let below = sample.direction.dot(geometric_normal) <= 0.0;
-    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION);
+    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION) && !faces_alone(facing, geometric_normal);
     if below && !transmissive {
         return (Lit::default(), 0);
     }

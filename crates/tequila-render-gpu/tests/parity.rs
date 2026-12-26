@@ -328,6 +328,13 @@ fn both_kinds_of_cutout_are_the_processors_picture() {
     same_picture("mixed_cutouts");
 }
 
+/// Holes in glass and in wax: into the glass and out of it by them, and a
+/// walk under the wax that none of them lets out.
+#[test]
+fn half_there_glass_and_wax_are_the_processors_picture() {
+    same_picture("half_there");
+}
+
 /// Glass with a cutout's holes: crossed, refracted, cast through.
 #[test]
 fn cut_glass_is_the_processors_picture() {

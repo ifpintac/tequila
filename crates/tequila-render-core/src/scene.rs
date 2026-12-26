@@ -874,11 +874,13 @@ impl Pane {
         Spectrum::splat(1.0 - self.opacity) + glass * self.opacity
     }
 
-    /// What `distance` of the volume behind the surface lets by.
+    /// What `distance` of the volume behind the surface lets by: as much of
+    /// the volume as there is of the surface, none behind one that is all
+    /// hole.
     pub fn inside(&self, distance: f32) -> Spectrum {
         match self.volume {
             Some((colour, depth)) if depth > 0.0 && distance > 0.0 => {
-                let exponent = distance / depth;
+                let exponent = distance * self.opacity / depth;
                 let survive = |c: f32| if c.is_finite() { c.clamp(0.0, 1.0).powf(exponent) } else { 0.0 };
                 Spectrum { r: survive(colour.r), g: survive(colour.g), b: survive(colour.b) }
             }

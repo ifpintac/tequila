@@ -355,6 +355,20 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "half_there",
+    covers: "R3 tier B, holes in what light goes into: subsurface_product with its wax half there and glass_ball's \
+             ball on the floor before it 0.55 there and deeply tinted, a liquid 0.7 there poking out of its side - \
+             a path that comes in by a hole in nothing the part is made of, the far side a skin to it; a walk under \
+             the wax meeting the surface from inside whatever its holes; a glowing ball in the wax, which lights \
+             the walk and not the surface before it",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: half_there,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
     name: "cut_glass",
     covers: "R3 tier A/B, glass with a cutout's holes: glass_ball_floor's ball 0.55 opaque - the path crossing its \
              holes without entering it, refracting where it meets the glass, no split at the first glass that is \
@@ -2297,6 +2311,49 @@ fn perforated_sheets() -> SceneDocument {
 fn mixed_cutouts() -> SceneDocument {
     let mut document = cutout_grille();
     standing_sheet(&mut document);
+    document
+}
+
+/// `subsurface_product` with its wax half there and a glowing ball in it,
+/// and before it a deeply tinted ball of glass 0.55 there, with a ball of
+/// liquid 0.7 there in its side.
+fn half_there() -> SceneDocument {
+    let (mut document, mut bus) = simple_product_mapped(&|(name, kind, material)| match name {
+        "Body" => (name, MaterialType::Translucent, Material { geometry_opacity: 0.5, ..MaterialType::Translucent.defaults() }),
+        _ => (name, kind, material),
+    });
+    // The body lies in the floor's plane, and the bezel in its top's. A path
+    // through a hole of the one starts again past the other, or meets it, as
+    // the ray tracer happens to order the two: a body a little lower than
+    // the space between them.
+    let body = document.tree.iter().find(|n| n.material.and_then(|m| document.materials.get(m)).is_some_and(|m| m.name == "Body")).expect("the body").id;
+    let place = Transform::translation(vec3(0.0, 0.14, 0.0)) * Transform::from_matrix(tequila_core::math::Mat4::scale(vec3(1.0, 0.96, 1.0))).expect("it can be undone");
+    bus.apply(&mut document, Command::SetTransform { transforms: vec![(body, place)] }).expect("the body shrinks");
+    let glass = Material {
+        transmission_depth: 0.1,
+        transmission_color: Spectrum { r: 0.9, g: 0.45, b: 0.3 },
+        specular_ior: 1.5,
+        geometry_opacity: 0.55,
+        ..MaterialType::GlassSolid.defaults()
+    };
+    // A liquid that outranks the glass, not all there either, half in the
+    // ball and half out of its side: into each from the other.
+    let liquid = Material {
+        transmission_depth: 0.05,
+        transmission_color: Spectrum { r: 0.35, g: 0.7, b: 0.95 },
+        specular_ior: 1.33,
+        geometry_opacity: 0.7,
+        medium_priority: 1.0,
+        ..MaterialType::GlassSolid.defaults()
+    };
+    // A lamp's lens set in the wax.
+    let glow = Material { emission_color: Spectrum { r: 1.0, g: 0.8, b: 0.5 }, emission_luminance: 6.0, ..MaterialType::Emissive.defaults() };
+    let ball_at = vec3(0.3, 0.151, 0.85);
+    add_parts(&mut document, &mut bus, vec![
+        ("Half Glass Ball", ball(0.15), MaterialType::GlassSolid, glass, Transform::translation(ball_at)),
+        ("Half Liquid Ball", ball(0.08), MaterialType::GlassSolid, liquid, Transform::translation(ball_at + vec3(0.12, 0.02, 0.03))),
+        ("Set In Wax", ball(0.03), MaterialType::Emissive, glow, Transform::translation(vec3(-0.45, 0.15, 0.5))),
+    ]);
     document
 }
 

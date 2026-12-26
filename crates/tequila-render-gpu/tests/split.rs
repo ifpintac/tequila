@@ -281,6 +281,7 @@ same! {
     both_kinds_of_cutout_split: "mixed_cutouts",
     perforated_sheets_split: "perforated_sheets",
     cut_glass_split: "cut_glass",
+    half_there_split: "half_there",
     // Cutaways: hits that are a cutter's cap, carried with their cap.
     cutaways_split: "cutaways",
 }

@@ -69,7 +69,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
     // And only a scene with subsurface scattering keeps the walk under a
     // surface.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::SUBSURFACE), ["subsurface_product", "backlit_translucency", "mixed_product", "spectral_media"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::SUBSURFACE), ["subsurface_product", "backlit_translucency", "mixed_product", "spectral_media", "half_there"].contains(name), "{name}: {}", features.names());
     }
     // And only a scene that rounds its edges keeps the bevel.
     for (name, features) in &chosen {
@@ -114,6 +114,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
         ("spectral_media", F::GLASS | F::LAMPS | F::SCATTERING | F::SUBSURFACE | F::DISPERSION | F::PROGRAMS),
         ("product_light", F::FLOOR | F::PRODUCT_LIGHT | F::EMITTERS | F::GLOW),
         ("cutaways", F::CUTAWAYS | F::FLOOR | F::GLASS),
+        ("half_there", F::CUTOUTS | F::GLASS | F::SUBSURFACE),
     ] {
         assert!(of(name).contains(wanted), "{name} keeps {}, not all of {}", of(name).names(), wanted.names());
     }
@@ -137,7 +138,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
     // And no scene that is not glass keeps glass. The labelled product and
     // the mixed one have a glass ball.
     for (name, features) in &chosen {
-        if !["glass", "liquid", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways", "labelled", "mixed"].iter().any(|g| name.contains(g)) {
+        if !["glass", "liquid", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways", "labelled", "mixed", "half_there"].iter().any(|g| name.contains(g)) {
             assert!(!features.contains(F::GLASS), "{name} keeps glass");
         }
     }

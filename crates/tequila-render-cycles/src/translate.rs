@@ -1084,7 +1084,7 @@ fn solids(scene: &SceneSnapshot, media: &HashMap<usize, crate::media::Outside>) 
         (has_volume && plain).then(|| {
             (
                 m.transmission_depth,
-                m.volume_density,
+                m.volume_density * scene.opacity_of(instance.material).unwrap_or(1.0).clamp(0.0, 1.0),
                 m.transmission_color,
                 m.transmission_scatter,
                 m.transmission_scatter_anisotropy,
@@ -1532,15 +1532,22 @@ impl Builder<'_> {
     /// both. The coefficients are Tequila's own medium's
     /// (`Material::transmittance_over`, `Material::volume_scattering`), each
     /// as a Cycles volume whose colour and density multiply to it.
-    fn volume(&mut self, shader: Shader, output: Node, m: &Material, textured: bool) -> Result<(), String> {
+    ///
+    /// Thinned by `there`, the surface's opacity where it is the same all
+    /// over. Cycles is in the volume behind a transparent surface as behind
+    /// a glass one, so glass faded out all the way was still a ball of its
+    /// colour. Tequila's renderer keeps the light that came in by the
+    /// surface apart from the light that came past it, which Cycles cannot:
+    /// partly faded glass is a little deeper in colour here than there.
+    fn volume(&mut self, shader: Shader, output: Node, m: &Material, textured: bool, there: f32) -> Result<(), String> {
         if textured {
             self.out.warn("a textured colour inside a volume is not translated; its constant colour fills it");
         }
         let depth = m.transmission_depth / m.volume_density.max(1e-6);
         let c = m.transmission_color;
-        let absorption = [c.r, c.g, c.b].map(|v| -v.clamp(1e-4, 1.0).ln() / depth);
+        let absorption = [c.r, c.g, c.b].map(|v| -v.clamp(1e-4, 1.0).ln() * there / depth);
         let s = m.transmission_scatter;
-        let scattering = [s.r, s.g, s.b].map(|v| v.max(0.0) / depth);
+        let scattering = [s.r, s.g, s.b].map(|v| v.max(0.0) * there / depth);
         let mut filled: Option<(Node, &str)> = None;
         let strongest = absorption.iter().copied().fold(0.0f32, f32::max);
         if strongest > 0.0 {
@@ -1567,10 +1574,10 @@ impl Builder<'_> {
         }
         // A glow inside: an emission on the volume output is Cycles' volume
         // emission, radiance per metre, as Blender's Emission there is.
-        if m.volume_emission_strength > 0.0 {
+        if m.volume_emission_strength * there > 0.0 {
             let glow = self.session.node(shader, "emission")?;
             self.session.set_float3(glow, "Color", rgb(m.volume_emission_color))?;
-            self.session.set_float(glow, "Strength", m.volume_emission_strength)?;
+            self.session.set_float(glow, "Strength", m.volume_emission_strength * there)?;
             filled = Some(match filled {
                 Some((medium, socket)) => {
                     let both = self.session.node(shader, "add_closure")?;
@@ -4462,7 +4469,8 @@ impl Builder<'_> {
             self.feed(shader, bsdf, "thin_film_ior", value(Param::ThinFilmIor, Value::Float(m.thin_film_ior)), false)?;
         }
         if volume && with_volume {
-            self.volume(shader, output, m, driven.contains_key(&Param::TransmissionColor))?;
+            let there = if driven.contains_key(&Param::Opacity) { 1.0 } else { m.geometry_opacity.clamp(0.0, 1.0) };
+            self.volume(shader, output, m, driven.contains_key(&Param::TransmissionColor), there)?;
         }
 
         let mut normal: Option<(Node, &'static str)> = None;

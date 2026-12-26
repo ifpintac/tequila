@@ -514,10 +514,25 @@ fn media_position(m: Media, solid: u32) -> u32 {
     return select(select(select(select(NO_MEDIUM, 3u, held.w), 2u, held.z), 1u, held.y), 0u, held.x);
 }
 
+// The priority of a part the path went into by a hole of its surface, below
+// any medium's: hollow to it, whatever it is made of (Medium::hollow).
+const HOLLOW: f32 = -3.0e38;
+
+// MediumStack::hollow_in: whether the path is in `solid` by a hole.
+fn media_hollow_in(m: Media, solid: u32) -> bool {
+    if (!FEATURE_CUTOUTS) {
+        return false;
+    }
+    return any((m.solid == vec4<u32>(solid)) & (MEDIA_LANES < vec4<u32>(m.len)) & (m.priority <= vec4<f32>(HOLLOW)));
+}
+
 // MediumStack::top: the medium present, the highest priority, ties to the
-// later entry; leaving out the entry at `skip`.
+// later entry; leaving out the entry at `skip`, and what is hollow.
 fn media_top(m: Media, skip: u32) -> u32 {
-    let there = (MEDIA_LANES < vec4<u32>(m.len)) & (MEDIA_LANES != vec4<u32>(skip));
+    var there = (MEDIA_LANES < vec4<u32>(m.len)) & (MEDIA_LANES != vec4<u32>(skip));
+    if (FEATURE_CUTOUTS) {
+        there = there & (m.priority > vec4<f32>(HOLLOW));
+    }
     var best = select(NO_MEDIUM, 0u, there.x);
     var most = m.priority.x;
     if (there.y && (best == NO_MEDIUM || m.priority.y >= most)) {
@@ -539,9 +554,10 @@ fn media_solid(m: Media, at: u32) -> u32 {
 }
 
 // MediumStack::beyond: the medium present on the far side of a surface of
-// `solid`, whose priority is `priority`.
+// `solid`, whose priority is `priority`; of one hollow to the path, itself,
+// unless what the path is in outranks it.
 fn media_beyond(m: Media, solid: u32, priority: f32) -> u32 {
-    let at = media_position(m, solid);
+    let at = select(media_position(m, solid), NO_MEDIUM, media_hollow_in(m, solid));
     // Without that surface's own medium where the path is in it, else the
     // medium present (`at` is then NO_MEDIUM, which leaves none out).
     let top = media_top(m, at);
@@ -818,10 +834,11 @@ fn pane_crossing(m: GpuMaterial, cos_in: f32) -> vec3<f32> {
     return vec3<f32>(1.0 - m.pane_opacity) + glass * m.pane_opacity;
 }
 
-// Pane::inside: what `distance` of the volume behind the surface lets by.
+// Pane::inside: what `distance` of the volume behind the surface lets by, as
+// much of it as there is of the surface.
 fn pane_inside(m: GpuMaterial, distance: f32) -> vec3<f32> {
     if (m.pane_depth > 0.0 && distance > 0.0) {
-        return beer_lambert(m.transmission_color.xyz, cy_div(distance, m.pane_depth));
+        return beer_lambert(m.transmission_color.xyz, cy_div(cy_exact(distance * m.pane_opacity), m.pane_depth));
     }
     return vec3<f32>(1.0);
 }
@@ -1772,7 +1789,9 @@ fn walk_ray(w: Walk) -> WalkEnd {
         for (var j = 0u; j < used; j++) {
             if ((counts[j] & 1u) == 1u) {
                 let m = scene_materials[materials[j]];
-                media_push(&inside, Medium(solids[j], m.medium_priority, m.base_ior, materials[j], false, vec3<f32>(0.0)));
+                // One that is all hole has nothing in it.
+                let gone = FEATURE_CUTOUTS && opacity_all_over(materials[j]) <= 0.0;
+                media_push(&inside, Medium(solids[j], select(m.medium_priority, HOLLOW, gone), m.base_ior, materials[j], false, vec3<f32>(0.0)));
             }
         }
         out.media = inside;
@@ -1922,6 +1941,12 @@ var<private> cut_next: u32;
 var<private> cut_wanted: bool;
 var<private> cut_hit: RayIntersection;
 var<private> cut_direction: vec3<f32>;
+
+// SceneSnapshot::opacity_of: the opacity a material has all over, one a
+// program drives counted as whole.
+fn opacity_all_over(material: u32) -> f32 {
+    return select(scene_materials[material].geometry_opacity, 1.0, (FEATURE_CUT_PROGRAMS || FEATURE_CUTS_HERE) && (scene_programs[material].flags & (PROGRAM_CUTS | PROGRAM_CUTS_HERE)) != 0u);
+}
 
 // SceneSnapshot::opacity_of at a crossing a walk makes along `direction`:
 // the material's own number, or for a cutout a program drives, the
@@ -3022,12 +3047,15 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
         // Lit from behind only through a surface that transmits. A
         // collision's stack is the phase function; the surface's
         // evaluation runs for it too, of an empty stack, and is left.
+        // Nor by a lamp or a glowing part through a walk's doorway, which
+        // draws the sky from its own side alone (faces_alone).
         let below = dot(draw.direction, surf.geometric) <= 0.0;
-        if (!medium && below && !transmissive) {
+        let through = transmissive && (sky || !(dot(facing, surf.geometric) > 0.0));
+        if (!medium && below && !through) {
             continue;
         }
         let wi = to_local(f, draw.direction);
-        if (!medium && (wi.z == 0.0 || (wi.z < 0.0 && !transmissive))) {
+        if (!medium && (wi.z == 0.0 || (wi.z < 0.0 && !through))) {
             continue;
         }
         let value = openpbr_eval_selective_given(bsdf, wo, wi, bsdf.into, diffuse, specular);
@@ -3811,6 +3839,18 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         return SHADE_END;
     }
     let inst = scene_instances[hit.instance_custom_data];
+    // A path that came in by a hole meets a skin from inside, a thin wall of
+    // the part with nothing behind it (integrator.rs's skin): the volume's
+    // colour is not its. Known by what the path is in by its surface: its
+    // solid where that is a medium's boundary, else the part.
+    let part = select(inst.instance, inst.solid, FEATURE_GLASS && (material.glass & GLASS_BOUNDARY) != 0u);
+    let hollow = media_hollow_in((*st).media, part);
+    if (FEATURE_CUTOUTS && hollow) {
+        if ((material.glass & GLASS_THIN) == 0u && material.transmission_tint.w > 0.0) {
+            material.transmission_color = vec4<f32>(1.0, 1.0, 1.0, material.transmission_color.w);
+        }
+        material.glass = (material.glass | GLASS_THIN) & ~GLASS_BOUNDARY;
+    }
     // Dispersion (ic:1912-1946): glass with an Abbe number bends as light of
     // one wavelength does - drawn at the first such glass a path meets (a
     // draw of the open stream), the path weighed by the colour it stands
@@ -4091,7 +4131,7 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         // (ic:2388-2395). Else a boundary's medium entered or left. One
         // crossing of the stack for both.
         let walking = FEATURE_SUBSURFACE && chosen.slot == LOBE_SUBSURFACE && bsdf.subsurface_walk;
-        if (walking || boundary) {
+        if (walking || boundary || hollow) {
             // The walk's medium's albedo: the shaded material's.
             let albedo = select(vec3<f32>(0.0), material.subsurface_albedo.xyz, walking);
             // Through a local: naga's SPIR-V writer cannot pass a pointer
@@ -4110,7 +4150,7 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
                 kept = select(vec3<f32>(0.0), material.subsurface_color.xyz, walking);
                 (*st).walk_sigma = vec4<f32>(0.0);
             }
-            media_cross_walk(&media, select(inst.solid, inst.instance, walking), material.medium_priority, material.specular_ior, of_material, walking, kept);
+            media_cross_walk(&media, select(part, inst.instance, walking), material.medium_priority, material.specular_ior, of_material, walking, kept);
             (*st).media = media;
             if (walking) {
                 (*st).guide = md_no_guide();
@@ -5734,7 +5774,14 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     && media_beyond(st.media, inst.solid, base.medium_priority) == media_solid(st.media, top)) {
                     st.crossings += 1u;
                     var media = st.media;
-                    media_cross(&media, inst.solid, base.medium_priority, base.base_ior, seg_mat);
+                    // Into one that is not all there by a hole of it or not,
+                    // as at a surface that is an interface (enters_by_hole).
+                    var by_hole = false;
+                    if (FEATURE_CUTOUTS && (frame.glass_flags & SCENE_CUTOUTS) != 0u && media_position(media, inst.solid) == NO_MEDIUM) {
+                        let opacity = opacity_all_over(seg_mat);
+                        by_hole = opacity < 0.999 && sampler_next_unstructured(&s) >= opacity;
+                    }
+                    media_cross(&media, inst.solid, select(base.medium_priority, HOLLOW, by_hole), base.base_ior, seg_mat);
                     st.media = media;
                     let g = select(raw.geometric, -raw.geometric, dot(st.direction, raw.geometric) > 0.0);
                     st.origin = offset_at(raw.position, -g, raw.magnitude);
@@ -5843,7 +5890,10 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             // weight. At the first one the camera sees, the pixel's coverage
             // is the light through every surface along the ray, averaged (a
             // walk, camera_coverage).
-            let cutout = !colliding && FEATURE_CUTOUTS && (frame.glass_flags & SCENE_CUTOUTS) != 0u && material.material.geometry_opacity < 0.999;
+            // A random walk under the surface meets it from inside whatever
+            // its holes.
+            let cutout = !colliding && FEATURE_CUTOUTS && (frame.glass_flags & SCENE_CUTOUTS) != 0u && material.material.geometry_opacity < 0.999
+                && !(FEATURE_SUBSURFACE && media_walking_in(st.media, scene_instances[seg_hit.instance_custom_data].instance));
             let covers = cutout && st.bounce == 0u && !st.reflected && !mirror && !product && settled < 0.0;
             if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_HIT) {
                 if (seg_turn) {
@@ -5869,6 +5919,22 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     }
                     if (st.crossings < MAX_CUTOUT_CROSSINGS && sampler_next_unstructured(&s) >= opacity) {
                         st.crossings += 1u;
+                        // Out of what the part is made of, or into the part
+                        // and none of it (MediumStack::cross_hole).
+                        if (FEATURE_GLASS || FEATURE_SUBSURFACE) {
+                            let inst = scene_instances[seg_hit.instance_custom_data];
+                            let bounds = FEATURE_GLASS && (material.material.glass & GLASS_BOUNDARY) != 0u;
+                            let waxy = FEATURE_SUBSURFACE && material.material.subsurface_color.w > 1e-4 && (material.material.glass & GLASS_THIN) == 0u;
+                            let part = select(inst.instance, inst.solid, bounds);
+                            if (bounds || waxy || media_hollow_in(st.media, part)) {
+                                var media = st.media;
+                                media_cross(&media, part, HOLLOW, 1.0, 0u);
+                                st.media = media;
+                                if (FEATURE_SPECTRAL && spectral_on) {
+                                    st.walk_sigma = vec4<f32>(0.0);
+                                }
+                            }
+                        }
                         st.origin = beyond;
                         ended = false;
                         break;

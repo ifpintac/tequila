@@ -384,7 +384,11 @@ fn trace_photon(
             && crossings < MAX_CUTOUT_CROSSINGS
             && media.beyond(solid, base.medium_priority) == media.top(None).map(|m| m.instance)
         {
-            media.cross_with(solid, base, scene.density(hit.instance));
+            if super::enters_by_hole(scene, &hit, &media, solid, sampler) {
+                media.cross_hole(solid);
+            } else {
+                media.cross_with(solid, base, scene.density(hit.instance));
+            }
             ray = through(&ray, &mut crossings);
             continue;
         }
@@ -417,10 +421,25 @@ fn trace_photon(
         };
         if scene.has_cutouts() && material.geometry_opacity < 0.999 {
             if crossings < MAX_CUTOUT_CROSSINGS && sampler.next_unstructured() >= material.geometry_opacity {
+                // Into the part or out of it by a hole, as the camera's
+                // paths go.
+                if super::has_inside(material, boundary) || media.hollow_in(solid) {
+                    media.cross_hole(solid);
+                }
                 ray = through(&ray, &mut crossings);
                 continue;
             }
         }
+        // And a skin to what came in by one.
+        let hollow = media.hollow_in(solid);
+        let boundary = boundary && !hollow;
+        let of_skin;
+        let material = if hollow {
+            of_skin = super::skin(material);
+            &of_skin
+        } else {
+            material
+        };
 
         // Dispersion, as the camera path does it: a photon takes one
         // wavelength at its first dispersive surface and keeps it.
@@ -504,7 +523,7 @@ fn trace_photon(
             if sample.flags.contains(BsdfFlags::SUBSURFACE) {
                 return;
             }
-            if boundary {
+            if boundary || hollow {
                 media.cross_with(solid, shaded, scene.density(hit.instance));
             }
         }
