@@ -136,9 +136,26 @@ pub struct GpuMaterial {
     /// The medium a walk under the surface crosses
     /// (`Material::subsurface_medium`): its extinction per metre, and in
     /// `[3]` its phase function's anisotropy; and its single-scattering
-    /// albedo.
+    /// albedo, and in `[3]` where its [`walk_recipe`] lies among the
+    /// programs' constants ([`Self::walked`]).
     pub subsurface_extinction: [f32; 4],
     pub subsurface_albedo: [f32; 4],
+}
+
+/// What a path carrying wavelengths makes a scattering medium of `m` from
+/// beside its record's colours (`integrator.rs`'s `MediumRecipe`,
+/// `transport.wgsl`'s `medium_at_wavelengths`): the subsurface radius; the
+/// volume's scatter, and in `[3]` the depth its colour is reached in; and
+/// the six numbers of the walk's fit for its anisotropy, three and three.
+/// `None` where nothing of `m` scatters.
+pub fn walk_recipe(m: &Material) -> Option<[[f32; 4]; 4]> {
+    let under = m.subsurface_medium();
+    if under.is_none() && m.volume_scattering().is_none() {
+        return None;
+    }
+    let fit = tequila_materials::openpbr::WalkFit::of(under.map_or(0.0, |s| s.anisotropy));
+    let (r, s) = (m.subsurface_radius, m.transmission_scatter);
+    Some([[r.r, r.g, r.b, 0.0], [s.r, s.g, s.b, m.volume_depth()], [fit.a, fit.b, fit.c, 0.0], [fit.d, fit.e, fit.f, 0.0]])
 }
 
 /// [`GpuMaterial::glass`]: an infinitely thin shell (`geometry_thin_walled`).
@@ -273,6 +290,12 @@ impl GpuMaterial {
     /// The record at `index` of the scene's, which it knows itself by.
     pub fn placed(mut self, index: usize) -> GpuMaterial {
         self.volume_albedo[3] = index as f32;
+        self
+    }
+
+    /// The record with its [`walk_recipe`] at `at` of the programs' constants.
+    pub fn walked(mut self, at: usize) -> GpuMaterial {
+        self.subsurface_albedo[3] = at as f32;
         self
     }
 

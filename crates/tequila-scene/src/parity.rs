@@ -699,6 +699,21 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "spectral_media",
+    covers: "R3 tier B, media that scatter in a render by wavelength: scattering_volumes with a cloudy liquid in a glass \
+             shell, a waxy ball whose colour under the surface a picture drives and a small gem that disperses light, \
+             so Auto renders it by wavelength - each of a path's four walking its own medium, the extinction and the \
+             albedo made from the colours' spectra at it (walk_coefficients, volume_coefficients), a flight drawn in \
+             one of the four and weighed over them, the lights at a collision read at them, and the hero walking \
+             alone past the gem",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: spectral_media,
+    lens: framed,
+    pictures: parity_pictures,
+}, ParityScene {
     name: "subsurface_product",
     covers: "R3 tier B, subsurface scattering: the bench's subsurface_product, simple_product with a translucent body \
              - the stack's subsurface lobe beside the diffuse, the walk's doorway: a path that takes it starts a \
@@ -2599,6 +2614,55 @@ fn scattering_volumes() -> SceneDocument {
             ("Wax", ball(0.1), MaterialType::TranslucentMedium, wax, Transform::translation(vec3(-0.3, 0.101, 0.95))),
         ],
     );
+    document
+}
+
+/// scattering_volumes with a cloudy liquid in a glass shell, a waxy ball
+/// whose subsurface colour a picture drives, and a gem that disperses light,
+/// which has the picture traced by wavelength.
+fn spectral_media() -> SceneDocument {
+    let mut document = scattering_volumes();
+    let mut bus = crate::command::CommandBus::new();
+    let glass = Material {
+        transmission_depth: 0.3,
+        transmission_color: Spectrum { r: 0.85, g: 0.95, b: 0.92 },
+        specular_ior: 1.5,
+        ..MaterialType::GlassSolid.defaults()
+    };
+    let milky = Material {
+        transmission_color: Spectrum { r: 0.96, g: 0.7, b: 0.45 },
+        transmission_depth: 0.05,
+        transmission_scatter: Spectrum { r: 2.0, g: 2.5, b: 3.0 },
+        transmission_scatter_anisotropy: 0.3,
+        medium_priority: 1.0,
+        ..MaterialType::Liquid.defaults()
+    };
+    let waxy = Material {
+        subsurface_radius: Spectrum { r: 0.03, g: 0.012, b: 0.006 },
+        subsurface_scatter_anisotropy: 0.4,
+        ..MaterialType::Translucent.defaults()
+    };
+    let gem = Material {
+        transmission_depth: 0.2,
+        transmission_color: Spectrum { r: 0.9, g: 0.95, b: 1.0 },
+        specular_ior: 2.0,
+        specular_roughness: 0.0,
+        transmission_dispersion_abbe: 25.0,
+        ..MaterialType::GlassSolid.defaults()
+    };
+    let cup = Transform::translation(vec3(0.02, 0.091, 1.0));
+    add_parts(
+        &mut document,
+        &mut bus,
+        vec![
+            ("Glass Shell", hollow_ball(0.09, 0.083), MaterialType::GlassSolid, glass, cup),
+            ("Milky Liquid", ball(0.085), MaterialType::Liquid, milky, cup),
+            ("Waxy", ball(0.07), MaterialType::Translucent, waxy, Transform::translation(vec3(0.2, 0.071, 1.1))),
+            ("Gem", ball(0.05), MaterialType::GlassSolid, gem, Transform::translation(vec3(-0.15, 0.051, 1.1))),
+        ],
+    );
+    store_pictures(&mut document);
+    texture_material(&mut document, "Waxy", &[wire(1, Some(uv_repeats(2.0, 2.0)), Param::SubsurfaceColor)]);
     document
 }
 

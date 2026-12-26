@@ -63,12 +63,12 @@ fn each_scene_keeps_the_parts_it_reaches() {
     }
     // And only a scene with a volume that scatters keeps the walk.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::SCATTERING), ["milk_in_glass", "scattering_volumes", "split_shell"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::SCATTERING), ["milk_in_glass", "scattering_volumes", "split_shell", "spectral_media"].contains(name), "{name}: {}", features.names());
     }
     // And only a scene with subsurface scattering keeps the walk under a
     // surface.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::SUBSURFACE), ["subsurface_product", "backlit_translucency", "mixed_product"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::SUBSURFACE), ["subsurface_product", "backlit_translucency", "mixed_product", "spectral_media"].contains(name), "{name}: {}", features.names());
     }
     // And only a scene that rounds its edges keeps the bevel.
     for (name, features) in &chosen {
@@ -87,7 +87,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
         assert_eq!(features.contains(F::DOME), *name == "finite_dome", "{name}: {}", features.names());
         assert_eq!(features.contains(F::FLAKES), *name == "metallic_paint", "{name}: {}", features.names());
         assert_eq!(features.contains(F::FILM), ["thin_film", "mixed_product"].contains(name), "{name}: {}", features.names());
-        assert_eq!(features.contains(F::DISPERSION), name.starts_with("dispersion") || *name == "spectral_floor", "{name}: {}", features.names());
+        assert_eq!(features.contains(F::DISPERSION), name.starts_with("dispersion") || ["spectral_floor", "spectral_media"].contains(name), "{name}: {}", features.names());
         let frame_parts = F::THIN_LENS | F::BLADES | F::SHIFT | F::ORTHOGRAPHIC | F::EQUIRECTANGULAR | F::FILTER;
         assert!(F::of_frame(u32::MAX).contains(frame_parts) && !F::of_frame(u32::MAX).contains(F::DOME));
         assert!(features.without(frame_parts) == *features, "{name}: {}", features.names());
@@ -108,6 +108,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
         ("ies_lamps", F::IES | F::FLOOR | F::LAMPS),
         ("milk_in_glass", F::GLASS | F::PANES | F::SCATTERING),
         ("scattering_volumes", F::GLASS | F::LAMPS | F::SCATTERING),
+        ("spectral_media", F::GLASS | F::LAMPS | F::SCATTERING | F::SUBSURFACE | F::DISPERSION | F::PROGRAMS),
         ("product_light", F::FLOOR | F::PRODUCT_LIGHT | F::EMITTERS | F::GLOW),
         ("cutaways", F::CUTAWAYS | F::FLOOR | F::GLASS),
     ] {

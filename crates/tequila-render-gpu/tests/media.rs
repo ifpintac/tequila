@@ -23,6 +23,7 @@ use tequila_core::sampler::Sampler;
 use tequila_core::spectrum::Spectrum;
 use tequila_render_core::integrator::walk_twins;
 use tequila_render_core::intersect::Intersector;
+use tequila_render_core::spectral::Sampled;
 use tequila_render_cpu::{Device, EmbreeIntersector};
 use tequila_render_gpu::device::{self, Needs};
 use tequila_render_gpu::harness::Harness;
@@ -250,13 +251,13 @@ fn a_walks_flight_is_the_processors() {
         inputs.extend(bits(&[throughput.r, throughput.g, throughput.b, albedo.r, albedo.g, albedo.b, sigma.r, sigma.g, sigma.b, stretch, pick, along, t]));
     }
     let body = "let sigma = vec3<f32>(inf(6u), inf(7u), inf(8u));
-        let fl = md_walk_flight(vec3<f32>(inf(0u), inf(1u), inf(2u)), vec3<f32>(inf(3u), inf(4u), inf(5u)), sigma, inf(9u), inf(10u), inf(11u));
+        let fl = md_walk_flight(vec4<f32>(inf(0u), inf(1u), inf(2u), 0.0), vec4<f32>(inf(3u), inf(4u), inf(5u), 0.0), md_three(sigma), false, inf(9u), inf(10u), inf(11u));
         outf(0u, fl.chance.x); outf(1u, fl.chance.y); outf(2u, fl.chance.z); outf(3u, fl.depth);
         let kept = md_survive(sigma, inf(12u));
         outf(4u, kept.x); outf(5u, kept.y); outf(6u, kept.z);
         // The density of ending there, by the walk's own end (no guide).
-        outf(7u, md_walk_end(md_no_guide(), false, fl.chance, sigma, inf(12u), true).w);
-        outf(8u, md_walk_end(md_no_guide(), false, fl.chance, sigma, inf(12u), false).w);";
+        outf(7u, md_walk_end(md_no_guide(), false, fl.chance, md_three(sigma), false, inf(12u), true).density);
+        outf(8u, md_walk_end(md_no_guide(), false, fl.chance, md_three(sigma), false, inf(12u), false).density);";
     let card = run_media(&h, body, &inputs, 13, 9);
     let (mut outside, mut chances_apart) = (0usize, 0usize);
     let mut cases = Vec::new();
@@ -286,6 +287,113 @@ fn a_walks_flight_is_the_processors() {
     }
     eprintln!("flights: {chances_apart} of {N} chances not the processor's bits");
     report("flights within 1e-6, densities within 1e-5", outside, N, &cases);
+}
+
+/// A flight on a path carrying four wavelengths: the same arithmetic over
+/// four channels, the last of them the one flown in where the draw is past
+/// the others' chances.
+#[test]
+fn a_walks_flight_by_wavelength_is_the_processors() {
+    let Some(h) = Harness::for_test() else { return };
+    let mut rng = Pcg32::new(11, 23);
+    let mut inputs = Vec::new();
+    let mut items = Vec::new();
+    for i in 0..N {
+        let four = |rng: &mut Pcg32, f: &dyn Fn(f32) -> f32| Sampled(std::array::from_fn(|_| f(rng.next_f32())));
+        // Nothing carried, the hero alone as past a dispersive surface, or
+        // all four.
+        let throughput = match i % 10 {
+            0 => Sampled::ZERO,
+            1 | 2 => Sampled([4.0 * rng.next_f32(), 0.0, 0.0, 0.0]),
+            _ => four(&mut rng, &|u| 2.0 * u),
+        };
+        let albedo = if i % 7 == 0 { Sampled::ZERO } else { four(&mut rng, &|u| u) };
+        let sigma = four(&mut rng, &|u| 10f32.powf(4.0 * u));
+        let stretch = if i % 2 == 0 { 1.0 } else { 0.2 + 1.6 * rng.next_f32() };
+        let (pick, along) = (rng.next_f32(), rng.next_f32());
+        let t = 0.05 * rng.next_f32() * rng.next_f32();
+        items.push((throughput, albedo, sigma, stretch, pick, along, t));
+        for v in [throughput, albedo, sigma] {
+            inputs.extend(bits(&v.0));
+        }
+        inputs.extend(bits(&[stretch, pick, along, t]));
+    }
+    let body = "let sigma = vec4<f32>(inf(8u), inf(9u), inf(10u), inf(11u));
+        let fl = md_walk_flight(vec4<f32>(inf(0u), inf(1u), inf(2u), inf(3u)), vec4<f32>(inf(4u), inf(5u), inf(6u), inf(7u)), sigma, true, inf(12u), inf(13u), inf(14u));
+        outf(0u, fl.chance.x); outf(1u, fl.chance.y); outf(2u, fl.chance.z); outf(3u, fl.chance.w); outf(4u, fl.depth);
+        let hit = md_walk_end(md_no_guide(), false, fl.chance, sigma, true, inf(15u), true);
+        outf(5u, hit.kept.x); outf(6u, hit.kept.y); outf(7u, hit.kept.z); outf(8u, hit.kept.w);
+        outf(9u, hit.density);
+        outf(10u, md_walk_end(md_no_guide(), false, fl.chance, sigma, true, inf(15u), false).density);";
+    let card = run_media(&h, body, &inputs, 16, 11);
+    let mut outside = 0usize;
+    let mut cases = Vec::new();
+    for (k, (throughput, albedo, sigma, stretch, pick, along, t)) in items.iter().enumerate() {
+        let (chance, depth) = walk_twins::walk_flight_by_wavelength(*throughput, *albedo, *sigma, *stretch, (*pick, *along));
+        let kept = sigma.0.map(|s| (-s * t).exp());
+        let collided: f32 = (0..4).map(|c| chance.0[c] * sigma.0[c] * kept[c]).sum();
+        let past: f32 = (0..4).map(|c| chance.0[c] * kept[c]).sum();
+        let got: Vec<f32> = card[11 * k..11 * k + 11].iter().map(|b| f32::from_bits(*b)).collect();
+        let ok = (0..4).all(|c| near(got[c], chance.0[c], 1e-6, 0.0) && near(got[5 + c], kept[c], 1e-6, 1e-30))
+            && near(got[4], depth, 1e-6, 0.0)
+            && near(got[9], collided, 1e-5, 1e-30)
+            && near(got[10], past, 1e-5, 1e-30);
+        if !ok {
+            outside += 1;
+            cases.push(format!("{k}: card {got:?}; cpu {chance:?} {depth} {kept:?} {collided} {past}"));
+        }
+    }
+    report("flights by wavelength within 1e-6, densities within 1e-5", outside, N, &cases);
+}
+
+/// What a scattering medium is made from, a channel at a time, as a path
+/// carrying wavelengths makes it at each of its four: a walk's extinction
+/// and albedo from a surface albedo and a radius (`walk_coefficients`), and
+/// a volume's from the colour it transmits and its scatter
+/// (`volume_coefficients`).
+#[test]
+fn a_mediums_coefficients_are_the_processors() {
+    use tequila_materials::openpbr::{volume_coefficients, walk_coefficients, WalkFit};
+    let Some(h) = Harness::for_test() else { return };
+    let mut rng = Pcg32::new(13, 29);
+    let mut inputs = Vec::new();
+    let mut items = Vec::new();
+    for i in 0..N {
+        let albedo = match i % 25 {
+            0 => 0.0,
+            1 => 1.0,
+            2 => 1e-4 * rng.next_f32(),
+            _ => rng.next_f32(),
+        };
+        let radius = if i % 40 == 0 { 0.0 } else { 10f32.powf(-5.0 + 5.0 * rng.next_f32()) };
+        let g = match i % 3 {
+            0 => 0.0,
+            _ => 0.95 * (2.0 * rng.next_f32() - 1.0),
+        };
+        let scatter = if i % 9 == 0 { 0.0 } else { 40.0 * rng.next_f32() * rng.next_f32() };
+        let depth = 10f32.powf(-4.0 + 5.0 * rng.next_f32());
+        items.push((albedo, radius, g, scatter, depth));
+        let fit = WalkFit::of(g);
+        inputs.extend(bits(&[albedo, radius, g, scatter, depth, fit.a, fit.b, fit.c, fit.d, fit.e, fit.f]));
+    }
+    let body = "let walk = md_walk_coefficients(inf(0u), inf(1u), inf(2u), vec3<f32>(inf(5u), inf(6u), inf(7u)), vec3<f32>(inf(8u), inf(9u), inf(10u)));
+        let volume = md_volume_coefficients(inf(0u), inf(3u), inf(4u));
+        outf(0u, walk.x); outf(1u, walk.y); outf(2u, volume.x); outf(3u, volume.y);";
+    let card = run_media(&h, body, &inputs, 11, 4);
+    let mut outside = 0usize;
+    let mut cases = Vec::new();
+    for (k, (albedo, radius, g, scatter, depth)) in items.iter().enumerate() {
+        let (walk, volume) = (walk_coefficients(*albedo, *radius, *g), volume_coefficients(*albedo, *scatter, *depth));
+        let got: Vec<f32> = card[4 * k..4 * k + 4].iter().map(|b| f32::from_bits(*b)).collect();
+        // The fit's two halves can nearly cancel: to a millionth of the
+        // whole, not of what is left.
+        let ok = near(got[0], walk.0, 1e-6, 0.0) && near(got[1], walk.1, 1e-6, 1e-6) && near(got[2], volume.0, 1e-6, 0.0) && near(got[3], volume.1, 1e-6, 0.0);
+        if !ok {
+            outside += 1;
+            cases.push(format!("{k}: albedo {albedo} radius {radius} g {g} scatter {scatter} depth {depth}: card {got:?}; cpu {walk:?} {volume:?}"));
+        }
+    }
+    report("coefficients within 1e-6", outside, N, &cases);
 }
 
 /// The card's square root (cy_sqrt) is Rust's, correctly rounded, over
@@ -361,26 +469,31 @@ fn a_guided_walk_is_the_processors() {
         var guide = md_guide_new(7u, vec3<f32>(inf(7u), inf(8u), inf(9u)), vec3<f32>(inf(10u), inf(11u), inf(12u)), albedo, g);
         outf(0u, select(0.0, 1.0, guide.solid != NO_WALK));
         outf(1u, guide.diffusion); outf(2u, guide.phase_log); outf(3u, guide.share);
-        outf(4u, md_guide_look(sigma));
+        outf(4u, md_guide_look(md_three(sigma)));
         if (guide.solid != NO_WALK) {
             guide.opposite = inf(19u);
             var s = sampler_new(inp(20u), inp(21u), inp(22u), inp(23u));
             let next = md_guide_turn(&guide, vec3<f32>(inf(13u), inf(14u), inf(15u)), vec3<f32>(inf(16u), inf(17u), inf(18u)), g, &s);
             outf(5u, next.x); outf(6u, next.y); outf(7u, next.z);
             outf(8u, md_guide_stretch(guide));
-            let chance = vec3<f32>(inf(24u), inf(25u), inf(26u));
-            let kept = md_survive(sigma, inf(27u));
-            outf(9u, md_guided_density(guide, chance, sigma, kept, inf(27u), true));
-            outf(10u, md_guided_density(guide, chance, sigma, kept, inf(27u), false));
+            let chance = vec4<f32>(inf(24u), inf(25u), inf(26u), 0.0);
+            outf(9u, md_guided_density(guide, chance, md_three(sigma), false, inf(27u), true));
+            outf(10u, md_guided_density(guide, chance, md_three(sigma), false, inf(27u), false));
+            // Over four wavelengths, the fourth's chance and extinction made
+            // of the others'.
+            let chance4 = 0.5 * vec4<f32>(chance.x, chance.y, chance.z, 1.0);
+            let sigma4 = vec4<f32>(sigma, 0.5 * sigma.x);
+            outf(14u, md_guided_density(guide, chance4, sigma4, true, inf(27u), true));
+            outf(15u, md_guided_density(guide, chance4, sigma4, true, inf(27u), false));
             outf(11u, select(0.0, 1.0, guide.guided));
             outf(12u, select(0.0, 1.0, guide.backward));
             outf(13u, sampler_next_unstructured(&s));
         }";
-    let card = run_media(&h, body, &inputs, 28, 14);
+    let card = run_media(&h, body, &inputs, 28, 16);
     let (mut outside, mut guided, mut made, mut backward, mut draws_apart) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut cases = Vec::new();
     for (k, (walk, entry, normal, at, forward, opposite, pixel, chance, t)) in items.iter().enumerate() {
-        let c: Vec<f32> = card[14 * k..14 * k + 14].iter().map(|b| f32::from_bits(*b)).collect();
+        let c: Vec<f32> = card[16 * k..16 * k + 16].iter().map(|b| f32::from_bits(*b)).collect();
         let look = walk_twins::Guide::look(walk.extinction);
         let mut ok = near(c[4], look, 1e-6, 0.0);
         let guide = walk_twins::Guide::new(7, *entry, *normal, walk);
@@ -405,6 +518,11 @@ fn a_guided_walk_is_the_processors() {
             let collided = guide.density(*chance, walk.extinction, *t, true).expect("a turn");
             let past = guide.density(*chance, walk.extinction, *t, false).expect("a turn");
             ok &= near(c[9], collided, 1e-4, 1e-30) && near(c[10], past, 1e-4, 1e-30);
+            let chance4 = Sampled([0.5 * chance.r, 0.5 * chance.g, 0.5 * chance.b, 0.5]);
+            let sigma4 = Sampled([walk.extinction.r, walk.extinction.g, walk.extinction.b, 0.5 * walk.extinction.r]);
+            let collided4 = guide.density_by_wavelength(chance4, sigma4, *t, true).expect("a turn");
+            let past4 = guide.density_by_wavelength(chance4, sigma4, *t, false).expect("a turn");
+            ok &= near(c[14], collided4, 1e-4, 1e-30) && near(c[15], past4, 1e-4, 1e-30);
             if !ok {
                 cases.push(format!("{k}: card {c:?}; cpu {diffusion} {phase_log} {share} {next:?} {} {collided} {past}", guide.stretch()));
             }

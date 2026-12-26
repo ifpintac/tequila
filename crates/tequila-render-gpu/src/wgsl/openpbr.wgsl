@@ -152,7 +152,9 @@ struct GpuMaterial {
     // subsurface_color, and in w subsurface_weight; the medium a walk under
     // the surface crosses (Material::subsurface_medium) - its extinction per
     // metre, and in w its phase function's anisotropy - and its
-    // single-scattering albedo.
+    // single-scattering albedo; in w where the rest of what a path carrying
+    // wavelengths makes it from lies among the programs' constants
+    // (medium_at_wavelengths).
     subsurface_color: vec4<f32>,
     subsurface_extinction: vec4<f32>,
     subsurface_albedo: vec4<f32>,

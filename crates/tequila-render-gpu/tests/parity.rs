@@ -642,6 +642,13 @@ fn a_wall_of_scattering_volumes_is_the_processors_picture() {
     same_shot(Shot { name: "scattering_wall".into(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
 }
 
+/// The same by wavelength, with a cloudy liquid, a waxy ball and a gem that
+/// disperses light: each of a path's four wavelengths walks its own medium.
+#[test]
+fn media_by_wavelength_are_the_processors_picture() {
+    same_picture("spectral_media");
+}
+
 /// Subsurface scattering: a translucent body walked under, guided back out.
 #[test]
 fn the_subsurface_product_is_the_processors_picture() {

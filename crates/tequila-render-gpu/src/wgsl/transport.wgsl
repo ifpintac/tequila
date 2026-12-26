@@ -622,6 +622,52 @@ fn medium_scattering(m: Medium) -> Scattering {
     return Scattering(r.volume_extinction.xyz, r.volume_albedo.xyz, r.volume_extinction.w);
 }
 
+// walk_medium (ic:433), for a path carrying wavelengths: the medium at each
+// of its four, made from the spectra of the colours it comes from, as
+// neither remap is linear - under a surface its subsurface colour, which the
+// stack keeps for it (shade_vertex), and its radius, by walk_coefficients;
+// in a volume the colour it transmits and its scatter, by
+// volume_coefficients. What the card's records do not hold of them rides
+// with the programs' constants (material.rs's walk_recipe).
+struct MediumAt {
+    sigma: vec4<f32>,
+    albedo: vec4<f32>,
+};
+
+fn medium_at_wavelengths(m: Medium) -> MediumAt {
+    let r = scene_materials[m.material];
+    let under = FEATURE_SUBSURFACE && m.doorway;
+    let at = u32(r.subsurface_albedo.w);
+    let radius = program_constants[at];
+    let scatter = program_constants[at + 1u];
+    let fit_near = program_constants[at + 2u].xyz;
+    let fit_far = program_constants[at + 3u].xyz;
+    // The two colours by one look-up, the count opaque to the compiler.
+    var first = vec4<f32>(0.0);
+    var second = vec4<f32>(0.0);
+    for (var k = 0u; k < (2u | cy_zero); k++) {
+        let c = select(select(r.transmission_color.xyz, m.albedo, under), select(scatter.xyz, radius.xyz, under), k == 1u);
+        let v = spectral_of(c, k == 1u);
+        first = select(first, v, k == 0u);
+        second = select(second, v, k == 1u);
+    }
+    var out = MediumAt(vec4<f32>(0.0), vec4<f32>(0.0));
+    for (var lane = 0u; lane < (4u | cy_zero); lane++) {
+        let a = md_lane(first, lane);
+        let b = md_lane(second, lane);
+        var made: vec2<f32>;
+        if (under) {
+            made = md_walk_coefficients(clamp(a, 0.0, 1.0), b, r.subsurface_extinction.w, fit_near, fit_far);
+        } else {
+            made = md_volume_coefficients(a, b, scatter.w);
+        }
+        let here = vec4<u32>(0u, 1u, 2u, 3u) == vec4<u32>(lane);
+        out.sigma = select(out.sigma, vec4<f32>(made.x), here);
+        out.albedo = select(out.albedo, vec4<f32>(made.y), here);
+    }
+    return out;
+}
+
 // One component of a cross product as the processor works it out in f64 and
 // rounds to f32 (Vec3::cross): a d - b e, its two products exact, rounded
 // once; a nought signed as f64 signs it.
@@ -2224,6 +2270,12 @@ struct PathState {
     // function chose the way on by - until the path meets anything but
     // that medium's own surface, the sky it escapes to is weighed by it.
     walk_steps: u32,
+    // Carrying wavelengths, the medium present at each of the four
+    // (medium_at_wavelengths): worked out at the first flight in it, kept
+    // over a walk's thousands (ic's walk_medium_cached), and none - its
+    // extinction nought - from where a medium's boundary is crossed.
+    walk_sigma: vec4<f32>,
+    walk_albedo: vec4<f32>,
     lit_from: u32,
     lit_pdf: f32,
     // The walk under a surface the path came in on, guided back towards
@@ -2284,6 +2336,8 @@ fn path_start(origin: vec3<f32>, direction: vec3<f32>, max_bounces: u32, reflect
         st.alone = true;
     }
     st.walk_steps = 0u;
+    st.walk_sigma = vec4<f32>(0.0);
+    st.walk_albedo = vec4<f32>(0.0);
     st.lit_from = NO_SOLID;
     st.lit_pdf = 0.0;
     st.guide = md_no_guide();
@@ -2945,6 +2999,18 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
                 lit = (draw.radiance * visibility) * cy_div(cy_exact(phase * mis_power(draw.pdf, phase)), draw.pdf);
             } else {
                 lit = (draw.radiance * visibility) * cy_div(phase, select(draw.pdf * p_select, p_select, draw.is_delta));
+            }
+            // Carrying wavelengths, each source's light read at them where
+            // the sample was asked for (path).
+            if (FEATURE_SPECTRAL && spectral_on) {
+                if (sky) {
+                    parts.values[0] = lit;
+                    parts.scales[0] = vec3<f32>(1.0);
+                } else {
+                    parts.values[1] = lit;
+                    parts.scales[1] = vec3<f32>(1.0);
+                }
+                continue;
             }
 //#aov             pass_light(clamp_light(here.throughput * lit, here.ceiling), pass_met_group(sky, false, here.choice.index));
             direct += clamp_light(here.throughput * lit, here.ceiling);
@@ -3823,7 +3889,15 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
             if (FEATURE_LAYERS) {
                 of_material = u32(material.volume_albedo.w);
             }
-            media_cross_walk(&media, select(inst.solid, inst.instance, walking), material.medium_priority, material.specular_ior, of_material, walking, albedo);
+            // Carrying wavelengths, a walk's albedo is each wavelength's own,
+            // made from the shaded colour's spectrum (medium_at_wavelengths):
+            // the stack keeps the colour.
+            var kept = albedo;
+            if (FEATURE_SPECTRAL && spectral_on) {
+                kept = select(vec3<f32>(0.0), material.subsurface_color.xyz, walking);
+                (*st).walk_sigma = vec4<f32>(0.0);
+            }
+            media_cross_walk(&media, select(inst.solid, inst.instance, walking), material.medium_priority, material.specular_ior, of_material, walking, kept);
             (*st).media = media;
             if (walking) {
                 (*st).guide = md_no_guide();
@@ -4659,7 +4733,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
         // ray then leaves the part, where the processor draws none.
         var seg_drawn = false;
         var seg_short = false;
-        var seg_chance = vec3<f32>(0.0);
+        var seg_chance = vec4<f32>(0.0);
         var seg_depth = 0.0;
         var seg_pre_s: Sampler;
         // A collision in a medium whose light is to be sampled (`colliding`).
@@ -4817,7 +4891,24 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                 break;
                             }
                         }
-                        let walk = medium_scattering(media_at(st.media, top));
+                        let present = media_at(st.media, top);
+                        let walk = medium_scattering(present);
+                        // The medium and the path in the walk's channels: an
+                        // RGB path's three, or a spectral one's four.
+                        let four = FEATURE_SPECTRAL && spectral_on;
+                        var sigma = md_three(walk.sigma);
+                        var albedo = vec4<f32>(walk.albedo, 0.0);
+                        var weight = vec4<f32>(st.throughput, 0.0);
+                        if (four) {
+                            if (!(st.walk_sigma.x > 0.0)) {
+                                let made = medium_at_wavelengths(present);
+                                st.walk_sigma = made.sigma;
+                                st.walk_albedo = made.albedo;
+                            }
+                            sigma = st.walk_sigma;
+                            albedo = st.walk_albedo;
+                            weight = st.tp4;
+                        }
                         // Guided, on the walk the path came in on: its
                         // flight stretched as its last turn says, and its
                         // first flight looking further, for the surface
@@ -4829,13 +4920,13 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         }
                         let pick = sampler_next_unstructured(&s);
                         let along = sampler_next_unstructured(&s);
-                        let flight = md_walk_flight(st.throughput, walk.albedo, walk.sigma, stretch, pick, along);
+                        let flight = md_walk_flight(weight, albedo, sigma, four, stretch, pick, along);
                         seg_chance = flight.chance;
                         seg_depth = flight.depth;
                         if (seg_short) {
                             reach = flight.depth;
                             if (guiding && !st.guide.flown) {
-                                reach = max(flight.depth, md_guide_look(walk.sigma));
+                                reach = max(flight.depth, md_guide_look(sigma));
                             }
                         }
                         seg_drawn = true;
@@ -4935,7 +5026,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 // Inside a medium that scatters, the path may collide before
                 // the surface ahead: a flight drawn in one channel, chosen by
                 // the path's throughput times the medium's albedo, weighed
-                // over all three; one that reaches the surface weighed by what
+                // over all of them; one that reaches the surface weighed by what
                 // survives it. At a collision, Russian roulette once little is
                 // carried, the lights sampled directly where the medium's
                 // surface bends nothing and it is the only one the path is
@@ -4954,6 +5045,16 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                             }
                         }
                         let walk = medium_scattering(medium);
+                        // The walk's channels, as the flight was drawn in.
+                        let four = FEATURE_SPECTRAL && spectral_on;
+                        var sigma = md_three(walk.sigma);
+                        var albedo = vec4<f32>(walk.albedo, 0.0);
+                        var t = vec4<f32>(st.throughput, 0.0);
+                        if (four) {
+                            sigma = st.walk_sigma;
+                            albedo = st.walk_albedo;
+                            t = st.tp4;
+                        }
                         // Guided, on the walk the path came in on (ic:1103-1123):
                         // before its first turn, the surface opposite, if the
                         // first flight saw it within ten mean free paths.
@@ -4962,7 +5063,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         if (guiding) {
                             if (!st.guide.flown) {
                                 var opposite = -1.0;
-                                if (!open && scene_instances[hit.instance_custom_data].instance == st.guide.solid && hit.t <= md_guide_look(walk.sigma)) {
+                                if (!open && scene_instances[hit.instance_custom_data].instance == st.guide.solid && hit.t <= md_guide_look(sigma)) {
                                     let d = md_dot(raw.position - st.guide.entry, -st.guide.normal);
                                     if (d > 0.0) {
                                         opposite = d;
@@ -4979,18 +5080,17 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         let surface_at = select(hit.t, bitcast<f32>(0x7F800000u), open);
                         var lost = false;
                         let collided = depth < surface_at;
-                        var t = st.throughput;
                         // What survives to the collision or the surface,
                         // and the density of ending there: one call for
                         // both.
-                        let end = md_walk_end(st.guide, turned, chance, walk.sigma, select(surface_at, depth, collided), collided);
-                        let kept = end.xyz;
-                        let density = end.w;
+                        let end = md_walk_end(st.guide, turned, chance, sigma, four, select(surface_at, depth, collided), collided);
+                        let kept = end.kept;
+                        let density = end.density;
                         if (density <= 0.0) {
                             lost = true;
                         } else if (collided) {
-                            t = t * (cy_exact3(cy_exact3(walk.albedo * walk.sigma) * kept) * cy_div(1.0, density));
-                            let carried = max(max(t.x, t.y), t.z);
+                            t = t * (cy_exact4(cy_exact4(albedo * sigma) * kept) * cy_div(1.0, density));
+                            let carried = max(max(t.x, t.y), max(t.z, t.w));
                             if (carried < 0.1) {
                                 if (sampler_next_unstructured(&s) >= carried) {
                                     lost = true;
@@ -5002,8 +5102,12 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         } else {
                             t = t * (kept * cy_div(1.0, density));
                         }
-                        st.throughput = t;
-                        if (lost || !(is_finite(t.x) && is_finite(t.y) && is_finite(t.z)) || all(t == vec3<f32>(0.0))) {
+                        if (four) {
+                            st.tp4 = t;
+                        } else {
+                            st.throughput = t.xyz;
+                        }
+                        if (lost || !(is_finite(t.x) && is_finite(t.y) && is_finite(t.z) && is_finite(t.w)) || all(t == vec4<f32>(0.0))) {
                             break;
                         }
                         if (collided) {
@@ -5661,6 +5765,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 light.wo = struck.wo;
                 light.instance = struck.instance;
                 light.throughput = struck.throughput;
+                light.tp4 = st.tp4;
                 light.ceiling = struck.ceiling;
                 light.sigma = struck.sigma;
                 light.g = struck.g;
@@ -5672,14 +5777,15 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             }
             if (light.wanted) {
                 let direct = direct_light(&s, light);
-                if (FEATURE_SCATTERING && light.medium) {
-                    st.radiance += direct.total;
-                } else if (FEATURE_SPECTRAL && spectral_on) {
+                if (FEATURE_SPECTRAL && spectral_on) {
                     // Through a dispersive surface the light came by the hero's
                     // index, and is the hero's alone (ic:2172-2193).
                     // The sum's colour, or each source's - the sky's, the lamp's,
                     // the glowing triangle's, in that order - from one place.
-                    let apart = light.disperses && !light.alone;
+                    // At a collision the sky's and the lamp's each under the
+                    // ceiling by itself (ic:1291-1296).
+                    let collision = FEATURE_SCATTERING && light.medium;
+                    let apart = collision || (light.disperses && !light.alone);
                     let alone = spectral_hero_alone(light.tp4);
                     var contribution = vec4<f32>(0.0);
                     for (var k = 0u; k < (select(1u, 3u, apart) | cy_zero); k++) {
@@ -5689,10 +5795,21 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                             lit = cy_exact3(direct.values[k] * direct.scales[k]);
                             by = select(light.tp4, alone, (direct.through & (1u << k)) != 0u);
                         }
-                        contribution = contribution + cy_exact4(by * spectral_of(lit, true));
+                        var source = cy_exact4(by * spectral_of(lit, true));
+                        if (collision) {
+                            source = cy_exact4(clamp_light4(source, light.ceiling));
+//#aov                             pass_light(spectral_rgb(source), pass_met_group(k == 0u, false, light.choice.index));
+                        }
+                        contribution = contribution + source;
                     }
-                    st.rad4 += cy_exact4(clamp_light4(contribution, light.ceiling));
-//#aov                     pass_direct(light.throughput, light.tp4, apart, pass_share(spectral_rgb(contribution), light.ceiling));
+                    if (collision) {
+                        st.rad4 += contribution;
+                    } else {
+                        st.rad4 += cy_exact4(clamp_light4(contribution, light.ceiling));
+//#aov                         pass_direct(light.throughput, light.tp4, apart, pass_share(spectral_rgb(contribution), light.ceiling));
+                    }
+                } else if (FEATURE_SCATTERING && light.medium) {
+                    st.radiance += direct.total;
                 } else {
                     st.radiance += clamp_light(light.throughput * direct.total, light.ceiling);
 //#aov                     pass_direct(light.throughput, light.tp4, false, pass_share(light.throughput * direct.total, light.ceiling));

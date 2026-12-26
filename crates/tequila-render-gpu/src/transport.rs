@@ -473,8 +473,6 @@ struct GlassScene {
     transmits: bool,
     panes: bool,
     dispersion: bool,
-    // A medium a path walks: a subsurface, or glass whose volume scatters.
-    walks: bool,
     volume_maps: bool,
     folded_glass: bool,
     cutouts: bool,
@@ -490,10 +488,6 @@ impl GlassScene {
                 None => &scene.materials[i],
             })
             .collect();
-        // And the surfaces they are mixed with, which light may walk under.
-        let mixed_in = scene.programs.iter().flatten().flat_map(|program| {
-            std::iter::successors(program.layer.as_deref(), |layer| layer.shader.layer.as_deref()).map(|layer| &layer.shader.constants)
-        });
         // The integrator reads a medium's boundary, priority and volume off
         // the scene's own material, the card off one record for both.
         let folded = shaded.iter().zip(&scene.materials).any(|(m, own)| {
@@ -512,7 +506,6 @@ impl GlassScene {
             transmits: scene.has_transmissive(),
             panes: scene.has_panes(),
             dispersion: scene.has_dispersion(),
-            walks: shaded.iter().copied().chain(mixed_in).any(|m| m.subsurface_weight != 0.0 || (m.transmission_weight > 0.0 && m.volume_scattering().is_some())),
             volume_maps: (0..scene.instances.len()).any(|i| scene.density(tequila_core::ids::InstanceId(i as u32)).is_some()),
             folded_glass: folded,
             cutouts: scene.has_cutouts(),
@@ -527,27 +520,13 @@ impl GlassScene {
     fn limits(&self, config: &IntegratorConfig) -> Vec<&'static str> {
         use tequila_render_core::settings::CausticsMethod;
         // Rendered by wavelength or not as the processor renders it
-        // (`GpuRenderer::spectral`): no sentence for either - but for the
-        // media below.
+        // (`GpuRenderer::spectral`): no sentence for either.
         let mut limits = Vec::new();
         if config.caustics {
             limits.push(match config.caustics_method {
                 CausticsMethod::Photons => "no caustic photons: the light glass and mirrors focus is left out",
                 CausticsMethod::Manifold => "no manifold caustics: a lamp's light through glass that bends it is left out",
             });
-        }
-        // By wavelength the processor walks each of the path's four in its
-        // own medium - the colour's sigmoid spectrum at the wavelength made
-        // an extinction and an albedo by walk_coefficients or
-        // volume_coefficients (integrator.rs's walk_medium) - where the
-        // card's walk carries three channels.
-        let spectral = match config.spectral {
-            tequila_render_core::settings::SpectralMode::Auto => self.dispersion,
-            tequila_render_core::settings::SpectralMode::On => true,
-            tequila_render_core::settings::SpectralMode::Off => false,
-        };
-        if spectral && self.walks {
-            limits.push("subsurface and volumes that scatter are walked in three channels, not at the path's wavelengths");
         }
         if self.volume_maps {
             limits.push("a Volume Map is left out: its part is empty inside");
@@ -971,19 +950,19 @@ impl Records {
     fn of(scene: &SceneSnapshot, lowered: Vec<Result<Option<crate::program::CardProgram>, crate::program::Refusal>>, meshes: &[GpuMesh]) -> Records {
         let placed = Placed::of(scene);
         let refused = lowered.iter().enumerate().filter_map(|(i, l)| l.as_ref().err().map(|r| (i, r.clone()))).collect();
-        let programs = crate::program::ProgramTable::new(&lowered.into_iter().map(|l| l.ok().flatten()).collect::<Vec<_>>());
+        let mut programs = crate::program::ProgramTable::new(&lowered.into_iter().map(|l| l.ok().flatten()).collect::<Vec<_>>());
         let bases: Vec<&tequila_materials::openpbr::Material> = (0..scene.materials.len())
             .map(|i| match scene.program(tequila_core::ids::MaterialId(i as u32)) {
                 Some(program) => &program.constants,
                 None => &scene.materials[i],
             })
             .collect();
-        let records: Vec<crate::material::GpuMaterial> = bases
+        let records: Vec<(crate::material::GpuMaterial, Option<[[f32; 4]; 4]>)> = bases
             .iter()
             .enumerate()
             .map(|(i, m)| {
                 let id = tequila_core::ids::MaterialId(i as u32);
-                crate::material::GpuMaterial::with_glass(m, scene.material(id), scene.pane(id))
+                (crate::material::GpuMaterial::with_glass(m, scene.material(id), scene.pane(id)), crate::material::walk_recipe(m))
             })
             // The surfaces mixed materials are mixed with, after them, as the
             // programs' headers are: each inside the material's own medium's
@@ -992,12 +971,22 @@ impl Records {
             .chain(programs.layers.iter().map(|entry| {
                 let id = tequila_core::ids::MaterialId(entry.material as u32);
                 match &entry.surface {
-                    Some(m) => crate::material::GpuMaterial::with_glass(m, scene.material(id), scene.pane(id)),
-                    None => crate::material::GpuMaterial::from_material(&tequila_materials::openpbr::Material::default()),
+                    Some(m) => (crate::material::GpuMaterial::with_glass(m, scene.material(id), scene.pane(id)), crate::material::walk_recipe(m)),
+                    None => (crate::material::GpuMaterial::from_material(&tequila_materials::openpbr::Material::default()), None),
                 }
             }))
+            .collect();
+        // Each knows its own place, and where what a path by wavelength walks
+        // its medium by lies: after the programs' constants, whose buffer
+        // every kernel has.
+        let records: Vec<crate::material::GpuMaterial> = records
+            .into_iter()
             .enumerate()
-            .map(|(index, record)| record.placed(index))
+            .map(|(index, (record, recipe))| {
+                let at = programs.constants.len();
+                programs.constants.extend(recipe.into_iter().flatten());
+                record.placed(index).walked(at)
+            })
             .collect();
         let unsupported = bases.iter().filter(|m| !crate::material::GpuMaterial::supports(m)).count();
         let materials = if records.is_empty() { vec![crate::material::GpuMaterial::default()] } else { records };

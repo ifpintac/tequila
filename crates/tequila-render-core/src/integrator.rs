@@ -5045,6 +5045,7 @@ pub fn supports_next_event_estimation(flags: BsdfFlags) -> bool {
 #[doc(hidden)]
 pub mod walk_twins {
     use super::*;
+    use crate::spectral::Sampled;
     pub use tequila_materials::openpbr::SubsurfaceMedium;
 
     /// `henyey_greenstein`.
@@ -5055,6 +5056,12 @@ pub mod walk_twins {
     /// `walk_flight` on an RGB path: each channel's chance, and the optical
     /// depth flown.
     pub fn walk_flight(throughput: Spectrum, albedo: Spectrum, sigma: Spectrum, stretch: f32, draws: (f32, f32)) -> (Spectrum, f32) {
+        super::walk_flight(throughput, albedo, sigma, stretch, draws)
+    }
+
+    /// The same on a path carrying wavelengths, its four in place of the
+    /// three.
+    pub fn walk_flight_by_wavelength(throughput: Sampled, albedo: Sampled, sigma: Sampled, stretch: f32, draws: (f32, f32)) -> (Sampled, f32) {
         super::walk_flight(throughput, albedo, sigma, stretch, draws)
     }
 
@@ -5097,6 +5104,11 @@ pub mod walk_twins {
 
         /// `GuidedTurn::density` of the turn last taken; none before one.
         pub fn density(&self, chance: Spectrum, sigma: Spectrum, t: f32, collided: bool) -> Option<f32> {
+            self.0.turn.map(|turn| turn.density(chance, sigma, t, collided))
+        }
+
+        /// The same over a path's four wavelengths.
+        pub fn density_by_wavelength(&self, chance: Sampled, sigma: Sampled, t: f32, collided: bool) -> Option<f32> {
             self.0.turn.map(|turn| turn.density(chance, sigma, t, collided))
         }
 

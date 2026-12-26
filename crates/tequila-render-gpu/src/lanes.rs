@@ -71,6 +71,9 @@ const OPTIONAL: &[(&str, &str, &str, &str)] = &[
     ("PathState", "guide", "v.guide.solid != NO_WALK", "v.guide = md_no_guide();"),
     ("PathState", "tp4", "any(v.tp4 != vec4<f32>(1.0))", "v.tp4 = vec4<f32>(1.0);"),
     ("PathState", "rad4", "any(v.rad4 != vec4<f32>(0.0))", "v.rad4 = vec4<f32>(0.0);"),
+    // A scattering medium at the path's wavelengths, while the path is in it.
+    ("PathState", "walk_sigma", "v.walk_sigma.x > 0.0", "v.walk_sigma = vec4<f32>(0.0);"),
+    ("PathState", "walk_albedo", "v.walk_sigma.x > 0.0", "v.walk_albedo = vec4<f32>(0.0);"),
     ("PathState", "receiver_position", "v.receiver", ""),
     ("PathState", "receiver_normal", "v.receiver", ""),
     ("PathState", "receiver_two_sided", "v.receiver", ""),
@@ -148,7 +151,7 @@ const KEPT: &[(Scope, &str, &str, u32)] = &[
     (Scope::Vertex, "seg_hit", "RayIntersection", 0),
     (Scope::Segment, "seg_drawn", "bool", 0),
     (Scope::Segment, "seg_short", "bool", 0),
-    (Scope::Segment, "seg_chance", "vec3<f32>", 0),
+    (Scope::Segment, "seg_chance", "vec4<f32>", 0),
     (Scope::Segment, "seg_depth", "f32", 0),
     (Scope::Vertex, "colliding", "bool", 0),
     (Scope::Segment, "mirror_dir", "vec3<f32>", 0),
