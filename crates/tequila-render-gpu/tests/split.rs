@@ -282,6 +282,7 @@ same! {
     perforated_sheets_split: "perforated_sheets",
     cut_glass_split: "cut_glass",
     half_there_split: "half_there",
+    deep_relief_split: "deep_relief",
     // Cutaways: hits that are a cutter's cap, carried with their cap.
     cutaways_split: "cutaways",
 }

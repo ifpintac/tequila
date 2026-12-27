@@ -941,7 +941,7 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
             let unit = tex_normalized(world);
             bumped = select(n, unit.xyz, unit.w != 0.0);
         }
-        if (tex_dot(bumped, s.geometric) <= 1e-4) {
+        if (tex_dot(bumped, n) <= 1e-4) {
             bumped = n;
         }
         shaded.normal = bumped;
@@ -950,7 +950,7 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
         let along_t = cy_quot(heights.x - shaded.here, step);
         let along_b = cy_quot(heights.y - shaded.here, step);
         var bumped = prog_unit(n - cy_exact3(tangent * along_t) - cy_exact3(bitangent * along_b), n);
-        if (cy_dot3x(bumped, s.geometric) <= 1e-4) {
+        if (cy_dot3x(bumped, n) <= 1e-4) {
             bumped = n;
         }
         shaded.normal = bumped;

@@ -2855,7 +2855,8 @@ fn left_to_bounces(pdf: f32, seen_in: f32) -> vec3<f32> {
 // took the whole kernel's cold compile from 40 s to over 300.
 //
 // What a vertex leaves for it: at a surface, its stack, frame, the way out,
-// the surface, its instance, whether it transmits and the sky it faces; at
+// the surface (its shading normal the side it is lit from: side_of), its
+// instance, whether it transmits and the sky it faces; at
 // a collision (`medium`), the point (`surf.position`), the way the path was
 // going (`wo`, in the world), the medium's part (`instance`), its
 // extinction and anisotropy. The path's throughput and the clamp's ceiling
@@ -2923,6 +2924,30 @@ struct Direct {
     through: u32,
 };
 
+// The side a surface's relief is held to, and with it the light (LitSide):
+// that of the curve its triangle stands for, where a bump or a normal map
+// stands on what light does not go through (integrator.rs's on_curve); the
+// triangle's own for the rest.
+fn side_of(hit: RayIntersection, surf: Surface, m: GpuMaterial) -> vec3<f32> {
+    if (!FEATURE_PROGRAMS) {
+        return surf.geometric;
+    }
+    let relief = (scene_programs[hit_material(hit)].flags & (PROGRAM_BUMPS | PROGRAM_NORMAL_UV | PROGRAM_NORMAL_PROJECTED)) != 0u;
+    let through = m.transmission_color.w > 0.0 || ((m.glass & GLASS_THIN) != 0u && m.subsurface_color.w > 0.0);
+    return select(surf.geometric, surf.shading, relief && !through);
+}
+
+// LitSide::clear: the way a ray towards `direction`, above the curve, leaves
+// the triangle facing `face`: along it where it would go under it.
+fn clear_of(face: vec3<f32>, direction: vec3<f32>) -> vec3<f32> {
+    let up = dot(direction, face);
+    if (up > 0.0) {
+        return direction;
+    }
+    let along = direction + face * (0.01 - up);
+    return along * (1.0 / sqrt(dot(along, along)));
+}
+
 fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
     let bsdf = here.bsdf;
     let f = here.f;
@@ -2957,7 +2982,7 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
             }
             // Chosen from here down the tree, on the bounce's light choice
             // and light sample, as the lamp was.
-            let e = emitters_sample(surf.position, surf.geometric, transmissive, here.u_glow_pick, here.u_glow);
+            let e = emitters_sample(surf.position, surf.shading, transmissive, here.u_glow_pick, here.u_glow);
             if (!e.ok) {
                 continue;
             }
@@ -3049,8 +3074,8 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
         // evaluation runs for it too, of an empty stack, and is left.
         // Nor by a lamp or a glowing part through a walk's doorway, which
         // draws the sky from its own side alone (faces_alone).
-        let below = dot(draw.direction, surf.geometric) <= 0.0;
-        let through = transmissive && (sky || !(dot(facing, surf.geometric) > 0.0));
+        let below = dot(draw.direction, surf.shading) <= 0.0;
+        let through = transmissive && (sky || !(dot(facing, surf.shading) > 0.0));
         if (!medium && below && !through) {
             continue;
         }
@@ -3083,10 +3108,20 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
             var ray = ShadowRay(surf.position, draw.direction, reach);
             if (!medium) {
                 let leaving = select(surf.geometric, -surf.geometric, below);
-                var aim = surf.position + draw.direction * reach;
-                var aim_normal = -draw.direction;
+                let straight = below || dot(draw.direction, surf.geometric) > 0.0;
+                var towards = draw.direction;
+                if (!straight) {
+                    towards = clear_of(surf.geometric, draw.direction);
+                }
+                var aim = surf.position + towards * reach;
+                var aim_normal = -towards;
                 if (glow) {
-                    aim = glow_point;
+                    if (straight) {
+                        aim = glow_point;
+                    } else {
+                        let to = glow_point - surf.position;
+                        aim = surf.position + towards * sqrt(dot(to, to));
+                    }
                     aim_normal = glow_normal;
                 }
                 ray = shadow_ray(offset_at(surf.position, leaving, surf.magnitude), leaving, aim, aim_normal);
@@ -3974,6 +4009,10 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     let transmissive = openpbr_transmits(bsdf);
     // None where the lights are not sampled directly (direct_lighting off).
     let samples_lights = !pure_delta(bsdf) && !passing && (frame.lamp_flags & LAMPS_UNSAMPLED) == 0u;
+    let doorway_only = (material.glass & GLASS_THIN) == 0u && material.transmission_color.w <= 0.0;
+    // Its relief's side (LitSide), but not where light goes through it other
+    // than by a walk's doorway.
+    let side = select(side_of(hit, surf, shaded.material), surf.geometric, transmissive && !(doorway_only && !exiting_walk));
     // Where the glowing parts were last sampled from: here, if they are
     // sampled here; kept through glass being passed (ic:2057, 2117).
     if (!passing) {
@@ -3984,16 +4023,15 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         // that only reflects; one whose only way through is a walk's
         // doorway, behind which is the part itself; a walk's way out,
         // whose light comes from outside alone (ic:2069-2081).
-        let doorway_only = (material.glass & GLASS_THIN) == 0u && material.transmission_color.w <= 0.0;
         if (exiting_walk) {
             (*st).sky_facing = -surf.geometric;
         } else {
-            (*st).sky_facing = select(vec3<f32>(0.0), surf.geometric, !transmissive || doorway_only);
+            (*st).sky_facing = select(vec3<f32>(0.0), side, !transmissive || doorway_only);
         }
         if (FEATURE_EMITTERS && (frame.glass_flags & SCENE_EMITTERS) != 0u) {
             (*st).receiver = true;
             (*st).receiver_position = surf.position;
-            (*st).receiver_normal = surf.geometric;
+            (*st).receiver_normal = side;
             (*st).receiver_two_sided = transmissive;
         }
         // Taken by path's one call of direct_light as the vertex is left,
@@ -4001,12 +4039,14 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         // draws here, before the bounce's, as the processor draws them: the
         // sky's where it lights, the lamp's choice from this point and the
         // lamp's where it lights this part, the glowing part's.
-        *light = LightSampleAt(true, false, bsdf, f, wo, surf, inst.instance, transmissive, (*st).sky_facing, (*st).throughput, light_ceiling((*st).specular_chain, bounce, (*st).roulette), vec3<f32>(0.0), 0.0, (*st).tp4, (*st).alone, disperses, vec2<f32>(0.0), LampChoice(false, 0u, 0.0), vec2<f32>(0.0), 0.0, vec2<f32>(0.0));
+        var lit = surf;
+        lit.shading = side;
+        *light = LightSampleAt(true, false, bsdf, f, wo, lit, inst.instance, transmissive, (*st).sky_facing, (*st).throughput, light_ceiling((*st).specular_chain, bounce, (*st).roulette), vec3<f32>(0.0), 0.0, (*st).tp4, (*st).alone, disperses, vec2<f32>(0.0), LampChoice(false, 0u, 0.0), vec2<f32>(0.0), 0.0, vec2<f32>(0.0));
         if (frame.env_intensity > 0.0) {
             (*light).u_sky = sampler_light_sample(s);
         }
         if (FEATURE_LAMPS && frame.light_count > 0u) {
-            let choice = lamps_select_at(frame.light_count, frame.light_hierarchy != 0u, surf.position, surf.geometric, transmissive, sampler_light_select(s));
+            let choice = lamps_select_at(frame.light_count, frame.light_hierarchy != 0u, surf.position, side, transmissive, sampler_light_select(s));
             (*light).choice = choice;
             if (choice.ok && lamp_lights(scene_lights[choice.index], inst.instance)) {
                 (*light).u_lamp = sampler_light_sample(s);
@@ -4078,10 +4118,14 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     if (!sample.ok || !(sample.pdf > 0.0) || all(sample.f == vec3<f32>(0.0))) {
         return shade_ends(split, splitting);
     }
-    let wi_world = to_world(f, sample.wi);
-    // A reflection does not leave below the geometric surface (§3.1).
-    if (!sample.is_transmission && dot(wi_world, surf.geometric) <= 0.0) {
-        return shade_ends(split, splitting);
+    var wi_world = to_world(f, sample.wi);
+    // A reflection does not leave below the side it is lit from (§3.1), and
+    // leaves along the triangle where that is above it.
+    if (!sample.is_transmission) {
+        if (dot(wi_world, side) <= 0.0) {
+            return shade_ends(split, splitting);
+        }
+        wi_world = clear_of(surf.geometric, wi_world);
     }
     let throughput = (*st).throughput * (sample.f * (abs(sample.wi.z) / sample.pdf));
     var tp4 = (*st).tp4;
@@ -4221,7 +4265,7 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
                 glossy = select(vec3<f32>(0.0), clamp(chosen.glossy / sample.f, vec3<f32>(0.0), vec3<f32>(1.0)), sample.f > vec3<f32>(0.0));
             }
         }
-        (*st).seen = SeenFrom(true, surf.position, surf.magnitude, surf.geometric, transmissive, wi_world, inst.instance, false, true, density, glossy, (*st).sky_facing, false);
+        (*st).seen = SeenFrom(true, surf.position, surf.magnitude, side, transmissive, wi_world, inst.instance, false, true, density, glossy, (*st).sky_facing, false);
     } else if (sample.is_delta && !samples_lights && (seeing || passing)) {
         (*st).seen.met = (*st).seen.met || (seeing && bends);
     } else if (!(sample.is_delta && lamps_in_mirrors)) {
@@ -5897,7 +5941,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             let covers = cutout && st.bounce == 0u && !st.reflected && !mirror && !product && settled < 0.0;
             if (SPLIT_STAGE != SPLIT_SHADE && phase == PH_HIT) {
                 if (seg_turn) {
-                    material.normal = valid_for_reflection(seg_surf.geometric, -st.direction, material.normal);
+                    material.normal = valid_for_reflection(side_of(seg_hit, seg_surf, material.material), -st.direction, material.normal);
                     seg_turn = false;
                 }
                 if (covers) {

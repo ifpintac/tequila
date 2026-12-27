@@ -411,6 +411,19 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "deep_relief",
+    covers: "R3 tier A, relief as steep as a fleece's on balls of a few flat sides each (integrator.rs's LitSide): lit \
+             from the side the curve faces rather than the triangle, a light or a bounce under the triangle met along \
+             it; a matt cloth, a wax whose walks set out through the relief, a polished metal whose bounces see lamps \
+             and glass; between them a glowing ball and one of clear glass, under a panel and a dim sky",
+    width: 320,
+    height: 180,
+    samples: 512,
+    seed: 7,
+    build: deep_relief,
+    lens: framed,
+    pictures: relief_pictures,
+}, ParityScene {
     name: "driven_film",
     covers: "R3 tier B, glass whose transmission a program drives: the product on its modelled ground under the \
              environment, a thin-walled, frosted film standing in front of it whose program draws a checker into \
@@ -2498,6 +2511,75 @@ pub fn bevelled_product_rounded(rounded: bool) -> SceneDocument {
         let id = document.tree.iter().find(|n| n.kind.light().is_some() && !before.contains(&n.id)).expect("the lamp just added").id;
         bus.apply(&mut document, Command::set_transform(id, Transform::translation(at) * down)).expect("the lamp placed");
     }
+    document
+}
+
+/// `deep_relief`'s normals: waves both ways, their sides at up to 60 degrees.
+fn relief_pictures() -> Vec<(TextureId, Texture)> {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let turn = std::f32::consts::TAU * 8.0 / 256.0;
+    let normals: Vec<u8> = (0..256 * 256)
+        .flat_map(|i| {
+            let (x, y) = ((i % 256) as f32, (i / 256) as f32);
+            let (dx, dy) = ((x * turn).cos() * 1.3, (y * turn).cos() * 1.3);
+            let l = (dx * dx + dy * dy + 1.0).sqrt();
+            [byte(-dx / l * 0.5 + 0.5), byte(dy / l * 0.5 + 0.5), byte(1.0 / l * 0.5 + 0.5)]
+        })
+        .collect();
+    let uv = Mapping::default();
+    vec![(TextureId(1), Texture::from_linear(Image::from_raw8(256, 256, 3, &normals), MapRole::Normal, uv))]
+}
+
+/// Balls of fourteen sides round, their normals a round ball's, in relief
+/// most of it steeper than 45 degrees.
+fn deep_relief() -> SceneDocument {
+    use crate::lighting::{Intensity, LightSettings, LightShape};
+    use tequila_core::math::Vec3;
+    let mut document = SceneDocument::new();
+    let mut bus = CommandBus::new();
+    let coarse = || crate::demo::to_document_mesh(&crate::demo::uv_sphere(0.15, 14, 8));
+    let cloth = Material { base_color: Spectrum { r: 0.45, g: 0.38, b: 0.3 }, specular_weight: 0.0, ..MaterialType::Diffuse.defaults() };
+    let metal = Material::metal(tequila_materials::fresnel::metals::ALUMINIUM, 0.25);
+    let glow = Material { emission_color: Spectrum { r: 1.0, g: 0.7, b: 0.4 }, emission_luminance: 3.0, ..MaterialType::Emissive.defaults() };
+    let glass = Material { specular_ior: 1.5, ..MaterialType::GlassSolid.defaults() };
+    let at = |x: f32, y: f32, z: f32| Transform::translation(vec3(x, y, z));
+    add_parts(&mut document, &mut bus, vec![
+        ("Cloth", coarse(), MaterialType::Diffuse, cloth, at(-0.34, 0.151, 0.0)),
+        ("Wax", coarse(), MaterialType::Translucent, MaterialType::Translucent.defaults(), at(0.0, 0.151, 0.0)),
+        ("Hammered", coarse(), MaterialType::Metal, metal, at(0.34, 0.151, 0.0)),
+        ("Glow", ball(0.03), MaterialType::Emissive, glow, at(-0.17, 0.05, 0.17)),
+        ("Clear", ball(0.05), MaterialType::GlassSolid, glass, at(0.17, 0.051, 0.19)),
+        ("Ground", crate::demo::to_document_mesh(&crate::demo::ground_plane(40.0)), MaterialType::Ground, Material::plastic(Spectrum::splat(0.3), 0.5), Transform::IDENTITY),
+    ]);
+    // The cloth's from a noise; the others' from a picture of normals. A
+    // height's slope is worked out from heights a hair apart, where the last
+    // digit of a place tilts a normal by a hundredth: a matt cloth hardly
+    // shows it, a polish sends the path elsewhere.
+    {
+        let key = document.materials.iter().find(|(_, m)| m.name == "Cloth").map(|(k, _)| k).expect("the cloth");
+        let graph = &mut document.materials.get_mut(key).expect("the cloth").graph;
+        let output = graph.output();
+        let mut noise = Node::new(GraphKind::Node(tequila_materials::nodes::ShaderNode::Noise {
+            dims: 3,
+            fractal: tequila_texture::cycles::noise::FractalKind::Fbm,
+            normalize: true,
+        }));
+        noise.literals.insert(Socket::Input(2), Value::Float(400.0));
+        let noise = graph.add_node(noise);
+        let bump = graph.add_node(Node::new(GraphKind::Bump { depth: 0.009 }));
+        graph.connect(noise, bump, Socket::Input(0));
+        graph.connect(bump, output, Socket::Param(Param::Bump));
+    }
+    document.textures.insert_with_id(TextureId(1), crate::textures::TextureSource::new("parity/relief.generated".to_string(), MapRole::Normal));
+    for name in ["Wax", "Hammered"] {
+        texture_material(&mut document, name, &[wire(1, Some(uv_repeats(6.0, 3.0)), Param::Bump)]);
+    }
+    for parameter in [EnvironmentParameter::flag(EnvParam::GroundEnabled, false), EnvironmentParameter::scalar(EnvParam::Brightness, 0.4)] {
+        bus.apply(&mut document, Command::SetEnvironmentParameter { parameter }).expect("the environment is set");
+    }
+    let panel = LightShape::Area { width: 0.5, height: 0.4, disc: false, two_sided: false };
+    let settings = LightSettings { shape: panel, intensity: Intensity::Lumens(25.0), ..LightSettings::default() };
+    add_lamp(&mut document, &mut bus, "Key", settings, at(0.3, 0.9, 0.5) * Transform::rotation(Vec3::X, std::f32::consts::FRAC_PI_2));
     document
 }
 

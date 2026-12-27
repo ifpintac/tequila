@@ -356,6 +356,13 @@ fn the_bevelled_product_is_the_processors_picture() {
     same_picture("bevelled_product");
 }
 
+/// Relief as steep as a fleece's on balls of a few flat sides: lit from the
+/// side their curve faces.
+#[test]
+fn deep_relief_is_the_processors_picture() {
+    same_picture("deep_relief");
+}
+
 /// A background colour: seen past the parts, through glass and in chrome,
 /// behind the floor and in its reflection through the glass.
 #[test]
@@ -781,7 +788,10 @@ fn a_driven_subsurface_wall_is_the_processors_picture() {
     }
     eprintln!("driven subsurface wall: {}", names.join(", "));
     let camera = document.cameras.active().camera;
-    same_shot(Shot { name: "driven_subsurface_wall".to_string(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
+    // 512 samples, for the scatter of rounding (`preset_wall`): at 256 the
+    // cards are 51 to 58 pixels more than 0.02 apart and the processor 26 to
+    // 46 from itself, at 512 33 and 16 to 23, at 1,024 17 and 6 to 14.
+    same_shot(Shot { name: "driven_subsurface_wall".to_string(), document, camera, width: 320, height: 180, samples: 512, seed: 7, cache: MeshCache::new() });
 }
 
 /// How many walls the presets with subsurface scattering are spread over.
@@ -1609,7 +1619,12 @@ fn preset_wall(variant: usize) {
     }
     eprintln!("preset wall {variant}: {}", names.join(", "));
     let camera = document.cameras.active().camera;
-    same_shot(Shot { name: format!("preset_wall_{variant}"), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
+    // 512 samples, not the set's 256, where the first wall's bumped cushions
+    // scatter by rounding alone: 66 pixels of the card's were more than 0.02
+    // apart, and 37 to 61 of the processor's from its own with the camera
+    // moved one unit in the last place. At 1,024 they are 4, and 3 to 6; a
+    // difference that is one stays, whatever the samples.
+    same_shot(Shot { name: format!("preset_wall_{variant}"), document, camera, width: 320, height: 180, samples: 512, seed: 7, cache: MeshCache::new() });
 }
 
 #[test]

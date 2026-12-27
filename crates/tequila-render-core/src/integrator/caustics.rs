@@ -412,7 +412,6 @@ fn trace_photon(
                 &hit,
                 point,
                 shading_normal,
-                geometric_normal,
                 &registers,
                 &mut bump_registers,
                 &mut bump_scratch,

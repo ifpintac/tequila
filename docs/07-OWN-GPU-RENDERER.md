@@ -382,6 +382,67 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
      - Longer dispatches: 0.2 s for 0.1 saves 3 to 11%, and the display would stutter.
      - The card's own exponential: a further 10 to 20%, but its last bits differ from the processor's and the paths then part.
    - `tests/walks.rs` holds the picture to the one a step at a time gives, to the bit, and `what_a_walk_costs` there fails if the walks on the spot stop paying.
+25. **What looked different from Cycles, and which of the two was wrong** (`own-renderer`, 2026-12-26, on the Windows laptop). Twelve of the parity set's scenes and all 604 materials of the library, sixteen walls of them, rendered by both on the card at 1920 × 1080 and 512 samples, and compared picture by picture. Before these fixes the middle material was 0.53% of the picture's range apart, nine in ten were under 1.76%, and the furthest 25% (Garnet). Now the middle is 0.46%, nine in ten are under 1.2%, and the furthest are milk (19.9%), a clear 3D print (15.4%), orange juice (11.6%; cloudy as milk is, and not looked at alone) and the gems (3.5 to 8.8%), for the reasons below. Whatever was apart was looked at alone in an even white world, where a thing that takes no light has to vanish.
+   - **Tequila's fault, and mended**, on the processor and the card alike:
+     - *Pictures were blurred twice.* A look-up averaged the whole footprint of a pixel, whose samples then averaged those averages. It averages an eighth of the width (`LOOKUP_SHARE`), and `textured_product` takes 5.8 s for 6.1.
+     - *A label on clear glass was half see-through and cast no shadow.* Shadow rays went by the glass's own numbers. Where a label leaves less than 99% of it clear, the glass is no pane (`Pane::bare`; `crossing_inked` on the card). A label on one side of a see-through part prints on that face, from inside too. `labelled_product` takes 11.7 s for 10.8. Asking the material's program for the ink as a cutout asks for its opacity was right and took 17.4 s, for the copies of every path it keeps.
+     - *Dark metals had no bright rim.* The colour multiplied the reflectance at every angle; it now fades at grazing ones (`Conductor::tint_at`), as in OpenPBR and in Cycles. Aluminium Anodised Black 3.7 → 0.4% apart, Anodised Green 3.8 → 0.3%, Steel PVD Black 4.1 → 0.5%.
+     - *Steep flakes in metallic paint were black.* One that would mirror the view into the paint is turned just far enough not to. Automotive Black Metallic 2.2 → 1.9%, Red Metallic 1.7 → 1.3%.
+     - *A lamp in the picture was a card.* Black from behind, square for a disc, as bright from the side as head on behind a grid, and no round bulb at all; and it lit a shadow-catching floor twice (docs/01 §5.4).
+     - *Glass and wax with holes* - an opacity under one - took the glass's tint for light that had come past the glass, and let light walk out of the wax by the holes (docs/01, "Holes in glass and in wax"). A ball of deeply tinted glass 0.55 there let 0.088 of a light through where the mix of ball and nothing is 0.118; it is now within 0.03 of the mix at any opacity (`cutout_opacity.rs`). Wax half there takes 7.8 s for 18.7 at 960 × 540 and 256 samples.
+     - *Fabric with a deep weave showed the flat sides of a rounded edge as bands* (docs/01's *Relief*). Relief was held to the triangle it stands on; on what no light goes through it is now held to the curve (`LitSide`). Sixteen flat sides against 256 were 3.8% apart in cloth, 7.4% in plastic, 7.2% in brushed metal and 6.1% in wax, and are 0.4, 1.0, 1.8 and 2.2% (`bumped_facets.rs`). Cycles shows the bands, so Knurled Straight and Clous de Paris are further from it than they were (1.1 → 1.8%, 1.2 → 1.8%). A sample of knurled steel takes 16.2 ns for 15.3, a hex grille 52.5 for 50.3, the rest the same.
+     - The one-pixel test of each: `flake_light.rs`, `visible_lamps.rs` and conductor.rs's `a_dark_metal_is_bright_at_a_grazing_angle` on the processor, the parity set on the card.
+   - **Cycles' fault, or ours in handing it the scene**, which is the picture people have had until now:
+     - *Gems that spread light into colours were too bright, and are mended.* Cycles has no such glass; `dispersed_glass` makes it of three, one a channel, and each took the gem's colour as it stood, so it was counted three times over. Garnet 25.0 → 3.5% apart, Emerald 21.7 → 5.4%, Ruby 17.7 → 4.4%, Diamond 16.3 → 6.7%. What is left is Cycles' own limit on bright paths, which takes 16% off a dispersed diamond; with it off the two agree within 0.5% (`tests/dispersed_glass.rs`).
+     - *Milk is grey.* Cycles stops a path after 7 bounces inside a volume, Blender's number too. A glass of milk is 100 of 255 with it, and 133, 155, 171 and 178 at 24, 64, 256 and 1,000 bounces, which take 8, 16, 34 and 73 s for 4; Tequila's is 179 in 37 s. The number is a setting of the project (Volume Bounces), and stays Blender's. *A clear 3D print* is grey for the same reason: in the even world it is 112 of 255, and 171 from 64 bounces up, where Tequila's is 167.
+     - *A clear coat over a coloured flake* takes light on the way in alone in our translation, on the way out as well in Tequila: 7% brighter in Cycles. And the flakes lie in other places, so two pictures of one paint never lie on each other pixel for pixel; without the coat, areas agree within 0.5%.
+     - *Glass on a floor that only catches shadow* is too bright: the translation lets what comes through glass pass that floor to the sky behind it, so a clear ball on one shows 0.168 where the floor beside it is 0.097. Tequila's shows 0.076 on a floor of 0.078.
+     - *Glass faded out all the way* was still a ball of its colour, and is mended (`faded_glass.rs`). Faded in part it is a little deeper in colour in Cycles, which cannot tell the light that came past the surface from the light that came through it.
+     - *Cutaways* are not cut in Cycles: `translate.rs` never hands them over. The floor's reflection in the same picture is cut, as that is Tequila's own, drawn over Cycles' picture (`floor_reflection`). So `cutaways` is 0.57% apart for that and nothing else.
+   - **A choice, and left:** a cloth's fuzz is crossed twice by the light under it in Tequila (docs/02), once in Cycles, which makes a flat fleece 2.7% darker. On the wall it is 5% lighter all the same: Cycles loses much more light in relief as deep as a fleece's (flat 124 of 255 in the even world without its fuzz, 72 with its bump; Tequila's 106). The shine of a plastic takes its share of the light both going in and coming out, with what is trapped between added back, where Cycles scales by the view alone: mid tones are 2 to 6% of their light darker. A surface at a roughness of 0.032, just under where a mirror begins (`SMOOTH_ALPHA_THRESHOLD`), is a mirror in Tequila and very nearly one in Cycles.
+   - **The twelve scenes and the three sample products**, 1280 × 720, 512 samples, both on the RTX 4070 and denoised, the rendering's own time:
+
+     | | Apart | Tequila | Cycles |
+     |---|---|---|---|
+     | `studio_lamps` | 0.20% | 1.1 s | 3.8 s |
+     | `floor_lamps` | 0.40% | 8.2 s | 8.0 s |
+     | `cut_glass` | 0.43% | 5.6 s | 8.5 s |
+     | `mixed_product` | 0.57% | 27.7 s | 12.4 s |
+     | `cutaways` | 0.57% | 11.1 s | 8.2 s |
+     | `textured_product` | 0.73% | 5.6 s | 9.5 s |
+     | `subsurface_product` | 0.77% | 31.2 s | 13.1 s |
+     | `liquid_in_glass` | 0.80% | 6.4 s | 10.7 s |
+     | `labelled_product` | 0.81% | 11.1 s | 10.3 s |
+     | `milk_in_glass` | 0.85% | 9.7 s | 11.9 s |
+     | `spectral_media` | 0.91% | 25.7 s | 9.3 s |
+     | `metallic_paint` | 2.33% | 6.4 s | 6.5 s |
+     | Headphones | 0.15% | 7.8 s | 8.1 s |
+     | Perfume bottle | 0.28% | 6.4 s | 10.7 s |
+     | palma P8 | 0.32% | 28.5 s | 19.9 s |
+
+     `spectral_media` takes 36 to 40 s the first time: its kernel by wavelength is built as the render starts, 11 s where the driver no longer has it.
+
+     The walls, forty materials in one picture, take 24 to 111 s, and Cycles 6 to 26: many materials at once, wax, and light by its wavelength are where Tequila is still slower, by 1.2 to 5 times. The last wall has real fibres on it (two suedes, faux fur), which the card does not draw yet: it is rendered on the processor, 79 s for 6.
+   - **The parity set** gains `half_there` and `deep_relief`. Its first preset wall and its driven waxy one take 512 samples for 256, their bars as they were: a height bump's slope is worked out from heights a hair apart, and at 256 samples rounding alone sent 37 to 61 of the processor's own pixels more than 0.02 apart when its camera moved one unit in the last place, where the bar is 57. The cards' 66 and 58 there are 18 and 33 at 512.
+26. **Grilles, meshes and materials drawn by sums** (`own-renderer`, 2026-12-27, on the Windows laptop). A material of one kind on four blocks, 1280 × 720, 64 samples, the time of a one-sample render taken off:
+
+   | ns a sample | before | now | Cycles |
+   |---|---|---|---|
+   | Grille Black Hex 6 mm | 289 | 49 | 27 |
+   | Steel Perforated Round | 313 | 54 | 34 |
+   | Wire Mesh Black | 299 | 48 | 33 |
+   | Ripstop Nylon Black | 77 | 40 | 31 |
+   | Linen White | 61 | 35 | 25 |
+   | Laminate X-Ply Black | 67 | 36 | 31 |
+   | Ripstop Translucent Blue | 177 | 84 | 49 |
+
+   - **A hole is worked out where it is crossed.** Each one asked the one place a program runs for the whole material, bump and all, and then ran the segment again from its start. The program restricted to the opacity (`CardProgram::cut`) runs in the walk itself where it is made of numbers and the point alone (`CUT_HERE_OPS`, `prog_run_here`), as all twelve cutouts of the library are. One that reads a picture or a noise is still asked for, now by that short program too (`FEATURE_CUT_PROGRAMS`, kept only where such a cutout is).
+   - **Work done twice is done once**, 17% of what the library's programs ran (`shared`), and **sums run in chains** (`OP_CHAIN`): one instruction holds up to 100 steps on one number, where each step used to read its operands from the registers and put its result back. Two thirds of what a program runs is Math. The mean program went from 165 instructions at a hit to 97.
+   - **The pictures are the same**, to the bit where a program is concerned: `graphs.rs`'s `chains_of_sums_are_the_processors` runs 6,000 random webs of sums on the card and the processor and allows no difference at all.
+   - **Kept from growing back:** `the_librarys_programs_stay_short` holds the mean program to 98 instructions and 515 words and every library cutout to its walk; `variants.rs` says which scenes may keep the slow way. Two scenes join the parity set: `perforated_sheets`, and `mixed_cutouts` with both kinds along one ray.
+   - **The price:** the whole kernel builds cold in 19.1 s for 17.6 split in its pipelines, as the app builds it, and in 83 s for 73 as one, which only the tests do.
+   - **Tried and left out:** working out the opacity first at a hit and the rest of the material only where the path meets it. Half of what a path meets of a grille is holes, yet the extra turn of the loop cost more than the programs it saved (49 → 58 ns, 54 → 67 perforated). Nor did leaving the old material out of what a parked path keeps change anything, nor fewer registers, nor reading three operands at a time.
+   - What is left of a grille's time is its bump, a third, and the pattern at each hit.
 
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.

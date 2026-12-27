@@ -977,7 +977,7 @@ fn the_newly_running_bumps_are_the_processors() {
             let mut scratch = Material::default();
             shade(program, &scene.textures, &point, &mut main, &mut scratch);
             let source = scene.bump(MaterialId(0)).expect("the preset bumps");
-            let bumped = tequila_render_core::surface_bump::bumped_normal(source, &scene, &hit, &point, shading, geometric, &main, &mut Registers::new(), &mut Material::default());
+            let bumped = tequila_render_core::surface_bump::bumped_normal(source, &scene, &hit, &point, shading, &main, &mut Registers::new(), &mut Material::default());
             let surface = Surface { normal: shading, geometric, footprint: point.footprint, derivatives: scene.uv_derivatives(&hit), transform, tangent: scene.tangent_frame(&hit) };
             let n = shading;
             let derivatives = scene.uv_derivatives(&hit);

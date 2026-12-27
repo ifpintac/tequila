@@ -1797,6 +1797,9 @@ fn trace<C: PathColour>(
         // stays above it, where a coarse mesh's smoothed normal would send
         // it in.
         let shading_normal = valid_for_reflection(geometric_normal, wo_world, shading_normal);
+        // The curve the triangle stands for, before its edges are rounded
+        // and it is bumped (`LitSide`).
+        let curve_normal = shading_normal;
 
         // A material with a graph is evaluated here; one without is used as it
         // stands. Most materials in most scenes have no graph — fasteners,
@@ -1888,7 +1891,6 @@ fn trace<C: PathColour>(
                     &hit,
                     point,
                     shading_normal,
-                    geometric_normal,
                     own_registers.as_ref().unwrap_or(&shading_registers),
                     &mut bump_registers,
                     bump_scratch,
@@ -1903,8 +1905,13 @@ fn trace<C: PathColour>(
         // surface, where the leak guard below ends the path: the highlight
         // went and the part darkened, a translucent print by half. One that
         // already reflects above the surface is left exactly as it was.
-        let shading_normal = if scene.bump(hit.material).is_some() || material.edge_radius > 0.0 {
-            valid_for_reflection(geometric_normal, wo_world, shading_normal)
+        //
+        // Relief on what light does not go through stands on the curve, not
+        // the triangle (`LitSide`): turned to the triangle it showed it.
+        let bumps = scene.bump(hit.material).is_some();
+        let on_curve = bumps && material.transmission_weight <= 0.0 && !(material.geometry_thin_walled && material.subsurface_weight > 0.0);
+        let shading_normal = if bumps || material.edge_radius > 0.0 {
+            valid_for_reflection(if on_curve { curve_normal } else { geometric_normal }, wo_world, shading_normal)
         } else {
             shading_normal
         };
@@ -2288,6 +2295,17 @@ fn trace<C: PathColour>(
         // MIS weight each against BSDF sampling costs one extra shadow ray on
         // a lit surface and removes an entire class of "the HDRI stopped
         // contributing when I added a lamp".
+        //
+        // Relief is lit from the side its curve faces (`LitSide`), but not
+        // where light goes through the surface other than by a walk's
+        // doorway.
+        let doorway_only = !material.geometry_thin_walled && material.transmission_weight <= 0.0;
+        let one_sided = !bsdf.flags().contains(BsdfFlags::TRANSMISSION) || (doorway_only && !exiting_walk);
+        let side = if on_curve && fibre.is_none() && one_sided {
+            LitSide { face: geometric_normal, curve: curve_normal }
+        } else {
+            LitSide::of(geometric_normal)
+        };
         // Past the photons, a focusing surface's direct light is theirs too.
         // Glass being passed samples none either: the light through it is
         // the last sample's, which keeps its say over the bounce.
@@ -2307,13 +2325,12 @@ fn trace<C: PathColour>(
             // that only reflects; one whose only way through is a walk's
             // doorway, behind which is the part itself; and a walk's way
             // out, whose light comes from outside alone.
-            let doorway_only = !material.geometry_thin_walled && material.transmission_weight <= 0.0;
             sky_facing = if !sky_facing_on() {
                 None
             } else if exiting_walk {
                 Some(-geometric_normal)
             } else if !bsdf.flags().contains(BsdfFlags::TRANSMISSION) || doorway_only {
-                Some(geometric_normal)
+                Some(side.curve)
             } else {
                 None
             };
@@ -2324,7 +2341,7 @@ fn trace<C: PathColour>(
                 &bsdf,
                 &onb,
                 wo,
-                geometric_normal,
+                side,
                 sky_facing,
                 sampler,
                 &mut out,
@@ -2343,7 +2360,7 @@ fn trace<C: PathColour>(
                     &bsdf,
                     &onb,
                     wo,
-                    geometric_normal,
+                    side,
                     sampler,
                     &mut out,
                     colour.rgb(throughput),
@@ -2358,7 +2375,7 @@ fn trace<C: PathColour>(
                 emitters_from = Some(crate::emitters::Receiver {
                     position: hit.position,
                     magnitude: hit.magnitude,
-                    normal: geometric_normal,
+                    normal: side.curve,
                     two_sided: bsdf.flags().contains(BsdfFlags::TRANSMISSION),
                 });
             }
@@ -2376,6 +2393,7 @@ fn trace<C: PathColour>(
                     passes,
                     seen,
                     sky_facing,
+                    side.face,
                 ),
                 None => Lit::default(),
             };
@@ -2589,10 +2607,13 @@ fn trace<C: PathColour>(
 
         // Guard the shading-normal energy leak (§3.1): a reflection lobe must
         // not accept a direction that is above the shading horizon but below
-        // the geometric one, or light leaks through solid geometry.
-        if !sample.is_transmission && wi_world.dot(geometric_normal) <= 0.0 {
+        // the geometric one, or light leaks through solid geometry. On
+        // relief the curve's horizon, and along the triangle where the way
+        // goes under it.
+        if !sample.is_transmission && wi_world.dot(side.curve) <= 0.0 {
             break;
         }
+        let wi_world = if sample.is_transmission { wi_world } else { side.clear(wi_world) };
 
         let weight = sample.throughput_weight();
         throughput *= match C::SPECTRAL.then(|| glass_pass(material, &sample, weight)).flatten() {
@@ -2689,7 +2710,7 @@ fn trace<C: PathColour>(
             Some(SeenFrom {
                 position: hit.position,
                 magnitude: hit.magnitude,
-                normal: geometric_normal,
+                normal: side.curve,
                 two_sided: bsdf.flags().contains(BsdfFlags::TRANSMISSION),
                 direction: wi_world,
                 instance: Some(hit.instance),
@@ -2902,7 +2923,8 @@ struct SeenFrom {
     position: Vec3,
     /// Its hit's [`Hit::magnitude`].
     magnitude: f32,
-    /// Its geometric normal, on the side the bounce left by.
+    /// The normal of the side the bounce left by: its triangle's, or its
+    /// curve's where relief stands on that ([`LitSide`]).
     normal: Vec3,
     /// Whether the surface lets light through, so the light sample there
     /// chose lamps on both sides of it (`LightSet::select_at`).
@@ -4731,7 +4753,7 @@ fn sample_environment_light(
     bsdf: &impl Bsdf,
     onb: &Onb,
     wo: Vec3,
-    geometric_normal: Vec3,
+    side: LitSide,
     facing: Option<Vec3>,
     sampler: &mut Sampler,
     out: &mut PathResult,
@@ -4758,10 +4780,10 @@ fn sample_environment_light(
         return Lit::default();
     }
 
-    // Which side of the surface the light is on. `geometric_normal` has
-    // been turned to face the incoming ray, so "below" means the far side:
-    // through the surface rather than in front of it.
-    let below = light.direction.dot(geometric_normal) <= 0.0;
+    // Which side of the surface the light is on. `side` has been turned to
+    // face the incoming ray, so "below" means the far side: through the
+    // surface rather than in front of it.
+    let below = light.direction.dot(side.curve) <= 0.0;
 
     // A surface that only reflects cannot be lit from behind, and refusing
     // those directions here saves the most expensive operation in the loop.
@@ -4822,16 +4844,13 @@ fn sample_environment_light(
         } else {
             scene.bounds().bounding_radius().max(1.0) * 1e4
         };
-        let target = hit.position + light.direction * far;
+        let towards = if below { light.direction } else { side.clear(light.direction) };
+        let target = hit.position + towards * far;
         // Offset to the side the ray is leaving from. Pushing a shadow ray
         // out along the normal it is heading *away* from starts it inside
         // the surface, where it hits its own geometry at once and reports
         // every transmitted direction as being in shadow.
-        let leaving = if below {
-            -geometric_normal
-        } else {
-            geometric_normal
-        };
+        let leaving = if below { -side.face } else { side.face };
         let bent;
         (visibility, bent) = shadow_transmittance_through(
             intersector,
@@ -4839,7 +4858,7 @@ fn sample_environment_light(
             hit.offset(leaving),
             leaving,
             target,
-            -light.direction,
+            -towards,
             &LightLinks::All,
             past_floors,
         );
@@ -4890,6 +4909,44 @@ fn left_to_bounces(pdf: f32, seen: f32) -> (f32, f32, f32) {
     ((pdf - seen) / pdf, pdf - seen, seen)
 }
 
+/// The side a surface is lit from: its triangle's, and that of the curve
+/// the triangle stands for where relief stands on it.
+///
+/// What light comes from under a triangle is refused, and on a smooth curve
+/// that is next to nothing: it comes at a glance. A bump leans normals into
+/// it, and each triangle refused another share of it, so that a rounded edge
+/// in deep relief was a band to each triangle, an eighth brighter on one
+/// side of the line between two than on the other. Relief is lit from the
+/// side its curve faces, its normals held to that side alone, and a ray
+/// that would leave under the triangle leaves along it: sixteen flat sides
+/// are then within 2% of a round bar where they were 4 to 7% from it
+/// (`tests/bumped_facets.rs`; a metal near a mirror 5%, for 7). All three
+/// or none: relief turned to the curve and still refused by the triangle,
+/// or the other way about, is further from the bar in a polished metal than
+/// neither.
+#[derive(Clone, Copy)]
+struct LitSide {
+    face: Vec3,
+    curve: Vec3,
+}
+
+impl LitSide {
+    fn of(face: Vec3) -> LitSide {
+        LitSide { face, curve: face }
+    }
+
+    /// The way a ray towards `direction`, above the curve, leaves the
+    /// triangle.
+    #[inline]
+    fn clear(&self, direction: Vec3) -> Vec3 {
+        let up = direction.dot(self.face);
+        if up > 0.0 {
+            return direction;
+        }
+        (direction + self.face * (0.01 - up)).normalize()
+    }
+}
+
 /// Whether a surface is lit from the side it faces alone, by where it draws
 /// the sky from (`sky_facing`): so is one whose only way through is a walk's
 /// doorway. What lies behind that lights the walk, not the surface. The
@@ -4920,12 +4977,13 @@ fn sample_emissive_surfaces(
     passes: bool,
     seen: Option<&dyn Fn(Vec3) -> f32>,
     facing: Option<Vec3>,
+    face: Vec3,
 ) -> Lit {
     let scene = intersector.scene();
     let Some(light) = scene.emitters().sample(scene, from, sampler.light_select(), sampler.light_sample()) else {
         return Lit::default();
     };
-    let geometric_normal = from.normal;
+    let side = LitSide { face, curve: from.normal };
     let to_light = light.position - from.position;
     let distance_squared = to_light.length_squared();
     if !(distance_squared > 0.0 && distance_squared.is_finite()) {
@@ -4945,8 +5003,8 @@ fn sample_emissive_surfaces(
 
     // Lit from behind only through a surface that transmits, as in
     // `sample_environment_light`.
-    let below = direction.dot(geometric_normal) <= 0.0;
-    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION) && !faces_alone(facing, geometric_normal);
+    let below = direction.dot(side.curve) <= 0.0;
+    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION) && !faces_alone(facing, side.curve);
     if below && !transmissive {
         return Lit::default();
     }
@@ -4969,10 +5027,11 @@ fn sample_emissive_surfaces(
 
     let mut visibility = Spectrum::ONE;
     if config.shadows {
-        let leaving = if below {
-            -geometric_normal
+        let leaving = if below { -side.face } else { side.face };
+        let target = if below || direction.dot(side.face) > 0.0 {
+            light.position
         } else {
-            geometric_normal
+            from.position + side.clear(direction) * distance_squared.sqrt()
         };
         // The far end is moved off the glowing surface along its normal,
         // which faces this point, so the ray stops short of the surface it
@@ -4983,7 +5042,7 @@ fn sample_emissive_surfaces(
             config.shadow_glass(),
             offset_ray_origin_at(from.position, leaving, from.magnitude),
             leaving,
-            light.position,
+            target,
             light.normal,
             &LightLinks::All,
             false,
@@ -5017,7 +5076,7 @@ fn sample_analytic_lights(
     bsdf: &impl Bsdf,
     onb: &Onb,
     wo: Vec3,
-    geometric_normal: Vec3,
+    side: LitSide,
     sampler: &mut Sampler,
     out: &mut PathResult,
     throughput: Spectrum,
@@ -5036,7 +5095,7 @@ fn sample_analytic_lights(
     let Some((id, p_select)) =
         scene
             .lights
-            .select_at(hit.position, geometric_normal, bsdf.flags().contains(BsdfFlags::TRANSMISSION), sampler.light_select())
+            .select_at(hit.position, side.curve, bsdf.flags().contains(BsdfFlags::TRANSMISSION), sampler.light_select())
     else {
         return (Lit::default(), 0);
     };
@@ -5070,8 +5129,8 @@ fn sample_analytic_lights(
     // flip rather than giving up, and the probability it returns is divided
     // out — so such a light is chosen rarely and weighted heavily, which is
     // noisy but not dark.
-    let below = sample.direction.dot(geometric_normal) <= 0.0;
-    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION) && !faces_alone(facing, geometric_normal);
+    let below = sample.direction.dot(side.curve) <= 0.0;
+    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION) && !faces_alone(facing, side.curve);
     if below && !transmissive {
         return (Lit::default(), 0);
     }
@@ -5124,20 +5183,17 @@ fn sample_analytic_lights(
         } else {
             scene.bounds().bounding_radius().max(1.0) * 1e4
         };
-        let target = hit.position + sample.direction * reach;
+        let towards = if below { sample.direction } else { side.clear(sample.direction) };
+        let target = hit.position + towards * reach;
         // As above: out of the side the ray actually leaves by.
-        let leaving = if below {
-            -geometric_normal
-        } else {
-            geometric_normal
-        };
+        let leaving = if below { -side.face } else { side.face };
         visibility = shadow_transmittance(
             intersector,
             config.shadow_glass(),
             hit.offset(leaving),
             leaving,
             target,
-            -sample.direction,
+            -towards,
             &light.shadow_links,
         );
         if visibility.is_black() {
