@@ -3197,8 +3197,9 @@ mod tests {
     /// renderer, with no shadow catcher in the scene: a plate striped across
     /// the frame lands on the same pixels around a plastic sphere, and
     /// through clear glass, thin or solid, which shows the plate rather than
-    /// the environment it would refract. Cycles showed the environment
-    /// instead, around the sphere and through it.
+    /// the environment behind it, straight through where it is thin and bent
+    /// as the sphere bends the view where it is solid. Cycles showed the
+    /// environment instead, around the sphere and through it.
     /// Skipped where Cycles is not installed.
     #[test]
     fn a_backplate_shows_behind_the_product_in_cycles() {

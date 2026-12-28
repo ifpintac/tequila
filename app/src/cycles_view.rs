@@ -491,7 +491,9 @@ impl CyclesView {
             } else {
                 Ok(())
             };
-            placed.and_then(|()| translate::set_camera(&mut self.session, &request.scene, &view).map(|_| ()))
+            placed
+                .and_then(|()| translate::set_camera(&mut self.session, &request.scene, &view).map(|_| ()))
+                .and_then(|()| self.held.keep_backdrop(&mut self.session, &request.scene, &mut self.images, &view))
         };
         // The environment turned or dimmed is a slider at the speed of the
         // hand, so Cycles looks it over quickly until the hand is still.

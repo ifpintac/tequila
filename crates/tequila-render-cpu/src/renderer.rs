@@ -203,6 +203,7 @@ fn pass(
         },
         clamp_indirect,
         clamp_direct,
+        picture: context.camera.picture_view(aspect, intersector.scene().ground_height()),
         ..context.config.clone()
     };
     let context = &RenderContext {

@@ -151,9 +151,13 @@ struct FrameParams {
     // environment's own size (environment.wgsl's env_past_glass): 0 for
     // none, where the image that lights is that picture already.
     glass_offset: u32,
-    film_pad1: u32,
+    // The floor's height (SceneSnapshot::ground_height), NO_GROUND for none.
+    ground_height: f32,
     filter_table: array<vec4<f32>, 256>,
 };
+
+// FrameParams::ground_height where there is no floor.
+const NO_GROUND: f32 = -1e30;
 
 // FrameParams::camera_flags (transport.rs's CAMERA_*): a thin lens with an
 // opening, each ray drawn from a point on it through its pinhole ray's

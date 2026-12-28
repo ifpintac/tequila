@@ -97,19 +97,20 @@ struct Live {
     session: Session,
     images: translate::Images,
     held: translate::Held,
+    view: translate::View,
     seen: u64,
 }
 
 impl Live {
     fn new() -> Live {
-        Live { session: Session::live(&device(), 0, None).expect("a live session"), images: Default::default(), held: Default::default(), seen: 0 }
+        Live { session: Session::live(&device(), 0, None).expect("a live session"), images: Default::default(), held: Default::default(), view: view(), seen: 0 }
     }
 
     /// `scene` translated whole, and its picture.
     fn translated(&mut self, scene: &SceneSnapshot) -> FrameBuffers {
         self.session.begin_edit();
         self.session.clear_scene();
-        let made = translate::build_with(&mut self.session, scene, &view(), &mut self.images).expect("the scene translates");
+        let made = translate::build_with(&mut self.session, scene, &self.view, &mut self.images).expect("the scene translates");
         translate::keep_raytrace_kernels(&mut self.session).expect("the kernels are kept");
         self.stop_early(true);
         self.held = translate::Held::of(scene, &made);
@@ -121,7 +122,7 @@ impl Live {
     fn rearranged(&mut self, old: &SceneSnapshot, new: &SceneSnapshot) -> Option<FrameBuffers> {
         let plan = self.held.plan(old, new)?;
         self.session.begin_edit();
-        let done = self.held.rearrange(&mut self.session, old, new, &plan, &mut self.images, &view());
+        let done = self.held.rearrange(&mut self.session, old, new, &plan, &mut self.images, &self.view);
         assert_eq!(done, Ok(true), "the plan could not be carried out");
         Some(self.picture())
     }
@@ -455,6 +456,105 @@ fn a_lamp_or_the_environment_changed_in_place_gives_the_picture_a_translation_do
         ("a colour behind", |e| e.background = Background::Color(Spectrum { r: 0.7, g: 0.2, b: 0.1 })),
         ("the environment behind again", |e| e.background = Background::Environment),
     ]);
+}
+
+fn one_colour(r: f32, g: f32, b: f32) -> Option<Arc<tequila_texture::Image>> {
+    Some(Arc::new(tequila_texture::Image::constant(16, 8, vec3(r, g, b))))
+}
+
+/// Redder to the right and greener down.
+fn photograph() -> tequila_texture::Image {
+    tequila_texture::Image {
+        width: 32,
+        height: 18,
+        channels: 3,
+        data: (0..32 * 18).flat_map(|i| [(i % 32) as f32 / 31.0, (i / 32) as f32 / 17.0, 0.4]).collect(),
+        color_space: tequila_texture::ColorSpace::Raw,
+    }
+}
+
+/// What glass shows of the backdrop behind it: the backdrop changed, glass
+/// coming to it and going, and none there when it was first put up.
+#[test]
+fn what_glass_shows_behind_it_follows_edits_in_place() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let mut edited = Edited::new(document());
+    walk(&mut edited, &[
+        ("a colour behind", |e| e.background = Background::Color(Spectrum { r: 0.7, g: 0.2, b: 0.1 })),
+        ("the glass hidden", |e| e.see(&[GLASS], false)),
+        ("another colour, and the glass shown", |e| {
+            e.background = Background::Color(Spectrum { r: 0.1, g: 0.3, b: 0.7 });
+            e.see(&[GLASS], true);
+        }),
+        ("the body in the glass's glass", |e| e.run(Command::AssignMaterial { nodes: vec![e.parts[BODY]], material: e.material_of(GLASS) })),
+        ("that undone", |e| e.undo()),
+        ("the environment behind again", |e| e.background = Background::Environment),
+    ]);
+    // None when it was translated.
+    let mut edited = Edited::new(document());
+    edited.see(&[GLASS], false);
+    edited.background = Background::Color(Spectrum { r: 0.7, g: 0.2, b: 0.1 });
+    walk(&mut edited, &[
+        ("frosted glass imported", |e| {
+            e.import(MaterialDefinition::new("Frosted", MaterialType::Glass, Material { transmission_weight: 1.0, specular_roughness: 0.4, ..Material::plastic(Spectrum::ONE, 0.0) }), 0.3, -0.3, 1.2)
+        }),
+        ("the clear glass shown", |e| e.see(&[GLASS], true)),
+        ("a picture behind that lights nothing", |e| {
+            e.background = Background::Environment;
+            Arc::make_mut(&mut e.environment).set_camera_image(one_colour(0.05, 0.3, 0.1));
+        }),
+        ("and one with the lamps", |e| Arc::make_mut(&mut e.environment).set_glass_image(one_colour(0.9, 0.1, 0.6))),
+        ("a photograph behind", |e| e.background = Background::Backplate { image: Arc::new(photograph()) }),
+    ]);
+}
+
+/// A photograph behind is laid over the picture, so where glass shows it is by
+/// the camera's lens; and a camera whose rays run side by side looks the same
+/// way all over. Another lens is only the camera's to the view, which
+/// translates nothing for it.
+#[test]
+fn what_glass_shows_behind_it_follows_the_lens() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let mut edited = Edited::new(document());
+    edited.background = Background::Backplate { image: Arc::new(photograph()) };
+    let scene = edited.scene();
+    let (mut live, mut whole) = (Live::new(), Live::new());
+    let mut before = live.translated(&scene);
+    let mut wrong = Vec::new();
+    use tequila_render_core::camera::Projection;
+    for (what, projection) in [
+        ("a wider lens", Projection::Perspective { focal_length_mm: 35.0 }),
+        ("a shifted one", Projection::Shift { focal_length_mm: 35.0, shift_x: -0.1, shift_y: 0.05 }),
+        ("rays side by side", Projection::Orthographic { scale: 2.6 }),
+    ] {
+        let mut view = view();
+        view.camera.projection = projection;
+        whole.view = view;
+        let after = whole.translated(&scene);
+        live.session.begin_edit();
+        translate::set_camera(&mut live.session, &scene, &view).expect("the camera moves");
+        // As the camera alone leaves it, to know that the lens matters.
+        let without = live.picture();
+        live.session.begin_edit();
+        live.held.keep_backdrop(&mut live.session, &scene, &mut live.images, &view).expect("the backdrop follows");
+        let in_place = live.picture();
+        let ((missed, _), (off, _), (changed, _)) = (apart(&without, &after), apart(&in_place, &after), apart(&before, &after));
+        eprintln!("{what}: the picture changed by {changed:.2e}, {missed:.2e} off by the camera alone, and in place {off:.2e} off");
+        // The glass is small in the picture, and what it shows of a photograph
+        // moves by little.
+        assert!(missed > 1e-5, "{what}: the lens changes nothing in the glass, so this proves nothing ({missed:.2e})");
+        if off > missed * 0.05 {
+            wrong.push(format!("{what}: {off:.2e} off"));
+        }
+        before = in_place;
+    }
+    assert!(wrong.is_empty(), "through another lens the picture is not the translated one: {wrong:#?}");
 }
 
 /// A part hidden or deleted while something new comes in is there again once

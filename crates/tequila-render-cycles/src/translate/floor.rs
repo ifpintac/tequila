@@ -40,6 +40,10 @@ use tequila_texture::Image;
 /// fortieth of that.
 const LIT_BY_LAMPS: usize = 256;
 
+/// How far below its place the floor is, as a share of half its side: of a
+/// product a metre across, a twentieth of a millimetre.
+const GAP: f32 = 1.5e-5;
+
 /// The floor's shader in the session.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Floor {
@@ -52,6 +56,21 @@ pub(super) struct Floor {
 /// ground, catching shadows, and not glowing (`ShadowCatcher::bounce`).
 pub(super) fn mirrored(instance: &Instance) -> bool {
     instance.shadow_catcher.is_some_and(|c| c.shadows && !c.part && c.bounce.is_none())
+}
+
+/// Where `instance` is in Cycles' axes: a floor a hair lower than it is.
+///
+/// Glass standing on the floor has its underside where the floor is, and
+/// from inside the glass a ray met the one or the other. Where it met the
+/// floor there was no underside to mirror it back up, as though the glass
+/// were stuck to the floor with water.
+pub(super) fn placed(instance: &Instance, mesh: &tequila_render_core::scene::Mesh) -> Mat4 {
+    let matrix = instance.transform.matrix;
+    if !mirrored(instance) {
+        return Y_UP_TO_Z_UP * matrix;
+    }
+    let reach = mesh.positions.iter().fold(0.0f32, |far, p| far.max(p.x.abs()).max(p.z.abs()));
+    Y_UP_TO_Z_UP * Mat4::translation(vec3(0.0, -reach * GAP, 0.0)) * matrix
 }
 
 /// How much more of a reflection's view a floor returns than the light on it:
@@ -75,16 +94,28 @@ impl Builder<'_> {
         // Seen where a ray meets it, and never looked for as a lamp.
         self.session.set_string(shader.0, "emission_sampling_method", "none")?;
         let past = self.past_the_floor(shader)?;
-        let mut picture = None;
-        let shadowed = self.floor_in_a_mirror(shader, ground, past, catcher.shadow_color, &mut picture)?;
         let glow = self.glow(shader, past)?;
         let path = self.session.node(shader, "light_path")?;
+        // Through glass the backdrop is past it, where a mirror shows what
+        // lights the product.
+        let mut seen = past;
+        if backdrop::stands_in(self.scene) {
+            let behind = self.past_glass(shader, backdrop::Lens::of(self.scene, view), past)?;
+            if let Slot::Link(node, socket) = self.blend(shader, Slot::Link(path, "Is Transmission Ray"), Slot::Link(past.0, past.1), Slot::Link(behind.0, behind.1))? {
+                seen = (node, socket);
+            }
+        }
+        let mut picture = None;
+        let shadowed = self.floor_in_a_mirror(shader, ground, seen, catcher.shadow_color, &mut picture)?;
+        let unshadowed = self.glow(shader, seen)?;
         // A path at its last bounce sees what glows and nothing that is lit,
         // so a mirror that ends one would show a black floor.
         let mirrors = self.float_op(shader, "greater_than", Slot::Link(path, "Glossy Depth"), num(view.bounces.glossy as f32 - 0.5))?;
         let bounces = self.float_op(shader, "greater_than", Slot::Link(path, "Ray Depth"), num(view.bounces.total as f32 - 0.5))?;
+        let panes = self.float_op(shader, "greater_than", Slot::Link(path, "Transmission Depth"), num(view.bounces.transmission as f32 - 0.5))?;
         let last = self.float_op(shader, "maximum", mirrors, bounces)?;
-        let shadowed = self.either(shader, last, shadowed, glow)?;
+        let last = self.float_op(shader, "maximum", last, panes)?;
+        let shadowed = self.either(shader, last, shadowed, unshadowed)?;
         let plain = if view.ground_illumination { (camera, "BSDF") } else { glow };
         // One for a reflection, none or less once a matte surface was met; a
         // mix takes its share between none and all.
@@ -102,7 +133,7 @@ impl Builder<'_> {
     }
 
     /// `yes` by the share `which` is of one, and `no` for the rest.
-    fn either(&mut self, shader: Shader, which: Slot, no: (Node, &'static str), yes: (Node, &'static str)) -> Result<(Node, &'static str), String> {
+    pub(super) fn either(&mut self, shader: Shader, which: Slot, no: (Node, &'static str), yes: (Node, &'static str)) -> Result<(Node, &'static str), String> {
         let mix = self.session.node(shader, "mix_closure")?;
         self.feed(shader, mix, "Fac", which, false)?;
         self.session.connect(shader, no.0, no.1, mix, "Closure1")?;
@@ -111,7 +142,7 @@ impl Builder<'_> {
     }
 
     /// The environment where the ray goes, as [`Builder::world`] has it.
-    fn past_the_floor(&mut self, shader: Shader) -> Result<(Node, &'static str), String> {
+    pub(super) fn past_the_floor(&mut self, shader: Shader) -> Result<(Node, &'static str), String> {
         let geometry = self.session.node(shader, "geometry")?;
         let along = self.vector_op(shader, "scale", (geometry, "Incoming"), None, Some(num(-1.0)))?;
         let scene = self.scene;
@@ -127,7 +158,7 @@ impl Builder<'_> {
     }
 
     /// `colour` as it is, whatever light there is.
-    fn glow(&mut self, shader: Shader, colour: (Node, &'static str)) -> Result<(Node, &'static str), String> {
+    pub(super) fn glow(&mut self, shader: Shader, colour: (Node, &'static str)) -> Result<(Node, &'static str), String> {
         let glow = self.session.node(shader, "emission")?;
         self.session.connect(shader, colour.0, colour.1, glow, "Color")?;
         self.session.set_float(glow, "Strength", 1.0)?;

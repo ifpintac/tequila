@@ -50,6 +50,7 @@ pub enum Background {
     /// not swim about when the camera turns. It is stretched to the frame, so
     /// the render's aspect ratio is expected to match the plate's — which in a
     /// backplate workflow it does, since the plate is what set the resolution.
+    /// Glass before it bends it ([`PictureView`](crate::camera::PictureView)).
     Backplate { image: Arc<Image> },
 }
 
@@ -88,8 +89,9 @@ impl GlassView {
 
 impl Background {
     /// What the camera sees through glass in `direction`, of a path that set
-    /// out along `view` from the film point `film`
-    /// ([`Environment::past_glass_from`]). A colour or a backplate is the
+    /// out along `view`; `film` is the place on a backplate, where the glass
+    /// bends the view to ([`PictureView::past_glass`](crate::camera::PictureView::past_glass),
+    /// [`Environment::past_glass_from`]). A colour or a backplate is the
     /// backdrop here, and past its edge is the environment that lights.
     pub fn past_glass(&self, environment: &Environment, origin: Vec3, direction: Vec3, film: Vec2, view: Vec3) -> Spectrum {
         if self.is_environment() {
@@ -391,6 +393,9 @@ pub struct Environment {
     /// [`Environment::light_onto_a_floor`] at an intensity of one, once it
     /// has been asked for.
     onto_a_floor: std::sync::OnceLock<Spectrum>,
+    /// [`Environment::brightest_over`]'s tally: how much of the sky is how
+    /// bright, by [`Environment::STEPS`] of brightness, once asked for.
+    brightness: std::sync::OnceLock<Vec<f32>>,
     width: usize,
     height: usize,
     /// The surface the image is mapped onto. Not part of the CDF, so changing
@@ -752,6 +757,7 @@ impl Environment {
             upward_cdf,
             upward_sum,
             onto_a_floor: std::sync::OnceLock::new(),
+            brightness: std::sync::OnceLock::new(),
             width,
             height,
             dome: Dome::default(),
@@ -1120,6 +1126,42 @@ impl Environment {
         *whole * self.intensity
     }
 
+    /// Steps of brightness to each doubling, and the doublings each side of
+    /// one, that [`Self::brightest_over`] tells apart.
+    const STEPS: (f32, f32) = (8.0, 24.0);
+
+    /// How bright the brightest part of the sky is that takes up `solid_angle`
+    /// steradians in all, by its strongest colour, to a tenth: what only a
+    /// smaller part, the sun, is above.
+    pub fn brightest_over(&self, solid_angle: f32) -> f32 {
+        use rayon::prelude::*;
+        let (fine, doublings) = Self::STEPS;
+        let steps = (2.0 * fine * doublings) as usize;
+        let tally = self.brightness.get_or_init(|| {
+            let across = std::f32::consts::TAU / self.width as f32;
+            let rows = (0..self.height).into_par_iter().fold(
+                || vec![0.0f32; steps],
+                |mut tally, y| {
+                    let (top, bottom) = self.row_cosines(y);
+                    let each = (top - bottom).abs() * across;
+                    for x in 0..self.width {
+                        let t = self.image.texel(x, y);
+                        let step = (t.x.max(t.y).max(t.z).max(1e-30).log2() + doublings) * fine;
+                        tally[(step.max(0.0) as usize).min(steps - 1)] += each;
+                    }
+                    tally
+                },
+            );
+            rows.reduce(|| vec![0.0; steps], |a, b| a.iter().zip(&b).map(|(a, b)| a + b).collect())
+        });
+        let mut over = 0.0;
+        let step = (0..steps).rev().find(|&step| {
+            over += tally[step];
+            over >= solid_angle
+        });
+        step.map_or(0.0, |step| ((step + 1) as f32 / fine - doublings).exp2()) * self.intensity
+    }
+
     /// The most one direction drawn by [`Self::sample_irradiance`] can bring
     /// onto a surface at `origin` facing `normal`, in luminance.
     ///
@@ -1388,6 +1430,30 @@ mod tests {
             Arc::new(Image::constant(64, 32, Vec3::splat(radiance))),
             1.0,
         )
+    }
+
+    /// The brightest thing of a size is found whatever is brighter and
+    /// smaller, by its strongest colour, and follows the intensity.
+    #[test]
+    fn the_brightest_part_of_a_size_leaves_out_the_sun() {
+        let mut image = Image::constant(512, 256, Vec3::splat(0.2));
+        // On the horizon a texel is (2 pi / 512)^2 of a steradian: 1.5e-4.
+        let mut paint = |left: usize, wide: usize, high: usize, colour: [f32; 3]| {
+            for y in 128..128 + high {
+                for x in left..left + wide {
+                    image.data[(y * 512 + x) * 3..][..3].copy_from_slice(&colour);
+                }
+            }
+        };
+        paint(100, 2, 2, [40_000.0, 30_000.0, 20_000.0]);
+        paint(300, 20, 30, [3.0, 12.0, 6.0]);
+        let mut env = Environment::new(Arc::new(image), 1.0);
+        let close = |is: f32, wanted: f32| assert!(is >= wanted && is < wanted * 1.1, "{is} for {wanted}");
+        close(env.brightest_over(2e-4), 40_000.0);
+        close(env.brightest_over(2e-3), 12.0);
+        close(env.brightest_over(1.0), 0.2);
+        env.set_intensity(3.0);
+        close(env.brightest_over(2e-3), 36.0);
     }
 
     /// An environment's pixels are in the rendering space already: a loaded

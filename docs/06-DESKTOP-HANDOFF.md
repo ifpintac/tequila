@@ -388,6 +388,8 @@ where it is clear. Glass that turns the view far to the side sees past the
 backdrop's edge, to the room, which is what draws a bottle's lit edges
 (`environment.rs`'s `GlassView`). `tequila-render-cpu`'s `pin_background.rs`
 holds each part of it.
+A photograph behind thick glass is bent as the glass bends the view: a ball
+turns it over and frosted glass blurs it (`PictureView`).
 
 Remaining on §1.5: sun and sky (Hosek-Wilkie), and the 360° canvas with
 draggable pins. The per-pin controls and aiming by clicking the model cover the

@@ -484,7 +484,7 @@ pub const SET: &[ParityScene] = &[ParityScene {
     name: "backplate",
     covers: "R3 tier A, a backplate: background_colour's parts in front of a picture made here (a gradient under a \
              grid, 96 by 54 texels, stretched over the frame and read bilinearly at each sample's film point), seen \
-             past the parts and through the glass at the film point the camera's sample set out from, behind the \
+             past the parts, through the glass where the glass bends the view to (PictureView), behind the \
              floor, and through the glass in the floor's reflection",
     width: 320,
     height: 180,

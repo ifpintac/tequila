@@ -187,7 +187,9 @@ pub struct FrameParams {
     /// Where what clear glass shows past it starts in the camera's image
     /// buffer (`EnvLayout::glass_offset`).
     pub glass_offset: u32,
-    pub film_pad1: u32,
+    /// The floor's height (`SceneSnapshot::ground_height`), or
+    /// [`NO_GROUND`].
+    pub ground_height: f32,
     pub filter_table: [[f32; 4]; 256],
 }
 
@@ -231,8 +233,11 @@ pub const SCENE_BEVEL: u32 = 64;
 /// `integrator.rs`'s `past_the_scene`).
 pub const SCENE_BACKGROUND_COLOUR: u32 = 128;
 /// They see a backplate's picture, at the film point the path set out from
-/// (`Background::Backplate`).
+/// (`Background::Backplate`), or where glass bends the view to
+/// (`PictureView`).
 pub const SCENE_BACKPLATE: u32 = 256;
+/// [`FrameParams::ground_height`] where there is no floor.
+pub const NO_GROUND: f32 = -1e30;
 /// The environment is a dome of a size (`Dome::radius`): the sky is looked
 /// up, sampled and weighed from where a path is, and a shadow ray towards
 /// it stops at it.
@@ -814,6 +819,8 @@ pub struct GpuRenderer {
     /// [`SCENE_FINITE_DOME`] for a dome of a size; and the colour.
     background_flags: u32,
     background: [f32; 3],
+    /// [`FrameParams::ground_height`].
+    ground_height: f32,
     /// The environment's dome.
     dome: tequila_render_core::environment::Dome,
     /// Where the cutaway volumes' block starts in the links buffer, nought
@@ -1984,6 +1991,7 @@ impl GpuRenderer {
                 Background::Color(c) => [c.r, c.g, c.b],
                 _ => [0.0; 3],
             },
+            ground_height: scene.ground_height().unwrap_or(NO_GROUND),
         }
     }
 
@@ -2529,7 +2537,7 @@ impl GpuRenderer {
             film_width: width as u32,
             film_height: height as u32,
             glass_offset: e.glass_offset,
-            film_pad1: 0,
+            ground_height: self.ground_height,
         }
     }
 

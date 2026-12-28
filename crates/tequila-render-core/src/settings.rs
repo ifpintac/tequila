@@ -87,6 +87,10 @@ pub struct IntegratorConfig {
     /// which glass past the reflection shows the backdrop or the room
     /// (`environment::GlassView`). `None` is the path's own. Never saved.
     pub view: Option<tequila_core::math::Vec3>,
+    /// How the picture lies over the scene, by which glass shows a backplate
+    /// behind it. Set by the render for its camera, as
+    /// [`Self::pixel_spread`] is; `None` shows it straight. Never saved.
+    pub picture: Option<crate::camera::PictureView>,
     /// What Cycles is told beyond the above (Blender's Light Paths): `None`
     /// throughout is what it was always told.
     pub cycles: CyclesTransport,
@@ -529,6 +533,7 @@ impl IntegratorConfig {
             gathering_for_floor: false,
             reflected: false,
             view: None,
+            picture: None,
             cycles: CyclesTransport::NONE,
             pixel_filter: PixelFilter::BOX,
             clamp_indirect: None,

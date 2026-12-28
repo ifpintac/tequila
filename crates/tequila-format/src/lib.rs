@@ -2153,6 +2153,7 @@ pub(crate) fn read_integrator(value: &Value, default: IntegratorConfig) -> Integ
         gathering_for_floor: false,
         reflected: false,
         view: None,
+        picture: None,
         cycles: read_cycles_transport(value.get("cycles")),
         // The render's, set per render.
         pixel_filter: default.pixel_filter,

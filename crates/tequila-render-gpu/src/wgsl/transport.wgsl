@@ -2595,6 +2595,48 @@ fn dome_spread_bound(origin: vec3<f32>) -> f32 {
 // (Background::Backplate): set where the camera's ray is made.
 var<private> camera_film: vec2<f32>;
 
+// PictureView (camera.rs), of the frame's camera: where `v` is across the
+// picture from straight ahead, `distance` off.
+fn picture_across(v: vec3<f32>, distance: f32) -> vec2<f32> {
+    let m = frame.camera_to_world;
+    let right = vec3<f32>(m[0].x, m[1].x, m[2].x);
+    let up = vec3<f32>(m[0].y, m[1].y, m[2].y);
+    return vec2<f32>(
+        cy_div(dot(v, right) * 0.5, cy_exact(distance * frame.half_width)),
+        cy_div(-dot(v, up) * 0.5, cy_exact(distance * frame.half_height)),
+    );
+}
+
+fn picture_plane(direction: vec3<f32>) -> vec2<f32> {
+    let m = frame.camera_to_world;
+    return picture_across(direction, max(-dot(direction, vec3<f32>(m[0].z, m[1].z, m[2].z)), 0.05));
+}
+
+// PictureView::past_glass: the place on the picture seen through glass, of a
+// path that set out from camera_film along `view` and left the glass at
+// `origin` along `direction`.
+fn picture_past_glass(view: vec3<f32>, origin: vec3<f32>, direction: vec3<f32>) -> vec2<f32> {
+    if (FEATURE_EQUIRECTANGULAR && (frame.camera_flags & CAMERA_EQUIRECTANGULAR) != 0u) {
+        return camera_film;
+    }
+    let eye = rows_point(frame.camera_to_world, vec3<f32>(0.0));
+    let floored = direction.y < 0.0 && frame.ground_height > NO_GROUND;
+    var at = origin;
+    if (floored) {
+        at = cy_exact3(origin + direction * max(cy_div(frame.ground_height - origin.y, direction.y), 0.0));
+    }
+    var place: vec2<f32>;
+    if (FEATURE_ORTHOGRAPHIC && (frame.camera_flags & CAMERA_ORTHOGRAPHIC) != 0u) {
+        place = vec2<f32>(0.5) + picture_across(at - eye, 1.0);
+    } else if (floored) {
+        place = vec2<f32>(0.5 - frame.shift_x, 0.5 + frame.shift_y) + picture_plane(normalized(at - eye));
+    } else {
+        place = camera_film + (picture_plane(direction) - picture_plane(view));
+    }
+    let t = place - 2.0 * floor(place * 0.5);
+    return select(t, 2.0 - t, t > vec2<f32>(1.0));
+}
+
 // past_the_scene (ic:3099): what a path sees past the scene along
 // `direction` - where it escapes, and behind a shadow catcher it meets as
 // the camera would see it. On the camera's own first segment
@@ -2603,7 +2645,8 @@ var<private> camera_film: vec2<f32>;
 // (SCENE_BACKGROUND_COLOUR, SCENE_BACKPLATE), the plate at the film point the
 // path set out from. Through glass the camera sees (`past_glass`), of a path
 // that set out along `view`, that backdrop as far as it reaches
-// (Background::past_glass). Else the environment that lights.
+// (Background::past_glass), the plate where the glass turned the view to
+// (picture_past_glass). Else the environment that lights.
 fn past_the_scene(past_glass: bool, camera_view: bool, view: vec3<f32>, origin: vec3<f32>, direction: vec3<f32>) -> vec3<f32> {
     let background = frame.glass_flags & (SCENE_BACKGROUND_COLOUR | SCENE_BACKPLATE);
     let through = FEATURE_GLASS && past_glass;
@@ -2619,7 +2662,11 @@ fn past_the_scene(past_glass: bool, camera_view: bool, view: vec3<f32>, origin: 
         if (backdrop > 0.0) {
             behind = frame.background;
             if (FEATURE_BACKPLATE && (background & SCENE_BACKPLATE) != 0u) {
-                behind = plate_bilinear(camera_film);
+                var film = camera_film;
+                if (through) {
+                    film = picture_past_glass(view, origin, direction);
+                }
+                behind = plate_bilinear(film);
             }
             behind = behind * backdrop;
         }

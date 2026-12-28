@@ -34,6 +34,7 @@ use tequila_texture::projection::{Mapping, Projection as TextureProjection};
 
 use crate::{ffi, Node, Session, Shader};
 
+mod backdrop;
 mod floor;
 mod held;
 mod lamps;
@@ -529,6 +530,8 @@ pub struct Translation {
     world: Option<World>,
     /// The ground's shader, where reflections see its shadow ([`floor`]).
     floor: Option<floor::Floor>,
+    /// What glass shows behind the scene ([`backdrop`]).
+    backdrop: backdrop::Behind,
 }
 
 /// The world in the session: its shader, and the light Cycles samples it by.
@@ -830,6 +833,7 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
     }
     builder.lights()?;
     builder.surroundings(view, None)?;
+    builder.backdrop(view, None)?;
     builder.camera(view)?;
     builder.images.sweep(builder.session);
     Ok(out)
@@ -1899,6 +1903,9 @@ impl Builder<'_> {
             if instance.seen_by_glossy {
                 visibility |= ffi::VISIBLE_GLOSSY;
             }
+            if instance.seen_by_transmission {
+                visibility |= ffi::VISIBLE_TRANSMISSION;
+            }
             if instance.seen_by_diffuse && instance.casts_shadows && !occlusion {
                 visibility |= ffi::VISIBLE_DIFFUSE | ffi::VISIBLE_SCATTER;
             }
@@ -1909,7 +1916,7 @@ impl Builder<'_> {
         if instance.shadow_catcher.is_some_and(|c| c.bounce.is_some()) {
             visibility |= ffi::VISIBLE_DIFFUSE | ffi::VISIBLE_GLOSSY | ffi::VISIBLE_TRANSMISSION;
         }
-        let matrix = Y_UP_TO_Z_UP * instance.transform.matrix;
+        let matrix = floor::placed(instance, mesh);
         let catches = instance.shadow_catcher.is_some_and(|c| c.shadows) && !occlusion;
         let object = self.session.object(cycles_mesh, &rows(&matrix), visibility, catches)?;
         number(self.session, object, instance)?;
@@ -5041,16 +5048,6 @@ impl Builder<'_> {
         let dome = !scene.environment.dome().is_infinite();
         self.out.background_under = (behind || dome || scene.instances.iter().any(|i| i.shadow_catcher.is_some())) && !view.transparent;
         self.world(view.transparent || self.out.background_under, reuse)?;
-        // Tequila's renderer shows a backplate or a colour along the whole
-        // of a camera ray's run through smooth glass, not the environment
-        // the glass would refract: Cycles' transparent glass, which counts
-        // such a run as seeing through, to what goes under the image.
-        let clear_glass = behind && self.out.background_under;
-        let background = self.session.scene_node("background")?;
-        self.session.set_bool(background, "transparent_glass", clear_glass)?;
-        if clear_glass {
-            self.session.set_float(background, "transparent_roughness_threshold", 0.02)?;
-        }
         Ok(())
     }
 

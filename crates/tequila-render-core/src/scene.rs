@@ -1274,6 +1274,13 @@ impl SceneSnapshot {
             .is_some_and(|i| i.shadow_catcher.as_ref().is_some_and(|c| c.bounce.is_none()))
     }
 
+    /// The height of the floor that catches shadows, not of a part made to.
+    pub fn ground_height(&self) -> Option<f32> {
+        let ground = self.instances.iter().find(|i| i.shadow_catcher.is_some_and(|c| !c.part))?;
+        let corner = *self.meshes.get(ground.mesh.index())?.positions.first()?;
+        Some(ground.transform.matrix.transform_point(corner).y)
+    }
+
     pub fn with_lights(mut self, lights: Arc<LightSet>) -> Self {
         self.lights = lights;
         self

@@ -73,6 +73,8 @@ pub struct Held {
     world: Option<World>,
     /// The ground's shader, which has the light on it ([`floor`]).
     floor: Option<floor::Floor>,
+    /// What glass shows behind the scene ([`backdrop`]).
+    backdrop: backdrop::Behind,
     /// Whether the environment is sampled by the quick map
     /// ([`Held::sample_environment`]).
     quick: bool,
@@ -232,6 +234,7 @@ impl Held {
             lamps: made.lamps.clone(),
             world: made.world,
             floor: made.floor,
+            backdrop: made.backdrop,
             background_under: made.background_under,
             ..Held::default()
         }
@@ -509,7 +512,8 @@ impl Held {
         if let Some((index, scale)) = plan.ground {
             if let Some(object) = after.objects[index] {
                 let instance = &new.instances[index];
-                place(session, object, &(Y_UP_TO_Z_UP * instance.transform.matrix * Mat4::scale(Vec3::splat(scale))), instance)?;
+                let mesh = new.meshes.get(instance.mesh.index()).ok_or("the ground has no mesh")?;
+                place(session, object, &(floor::placed(instance, mesh) * Mat4::scale(Vec3::splat(scale))), instance)?;
             }
         }
         for &i in plan.hide.iter().chain(&plan.delete).chain(&plan.replace) {
@@ -518,7 +522,28 @@ impl Held {
             }
         }
         self.settle(old, plan, after).ok_or_else(gone)?;
+        self.keep_backdrop(session, new, images, view)?;
         Ok(true)
+    }
+
+    /// Have what glass shows behind the scene follow `scene` and `view`, where
+    /// neither the world nor the background is another: the first glass in
+    /// it, or none left, a camera with another lens, a part taken far out.
+    /// Nothing, for most edits.
+    pub fn keep_backdrop(&mut self, session: &mut Session, scene: &SceneSnapshot, images: &mut Images, view: &View) -> Result<(), String> {
+        if !self.backdrop.outdated(scene, view) || !session.can_reopen() {
+            return Ok(());
+        }
+        let mut out = Translation::default();
+        let mut builder = Builder::changing(session, scene, view, images, &mut out);
+        let ground = scene.instances.iter().position(floor::mirrored).filter(|_| self.backdrop.of_another_lens(scene, view));
+        if let (Some(ground), Some(floor)) = (ground, self.floor) {
+            builder.floor_shader(ground, view, Some(floor))?;
+            self.floor = builder.out.floor;
+        }
+        builder.backdrop(view, Some(self.backdrop))?;
+        self.backdrop = builder.out.backdrop;
+        Ok(())
     }
 
     /// The lamps and the world of `new`, as `plan` finds them to be others,
@@ -532,6 +557,8 @@ impl Held {
         if plan.world {
             builder.surroundings(view, self.world)?;
             self.background_under = builder.out.background_under;
+            builder.backdrop(view, Some(self.backdrop))?;
+            self.backdrop = builder.out.backdrop;
         }
         // Before the pictures of an old environment go, for the ground shows
         // reflections the environment too.
@@ -542,7 +569,11 @@ impl Held {
         if plan.world {
             // An environment's pictures are its own: each step of its contrast
             // is another, as large as the first.
-            let pictures = |scene: &SceneSnapshot| [Some(scene.environment.image()), scene.environment.camera_image()].map(|image| image.map(|image| Arc::as_ptr(image) as usize));
+            let pictures = |scene: &SceneSnapshot| {
+                let environment = &scene.environment;
+                let plate = if let Background::Backplate { image } = &scene.background { Some(image) } else { None };
+                [Some(environment.image()), environment.camera_image(), environment.glass_image(), plate].map(|image| image.map(|image| Arc::as_ptr(image) as usize))
+            };
             let still = pictures(new);
             for picture in pictures(old).into_iter().flatten().filter(|&picture| !still.contains(&Some(picture))) {
                 images.forget(session, picture);

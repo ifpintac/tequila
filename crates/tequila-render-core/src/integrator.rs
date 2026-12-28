@@ -2020,7 +2020,7 @@ fn trace<C: PathColour>(
                     if !scene.casts_shadows(hit.instance) {
                         let receiver = emitters_from.filter(|_| from_medium.is_none());
                         let facing = if from_medium.is_some() { None } else { sky_facing };
-                        let (sky, glow) = light_past(intersector, &hit, &ray, through_glass, (pdf, pass_pdf), receiver, facing, !(read_caustics && smooth_since > 0), sight.past_glass().then_some((sight.view, film)));
+                        let (sky, glow) = light_past(intersector, &hit, &ray, through_glass, (pdf, pass_pdf), receiver, facing, !(read_caustics && smooth_since > 0), sight.past_glass().then_some(sight.onwards(config, film)));
                         let ceiling = light_ceiling(config, specular_chain, bounce.saturating_sub(1), roulette);
                         let sky = clamp_light(colour, throughput * colour.unbounded(sky), ceiling, &mut out.clamped_energy);
                         let glow = clamp_light(colour, throughput * colour.unbounded(glow), ceiling, &mut out.clamped_energy);
@@ -2364,7 +2364,7 @@ fn trace<C: PathColour>(
                 passes,
                 seen,
                 sky_past_floors,
-                (sight.clear && glassy).then_some((sight.view, film)),
+                (sight.clear && glassy).then_some(sight.onwards(config, film)),
             );
             let (analytic_direct, layer) = if bent {
                 (Lit::default(), 0)
@@ -3113,6 +3113,30 @@ impl Sight {
     fn past_glass(&self) -> bool {
         self.clear && self.through
     }
+
+    fn onwards(&self, config: &IntegratorConfig, film: Vec2) -> Onwards {
+        Onwards { view: self.view, film, picture: config.picture }
+    }
+}
+
+/// What it takes to know what a path the camera set out on sees past glass,
+/// wherever that is found out.
+#[derive(Clone, Copy)]
+struct Onwards {
+    view: Vec3,
+    film: Vec2,
+    picture: Option<crate::camera::PictureView>,
+}
+
+impl Onwards {
+    /// What is seen from `origin` in `direction`.
+    fn sees(&self, scene: &crate::scene::SceneSnapshot, origin: Vec3, direction: Vec3) -> Spectrum {
+        let film = match (&scene.background, self.picture) {
+            (crate::environment::Background::Backplate { .. }, Some(picture)) => picture.past_glass(self.film, self.view, origin, direction),
+            _ => self.film,
+        };
+        scene.background.past_glass(&scene.environment, origin, direction, film, self.view)
+    }
 }
 
 /// What a path sees past the scene along `ray`: where it escapes, and behind
@@ -3133,6 +3157,9 @@ impl Sight {
 /// solid backdrop took the softboxes out of chrome and a mirror showed the
 /// piece of the photograph it covered, as if it were not there.
 ///
+/// A photograph is seen through glass where the glass bends the view to
+/// ([`crate::camera::PictureView`]).
+///
 /// [`Background::past_glass`]: crate::environment::Background::past_glass
 fn past_the_scene(
     scene: &crate::scene::SceneSnapshot,
@@ -3143,7 +3170,7 @@ fn past_the_scene(
     sight: &Sight,
 ) -> Spectrum {
     if sight.past_glass() {
-        scene.background.past_glass(&scene.environment, ray.origin, ray.direction, film, sight.view)
+        sight.onwards(config, film).sees(scene, ray.origin, ray.direction)
     } else if bounce == 0 && !config.reflected {
         scene.background.radiance(&scene.environment, ray.origin, ray.direction, film)
     } else {
@@ -4216,7 +4243,7 @@ fn light_past(
     receiver: Option<crate::emitters::Receiver>,
     sky_facing: Option<Vec3>,
     sky: bool,
-    sees_past: Option<(Vec3, Vec2)>,
+    sees_past: Option<Onwards>,
 ) -> (Spectrum, Spectrum) {
     let scene = intersector.scene();
     let emitters = scene.emitters();
@@ -4229,7 +4256,7 @@ fn light_past(
     match (stop, receiver) {
         (None, _) if sky => {
             let emitted = match sees_past {
-                Some((view, film)) => scene.background.past_glass(&scene.environment, ray.origin, ray.direction, film, view),
+                Some(onwards) => onwards.sees(scene, ray.origin, ray.direction),
                 None => scene.environment.radiance_from(ray.origin, ray.direction),
             };
             let pdf_light = scene.environment.pdf_facing(ray.origin, ray.direction, sky_facing);
@@ -4809,7 +4836,7 @@ fn sample_environment_light(
     passes: bool,
     seen: Option<&dyn Fn(Vec3) -> f32>,
     past_floors: bool,
-    sees_past: Option<(Vec3, Vec2)>,
+    sees_past: Option<Onwards>,
 ) -> Lit {
     let scene = intersector.scene();
     // An environment turned down to nothing lights nothing, wherever the
@@ -4832,8 +4859,8 @@ fn sample_environment_light(
     let below = light.direction.dot(side.curve) <= 0.0;
     // Through frosted glass the camera sees, what a path that goes on
     // through it would find there (`past_the_scene`).
-    if let Some((view, film)) = sees_past.filter(|_| below) {
-        light.radiance = scene.background.past_glass(&scene.environment, hit.position, light.direction, film, view);
+    if let Some(onwards) = sees_past.filter(|_| below) {
+        light.radiance = onwards.sees(scene, hit.position, light.direction);
     }
     if light.pdf <= 0.0 || light.radiance.is_black() {
         return Lit::default();
