@@ -82,6 +82,7 @@ fn a_scene_rebuilt_in_a_session_that_is_rendering_goes_on_rendering() {
         light_groups: false,
         shadow_glass: tequila_render_core::settings::IntegratorConfig::product().shadow_glass(),
         manifold_caustics: false,
+        bounces: Default::default(),
     };
     let lighting = tequila_render_core::settings::IntegratorConfig::product();
     let mut session = Session::live(&device(), 0, None).expect("a live session");

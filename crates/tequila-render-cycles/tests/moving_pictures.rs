@@ -78,6 +78,7 @@ fn a_moving_picture_is_handed_over_once() {
         light_groups: false,
         shadow_glass: lighting.shadow_glass(),
         manifold_caustics: false,
+        bounces: Default::default(),
     };
     let mut session = Session::live(&device(), 0, None).expect("a live session");
     let (mut frame, mut seen) = (FrameBuffers::default(), 0);

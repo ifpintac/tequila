@@ -1235,6 +1235,7 @@ fn render_cycles(
         light_groups: keeping,
         shadow_glass: job.config.shadow_glass(),
         manifold_caustics: job.config.manifold_caustics(),
+        bounces: translate::BounceLimits::of(&job.config),
     };
     let translation = if keeping {
         let names = translate::Names { objects: job.object_names.clone(), materials: job.material_names.clone() };

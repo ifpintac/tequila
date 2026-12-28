@@ -71,6 +71,8 @@ pub struct Held {
     ground: Option<Arc<Mesh>>,
     lamps: lamps::Lamps,
     world: Option<World>,
+    /// The ground's shader, which has the light on it ([`floor`]).
+    floor: Option<floor::Floor>,
     /// Whether the environment is sampled by the quick map
     /// ([`Held::sample_environment`]).
     quick: bool,
@@ -197,6 +199,9 @@ pub struct Plan {
     /// Whether the lamps are others, and whether the world is.
     lamps: bool,
     world: bool,
+    /// The ground, by its place in the new scene, where the light on it is
+    /// other and reflections see that ([`floor`]).
+    relit: Option<usize>,
 }
 
 impl Plan {
@@ -207,7 +212,7 @@ impl Plan {
 
     /// Whether shaders are built again, which needs [`Session::can_reopen`].
     pub fn repaints(&self) -> bool {
-        !self.changed.is_empty() || self.world
+        !self.changed.is_empty() || self.world || self.relit.is_some()
     }
 
     /// Whether the environment, or what is behind the scene, is another.
@@ -226,6 +231,7 @@ impl Held {
             ground: scene.instances.iter().find(|i| is_ground(i)).and_then(|i| scene.meshes.get(i.mesh.index())).cloned(),
             lamps: made.lamps.clone(),
             world: made.world,
+            floor: made.floor,
             background_under: made.background_under,
             ..Held::default()
         }
@@ -336,7 +342,7 @@ impl Held {
         // that are shown otherwise than they were hidden.
         let (mut show, mut make, mut moved) = (Vec::new(), Vec::new(), Vec::new());
         let (mut replace, mut given_up) = (Vec::new(), Vec::new());
-        let mut ground = None;
+        let (mut ground, mut resized) = (None, false);
         for (index, (instance, origin)) in new.instances.iter().zip(&is.instances).enumerate() {
             if instance.light_proxy {
                 parts.push(Source::StandIn);
@@ -353,6 +359,7 @@ impl Held {
                 let mut alike = same_kind(before, instance) && material_at.get(before.material.index()).copied().flatten() == Some(instance.material.index());
                 if is_ground(instance) {
                     ground = Some((index, scale_from(self.ground.as_ref()?, mesh)?));
+                    resized = !same_mesh(old.meshes.get(before.mesh.index())?, mesh);
                 } else {
                     alike = alike && same_mesh(old.meshes.get(before.mesh.index())?, mesh);
                 }
@@ -445,7 +452,11 @@ impl Held {
             return None;
         }
         let outdated = given_up.into_iter().map(|(origin, _)| origin).collect();
-        Some(Plan { parts, materials, hide, delete, replace, moved, changed, ground, outdated, left, lamps: relit, world })
+        // What the ground returns to a reflection is measured by the light
+        // it gets in the open: the environment's all over, and the lamps' in
+        // a picture as large as it is.
+        let lit = self.floor.is_some() && (relit || world || resized && !lights.is_empty());
+        Some(Plan { parts, materials, hide, delete, replace, moved, changed, ground, outdated, left, lamps: relit, world, relit: ground.filter(|_| lit).map(|(index, _)| index) })
     }
 
     /// How much of what is no longer in the scene ([`weight`]) a session keeps
@@ -466,7 +477,7 @@ impl Held {
         }
         let made = if plan.makes() { self.make(session, old, new, plan, images, view)? } else { Made::default() };
         let after = self.after(old, plan, &made).ok_or_else(gone)?;
-        if plan.lamps || plan.world {
+        if plan.lamps || plan.world || plan.relit.is_some() {
             self.light(session, old, new, plan, images, view)?;
         }
         if !plan.changed.is_empty() && !update_materials(session, new, &after.shaders, &plan.changed, images, view.light_materials, view.shadow_glass)? {
@@ -510,7 +521,8 @@ impl Held {
         Ok(true)
     }
 
-    /// The lamps and the world of `new`, as `plan` finds them to be others.
+    /// The lamps and the world of `new`, as `plan` finds them to be others,
+    /// and the ground by the light they bring onto it.
     fn light(&mut self, session: &mut Session, old: &SceneSnapshot, new: &SceneSnapshot, plan: &Plan, images: &mut Images, view: &View) -> Result<(), String> {
         let mut out = Translation::default();
         let mut builder = Builder::changing(session, new, view, images, &mut out);
@@ -520,6 +532,14 @@ impl Held {
         if plan.world {
             builder.surroundings(view, self.world)?;
             self.background_under = builder.out.background_under;
+        }
+        // Before the pictures of an old environment go, for the ground shows
+        // reflections the environment too.
+        if let Some(ground) = plan.relit {
+            builder.floor_shader(ground, view, self.floor)?;
+            self.floor = builder.out.floor;
+        }
+        if plan.world {
             // An environment's pictures are its own: each step of its contrast
             // is another, as large as the first.
             let pictures = |scene: &SceneSnapshot| [Some(scene.environment.image()), scene.environment.camera_image()].map(|image| image.map(|image| Arc::as_ptr(image) as usize));

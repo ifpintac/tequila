@@ -84,6 +84,7 @@ fn view() -> translate::View {
         light_groups: false,
         shadow_glass: lighting().shadow_glass(),
         manifold_caustics: false,
+        bounces: Default::default(),
     }
 }
 

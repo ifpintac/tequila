@@ -429,6 +429,7 @@ fn with_cycles(
         light_groups: false,
         shadow_glass: lighting.shadow_glass(),
         manifold_caustics: lighting.manifold_caustics(),
+        bounces: translate::BounceLimits::of(lighting),
     };
     let translation = translate::build(&mut session, scene, &view)?;
     let under = translation.background_under.then(|| translate::background(scene, &camera, width, height));

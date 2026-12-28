@@ -739,6 +739,7 @@ fn render_cycles(reference: &Reference, device: &str, samples: u32, progress: &m
         light_groups: false,
         shadow_glass: config.shadow_glass(),
         manifold_caustics: config.manifold_caustics(),
+        bounces: translate::BounceLimits::of(config),
     };
     let translation = translate::build(&mut session, &reference.scene, &view)?;
     translate::configure(&mut session, &translate::Quality::with_lighting(false, false, None, config))?;

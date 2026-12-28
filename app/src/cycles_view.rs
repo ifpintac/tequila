@@ -188,7 +188,7 @@ pub struct CyclesView {
     /// The lighting the scene was translated with: Ground illumination, the
     /// bounce limits, and the glass shadows pass (which follows from how
     /// caustics are found).
-    lighting: (bool, u32, u32, tequila_render_core::settings::ShadowGlass),
+    lighting: Option<(bool, translate::BounceLimits, tequila_render_core::settings::ShadowGlass)>,
     /// That background, at the size of the frame it last went under.
     under: Arc<Vec<Spectrum>>,
     under_size: (usize, usize),
@@ -270,7 +270,7 @@ impl CyclesView {
             paused: false,
             images: translate::Images::default(),
             held: translate::Held::default(),
-            lighting: (false, 0, 0, tequila_render_core::settings::ShadowGlass::Clear),
+            lighting: None,
             under: Arc::default(),
             under_size: (0, 0),
             floor_reflection: false,
@@ -348,7 +348,7 @@ impl CyclesView {
         // bounce limits how far its paths go; how caustics are found, which
         // glass shadows pass and which parts cast and receive caustics.
         let config = &request.config;
-        let lighting = (config.ground_illumination, config.max_bounces, config.max_transmission_bounces, config.shadow_glass());
+        let lighting = Some((config.ground_illumination, translate::BounceLimits::of(config), config.shadow_glass()));
         let relit = lighting != self.lighting;
         // Parts hidden, shown, imported, deleted, in another material or
         // shape, a lamp or the environment changed, or any of it undone: what
@@ -431,6 +431,7 @@ impl CyclesView {
             light_groups: false,
             shadow_glass: request.config.shadow_glass(),
             manifold_caustics: request.config.manifold_caustics(),
+            bounces: translate::BounceLimits::of(&request.config),
         };
         self.session.begin_edit();
         if let Some(changed) = &repainted {

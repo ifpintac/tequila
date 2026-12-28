@@ -34,6 +34,7 @@ use tequila_texture::projection::{Mapping, Projection as TextureProjection};
 
 use crate::{ffi, Node, Session, Shader};
 
+mod floor;
 mod held;
 mod lamps;
 mod wear;
@@ -80,6 +81,9 @@ pub struct View {
     /// estimation, from every lamp through the glass that bends light onto
     /// everything else (`IntegratorConfig::manifold_caustics`).
     pub manifold_caustics: bool,
+    /// How far the lighting has paths go: a reflection at its last bounce
+    /// has none left to find the shadow on the floor with.
+    pub bounces: BounceLimits,
 }
 
 /// How many steps a channel of a part's colour is carried in.
@@ -193,11 +197,25 @@ impl Quality {
 
 /// Cycles' bounce limits for a render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BounceLimits {
+pub struct BounceLimits {
     total: i32,
     diffuse: i32,
     glossy: i32,
     transmission: i32,
+}
+
+impl BounceLimits {
+    /// Those `config` asks for.
+    pub fn of(config: &tequila_render_core::settings::IntegratorConfig) -> BounceLimits {
+        bounce_limits(&Quality::with_lighting(false, false, None, config))
+    }
+}
+
+/// The Product preset's.
+impl Default for BounceLimits {
+    fn default() -> BounceLimits {
+        BounceLimits::of(&tequila_render_core::settings::IntegratorConfig::product())
+    }
 }
 
 /// Never fewer bounces than Blender's defaults, and more where the lighting
@@ -509,6 +527,8 @@ pub struct Translation {
     lamps: lamps::Lamps,
     /// The world, likewise.
     world: Option<World>,
+    /// The ground's shader, where reflections see its shadow ([`floor`]).
+    floor: Option<floor::Floor>,
 }
 
 /// The world in the session: its shader, and the light Cycles samples it by.
@@ -696,6 +716,12 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
             Some(catcher) if catcher.shadows && catcher.occlusion_only => {
                 (usize::MAX - 1, builder.occlusion_shader(catcher.shadow_color, catcher.occlusion_radius)?)
             }
+            Some(catcher) if floor::mirrored(instance) => {
+                if catcher.shadow_color != tint {
+                    builder.out.warn("ground shadows of different colours all take the first one's colour in Cycles");
+                }
+                (usize::MAX - 3, builder.floor_shader(instance_index, view, None)?)
+            }
             Some(catcher) => {
                 if catcher.shadows && catcher.shadow_color != tint {
                     builder.out.warn("ground shadows of different colours all take the first one's colour in Cycles");
@@ -732,7 +758,7 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
             continue;
         }
         // An occlusion-only floor's shader is its own, and a bouncing one's.
-        let cycles_mesh = match (media.get(&instance_index), meshes.get(&key).filter(|_| material != usize::MAX - 1 && material != usize::MAX - 2)) {
+        let cycles_mesh = match (media.get(&instance_index), meshes.get(&key).filter(|_| !(usize::MAX - 3..usize::MAX).contains(&material))) {
             // A clear solid modelled as several parts: theirs together, in
             // this first part's space, with one shader.
             _ if parts.is_some() => {
@@ -774,10 +800,13 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
                 builder.session.set_string(object, "lightgroup", &format!("LightLayer{layer}"))?;
             } else if glows {
                 builder.session.set_string(object, "lightgroup", "Emissive")?;
+            } else if floor::mirrored(instance) {
+                // What it gives off is the environment past it.
+                builder.session.set_string(object, "lightgroup", "Environment")?;
             }
         }
         // As long as the objects before it, whose own were left out.
-        let shared = (material < usize::MAX - 2 && parts.is_none() && !media.contains_key(&instance_index)).then_some(cycles_mesh);
+        let shared = (material < usize::MAX - 3 && parts.is_none() && !media.contains_key(&instance_index)).then_some(cycles_mesh);
         builder.out.meshes.resize(builder.out.objects.len(), None);
         builder.out.meshes.push(shared);
         builder.out.objects.push(Some(object));
@@ -1521,8 +1550,16 @@ impl Builder<'_> {
         self.session.connect(shader, ao, "AO", mix, "Fac")?;
         self.session.connect(shader, shade, "Emission", mix, "Closure1")?;
         self.session.connect(shader, clear, "BSDF", mix, "Closure2")?;
+        // The camera sees it, and what mirrors it to the camera; past a matte
+        // surface it is not there (`floor`). Nor is it ever a lamp.
+        self.session.set_string(shader.0, "emission_sampling_method", "none")?;
+        let path = self.session.node(shader, "light_path")?;
+        let look = self.session.node(shader, "mix_closure")?;
+        self.session.connect(shader, path, "Diffuse Depth", look, "Fac")?;
+        self.session.connect(shader, mix, "Closure", look, "Closure1")?;
+        self.session.connect(shader, clear, "BSDF", look, "Closure2")?;
         let output = self.session.node(shader, "output")?;
-        self.session.connect(shader, mix, "Closure", output, "Surface")?;
+        self.session.connect(shader, look, "Closure", output, "Surface")?;
         self.session.commit(shader)
     }
 
@@ -1836,7 +1873,8 @@ impl Builder<'_> {
         // unless the ground is meant to light the product: Cycles' floor
         // would otherwise show in every reflection and through every glass,
         // and the edge of a floor fitted to the product drew a line across
-        // a light bulb. It still stops light from below, as Tequila's does.
+        // a light bulb. It still stops shadow rays, and what stands on it
+        // has the light from below by the bounces (below).
         if instance.shadow_catcher.is_some() && !ground_illumination {
             visibility &= ffi::VISIBLE_CAMERA | ffi::VISIBLE_SHADOW;
         }
@@ -1853,6 +1891,17 @@ impl Builder<'_> {
         let occlusion = instance.shadow_catcher.is_some_and(|c| c.shadows && c.occlusion_only);
         if occlusion {
             visibility = ffi::VISIBLE_CAMERA;
+        }
+        // And reflections see the shadow on either kind, over what is past
+        // the floor; that is all a matte surface sees of one that stops light
+        // (`floor`).
+        if floor::mirrored(instance) {
+            if instance.seen_by_glossy {
+                visibility |= ffi::VISIBLE_GLOSSY;
+            }
+            if instance.seen_by_diffuse && instance.casts_shadows && !occlusion {
+                visibility |= ffi::VISIBLE_DIFFUSE | ffi::VISIBLE_SCATTER;
+            }
         }
         // A bouncing floor is a surface to what the product sends out - its
         // reflections, the light it bounces, what passes through its glass -
@@ -5028,13 +5077,13 @@ impl Builder<'_> {
         // environment's own.
         let angle = environment_turn(&environment.rotation());
 
-        let lighting = self.environment_node(shader, environment.image(), angle)?;
+        let lighting = self.environment_node(shader, environment.image(), angle, None)?;
         let background = self.session.node(shader, "background")?;
         self.session.set_float(background, "strength", environment.intensity())?;
 
         let camera_sees: Option<Slot> = match &self.scene.background {
             Background::Environment => match environment.camera_image() {
-                Some(image) => Some(self.environment_node(shader, image, angle)?),
+                Some(image) => Some(self.environment_node(shader, image, angle, None)?),
                 None => None,
             },
             Background::Color(colour) => {
@@ -5085,7 +5134,16 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn environment_node(&mut self, shader: Shader, image: &std::sync::Arc<tequila_texture::Image>, angle: f32) -> Result<Slot, String> {
+    /// `image` of the environment, turned by `angle`, looked up `along` a
+    /// direction in Cycles' axes: the ray's own where there is none, which
+    /// only the world's shader knows as that.
+    fn environment_node(
+        &mut self,
+        shader: Shader,
+        image: &std::sync::Arc<tequila_texture::Image>,
+        angle: f32,
+        along: Option<(Node, &'static str)>,
+    ) -> Result<Slot, String> {
         let key = std::sync::Arc::as_ptr(image) as usize;
         let id = match self.images.get(key) {
             Some(id) => id,
@@ -5100,11 +5158,14 @@ impl Builder<'_> {
         };
         let node = self.session.node(shader, "environment_texture")?;
         self.session.set_image(node, id)?;
-        let coords = self.session.node(shader, "texture_coordinate")?;
+        let along = match along {
+            Some(along) => along,
+            None => (self.session.node(shader, "texture_coordinate")?, "Generated"),
+        };
         let map = self.session.node(shader, "mapping")?;
         self.session.set_string(map, "mapping_type", "vector")?;
         self.session.set_float3(map, "rotation", [0.0, 0.0, angle])?;
-        self.session.connect(shader, coords, "Generated", map, "Vector")?;
+        self.session.connect(shader, along.0, along.1, map, "Vector")?;
         self.session.connect(shader, map, "Vector", node, "Vector")?;
         Ok(Slot::Link(node, "Color"))
     }

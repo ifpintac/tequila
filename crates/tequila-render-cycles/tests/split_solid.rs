@@ -103,6 +103,7 @@ fn render(scene: &SceneSnapshot) -> [f64; 3] {
         light_groups: false,
         shadow_glass: lighting.shadow_glass(),
         manifold_caustics: false,
+        bounces: Default::default(),
     };
     let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
     let translation = translate::build(&mut session, scene, &view).expect("the scene translates");

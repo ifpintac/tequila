@@ -388,6 +388,9 @@ pub struct Environment {
     /// constant: the light onto a floor, which the shadow catcher draws from.
     upward_cdf: Vec<f32>,
     upward_sum: f32,
+    /// [`Environment::light_onto_a_floor`] at an intensity of one, once it
+    /// has been asked for.
+    onto_a_floor: std::sync::OnceLock<Spectrum>,
     width: usize,
     height: usize,
     /// The surface the image is mapped onto. Not part of the CDF, so changing
@@ -748,6 +751,7 @@ impl Environment {
             weighted_sum: total,
             upward_cdf,
             upward_sum,
+            onto_a_floor: std::sync::OnceLock::new(),
             width,
             height,
             dome: Dome::default(),
@@ -1092,6 +1096,29 @@ impl Environment {
         luminance * (self.width * self.height) as f32 / (self.weighted_sum * 2.0 * PI * PI)
     }
 
+
+    /// The light the sky brings onto a floor facing straight up with nothing
+    /// in the way, by colour, the dome infinitely far: its irradiance, and
+    /// what [`Self::irradiance_bound`] says in luminance.
+    pub fn light_onto_a_floor(&self) -> Spectrum {
+        use rayon::prelude::*;
+        let whole = self.onto_a_floor.get_or_init(|| {
+            let across = std::f64::consts::TAU / self.width as f64;
+            let rows = (0..self.height.div_ceil(2)).into_par_iter().map(|y| {
+                let (top, bottom) = self.row_cosines(y);
+                let (top, bottom) = (f64::from(top), f64::from(bottom.max(0.0)));
+                let row = (0..self.width).fold([0.0f64; 3], |sum, x| {
+                    let t = self.image.texel(x, y);
+                    [sum[0] + f64::from(t.x), sum[1] + f64::from(t.y), sum[2] + f64::from(t.z)]
+                });
+                // The cosine over the row's solid angle, exactly.
+                row.map(|v| v * 0.5 * (top * top - bottom * bottom) * across)
+            });
+            let sum = rows.reduce(|| [0.0; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
+            Spectrum::from_rendering_rgb(Vec3 { x: sum[0] as f32, y: sum[1] as f32, z: sum[2] as f32 })
+        });
+        *whole * self.intensity
+    }
 
     /// The most one direction drawn by [`Self::sample_irradiance`] can bring
     /// onto a surface at `origin` facing `normal`, in luminance.
