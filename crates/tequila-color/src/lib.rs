@@ -1009,13 +1009,16 @@ fn srgb_thresholds() -> &'static [f32; 255] {
 #[inline]
 fn dither_threshold(x: usize, y: usize) -> f32 {
     // Generated rather than tabulated: the Bayer matrix is the bit interleave
-    // of `y` with `x ^ y`, most significant bit first, and writing the
-    // sixty-four numbers out by hand invites a typo nothing would catch.
+    // of `x ^ y` with `y`, *least* significant bit first, and writing the
+    // sixty-four numbers out by hand invites a typo nothing would catch. The
+    // lowest bits decide the most, so that neighbours differ the most: until
+    // 2026-12-28 the highest did, the matrix's low half was its top four
+    // rows, and every dark gradient was drawn in stripes four pixels tall.
     let (xc, yc) = ((x as u32 ^ y as u32) & 7, y as u32 & 7);
     let mut value = 0u32;
-    for bit in (0..3).rev() {
-        value = (value << 1) | ((yc >> bit) & 1);
+    for bit in 0..3 {
         value = (value << 1) | ((xc >> bit) & 1);
+        value = (value << 1) | ((yc >> bit) & 1);
     }
     // 64 levels, centred so the mean perturbation is zero and the image does
     // not drift brighter or darker.
@@ -1274,6 +1277,36 @@ mod dither_tests {
             "the mean threshold is {}",
             total / 64.0
         );
+    }
+
+    /// The thresholds are spread out, not only all there: a flat colour
+    /// between two codes is a fine even texture and not a pattern the eye
+    /// finds. In every two-by-two square one, two and three pixels round up
+    /// at a quarter, a half and three quarters of the way, and no row or
+    /// column is brighter than the one beside it by more than half a code.
+    /// With the matrix's bits taken the wrong way round, a colour half
+    /// way was four rows of one code over four of the next.
+    #[test]
+    fn a_flat_colour_between_two_codes_is_an_even_texture() {
+        let up = |x: usize, y: usize, value: f32| (quantize_dithered(value / 255.0, dither_threshold(x, y)) - 30) as usize;
+        for quarters in 1..4usize {
+            let value = 30.0 + quarters as f32 / 4.0;
+            for y in 0..16 {
+                for x in 0..16 {
+                    let square = up(x, y, value) + up(x + 1, y, value) + up(x, y + 1, value) + up(x + 1, y + 1, value);
+                    assert_eq!(square, quarters, "{quarters} quarters of the way, the square at ({x}, {y})");
+                }
+            }
+        }
+        for step in 1..64 {
+            let value = 30.0 + step as f32 / 64.0;
+            let rows: Vec<usize> = (0..9).map(|y| (0..8).map(|x| up(x, y, value)).sum()).collect();
+            let columns: Vec<usize> = (0..9).map(|x| (0..8).map(|y| up(x, y, value)).sum()).collect();
+            for (which, lines) in [("rows", rows), ("columns", columns)] {
+                let most = lines.windows(2).map(|w| w[0].abs_diff(w[1])).max().unwrap();
+                assert!(most <= 4, "{step}/64 of the way, neighbouring {which} differ by {most} of 8 pixels: {lines:?}");
+            }
+        }
     }
 
     /// A value that lands exactly on a code is left exactly on it.
