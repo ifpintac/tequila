@@ -534,7 +534,7 @@ fn the_options_by_wavelength_are_the_processors_picture() {
 /// on the Headphones' parts, rendered by wavelength as Auto renders them.
 #[test]
 fn a_wall_of_dispersive_presets_is_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let mut pictures = tequila_render_gpu::textures::CardPictures::default();
@@ -571,7 +571,7 @@ fn a_wall_of_dispersive_presets_is_the_processors_picture() {
 /// lobe under the coat.
 #[test]
 fn a_wall_of_flake_presets_is_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let mut pictures = tequila_render_gpu::textures::CardPictures::default();
@@ -620,7 +620,7 @@ fn a_film_a_program_drives_is_the_processors_picture() {
 #[test]
 fn a_wall_of_driven_transmission_is_the_processors_picture() {
     use tequila_materials::material_type::Param;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let driven: Vec<_> = entries
@@ -664,7 +664,7 @@ fn scattering_volumes_are_the_processors_picture() {
 /// other parts as the sample has them.
 #[test]
 fn a_wall_of_scattering_volumes_is_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let scattering: Vec<_> = entries
@@ -735,7 +735,7 @@ fn cutaways_are_the_processors_picture() {
 /// camera as the other walls have them: wall `variant` of
 /// [`SUBSURFACE_WALLS`], which between them wear every one.
 fn subsurface_wall(variant: usize) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let mut pictures = tequila_render_gpu::textures::CardPictures::default();
@@ -775,7 +775,7 @@ fn subsurface_wall(variant: usize) {
 /// there (`openpbr::walk_albedo`).
 #[test]
 fn a_driven_subsurface_wall_is_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let mut pictures = tequila_render_gpu::textures::CardPictures::default();
@@ -1320,7 +1320,7 @@ fn the_card_goes_on_from_pixels_of_several_counts() {
 /// render it: its snapshot, and its camera and lighting at the parity
 /// set's seed, settling pixels at `threshold`, or at its own where none.
 fn adaptive_headphones(threshold: Option<f32>) -> (tequila_render_core::scene::SceneSnapshot, FrameSettings) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let mut environments = tequila_scene::environment::EnvironmentCache::new();
     let environment = environments.environment(&document.environment);
@@ -1581,14 +1581,16 @@ fn adaptive_sampling_on_the_card_is_the_processors() {
     let _ = every;
 }
 
-/// The Headphones sample (`assets/samples/Headphones.tequila`): its five
-/// graph materials - leather, the brushed stainless hairline that draws the
+/// The Headphones sample as it shipped until 2026-12-28, which this file's
+/// limits were measured on
+/// (`tequila-format/tests/data/first_headphones.tequila`): its five graph
+/// materials - leather, the brushed stainless hairline that draws the
 /// anisotropy's tangent, the rest grained by noise into their bump - run as
 /// programs on the card (`docs/07` R3, stage 1), from its own camera, at the
 /// parity set's size, samples and seed.
 #[test]
 fn the_headphones_are_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let loaded = tequila_format::load(&path).expect("the Headphones sample loads");
     let document = loaded.document;
     let camera = document.cameras.active().camera;
@@ -1604,13 +1606,24 @@ fn the_headphones_are_the_processors_picture() {
     same_shot(Shot { name: "headphones".into(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
 }
 
+/// The headphones that ship now (`assets/samples/Headphones.tequila`), as the
+/// first pair is: half a million triangles, fifteen materials, most of them
+/// graphs, and a floor that blurs and fades what it reflects.
+#[test]
+fn the_shipped_headphones_are_the_processors_picture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let document = tequila_format::load(&path).expect("the Headphones sample loads").document;
+    let camera = document.cameras.active().camera;
+    same_shot(Shot { name: "shipped_headphones".into(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
+}
+
 /// A preset wall: the Headphones' parts and camera, every material of it
 /// swapped for a preset of the standard library that the card runs as a
 /// program - one opaque on the card's stack, glowing nowhere, with no
 /// cutout and no fibres - spread over the library by `variant`. Their
 /// rounded edges are taken off, as the card has no Bevel yet.
 fn preset_wall(variant: usize) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let runnable: Vec<_> = entries
@@ -1687,7 +1700,7 @@ fn worn(program: &tequila_materials::graph::CompiledGraph) -> bool {
 /// walls have them, opaque and glowing nowhere: wall `variant` of
 /// [`NEW_WALLS`], which between them wear every one of those presets.
 fn new_preset_wall(variant: usize) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let runnable: Vec<_> = entries
@@ -1747,7 +1760,7 @@ fn a_third_wall_of_the_new_presets_is_the_processors_picture() {
 /// each part in one of them in turn.
 #[test]
 fn a_worn_wall_is_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let worn: Vec<_> = entries
@@ -1779,7 +1792,7 @@ fn a_worn_wall_is_the_processors_picture() {
 #[test]
 fn worn_edges_are_the_processors_picture() {
     use tequila_materials::graph::Instruction;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let edges: Vec<_> = entries
@@ -1844,7 +1857,7 @@ fn rounding_presets() -> Vec<tequila_format::library::LibraryEntry> {
 /// ([`rounding_presets`]), spread over them by `variant` of
 /// [`BEVEL_WALLS`].
 fn bevel_wall(variant: usize) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let runnable = rounding_presets();
     assert!(!runnable.is_empty(), "no preset rounds its edges");
@@ -1887,7 +1900,7 @@ const BEVEL_WALLS: usize = 3;
 #[test]
 #[ignore]
 fn the_bevel_walls_one_by_one() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let original = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let runnable = rounding_presets();
     let keys: Vec<_> = original.materials.keys().collect();
@@ -1921,7 +1934,7 @@ fn the_bevel_walls_one_by_one() {
 fn the_measured_headphones_are_the_processors_picture() {
     use tequila_materials::graph::{CurvatureMode, MaterialGraph, Node, NodeKind, Socket, Value};
     use tequila_materials::material_type::Param;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let meshes: Vec<_> = document.geometry.keys().collect();
     for key in meshes {
@@ -1980,7 +1993,7 @@ fn the_patterned_headphones_are_the_processors_picture() {
     use tequila_materials::graph::{MaterialGraph, Node, NodeKind, Socket, Value};
     use tequila_materials::material_type::Param;
     use tequila_texture::procedural::Procedural;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let patterns: Vec<Procedural> = Procedural::catalog().into_iter().filter(|p| !matches!(p, Procedural::WoodAdvanced { .. }) && !p.is_wear()).collect();
     let colour = |r: f32, g: f32, b: f32| Value::Color(tequila_core::spectrum::Spectrum { r, g, b });
@@ -2024,7 +2037,7 @@ fn the_patterned_headphones_are_the_processors_picture() {
 #[test]
 #[ignore]
 fn the_preset_walls_one_by_one() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let original = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let runnable: Vec<_> = entries
@@ -2072,7 +2085,7 @@ fn the_preset_walls_one_by_one() {
 #[test]
 #[ignore]
 fn a_preset_as_program_or_surface() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let original = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let key = original.materials.keys().nth(12).expect("the cups' material");

@@ -38,6 +38,10 @@ They are built in three steps:
    where Cycles is: the headphones and the palma render in Cycles, and the
    bottle, glass with a liquid inside, in Tequila's own renderer.
 
+   The headphones also carry four close-up cameras: Hinge, Cushion, Cup and
+   Controls. The tests and speed figures that were measured on their first
+   version use `crates/tequila-format/tests/data/first_headphones.tequila`.
+
    A project saves its textures where they were found, so the palma's go into
    `out/palma P8.textures`, named relative to the project, which Tequila finds
    beside the project wherever it is opened from.

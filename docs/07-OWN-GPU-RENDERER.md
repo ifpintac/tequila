@@ -38,6 +38,8 @@ There is no second gate. Cycles is not removed: after G1 it is the second engine
 
 ## 2. Where we are
 
+**"The Headphones"** in every figure below dated before 2026-12-28 are the sample's first pair, 24 simple parts. The tests and timings still use it, kept as `crates/tequila-format/tests/data/first_headphones.tequila`, so their numbers compare. The pair that ships now has 549,000 triangles in 53 parts; at 960 × 540 and 64 samples it takes 2.5 s against the first pair's 1.5 on Tequila's renderer (of that, 1.8 against 0.7 s of rendering) and 9.9 against 8.3 in Cycles, program start to finished file on the laptop's RTX 4070, the median of eight rounds in turn (three for Cycles).
+
 ### 2.1 Measured, 2026-11-17
 
 **Time to a clean picture** (R0.1's bench, `scripts/bench/run.py`): Ryzen 7 2700X (8 cores, 16 threads), RTX 2060 (driver 610.88), Windows 11, `r0-bench` at its first push. 960×540, no denoiser, adaptive sampling off; seconds of rendering until the noise is 1% of full scale in display values; scene setup and the first render's kernel loading not counted.

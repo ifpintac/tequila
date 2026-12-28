@@ -11,7 +11,7 @@ use tequila_scene::snapshot::{snapshot, MeshCache};
 /// The Headphones with their parts in `presets` in turn, from the
 /// document's camera.
 fn headphones_in(presets: &[&str]) -> (SceneSnapshot, FrameSettings) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let keys: Vec<_> = document.materials.keys().collect();

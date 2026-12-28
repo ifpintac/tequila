@@ -2938,8 +2938,8 @@ mod tests {
         use tequila_scene::render::RenderEngine;
         let edits: usize = std::env::var("TEQUILA_EDITS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
         let _turn = CardTurn::take();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/samples/Headphones.tequila");
-        let mut document = tequila_format::load(&path).expect("the Headphones sample").document;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/tequila-format/tests/data/first_headphones.tequila");
+        let mut document = tequila_format::load(&path).expect("the first headphones").document;
         let (mut environments, mut meshes, mut bus) = (tequila_scene::environment::EnvironmentCache::new(), tequila_scene::snapshot::MeshCache::new(), CommandBus::new());
         let mut scene = |document: &tequila_scene::SceneDocument| {
             let environment = environments.environment(&document.environment);
@@ -3003,8 +3003,8 @@ mod tests {
     /// The Headphones sample as the window asks for it in a still Rendered
     /// view on Tequila's renderer: its scene, camera and lighting.
     fn headphones_request(width: usize, height: usize) -> RenderRequest {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/samples/Headphones.tequila");
-        let document = tequila_format::load(&path).expect("the Headphones sample").document;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/tequila-format/tests/data/first_headphones.tequila");
+        let document = tequila_format::load(&path).expect("the first headphones").document;
         let mut environments = tequila_scene::environment::EnvironmentCache::new();
         let environment = environments.environment(&document.environment);
         let (mut scene, _) = tequila_scene::snapshot::snapshot(&document, environment, &mut tequila_scene::snapshot::MeshCache::new());

@@ -12,7 +12,7 @@ use tequila_scene::parity;
 use tequila_scene::snapshot::{snapshot, MeshCache};
 
 fn headphones() -> tequila_scene::SceneDocument {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     tequila_format::load(&path).expect("the Headphones sample loads").document
 }
 

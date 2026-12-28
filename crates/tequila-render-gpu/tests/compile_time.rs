@@ -383,7 +383,7 @@ fn renderer_for(name: &str) -> Option<GpuRenderer> {
     let gpu = device::for_test(Needs::RayQueries)?;
     // A parity scene with the pictures it reads (its own cache).
     let (document, mut cache) = if name == "headphones" {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
         (tequila_format::load(&path).expect("the Headphones sample loads").document, MeshCache::new())
     } else {
         let scene = parity::scene(name).expect("the parity set has it");

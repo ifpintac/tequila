@@ -9969,8 +9969,8 @@ mod tests {
             return;
         };
         std::fs::create_dir_all(&folder).unwrap();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/samples/Headphones.tequila");
-        let document = tequila_format::load(&path).expect("the Headphones sample").document;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/tequila-format/tests/data/first_headphones.tequila");
+        let document = tequila_format::load(&path).expect("the first headphones").document;
         let mut project = crate::project::Project::with_document(document, Arc::new(tequila_scene::demo::studio_environment()));
         let runs = std::env::var("TEQUILA_TIMED").unwrap_or_else(|_| "card,card-every,cycles".to_string());
         for run in runs.split(',').map(str::trim) {

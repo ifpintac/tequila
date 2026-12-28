@@ -30,12 +30,14 @@ fn shot(seed: u32) -> (SceneSnapshot, FrameSettings, String) {
 /// [`shot`], its document with it, through caches that can then make the
 /// document's next scene, as the application's do.
 fn opened(seed: u32, environments: &mut tequila_scene::environment::EnvironmentCache, meshes: &mut MeshCache) -> (tequila_scene::document::SceneDocument, SceneSnapshot, FrameSettings, String) {
-    let name = std::env::var("TEQUILA_SCENE").unwrap_or_else(|_| "Headphones".to_string());
+    let name = std::env::var("TEQUILA_SCENE").unwrap_or_else(|_| "first_headphones".to_string());
     let reflection = env_or("TEQUILA_REFLECTION", 1u32) != 0;
     let (mut document, generated) = match tequila_scene::bench::BenchScene::from_name(&name) {
         Some(scene) => (scene.build(), true),
         None => {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples").join(format!("{name}.tequila"));
+            // The first Headphones, which `docs/07`'s figures were taken on.
+            let folder = if name == "first_headphones" { "../tequila-format/tests/data" } else { "../../assets/samples" };
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(folder).join(format!("{name}.tequila"));
             (tequila_format::load(&path).unwrap_or_else(|e| panic!("no bench scene and no sample is called {name}: {e}")).document, false)
         }
     };

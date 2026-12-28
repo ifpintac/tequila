@@ -30,7 +30,7 @@ pub struct Sample {
 pub const SAMPLES: [Sample; 3] = [
     Sample {
         name: "Headphones",
-        about: "Soft-touch, protein leather and brushed steel, rim-lit in the dark",
+        about: "Soft-touch shells, sewn leather and brushed steel, rim-lit in the dark",
         file: "assets/samples/Headphones.tequila",
         banner: include_bytes!("../assets/start/headphones.png"),
     },

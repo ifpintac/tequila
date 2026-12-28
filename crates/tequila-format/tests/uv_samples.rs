@@ -18,6 +18,13 @@ fn sample(name: &str) -> tequila_scene::SceneDocument {
     tequila_format::load(&path).unwrap_or_else(|e| panic!("{name}: {e}")).document
 }
 
+/// The headphones as they shipped until 2026-12-28, kept for these tests:
+/// what they expect of each part was measured on it.
+fn first_headphones() -> tequila_scene::SceneDocument {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/first_headphones.tequila");
+    tequila_format::load(&path).expect("the first headphones").document
+}
+
 /// The sample's parts by mesh, largest first: each mesh once, with the
 /// name of a part that wears it.
 fn parts(document: &tequila_scene::SceneDocument) -> Vec<(String, Mesh)> {
@@ -296,11 +303,22 @@ fn exercise(name: &str, mesh: &Mesh) {
 }
 
 #[test]
-fn the_headphones_parts_lay_out_and_edit_cleanly() {
-    let document = sample("Headphones.tequila");
+fn the_first_headphones_parts_lay_out_and_edit_cleanly() {
+    let document = first_headphones();
     let parts = parts(&document);
     for (name, mesh) in parts.iter().take(3) {
         exercise(name, mesh);
+    }
+}
+
+/// Parts of the headphones that ship now: the hinge's, the band's shell and
+/// the shell of a cup, with the ports and buttons let into it.
+#[test]
+fn the_headphones_parts_lay_out_and_edit_cleanly() {
+    let document = sample("Headphones.tequila");
+    for name in ["Collar R", "Hinge cheek R front", "Arm R", "Headband", "Shell R"] {
+        let (_, mesh) = parts(&document).into_iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no part {name}"));
+        exercise(name, &mesh);
     }
 }
 
@@ -327,7 +345,7 @@ fn laid_out(document: &tequila_scene::SceneDocument, name: &str) -> Mesh {
 /// sized alike and squared, and none of it folds.
 #[test]
 fn the_headphones_repeated_pieces_stack_and_arrange_cleanly() {
-    let document = sample("Headphones.tequila");
+    let document = first_headphones();
     for name in ["Knuckle L", "Shell R", "Pad", "Marks L"] {
         let mesh = laid_out(&document, name);
         let tag = format!("arrange-{}", slug(name));
@@ -494,7 +512,7 @@ fn as_on_part_off(mesh: &Mesh, plan: &Plan, density: f32) -> (f32, f32, f32, f32
 /// none. With `--nocapture` it prints the numbers.
 #[test]
 fn line_up_and_as_on_the_part_keep_their_promises() {
-    let headphones = sample("Headphones.tequila");
+    let headphones = first_headphones();
     let bottle = sample("Perfume bottle.tequila");
     let mut meshes: Vec<(String, Mesh)> = ["Knuckle L", "Shell R", "Pad", "Marks L"].iter().map(|n| (n.to_string(), laid_out(&headphones, n))).collect();
     for (name, mesh) in parts(&bottle).into_iter().take(3) {

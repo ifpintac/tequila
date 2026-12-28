@@ -66,10 +66,10 @@ class Studio:
         self.c.apply('environment.set_parameter', parameter='ground_reflections', value=reflections)
         self.c.apply('environment.set_parameter', parameter='ground_size', value=ground_size)
 
-    def grade(self, exposure=0.0, transform='PBR Neutral'):
+    def grade(self, exposure=0.0, transform='PBR Neutral', glare=0.0):
         style = self.c.context()['document']['image_style']
         # The samples' own look, whatever a new project starts with.
-        style.update({'exposure': exposure, 'display_transform': transform, 'type': 'Basic', 'glare': 0})
+        style.update({'exposure': exposure, 'display_transform': transform, 'type': 'Photographic' if glare else 'Basic', 'glare': glare})
         self.c.apply('image.set_style', style=style)
 
     def opaque(self):
