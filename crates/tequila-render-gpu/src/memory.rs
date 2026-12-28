@@ -263,7 +263,8 @@ pub fn need(gpu: &GpuDevice, scene: &SceneSnapshot, width: usize, height: usize)
     // Every image is a vec4 of floats a texel on the card.
     let texels = |image: &tequila_texture::image::Image| (image.width * image.height * 16) as u64;
     let environment = &scene.environment;
-    let camera = environment.tables().camera_image;
+    let tables = environment.tables();
+    let seen = texels(tables.camera_image) + tables.glass_image.map_or(0, texels);
     let plate = match &scene.background {
         Background::Backplate { image } => texels(image),
         _ => 0,
@@ -272,7 +273,7 @@ pub fn need(gpu: &GpuDevice, scene: &SceneSnapshot, width: usize, height: usize)
     Need {
         shapes: crate::scene::shape_bytes(scene),
         structures: of_meshes.iter().map(|s| s.structure).sum::<u64>() + of_scene.structure,
-        sky: texels(environment.image()) + texels(camera) + plate + crate::environment::table_bytes(environment),
+        sky: texels(environment.image()) + seen + plate + crate::environment::table_bytes(environment),
         pictures: pictures.texel_bytes() + pictures.header_bytes(),
         frame: frame(width, height),
         building: beside.min(BUILT_AT_ONCE.load(Ordering::Acquire).max(largest)).max(of_scene.beside),

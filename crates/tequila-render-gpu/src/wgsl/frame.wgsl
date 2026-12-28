@@ -85,9 +85,9 @@ struct FrameParams {
     // SCENE_EMITTERS: the glowing triangles are lights (emitters.wgsl);
     // SCENE_LIGHT_MATERIALS: IntegratorConfig::light_source_materials;
     // SCENE_BEVEL: some material rounds its edges (edge_radius);
-    // SCENE_BACKGROUND_COLOUR, SCENE_BACKPLATE: the camera, and the mirrors
-    // and glass it sees through, see a colour or a backplate's picture past
-    // the parts (integrator.rs's past_the_scene); SCENE_FINITE_DOME: the
+    // SCENE_BACKGROUND_COLOUR, SCENE_BACKPLATE: the camera, on its own and
+    // through glass, sees a colour or a backplate's picture past the parts
+    // (integrator.rs's past_the_scene); SCENE_FINITE_DOME: the
     // environment is a dome of a size (dome_*), looked up from where a path
     // is.
     glass_flags: u32,
@@ -147,7 +147,10 @@ struct FrameParams {
     window_y: u32,
     film_width: u32,
     film_height: u32,
-    film_pad0: u32,
+    // Where what clear glass shows past it starts in env_camera_image, the
+    // environment's own size (environment.wgsl's env_past_glass): 0 for
+    // none, where the image that lights is that picture already.
+    glass_offset: u32,
     film_pad1: u32,
     filter_table: array<vec4<f32>, 256>,
 };

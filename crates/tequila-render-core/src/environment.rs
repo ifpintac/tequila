@@ -53,11 +53,63 @@ pub enum Background {
     Backplate { image: Arc<Image> },
 }
 
+/// How much of what is seen through glass is the backdrop, by how far the
+/// glass turned the view.
+///
+/// A backdrop stands behind the product. What the camera sees through the
+/// product is that backdrop, and what the glass turns aside is whatever is
+/// beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassView {
+    /// 1 where the view goes on as it was, as through a pane, down to 0
+    /// where it has been turned 15 degrees.
+    pub straight: f32,
+    /// 1 where it meets the backdrop, up to 35 degrees from the view, down
+    /// to 0 where it passes the backdrop's edge, at 65.
+    pub backdrop: f32,
+}
+
+impl GlassView {
+    /// The cosines of 3 and 15 degrees, and of 35 and 65.
+    pub const STRAIGHT: (f32, f32) = (0.998_629_5, 0.965_925_8);
+    pub const BACKDROP: (f32, f32) = (0.819_152, 0.422_618_27);
+
+    /// Of a path the camera set out on along `view`, gone on along
+    /// `direction`: both of length 1.
+    pub fn of(view: Vec3, direction: Vec3) -> GlassView {
+        let turned = view.dot(direction);
+        let share = |(whole, none): (f32, f32)| {
+            let t = ((turned - none) / (whole - none)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        GlassView { straight: share(Self::STRAIGHT), backdrop: share(Self::BACKDROP) }
+    }
+}
+
 impl Background {
+    /// What the camera sees through glass in `direction`, of a path that set
+    /// out along `view` from the film point `film`
+    /// ([`Environment::past_glass_from`]). A colour or a backplate is the
+    /// backdrop here, and past its edge is the environment that lights.
+    pub fn past_glass(&self, environment: &Environment, origin: Vec3, direction: Vec3, film: Vec2, view: Vec3) -> Spectrum {
+        if self.is_environment() {
+            return environment.past_glass_from(origin, direction, view);
+        }
+        let backdrop = GlassView::of(view, direction).backdrop;
+        let mut total = Spectrum::ZERO;
+        if backdrop > 0.0 {
+            total += self.radiance(environment, origin, direction, film) * backdrop;
+        }
+        if backdrop < 1.0 {
+            total += environment.radiance_from(origin, direction) * (1.0 - backdrop);
+        }
+        total
+    }
+
     /// What a camera ray that escaped the scene shows.
     ///
-    /// Only ever called for a path that reached here without a non-specular
-    /// bounce — directly, or through glass and mirrors. Everything else still
+    /// Only ever called for a path that has met nothing, and as the backdrop
+    /// seen through glass ([`Self::past_glass`]). Everything else still
     /// sees the lighting environment, which is the entire point of the
     /// control: §1.5's backplate is "decoupled from the lighting", so swapping
     /// it changes the picture behind the product and not one photon landing on
@@ -315,6 +367,10 @@ pub struct Environment {
     /// What the camera sees, when that differs from what is sampled. `None`
     /// means the two are the same, which is the usual case.
     camera_image: Option<Arc<Image>>,
+    /// The backdrop with the lamps in front of it, which is what is there
+    /// past clear glass (`past_glass_from`). `None` where nothing is only
+    /// backdrop, and the image that lights is that picture already.
+    glass_image: Option<Arc<Image>>,
     intensity: f32,
     /// Marginal CDF over rows, `height + 1` entries.
     marginal_cdf: Vec<f32>,
@@ -348,6 +404,9 @@ pub struct EnvironmentTables<'a> {
     pub image: &'a Image,
     /// What the camera sees; `image` itself when the two are the same.
     pub camera_image: &'a Image,
+    /// What clear glass shows past it where it bends the view; `image`
+    /// itself when none.
+    pub glass_image: Option<&'a Image>,
     pub intensity: f32,
     pub rotation: Mat4,
     pub inverse_rotation: Mat4,
@@ -681,6 +740,7 @@ impl Environment {
             rotation: Mat4::IDENTITY,
             inverse_rotation: Mat4::IDENTITY,
             camera_image: None,
+            glass_image: None,
             intensity,
             marginal_cdf,
             conditional_cdf,
@@ -754,6 +814,7 @@ impl Environment {
         EnvironmentTables {
             image: &self.image,
             camera_image: self.camera_image.as_deref().unwrap_or(&self.image),
+            glass_image: self.glass_image.as_deref(),
             intensity: self.intensity,
             rotation: self.rotation,
             inverse_rotation: self.inverse_rotation,
@@ -805,6 +866,55 @@ impl Environment {
         let uv = tequila_core::sampling::direction_to_equirect(local);
         let rgb = image.sample_bilinear_wrap_u(uv.x, uv.y);
         Spectrum::from_rendering_rgb(rgb) * self.intensity
+    }
+
+    /// What the camera sees in this direction through glass, of a path it
+    /// set out on along `view`.
+    ///
+    /// Straight through a pane it is what stands beside the pane: the
+    /// backdrop, without the lamps kept out of it, or a flat piece of glass
+    /// would show lights the picture round it does not have. Bent, it is the
+    /// backdrop with those lamps standing in front of it, since they are
+    /// there, and lit edges are most of what glass looks like. And bent far
+    /// to the side it leaves the backdrop, which stands behind the product
+    /// and not round it, for the room that lights the product
+    /// ([`GlassView`]).
+    ///
+    /// It was the room in every direction, so a bottle before a dark
+    /// backdrop was filled with a lit grey the picture round it had nowhere.
+    pub fn past_glass_from(&self, origin: Vec3, world_direction: Vec3, view: Vec3) -> Spectrum {
+        if self.camera_image.is_none() && self.glass_image.is_none() {
+            return self.radiance_from(origin, world_direction);
+        }
+        let seen = GlassView::of(view, world_direction);
+        let direction = if self.dome.is_infinite() {
+            world_direction
+        } else {
+            self.dome.lookup(origin, world_direction).0
+        };
+        let local = self.inverse_rotation.transform_vector(direction);
+        let uv = tequila_core::sampling::direction_to_equirect(local);
+        let read = |image: &Option<Arc<Image>>, share: f32| {
+            if share > 0.0 {
+                Spectrum::from_rendering_rgb(image.as_ref().unwrap_or(&self.image).sample_bilinear_wrap_u(uv.x, uv.y)) * share
+            } else {
+                Spectrum::ZERO
+            }
+        };
+        let bent = 1.0 - seen.straight;
+        let total = read(&self.camera_image, seen.straight) + read(&self.glass_image, bent * seen.backdrop) + read(&None, bent * (1.0 - seen.backdrop));
+        total * self.intensity
+    }
+
+    /// The backdrop with the lamps in front of it, when that is another
+    /// picture than the one that lights.
+    pub fn glass_image(&self) -> Option<&Arc<Image>> {
+        self.glass_image.as_ref()
+    }
+
+    /// Give clear glass a picture of its own for what is past it.
+    pub fn set_glass_image(&mut self, image: Option<Arc<Image>>) {
+        self.glass_image = image;
     }
 
     /// Give the camera a different image from the one that is sampled.

@@ -68,6 +68,8 @@ pub const SETS_OUT: u32 = 0x8000_0000;
 const OPTIONAL: &[(&str, &str, &str, &str)] = &[
     ("PathState", "media", "v.media.len != 0u", "v.media.len = 0u;"),
     ("PathState", "seen", "v.seen.valid", "v.seen.valid = false;"),
+    // Which way the camera's view set out, while the path is still that view.
+    ("PathState", "view", "v.clear", ""),
     ("PathState", "guide", "v.guide.solid != NO_WALK", "v.guide = md_no_guide();"),
     ("PathState", "tp4", "any(v.tp4 != vec4<f32>(1.0))", "v.tp4 = vec4<f32>(1.0);"),
     ("PathState", "rad4", "any(v.rad4 != vec4<f32>(0.0))", "v.rad4 = vec4<f32>(0.0);"),

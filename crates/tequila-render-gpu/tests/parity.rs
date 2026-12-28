@@ -363,16 +363,23 @@ fn deep_relief_is_the_processors_picture() {
     same_picture("deep_relief");
 }
 
-/// A background colour: seen past the parts, through glass and in chrome,
-/// behind the floor and in its reflection through the glass.
+/// A dark backdrop that lights nothing: seen through clear glass and frosted
+/// alike, through six faces of it unblurred, with the lamps before it where
+/// the view is bent, and not in chrome.
+#[test]
+fn glass_before_a_backdrop_is_the_processors_picture() {
+    same_picture("glass_before_a_backdrop");
+}
+
+/// A background colour: seen past the parts and through glass, behind the
+/// floor and in its reflection through the glass; not in chrome.
 #[test]
 fn a_background_colour_is_the_processors_picture() {
     same_picture("background_colour");
 }
 
-/// A backplate: read at each sample's film point past the parts, through
-/// glass and in chrome, behind the floor; at the film's corner through the
-/// glass in the floor's reflection.
+/// A backplate: read at each sample's film point past the parts and through
+/// glass, behind the floor and in its reflection through the glass.
 #[test]
 fn a_backplate_is_the_processors_picture() {
     same_picture("backplate");
@@ -831,6 +838,13 @@ fn a_third_subsurface_wall_is_the_processors_picture() {
 /// unchanged. The bar still catches a real fault: before the deep-path fix
 /// the card was 621 pixels from the processor on `dispersive_wall` (about
 /// ten times the floor).
+///
+/// The denoiser's guides are held the same way there, since 2026-12-28:
+/// they are taken at the first surface past the clear glass, which in a gem
+/// is as many bounces in as the light is. (Until then regularization ended
+/// the clear glass at the third surface, and the guides were the gem's own
+/// face. Taken deep they are as good or better: a wall of gems at 32
+/// samples, denoised, is 1.06% from a long render for 1.09%.)
 const CHAOTIC: &[&str] = &["dispersive_wall", "subsurface_wall_2"];
 
 /// The pixels of `a` and `b` more than 0.02 apart in any channel.
@@ -1032,7 +1046,8 @@ fn same_shot(mut scene: Shot) {
         return;
     }
     assert!(mean < 0.002, "{name}: the mean absolute difference is {mean:.6}, not under 0.002");
-    if share > 0.001 && CHAOTIC.contains(&name) {
+    let mut guides_floor = None;
+    if CHAOTIC.contains(&name) && (share > 0.001 || !guides.within(None)) {
         // The processor's own floor ([`CHAOTIC`]): the processor again, its
         // camera moved one unit in the last place.
         let mut moved = context.camera;
@@ -1042,8 +1057,10 @@ fn same_shot(mut scene: Shot) {
         let mut itself = Framebuffer::new(scene.width, scene.height);
         render_pass(&intersector, &mut itself, &moved_context, &schedule, scene.samples);
         let floor = pixels_apart(&processor, &itself);
-        eprintln!("{name}: the processor against itself, its camera moved one unit in the last place: {floor} pixels more than 0.02 apart; the card {far}, allowed {}", 2 * floor);
-        assert!(far <= 2 * floor, "{name}: {far} pixels ({:.3}%) are more than 0.02 apart, more than twice the processor's own floor of {floor}", 100.0 * share);
+        let own = guides_apart(&itself, &processor);
+        eprintln!("{name}: the processor against itself, its camera moved one unit in the last place: {floor} pixels more than 0.02 apart; the card {far}, allowed {}; {own}", 2 * floor);
+        guides_floor = Some(own);
+        assert!(far <= pixels / 1000 || far <= 2 * floor, "{name}: {far} pixels ({:.3}%) are more than 0.02 apart, more than twice the processor's own floor of {floor}", 100.0 * share);
     } else {
         assert!(share <= 0.001, "{name}: {far} pixels ({:.3}%) are more than 0.02 apart, more than 0.1%", 100.0 * share);
     }
@@ -1053,7 +1070,7 @@ fn same_shot(mut scene: Shot) {
     // drawing the shadow from another bounce's dimensions, statistically
     // the same shadow, is 0.0015 here and passes the colour's bar.
     assert!(alpha_mean < 1e-4, "{name}: the alpha's mean absolute difference is {alpha_mean:.6}, not under 0.0001");
-    guides.assert_within(name);
+    assert!(guides.within(guides_floor.as_ref()), "{name}: the denoiser's guides are apart: {guides}");
     assert_eq!(apart, 0, "{name}: the scene's variant of the kernel is not the whole kernel's picture at {apart} pixels");
     assert_eq!(split_apart, 0, "{name}: the scene's variant split into its pipelines is not its picture at {split_apart} pixels");
 }
@@ -1093,12 +1110,16 @@ fn guides_apart(card: &Framebuffer, processor: &Framebuffer) -> GuidesApart {
 impl GuidesApart {
     /// The picture's own bar (mean under 0.002, at most 0.1% of pixels
     /// more than 0.02 apart) for each guide, and at most 0.1% of pixels
-    /// meeting another part first.
-    fn assert_within(&self, name: &str) {
+    /// meeting another part first. In a scene of [`CHAOTIC`], pixels up to
+    /// twice the processor's own `floor`, as the picture's are.
+    fn within(&self, floor: Option<&GuidesApart>) -> bool {
         let most = self.pixels / 1000;
-        assert!(self.albedo_mean < 0.002 && self.albedo_far <= most, "{name}: the albedo guide is apart: {self}");
-        assert!(self.normal_mean < 0.002 && self.normal_far <= most, "{name}: the normal guide is apart: {self}");
-        assert!(self.parts <= most, "{name}: the first part met is another at {} pixels: {self}", self.parts);
+        let far = |own: fn(&GuidesApart) -> usize| floor.map_or(most, |f| most.max(2 * own(f)));
+        self.albedo_mean < 0.002
+            && self.albedo_far <= far(|g| g.albedo_far)
+            && self.normal_mean < 0.002
+            && self.normal_far <= far(|g| g.normal_far)
+            && self.parts <= most
     }
 }
 

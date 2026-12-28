@@ -438,8 +438,28 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "glass_before_a_backdrop",
+    covers: "What stands behind the product seen through glass (past_the_scene): glass_ball_floor, a frosted block, \
+             three clear plates one behind another and a mirror-smooth chrome ball, before a warm dark backdrop only \
+             the camera sees and a bright strip only the lighting has, listed before it - the camera's image straight \
+             on through the plates, the backdrop with the strip before it where the ball bends the view, the image \
+             that lights past the backdrop's edge and in the chrome; the frosted block's light samples and bounces \
+             finding the same; no regularization on the view through six faces; the floor's reflection a view of \
+             its own",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: glass_before_a_backdrop,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
     name: "background_colour",
-    covers: "R3 tier A, a background colour: glass_ball_floor and a mirror-smooth chrome ball beside the glass, the              camera seeing a flat blue past the parts where its ray escapes, through the glass and in the chrome              (the specular chain), the floor standing in front of the colour with its shadow and its reflection on              it, the floor's reflection seeing the colour through the glass; every other path still lit by the              environment (past_the_scene)",
+    covers: "R3 tier A, a background colour: glass_ball_floor and a mirror-smooth chrome ball beside the glass, the \
+             camera seeing a flat blue past the parts where its ray escapes and through the glass as far as a \
+             backdrop reaches, the floor standing in front of the colour with its shadow and its reflection on it, \
+             the floor's reflection seeing the colour through the glass; the chrome and every other path lit by the \
+             environment (past_the_scene)",
     width: 320,
     height: 180,
     samples: 256,
@@ -449,7 +469,10 @@ pub const SET: &[ParityScene] = &[ParityScene {
     pictures: no_pictures,
 }, ParityScene {
     name: "backplate",
-    covers: "R3 tier A, a backplate: background_colour's parts in front of a picture made here (a gradient under a              grid, 96 by 54 texels, stretched over the frame and read bilinearly at each sample's film point), seen              past the parts, through the glass and in the chrome at the film point the camera's sample set out from,              behind the floor, and through the glass in the floor's reflection at the film's corner, as the              processor's floor reflection traces it",
+    covers: "R3 tier A, a backplate: background_colour's parts in front of a picture made here (a gradient under a \
+             grid, 96 by 54 texels, stretched over the frame and read bilinearly at each sample's film point), seen \
+             past the parts and through the glass at the film point the camera's sample set out from, behind the \
+             floor, and through the glass in the floor's reflection",
     width: 320,
     height: 180,
     samples: 256,
@@ -1660,6 +1683,31 @@ fn glass_ball_floor() -> SceneDocument {
         ..MaterialType::GlassSolid.defaults()
     };
     add_parts(&mut document, &mut bus, vec![("Glass Ball", ball(0.15), MaterialType::GlassSolid, glass, Transform::translation(vec3(0.3, 0.151, 0.85)))]);
+    document
+}
+
+/// glass_ball_floor, a frosted block, three clear plates and a chrome ball
+/// before a dark backdrop that lights nothing, a strip light in front of it
+/// the camera does not see.
+fn glass_before_a_backdrop() -> SceneDocument {
+    use tequila_render_core::pins::{strip, Pin};
+    let mut document = glass_ball_floor();
+    let mut bus = crate::command::CommandBus::new();
+    let chrome = Material::metal(tequila_materials::fresnel::metals::ALUMINIUM, 0.0);
+    let clear = Material { transmission_color: Spectrum::ONE, ..MaterialType::GlassSolid.defaults() };
+    let frosted = Material { specular_roughness: 0.2, ..clear.clone() };
+    let plate = || crate::bench::rounded_box(vec3(0.09, 0.09, 0.01), 0.002, 4);
+    add_parts(&mut document, &mut bus, vec![
+        ("Chrome Ball", ball(0.1), MaterialType::Metal, chrome, Transform::translation(vec3(-0.35, 0.101, 0.8))),
+        ("Frosted Block", crate::bench::rounded_box(vec3(0.07, 0.07, 0.07), 0.02, 12), MaterialType::GlassSolid, frosted, Transform::translation(vec3(-0.1, 0.071, 1.05))),
+        ("Front Plate", plate(), MaterialType::GlassSolid, clear.clone(), Transform::translation(vec3(0.62, 0.35, 0.9))),
+        ("Middle Plate", plate(), MaterialType::GlassSolid, clear.clone(), Transform::translation(vec3(0.62, 0.35, 0.84))),
+        ("Back Plate", plate(), MaterialType::GlassSolid, clear, Transform::translation(vec3(0.62, 0.35, 0.78))),
+    ]);
+    let mut lamp = strip("Strip", 160.0, 20.0, 12.0);
+    lamp.show_in_background = false;
+    let backdrop = Pin::backdrop_gradient(Spectrum { r: 0.03, g: 0.015, b: 0.008 }, Spectrum { r: 0.12, g: 0.05, b: 0.02 });
+    bus.apply(&mut document, Command::SetEnvironmentPins { pins: vec![lamp, backdrop] }).expect("the pins go in");
     document
 }
 

@@ -184,7 +184,9 @@ pub struct FrameParams {
     pub window_y: u32,
     pub film_width: u32,
     pub film_height: u32,
-    pub film_pad0: u32,
+    /// Where what clear glass shows past it starts in the camera's image
+    /// buffer (`EnvLayout::glass_offset`).
+    pub glass_offset: u32,
     pub film_pad1: u32,
     pub filter_table: [[f32; 4]; 256],
 }
@@ -2526,7 +2528,7 @@ impl GpuRenderer {
             window_y: 0,
             film_width: width as u32,
             film_height: height as u32,
-            film_pad0: 0,
+            glass_offset: e.glass_offset,
             film_pad1: 0,
         }
     }

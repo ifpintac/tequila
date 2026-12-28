@@ -7,9 +7,12 @@
 //! sees and not one photon landing on the product.
 //!
 //! That is a claim about behaviour, written into `docs/06` and a commit
-//! message, so it is a test. Reading `Background::radiance` and the
-//! `specular_chain` flag and concluding it must be so is how this project has
+//! message, so it is a test. Reading `Background::radiance` and
+//! `past_the_scene` and concluding it must be so is how this project has
 //! been wrong before.
+//!
+//! And what the backdrop is to a mirror and to glass: a mirror shows what
+//! lights the product, and glass shows the backdrop behind it.
 
 use tequila_core::ids::{InstanceId, MaterialId, MeshId};
 use tequila_core::math::{vec2, vec3, Transform, Vec3};
@@ -18,7 +21,7 @@ use tequila_materials::material_type::MaterialType;
 use tequila_render_core::environment::{Background, Environment};
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_core::pins::{composite, Pin};
-use tequila_render_core::scene::{Instance, SceneSnapshot};
+use tequila_render_core::scene::{Instance, Mesh, SceneSnapshot};
 use tequila_render_core::scheduler::ProgressiveSchedule;
 use tequila_render_cpu::{render_pass, Device, EmbreeIntersector, RenderContext};
 use tequila_texture::image::{ColorSpace, Image};
@@ -161,79 +164,187 @@ fn a_solid_background_hides_the_pin_without_unlighting_the_product() {
     );
 }
 
-/// The exception worth knowing about: a mirror shows the backdrop, not the pin.
+/// A mirror shows what lights the scene, whatever stands behind it.
 ///
-/// A path that has only ever bounced off delta surfaces is still one the camera
-/// sees along, so §1.5's rule sends it to the background. That is deliberate —
-/// a backplate photograph *should* appear in a chrome surface, or the product
-/// looks pasted on — but it means a clean colour backdrop takes the softbox
-/// reflections off chrome along with it, which is not what a product
-/// photographer wants and is worth saying out loud rather than discovering.
+/// The camera's backdrop is behind the product. A solid colour used to
+/// replace the view along the whole chain of mirrors, so a clean backdrop
+/// took the softboxes out of chrome, and a backplate showed in it the piece
+/// of the photograph the chrome covered.
 #[test]
-fn a_mirror_reflects_the_backdrop_rather_than_the_pin() {
-    fn mirrored(background: Background) -> Framebuffer {
-        let sphere = tequila_scene::demo::uv_sphere(0.8, 48, 24);
-        let mut mirror = MaterialType::Metal.defaults();
-        mirror.specular_roughness = 0.0;
-        mirror.base_metalness = 1.0;
-
-        let mut scene = SceneSnapshot::new(
-            vec![Arc::new(sphere)],
-            vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0))
-                .with_transform(Transform::IDENTITY)],
-            vec![mirror],
-            Arc::new(environment_with_pin()),
-        );
-        scene.background = background;
-
-        let device = Device::shared().expect("an Embree device");
-        let intersector = EmbreeIntersector::build(&device, scene).expect("builds");
-        let mut framebuffer = Framebuffer::new(48, 48);
-        let context = RenderContext {
-            camera: tequila_render_core::camera::Camera::look_at(
-                vec3(0.0, 0.0, 7.0),
-                Vec3::ZERO,
-                Vec3::Y,
-            ),
-            ..RenderContext::default()
-        };
-        render_pass(
-            &intersector,
-            &mut framebuffer,
-            &context,
-            &ProgressiveSchedule::default(),
-            48,
-        );
-        framebuffer
-    }
-
-    let showing = mirrored(Background::Environment);
-    let clean = mirrored(Background::Color(Spectrum::splat(0.05)));
+fn a_mirror_keeps_the_softbox_before_a_solid_background() {
+    let mut mirror = MaterialType::Metal.defaults();
+    mirror.specular_roughness = 0.0;
+    mirror.base_metalness = 1.0;
+    let showing = shot(environment_with_pin(), Background::Environment, uv_ball(), mirror.clone());
+    let clean = shot(environment_with_pin(), Background::Color(Spectrum::splat(0.05)), uv_ball(), mirror);
 
     // The top of the sphere mirrors the sky above it, where the softbox is.
     let reflection_showing = brightest(&showing, 16, 14, 32, 30);
     let reflection_clean = brightest(&clean, 16, 14, 32, 30);
+    assert!(reflection_showing > 0.2, "the mirror is not reflecting the softbox at all ({reflection_showing})");
     assert!(
-        reflection_showing > 0.2,
-        "the mirror is not reflecting the softbox at all ({reflection_showing})"
-    );
-    assert!(
-        reflection_clean < reflection_showing * 0.5,
-        "a dark solid background left the softbox reflected in the mirror \
-         ({reflection_clean} against {reflection_showing}); if that is now \
-         true, the note in docs/06 about chrome losing its reflections is \
-         wrong and should go"
+        (reflection_clean - reflection_showing).abs() < 0.02,
+        "a solid background changed the softbox in the mirror from {reflection_showing} to {reflection_clean}"
     );
 }
 
-/// The arrangement neither background mode can give on its own: a clean
-/// backdrop, a lit product, *and* the softbox still reflected in chrome.
+fn uv_ball() -> Mesh {
+    tequila_scene::demo::uv_sphere(0.8, 48, 24)
+}
+
+/// A flat block of glass across the view, `count` of them one behind another.
+fn slabs(count: usize) -> Mesh {
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    for slab in 0..count {
+        let z = 0.5 - 0.6 * slab as f32;
+        for (at, normal) in [(z, 1.0f32), (z - 0.3, -1.0)] {
+            let first = positions.len() as u32;
+            for (x, y) in [(-3.0f32, -3.0f32), (3.0, -3.0), (3.0, 3.0), (-3.0, 3.0)] {
+                positions.push(vec3(x, y, at));
+            }
+            let order: [u32; 6] = if normal > 0.0 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
+            indices.extend(order.map(|i| first + i));
+        }
+    }
+    Mesh::new(positions, indices)
+}
+
+/// One part before the camera at 48 by 48, 64 samples.
+fn shot(environment: Environment, background: Background, mesh: Mesh, material: tequila_materials::openpbr::Material) -> Framebuffer {
+    let mut scene = SceneSnapshot::new(
+        vec![Arc::new(mesh)],
+        vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0)).with_transform(Transform::IDENTITY)],
+        vec![material],
+        Arc::new(environment),
+    );
+    scene.background = background;
+    let device = Device::shared().expect("an Embree device");
+    let intersector = EmbreeIntersector::build(&device, scene).expect("builds");
+    let mut framebuffer = Framebuffer::new(48, 48);
+    let context = RenderContext {
+        camera: tequila_render_core::camera::Camera::look_at(vec3(0.0, 0.0, 7.0), Vec3::ZERO, Vec3::Y),
+        ..RenderContext::default()
+    };
+    render_pass(&intersector, &mut framebuffer, &context, &ProgressiveSchedule::default(), 64);
+    framebuffer
+}
+
+/// A lit room, 0.4 every way, and what the camera sees in its place: a dark
+/// backdrop, 0.05.
+fn room_with_a_dark_backdrop() -> Environment {
+    let even = |level: f32| Arc::new(Image { width: 64, height: 32, channels: 3, data: vec![level; 64 * 32 * 3], color_space: ColorSpace::Raw });
+    let mut environment = Environment::new(even(0.4), 1.0);
+    environment.set_camera_image(Some(even(0.05)));
+    environment.set_glass_image(Some(even(0.05)));
+    environment
+}
+
+fn glass(roughness: f32) -> tequila_materials::openpbr::Material {
+    tequila_materials::openpbr::Material { specular_roughness: roughness, transmission_color: Spectrum::ONE, ..MaterialType::GlassSolid.defaults() }
+}
+
+/// Clear glass shows the backdrop that stands behind it, however the
+/// backdrop is made, and not the room that lights the product: a bottle on a
+/// dark sweep is dark where it is clear. All the room adds is what the glass
+/// mirrors of it, 4% at each face.
+#[test]
+fn clear_glass_shows_the_backdrop_behind_it() {
+    let photograph = Arc::new(Image { width: 8, height: 8, channels: 3, data: vec![0.05; 8 * 8 * 3], color_space: ColorSpace::Raw });
+    for (name, environment, background) in [
+        ("a pin only the camera sees", room_with_a_dark_backdrop(), Background::Environment),
+        ("a colour", room_with_a_dark_backdrop(), Background::Color(Spectrum::splat(0.05))),
+        ("a backplate", room_with_a_dark_backdrop(), Background::Backplate { image: photograph }),
+    ] {
+        let picture = shot(environment, background, slabs(1), glass(0.0));
+        // 0.05 through a slab that mirrors 7.7% of the room's 0.4.
+        let seen = patch(&picture, 20, 20, 8);
+        assert!((seen - 0.077).abs() < 0.01, "{name}: a clear slab shows {seen} where the backdrop is 0.05 and the room 0.4");
+    }
+}
+
+/// And so does frosted glass, whose light samples and bounces have to agree
+/// on what is there: turning a clear part a little rough must not fill it
+/// with the room.
+#[test]
+fn frosted_glass_shows_the_backdrop_behind_it() {
+    let clear = patch(&shot(room_with_a_dark_backdrop(), Background::Environment, slabs(1), glass(0.0)), 20, 20, 8);
+    for roughness in [0.02, 0.1, 0.2] {
+        for (name, background) in [("pin", Background::Environment), ("colour", Background::Color(Spectrum::splat(0.05)))] {
+            let seen = patch(&shot(room_with_a_dark_backdrop(), background, slabs(1), glass(roughness)), 20, 20, 8);
+            assert!((seen - clear).abs() < 0.02, "{name}: a slab of roughness {roughness} shows {seen}, a clear one {clear}");
+        }
+    }
+}
+
+/// Clear glass stays clear however much of it the camera looks through.
+/// Path regularization roughened every surface from the third on, and what
+/// was seen past it was the light on a frosted pane.
+#[test]
+fn clear_glass_behind_clear_glass_shows_the_backdrop() {
+    let seen = patch(&shot(room_with_a_dark_backdrop(), Background::Environment, slabs(3), glass(0.0)), 20, 20, 8);
+    // Three slabs mirror 20% of the room between them.
+    assert!((seen - 0.12).abs() < 0.015, "three clear slabs show {seen} where the backdrop is 0.05 and the room 0.4");
+}
+
+/// A backdrop does not stand all round the product: glass that turns the
+/// view far enough shows the lit room beside it, which is what draws the
+/// edges of a bottle shot against black.
+#[test]
+fn glass_that_turns_the_view_aside_shows_the_room() {
+    let picture = shot(room_with_a_dark_backdrop(), Background::Environment, uv_ball(), glass(0.0));
+    let middle = patch(&picture, 22, 22, 4);
+    let rim = brightest(&picture, 10, 20, 24, 28);
+    assert!(middle < 0.12, "the middle of a glass ball shows {middle} where the backdrop behind it is 0.05");
+    assert!(rim > 0.3, "the rim of a glass ball shows {rim} of a room of 0.4");
+}
+
+/// Nor is a cloudy body a view of the backdrop: what scatters in it is the
+/// light that reaches it, from the room.
+#[test]
+fn a_backdrop_does_not_light_a_cloudy_body() {
+    let cloudy = tequila_materials::openpbr::Material { transmission_scatter: Spectrum::splat(0.95), transmission_depth: 0.05, ..glass(0.0) };
+    let seen = |level: f32| patch(&shot(room_with_a_dark_backdrop(), Background::Color(Spectrum::splat(level)), uv_ball(), cloudy.clone()), 22, 22, 4);
+    let (dark, bright) = (seen(0.0), seen(5.0));
+    assert!(dark > 0.1, "the cloudy ball is not lit at all ({dark})");
+    assert!((dark - bright).abs() < 0.01, "a brighter backdrop lit a cloudy ball: {dark} to {bright}");
+}
+
+/// The backdrop lights nothing, through glass either: a white part under a
+/// pane is lit by the room alone.
+#[test]
+fn a_backdrop_seen_through_glass_lights_nothing() {
+    let lit = |level: f32| {
+        let mut scene = SceneSnapshot::new(
+            vec![Arc::new(slabs(1)), Arc::new(tequila_scene::demo::uv_sphere(0.4, 32, 16))],
+            vec![
+                Instance::new(InstanceId(0), MeshId(0), MaterialId(0)).with_transform(Transform::IDENTITY),
+                Instance::new(InstanceId(1), MeshId(1), MaterialId(1)).with_transform(Transform::translation(vec3(0.0, 0.0, -0.8))),
+            ],
+            vec![glass(0.0), MaterialType::Diffuse.defaults()],
+            Arc::new(room_with_a_dark_backdrop()),
+        );
+        scene.background = Background::Color(Spectrum::splat(level));
+        let device = Device::shared().expect("an Embree device");
+        let intersector = EmbreeIntersector::build(&device, scene).expect("builds");
+        let mut framebuffer = Framebuffer::new(48, 48);
+        let context = RenderContext {
+            camera: tequila_render_core::camera::Camera::look_at(vec3(0.0, 0.0, 7.0), Vec3::ZERO, Vec3::Y),
+            ..RenderContext::default()
+        };
+        render_pass(&intersector, &mut framebuffer, &context, &ProgressiveSchedule::default(), 64);
+        patch(&framebuffer, 22, 22, 4)
+    };
+    let (dark, bright) = (lit(0.0), lit(5.0));
+    assert!(dark > 0.1, "the part under the pane is not lit at all ({dark})");
+    assert!((dark - bright).abs() < 0.01, "a brighter backdrop lit a part under glass: {dark} to {bright}");
+}
+
+/// A pin kept out of the backdrop: a clean backdrop, a lit product, and the
+/// softbox still reflected in chrome.
 ///
-/// Background::Colour hides the softbox from the backdrop and from chrome
-/// together, because a path that has only ever bounced off mirrors is one the
-/// camera sees along. A pin marked not to show is left out of the image the
-/// camera reads and kept in the one the renderer samples, so the reflection
-/// survives.
+/// The pin is left out of the image the camera reads and kept in the one the
+/// renderer samples, so the light on the product and the reflection survive.
 #[test]
 fn a_hidden_pin_still_lights_and_still_reflects() {
     use tequila_render_core::pins::composite_where;
@@ -324,9 +435,7 @@ fn a_hidden_pin_still_lights_and_still_reflects() {
          {lit_hidden}"
     );
 
-    // Chrome: still reflecting it. This is the part Background::Colour cannot
-    // do, and the reason the flag exists rather than a note telling people to
-    // use a solid background.
+    // Chrome: still reflecting it.
     let chrome_shown = brightest(&scene_with(false, mirror.clone()), 16, 14, 32, 30);
     let chrome_hidden = brightest(&scene_with(true, mirror), 16, 14, 32, 30);
     assert!(

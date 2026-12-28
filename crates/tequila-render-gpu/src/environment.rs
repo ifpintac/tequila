@@ -42,6 +42,9 @@ pub struct EnvLayout {
     pub plate_offset: u32,
     pub plate_width: u32,
     pub plate_height: u32,
+    /// Where the backdrop with the lamps before it starts there
+    /// (`Environment::glass_image`), as large as the environment; 0 for none.
+    pub glass_offset: u32,
 }
 
 pub struct GpuEnvironment {
@@ -56,12 +59,13 @@ pub struct GpuEnvironment {
 }
 
 /// The images an environment's buffers are made from: the one that lights,
-/// the camera's where that is another, and a backplate's. The sampling
+/// the camera's and clear glass's where those are others, and a backplate's. The sampling
 /// tables are the first one's alone (`Environment::new`): a turned sky, a
 /// brighter one and a dome of another size have the same.
 struct Images {
     light: Weak<Image>,
     camera: Option<Weak<Image>>,
+    glass: Option<Weak<Image>>,
     plate: Option<Weak<Image>>,
 }
 
@@ -77,6 +81,7 @@ impl Images {
         Images {
             light: Arc::downgrade(environment.image()),
             camera: environment.camera_image().map(Arc::downgrade),
+            glass: environment.glass_image().map(Arc::downgrade),
             plate: plate(background).map(Arc::downgrade),
         }
     }
@@ -88,7 +93,10 @@ impl Images {
             (None, None) => true,
             _ => false,
         };
-        same(&self.light, environment.image()) && either(&self.camera, environment.camera_image()) && either(&self.plate, plate(background))
+        same(&self.light, environment.image())
+            && either(&self.camera, environment.camera_image())
+            && either(&self.glass, environment.glass_image())
+            && either(&self.plate, plate(background))
     }
 }
 
@@ -212,6 +220,7 @@ impl GpuEnvironment {
             plate_offset: 0,
             plate_width: 0,
             plate_height: 0,
+            glass_offset: 0,
         };
         let storage = wgpu::BufferUsages::STORAGE;
         let init = |label: &str, contents: &[u8]| {
@@ -219,6 +228,10 @@ impl GpuEnvironment {
         };
         let lit = texels(t.image);
         let mut seen = texels(t.camera_image);
+        if let Some(image) = t.glass_image {
+            layout.glass_offset = seen.len() as u32;
+            seen.extend(texels(image));
+        }
         if let Background::Backplate { image } = background {
             layout.plate_offset = seen.len() as u32;
             layout.plate_width = image.width as u32;

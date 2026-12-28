@@ -44,10 +44,12 @@ fn equirect_to_direction(uv: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(s * sin(phi), cos(theta), -s * cos(phi));
 }
 
-fn env_texel(camera: bool, x: u32, y: u32) -> vec3<f32> {
+// A texel of the lit image, or from `at` on in the camera's buffer: what the
+// camera sees at 0, what clear glass shows at frame.glass_offset.
+fn env_texel(camera: bool, at: u32, x: u32, y: u32) -> vec3<f32> {
     let i = y * frame.env_width + x;
     if (camera) {
-        return env_camera_image[i].xyz;
+        return env_camera_image[at + i].xyz;
     }
     return env_image[i].xyz;
 }
@@ -57,7 +59,7 @@ fn lerp3(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
 }
 
 // Image::sample_bilinear_wrap_u.
-fn env_bilinear(camera: bool, uv: vec2<f32>) -> vec3<f32> {
+fn env_bilinear(camera: bool, at: u32, uv: vec2<f32>) -> vec3<f32> {
     let w = frame.env_width;
     let h = frame.env_height;
     let fx = rem_euclid1(uv.x) * f32(w) - 0.5;
@@ -73,10 +75,10 @@ fn env_bilinear(camera: bool, uv: vec2<f32>) -> vec3<f32> {
     let x1i = u32((((xi + 1) % wi) + wi) % wi);
     let y0i = u32(clamp(yi, 0, i32(h) - 1));
     let y1i = u32(clamp(yi + 1, 0, i32(h) - 1));
-    let c00 = env_texel(camera, x0i, y0i);
-    let c10 = env_texel(camera, x1i, y0i);
-    let c01 = env_texel(camera, x0i, y1i);
-    let c11 = env_texel(camera, x1i, y1i);
+    let c00 = env_texel(camera, at, x0i, y0i);
+    let c10 = env_texel(camera, at, x1i, y0i);
+    let c01 = env_texel(camera, at, x0i, y1i);
+    let c11 = env_texel(camera, at, x1i, y1i);
     return lerp3(lerp3(c00, c10, tx), lerp3(c01, c11, tx), ty);
 }
 
@@ -117,7 +119,43 @@ fn env_radiance(camera: bool, world_direction: vec3<f32>) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let local = rows_vector(frame.env_inverse_rotation, world_direction);
-    return env_bilinear(camera, direction_to_equirect(local)) * frame.env_intensity;
+    return env_bilinear(camera, 0u, direction_to_equirect(local)) * frame.env_intensity;
+}
+
+// GlassView::of: how much of what is seen through glass goes straight on,
+// and how much of the rest meets the backdrop, by how far the glass turned
+// the view.
+fn glass_view(view: vec3<f32>, direction: vec3<f32>) -> vec2<f32> {
+    let turned = dot(view, direction);
+    let t = clamp((vec2<f32>(turned) - vec2<f32>(0.9659258, 0.42261827)) / vec2<f32>(0.9986295 - 0.9659258, 0.819152 - 0.42261827), vec2<f32>(0.0), vec2<f32>(1.0));
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Environment::past_glass_from, the direction looked up where a dome of a
+// size has it: what the camera sees straight on, the backdrop with the
+// lamps before it where the view is bent, and the image that lights where it
+// is bent past the backdrop. One place each image is read from, for the
+// kernel's size.
+fn env_past_glass(world_direction: vec3<f32>, seen: vec2<f32>) -> vec3<f32> {
+    if (frame.env_intensity == 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let uv = direction_to_equirect(rows_vector(frame.env_inverse_rotation, world_direction));
+    let bent = 1.0 - seen.x;
+    var total = vec3<f32>(0.0);
+    for (var i = 0u; i < 3u; i++) {
+        var share = seen.x;
+        if (i == 1u) {
+            share = bent * seen.y;
+        } else if (i == 2u) {
+            share = bent * (1.0 - seen.y);
+        }
+        if (share > 0.0) {
+            let lit = i == 2u || (i == 1u && frame.glass_offset == 0u);
+            total += env_bilinear(!lit, select(0u, frame.glass_offset, i == 1u), uv) * share;
+        }
+    }
+    return total * frame.env_intensity;
 }
 
 fn facing_bin(n: vec3<f32>) -> u32 {

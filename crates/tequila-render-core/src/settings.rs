@@ -83,6 +83,10 @@ pub struct IntegratorConfig {
     /// no glass of its own, and the sky it reaches is a reflection's, not
     /// the backdrop the camera sees. Never saved.
     pub reflected: bool,
+    /// With [`Self::reflected`], the way the camera's own path set out, by
+    /// which glass past the reflection shows the backdrop or the room
+    /// (`environment::GlassView`). `None` is the path's own. Never saved.
+    pub view: Option<tequila_core::math::Vec3>,
     /// What Cycles is told beyond the above (Blender's Light Paths): `None`
     /// throughout is what it was always told.
     pub cycles: CyclesTransport,
@@ -524,6 +528,7 @@ impl IntegratorConfig {
             floor_reflection_only: false,
             gathering_for_floor: false,
             reflected: false,
+            view: None,
             cycles: CyclesTransport::NONE,
             pixel_filter: PixelFilter::BOX,
             clamp_indirect: None,

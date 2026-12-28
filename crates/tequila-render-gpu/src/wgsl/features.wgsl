@@ -72,7 +72,7 @@ override FEATURE_TEXTURES: bool = true;
 override FEATURE_ATTRIBUTES: bool = true;
 // Rounded edges: the bevel's probes at the surface a path meets first.
 override FEATURE_BEVEL: bool = true;
-// A background colour or backplate past the parts, along a specular chain.
+// A background colour or backplate past the parts, as the camera sees it.
 override FEATURE_BACKGROUND: bool = true;
 // The backplate's picture, read at the film point.
 override FEATURE_BACKPLATE: bool = true;

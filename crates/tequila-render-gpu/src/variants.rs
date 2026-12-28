@@ -95,8 +95,8 @@ impl KernelFeatures {
     pub const ATTRIBUTES: KernelFeatures = part(11);
     /// Rounded edges: the bevel's probes at the surface a path meets first.
     pub const BEVEL: KernelFeatures = part(12);
-    /// A background colour or backplate past the parts, along a specular
-    /// chain (`past_the_scene`).
+    /// A background colour or backplate past the parts, as the camera sees
+    /// it, on its own and through glass (`past_the_scene`).
     pub const BACKGROUND: KernelFeatures = part(13);
     /// The backplate's picture, read at the film point.
     pub const BACKPLATE: KernelFeatures = part(14);

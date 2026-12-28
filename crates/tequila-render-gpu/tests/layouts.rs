@@ -72,7 +72,7 @@ fn records_have_one_layout_on_both_sides() {
             glass_flags, row_base, row_stride, background, plate_offset, plate_width, plate_height, camera_flags,
             lens_radius, focus_distance, aperture_blades, aperture_rotation, shift_x, shift_y, filter_width, filter_last,
             cutters, dome_radius, dome_height, dome_flatten, spectral_base, list_base, list_count, window_x, window_y,
-            film_width, film_height, film_pad0, film_pad1, filter_table,
+            film_width, film_height, glass_offset, film_pad1, filter_table,
         }
     );
     layout!(&module, PixelSums { sum, background, squares_high, squares_low, samples, first_instance, albedo, normal });

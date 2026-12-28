@@ -121,7 +121,7 @@ trace_path(ray, sampler, scene):
         bounce += 1
 
         # ---- Path regularization (§3.5) ------------------------------------
-        if bounce >= regularization_start_bounce:
+        if bounce >= regularization_start_bounce and not specular_chain:
             bsdf_roughness_floor = max(bsdf_roughness_floor, regularization_alpha)
 
         # ---- Russian roulette (§3.4) ---------------------------------------
@@ -195,7 +195,7 @@ Fireflies (isolated bright pixels from low-probability high-energy paths) are th
 
 Three-layer defense, in this order:
 
-1. **Path regularization** [Kaplanyan & Dachsbacher 2013]: after bounce `regularization_start_bounce` (default 2), impose a roughness floor on subsequent BSDF lobes: `α = max(α, 0.09)` for glossy lobes; convert perfect-specular lobes to near-specular. This is a small, bounded bias that eliminates most SDS-adjacent fireflies. Expose as a user-visible toggle inside Custom lighting settings; on by default.
+1. **Path regularization** [Kaplanyan & Dachsbacher 2013]: after bounce `regularization_start_bounce` (default 2), impose a roughness floor on subsequent BSDF lobes: `α = max(α, 0.09)` for glossy lobes; convert perfect-specular lobes to near-specular. This is a small, bounded bias that eliminates most SDS-adjacent fireflies. Expose as a user-visible toggle inside Custom lighting settings; on by default. *Changed 2026-12-28:* not on what the camera sees through mirrors and clear glass alone. There is no firefly there to prevent - every vertex so far was a mirror's or a clear pane's, so whatever the path meets it meets as the camera would - and it made the third face of a clear bottle and every one after it frosted: the bottle's far wall and the liquid behind it showed a blur of the room (`pin_background.rs`, `clear_glass_behind_clear_glass_shows_the_backdrop`).
 2. **Adaptive outlier rejection in accumulation**: maintain per-pixel running mean and variance; reject a sample whose luminance exceeds `mean + k·σ` with `k = 8` **only when the pixel already has ≥ 16 samples**, and log the rejected energy into a separate "clamped energy" AOV so the bias is auditable. Never reject early — you will clip legitimate highlights.
 3. **Indirect clamping**: each contribution of light a path finds past the first surface is brought down to a ceiling, its red, green and blue summed, as Cycles clamps (`IntegratorConfig::clamp_indirect`). The ceiling is raised by what Russian roulette has scaled the path up by, so that the roulette, which leaves the picture as it is, does not change what the clamp takes: its survivors carry the share of the paths it ended, which is no firefly. The render settings set the ceilings as Blender's Clamping panel does, and as Tequila's Cycles takes them (`tequila-render-cycles` `Quality::with_clamping`, `tequila-render-cpu` `renderer::clamps`): Clamp samples clamps light found anywhere, unless Clamp direct light apart gives light found at the first surface a ceiling of its own; without either, firefly rejection (#2's switch, on by default) clamps indirect light at 10, as Cycles' does, and direct light not at all. Biased, and audited in the same "clamped energy" AOV.
 

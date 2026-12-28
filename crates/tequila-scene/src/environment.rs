@@ -298,6 +298,23 @@ impl EnvironmentCache {
                     }),
                 )));
             }
+            // And a third for what clear glass shows past it, where a pin is
+            // backdrop and nothing else: the backdrop, and every lamp in
+            // front of it, whatever order the pins are listed in.
+            let backdrop = |pin: &&tequila_render_core::pins::Pin| pin.show_in_background && !pin.in_lighting;
+            if pins.iter().any(|pin| pin.enabled && backdrop(&pin)) {
+                let mut standing: Vec<_> = pins.iter().filter(backdrop).cloned().collect();
+                if self.base_is_studio {
+                    standing.extend(crate::demo::studio_lights());
+                }
+                standing.extend(pins.iter().filter(|pin| pin.in_lighting).cloned());
+                environment.set_glass_image(Some(Arc::new(tequila_render_core::pins::composite_with(
+                    &base,
+                    &standing,
+                    &images,
+                    |_| true,
+                ))));
+            }
             self.built = Some(Arc::new(environment));
             self.built_from = Some(key);
             self.finished = None;
@@ -871,6 +888,46 @@ mod tests {
             (seen - top).max_component().abs() < 0.02 && (top - seen).max_component() < 0.02,
             "the camera sees {seen:?} overhead, not the gradient's {top:?}"
         );
+    }
+
+    /// Through clear glass the camera sees a backdrop that lights nothing,
+    /// straight on without the lamps it is not shown and bent aside with them
+    /// standing before it, whichever is listed first; and past the backdrop's
+    /// edge the picture that lights the product.
+    #[test]
+    fn glass_shows_the_backdrop_with_the_lamps_before_it() {
+        use tequila_core::math::{vec3, Vec3};
+        use tequila_core::spectrum::Spectrum;
+        use tequila_render_core::pins::{Pin, PinShape};
+        let dark = Spectrum::splat(0.02);
+        let lamp = Pin {
+            direction: vec3(0.0, 0.0, -1.0),
+            angular_size: tequila_core::math::vec2(0.5, 0.5),
+            shape: PinShape::Rectangle,
+            softness: 0.0,
+            intensity: 9.0,
+            show_in_background: false,
+            ..Default::default()
+        };
+        let backdrop = Pin::backdrop_gradient(dark, dark);
+        let near = |seen: Spectrum, wanted: f32| (seen.g - wanted).abs() < 0.02 * wanted.max(1.0);
+        for pins in [vec![lamp.clone(), backdrop.clone()], vec![backdrop.clone(), lamp.clone()]] {
+            let mut cache = EnvironmentCache::new();
+            let settings = EnvironmentSettings { pins, ..Default::default() };
+            let environment = cache.environment(&settings);
+            let turned = |degrees: f32| vec3(degrees.to_radians().sin(), 0.0, -degrees.to_radians().cos());
+            let ahead = turned(0.0);
+            let seen = |direction: Vec3, view: Vec3| environment.past_glass_from(Vec3::ZERO, direction, view);
+            assert!(near(seen(ahead, ahead), 0.02), "straight on, glass shows a lamp the camera is not shown: {:?}", seen(ahead, ahead));
+            assert!(seen(ahead, turned(25.0)).g > 9.0, "bent, glass shows no lamp before the backdrop: {:?}", seen(ahead, turned(25.0)));
+            assert!(near(seen(turned(25.0), ahead), 0.02), "bent, glass does not show the backdrop: {:?}", seen(turned(25.0), ahead));
+            let aside = turned(80.0);
+            assert_eq!(seen(aside, ahead), environment.radiance(aside), "past the backdrop's edge glass does not show the room");
+        }
+        // Nothing only the camera sees: no picture of its own for glass.
+        let mut cache = EnvironmentCache::new();
+        let environment = cache.environment(&EnvironmentSettings { pins: vec![lamp], ..Default::default() });
+        assert!(environment.glass_image().is_none() && environment.camera_image().is_some());
     }
 
     /// An image pin's picture is read from disk, once, and a picture that
