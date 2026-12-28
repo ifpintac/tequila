@@ -35,7 +35,9 @@ pub enum DisplayTransform {
     /// ACES 1.3 sRGB output transform, via the Narkowicz fit. Punchier than
     /// AgX and the industry default for film work.
     Aces,
-    /// Khronos PBR Neutral, the default. Preserves material colour more
+    /// Khronos PBR Neutral, the default: what a picture with no look of its
+    /// own is shown through. A new project starts with [`Camera`](Self::Camera)
+    /// ([`ImageStyle::starting`]). Preserves material colour more
     /// faithfully than either of the above — a black stays black and a base
     /// colour renders as the colour it is — compressing only the highlights.
     /// Designed for product and e-commerce work, which is what Tequila is.
@@ -564,6 +566,34 @@ impl Default for ImageStyle {
 const MIDDLE_GREY: f32 = 0.18;
 
 impl ImageStyle {
+    /// What a new project looks like: as a camera would take it, [`Camera`]
+    /// for the light too bright for the screen and a clean lens's glare.
+    ///
+    /// Apart from [`default`](Self::default), which is no look at all. That
+    /// is what a field missing from a file means, and what a thumbnail or a
+    /// test develops through; were they one, every project saved before
+    /// would have changed the day a new one did.
+    ///
+    /// [`Camera`]: DisplayTransform::Camera
+    pub fn starting() -> ImageStyle {
+        ImageStyle { mode: ToneMode::Photographic, glare: 0.25, display: DisplayTransform::Camera, ..ImageStyle::default() }
+    }
+
+    /// `display` with nothing adjusted: for a new project's own, all of what
+    /// it starts with; for any other, that and nothing else, so that a
+    /// colour asked for through a plain curve is not under a lens's glare.
+    pub fn unadjusted(display: DisplayTransform) -> ImageStyle {
+        let starting = ImageStyle::starting();
+        if display == starting.display { starting } else { ImageStyle { display, ..ImageStyle::default() } }
+    }
+
+    /// This look through another tone map. What somebody adjusted stays; a
+    /// look nobody has touched, a new project's, makes way for
+    /// [`unadjusted`](Self::unadjusted).
+    pub fn through(self, display: DisplayTransform) -> ImageStyle {
+        if self == ImageStyle::starting() { ImageStyle::unadjusted(display) } else { ImageStyle { display, ..self } }
+    }
+
     /// Whether any enabled control needs to see more than one pixel at a time.
     ///
     /// The per-pixel path is the one that runs on every viewport frame, so it
@@ -772,7 +802,7 @@ impl ImageStyle {
         // The intermediates exist only so the spatial effects have a
         // neighbourhood to work over, so when none is enabled there is nothing
         // for them to hold.
-        if !self.needs_neighbourhood() && self.vignette <= 0.0 {
+        if !self.needs_neighbourhood() && !(self.mode == ToneMode::Photographic && self.vignette > 0.0) {
             // Written into a buffer that already exists rather than collected.
             // That is not a style preference: a parallel `collect` into a
             // `Vec<u8>` cannot know each worker's share in advance, so it
@@ -797,6 +827,41 @@ impl ImageStyle {
                         pixel[2] = quantize_dithered(encoded.z, threshold);
                     }
                 });
+            return out;
+        }
+
+        // Glare and the vignette on their own, in one pass too: a new
+        // project has a little glare, so this is what a live view runs on
+        // every frame. What the glare spreads is worked out first, small,
+        // straight from the rows; no whole picture is held.
+        if !(self.bloom > 0.0 || self.chromatic_aberration > 0.0 || self.sharpening > 0.0) {
+            let exposure_scale = f32::exp2(self.exposure);
+            let graded = |y: usize, row: &mut [Spectrum]| {
+                for (out, color) in row.iter_mut().zip(&scene_linear[y * width..(y + 1) * width]) {
+                    *out = self.grade_scaled(color.sanitized(), exposure_scale);
+                }
+            };
+            let glare = if self.glare > 0.0 { self.spread_light(width, height, graded) } else { None };
+            let mut out = vec![255u8; count * 4];
+            out.par_chunks_mut(width * 4).enumerate().for_each_init(
+                || (vec![Spectrum::ZERO; width], Vec::new()),
+                |(row, scratch), (y, pixels)| {
+                    graded(y, row);
+                    if let Some(glare) = &glare {
+                        glare.mix_into(row, y, scratch);
+                    }
+                    if self.vignette > 0.0 {
+                        self.darken_corners(row, y, height);
+                    }
+                    for (x, (pixel, color)) in pixels.chunks_exact_mut(4).zip(row.iter()).enumerate() {
+                        let encoded = display.apply(*color);
+                        let threshold = dither_threshold(x, y);
+                        pixel[0] = quantize_dithered(encoded.x, threshold);
+                        pixel[1] = quantize_dithered(encoded.y, threshold);
+                        pixel[2] = quantize_dithered(encoded.z, threshold);
+                    }
+                },
+            );
             return out;
         }
 
@@ -839,15 +904,7 @@ impl ImageStyle {
                 graded = self.separate_channels(width, height, &graded);
             }
             if self.vignette > 0.0 {
-                for y in 0..height {
-                    // Sampled at pixel centres: the corner pixel of a small
-                    // image is not at the corner of the image.
-                    let v = (y as f32 + 0.5) / height as f32;
-                    for x in 0..width {
-                        let u = (x as f32 + 0.5) / width as f32;
-                        graded[y * width + x] = graded[y * width + x] * self.vignette_at(u, v);
-                    }
-                }
+                graded.par_chunks_mut(width).enumerate().for_each(|(y, row)| self.darken_corners(row, y, height));
             }
         }
 
@@ -940,6 +997,18 @@ impl ImageStyle {
     /// picture's height to a third of it. What is spread is taken from where
     /// it came from: the light is moved, not added to.
     fn add_glare(&self, width: usize, height: usize, image: &mut [Spectrum]) {
+        let Some(glare) = self.spread_light(width, height, |y, row| row.copy_from_slice(&image[y * width..(y + 1) * width])) else {
+            return;
+        };
+        image
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each_init(Vec::new, |scratch, (y, row)| glare.mix_into(row, y, scratch));
+    }
+
+    /// The light [`add_glare`](Self::add_glare) spreads over a picture whose
+    /// graded rows `line` writes; `None` for one too small to have any.
+    fn spread_light(&self, width: usize, height: usize, line: impl Fn(usize, &mut [Spectrum]) + Sync) -> Option<SpreadLight> {
         /// The share of the light scattered at the slider's top.
         const MOST: f32 = 0.12;
         /// Doublings of the distance the glare covers.
@@ -948,55 +1017,61 @@ impl ImageStyle {
         /// star, not a white picture.
         const BRIGHTEST: f32 = 100.0;
         if width < 4 || height < 4 {
-            return;
+            return None;
         }
         let share = self.glare.clamp(0.0, 1.0) * MOST;
         // The halving whose pixels are a four-hundredth of the height.
         let first = (height as f32 / 400.0).log2().round().max(1.0) as usize;
-        let capped: Vec<Spectrum> = image
-            .par_iter()
-            .map(|c| {
-                let most = c.r.max(c.g).max(c.b);
-                if most > BRIGHTEST { *c * (BRIGHTEST / most) } else { *c }
-            })
-            .collect();
-        let mut levels = vec![(width, height, capped)];
         // The sizes too small for this picture's pixels stay where they are:
         // a small picture is a large one made smaller.
         let missing = (1.0 - (height as f32 / 400.0).log2().round()).max(0.0) as usize;
         let wanted = SIZES.saturating_sub(missing);
-        while levels.len() < first + wanted {
-            let (w, h, from) = levels.last().expect("the picture itself");
-            if (*w).min(*h) < 4 {
-                break;
-            }
-            let half = halved(*w, *h, from);
-            levels.push(half);
+        // The picture halved, `levels[0]`, and that halved, and so on.
+        let mut levels = Vec::new();
+        while levels.len() + 1 < first + wanted {
+            let next = match levels.last() {
+                None => halved(width, height, |y, row| {
+                    line(y, row);
+                    for c in row.iter_mut() {
+                        let most = c.r.max(c.g).max(c.b);
+                        if most > BRIGHTEST {
+                            *c = *c * (BRIGHTEST / most);
+                        }
+                    }
+                }),
+                Some(Small { width, height, .. }) if (*width).min(*height) < 4 => break,
+                Some(from) => halved(from.width, from.height, |y, row| row.copy_from_slice(from.row(y))),
+            };
+            levels.push(next);
         }
-        let sizes = levels.len().saturating_sub(first);
+        let sizes = (levels.len() + 1).saturating_sub(first);
         if sizes == 0 {
-            return;
+            return None;
         }
         // Back up from the smallest, each size added on the way.
-        let (mut w, mut h, mut sum) = levels.pop().expect("a size");
-        while let Some((into_w, into_h, own)) = levels.pop() {
-            let level = levels.len();
-            if level == 0 {
-                break;
-            }
-            let mut larger = doubled(w, h, &sum, into_w, into_h);
-            if level >= first {
-                larger.par_iter_mut().zip(&own).for_each(|(sum, own)| *sum = *sum + *own);
-            }
-            (w, h, sum) = (into_w, into_h, larger);
+        let mut sum = levels.pop()?;
+        while let Some(mut into) = levels.pop() {
+            // A size below the first is only passed through.
+            let own = levels.len() + 1 >= first;
+            let width = into.width;
+            into.pixels.par_chunks_mut(width).enumerate().for_each_init(Vec::new, |scratch, (y, row)| {
+                sum.doubled_row(y, width, scratch, |x, spread| row[x] = if own { spread + row[x] } else { spread });
+            });
+            sum = into;
         }
         let each = share / SIZES as f32;
-        let kept = 1.0 - each * sizes as f32;
-        image.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
-            for (x, pixel) in row.iter_mut().enumerate() {
-                *pixel = *pixel * kept + between(w, h, &sum, width, height, x, y) * each;
-            }
-        });
+        Some(SpreadLight { sum, kept: 1.0 - each * sizes as f32, each })
+    }
+
+    /// The vignette on row `y` of a picture `height` rows high.
+    fn darken_corners(&self, row: &mut [Spectrum], y: usize, height: usize) {
+        // Sampled at pixel centres: the corner pixel of a small image is not
+        // at the corner of the image.
+        let v = (y as f32 + 0.5) / height as f32;
+        let width = row.len() as f32;
+        for (x, pixel) in row.iter_mut().enumerate() {
+            *pixel = *pixel * self.vignette_at((x as f32 + 0.5) / width, v);
+        }
     }
 
     /// Radially separate the red and blue channels, the way a lens that fails
@@ -1079,54 +1154,108 @@ impl ImageStyle {
     }
 }
 
-/// An image at half its size, each pixel the tent-weighted mean of the
-/// sixteen around it: a box of four shows its corners once it is doubled.
-fn halved(width: usize, height: usize, image: &[Spectrum]) -> (usize, usize, Vec<Spectrum>) {
-    const WEIGHTS: [f32; 4] = [0.125, 0.375, 0.375, 0.125];
+/// A picture made smaller on the way to a lens's glare.
+struct Small {
+    width: usize,
+    height: usize,
+    pixels: Vec<Spectrum>,
+}
+
+/// What [`ImageStyle::spread_light`] found: the glare's light at half the
+/// picture's size, and how much of it and of the picture's own a pixel gets.
+struct SpreadLight {
+    sum: Small,
+    kept: f32,
+    each: f32,
+}
+
+impl SpreadLight {
+    /// The glare on the picture's row `y`.
+    fn mix_into(&self, row: &mut [Spectrum], y: usize, scratch: &mut Vec<Spectrum>) {
+        self.sum.doubled_row(y, row.len(), scratch, |x, spread| row[x] = row[x] * self.kept + spread * self.each);
+    }
+}
+
+impl Small {
+    fn row(&self, y: usize) -> &[Spectrum] {
+        &self.pixels[y * self.width..(y + 1) * self.width]
+    }
+
+    /// Row `y` of the picture this one was [`halved`] from, `into_w` wide,
+    /// bilinear: each pixel's value given to `put`.
+    #[inline]
+    fn doubled_row(&self, y: usize, into_w: usize, scratch: &mut Vec<Spectrum>, mut put: impl FnMut(usize, Spectrum)) {
+        // Half the size is rounded up, so the scale is two, not the ratio.
+        debug_assert!(self.width == into_w.div_ceil(2));
+        // A pixel lies a quarter of the way from the small one it is in to
+        // that one's neighbour on its own side.
+        let near = |at: usize, size: usize| (at / 2, if at % 2 == 0 { (at / 2).saturating_sub(1) } else { (at / 2 + 1).min(size - 1) });
+        let (own, beside) = near(y, self.height);
+        scratch.clear();
+        scratch.extend(self.row(own).iter().zip(self.row(beside)).map(|(a, b)| *a * 0.75 + *b * 0.25));
+        let (first, last) = (scratch[0], scratch[self.width - 1]);
+        put(0, first);
+        for (x, pair) in scratch.windows(2).enumerate() {
+            put(2 * x + 1, pair[0] * 0.75 + pair[1] * 0.25);
+            put(2 * x + 2, pair[1] * 0.75 + pair[0] * 0.25);
+        }
+        if into_w % 2 == 0 {
+            put(into_w - 1, last);
+        }
+    }
+}
+
+/// A picture whose rows `line` writes, at half its size: each pixel the
+/// tent-weighted mean of the sixteen around it. A box of four shows its
+/// corners once it is doubled.
+///
+/// Across first and then down, a few rows at a time: the whole picture is
+/// read row by row and never held.
+fn halved(width: usize, height: usize, line: impl Fn(usize, &mut [Spectrum]) + Sync) -> Small {
+    const NEAR: f32 = 0.375;
+    const FAR: f32 = 0.125;
+    /// Rows a task makes at once; the three it shares with its neighbours
+    /// are read twice.
+    const ROWS: usize = 16;
     let (half_w, half_h) = (width.div_ceil(2), height.div_ceil(2));
-    let mut out = vec![Spectrum::ZERO; half_w * half_h];
-    out.par_chunks_mut(half_w).enumerate().for_each(|(y, row)| {
-        let line = |j: usize| (2 * y + j).saturating_sub(1).min(height - 1) * width;
-        let lines = [line(0), line(1), line(2), line(3)];
-        for (x, pixel) in row.iter_mut().enumerate() {
-            let mut sum = Spectrum::ZERO;
-            for (i, across) in WEIGHTS.iter().enumerate() {
-                let column = (2 * x + i).saturating_sub(1).min(width - 1);
-                for (at, down) in lines.iter().zip(&WEIGHTS) {
-                    sum = sum + image[at + column] * (across * down);
+    let mut pixels = vec![Spectrum::ZERO; half_w * half_h];
+    pixels.par_chunks_mut(half_w * ROWS).enumerate().for_each_init(
+        || (vec![Spectrum::ZERO; width], Vec::new()),
+        |(full, across), (chunk, rows)| {
+            let start = chunk * ROWS;
+            let count = rows.len() / half_w;
+            // The rows from one above the first pixel's two to one below the
+            // last's, each halved across; past the edge, the edge again.
+            across.clear();
+            across.resize((2 * count + 2) * half_w, Spectrum::ZERO);
+            let mut read = usize::MAX;
+            for i in 0..2 * count + 2 {
+                let y = (2 * start + i).saturating_sub(1).min(height - 1);
+                if y == read {
+                    across.copy_within((i - 1) * half_w..i * half_w, i * half_w);
+                    continue;
+                }
+                line(y, full);
+                read = y;
+                let out = &mut across[i * half_w..(i + 1) * half_w];
+                let at = |x: usize| full[x.min(width - 1)];
+                let one = |x: usize| (at((2 * x).saturating_sub(1)) + at(2 * x + 2)) * FAR + (at(2 * x) + at(2 * x + 1)) * NEAR;
+                out[0] = one(0);
+                for (pixel, four) in out[1..].iter_mut().zip(full[1..].windows(4).step_by(2)) {
+                    *pixel = (four[0] + four[3]) * FAR + (four[1] + four[2]) * NEAR;
+                }
+                out[half_w - 1] = one(half_w - 1);
+            }
+            for (y, row) in rows.chunks_exact_mut(half_w).enumerate() {
+                let line = |j: usize| &across[(2 * y + j) * half_w..(2 * y + j + 1) * half_w];
+                let (a, b, c, d) = (line(0), line(1), line(2), line(3));
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    *pixel = (a[x] + d[x]) * FAR + (b[x] + c[x]) * NEAR;
                 }
             }
-            *pixel = sum;
-        }
-    });
-    (half_w, half_h, out)
-}
-
-/// A [`halved`] image at `into`'s size again, bilinear.
-fn doubled(width: usize, height: usize, image: &[Spectrum], into_w: usize, into_h: usize) -> Vec<Spectrum> {
-    let mut out = vec![Spectrum::ZERO; into_w * into_h];
-    out.par_chunks_mut(into_w).enumerate().for_each(|(y, row)| {
-        for (x, pixel) in row.iter_mut().enumerate() {
-            *pixel = between(width, height, image, into_w, into_h, x, y);
-        }
-    });
-    out
-}
-
-/// An image read where the pixel `x`, `y` of a larger one, `into`, lies on it.
-#[inline]
-fn between(width: usize, height: usize, image: &[Spectrum], into_w: usize, into_h: usize, x: usize, y: usize) -> Spectrum {
-    let place = |at: usize, into: usize, size: usize| {
-        // Half the size is rounded up, so the scale is two, not the ratio.
-        debug_assert!(size == into.div_ceil(2));
-        let p = ((at as f32 + 0.5) * 0.5 - 0.5).max(0.0);
-        let first = (p as usize).min(size - 1);
-        (first, (first + 1).min(size - 1), p - first as f32)
-    };
-    let (x0, x1, tx) = place(x, into_w, width);
-    let (y0, y1, ty) = place(y, into_h, height);
-    let across = |line: usize| image[line * width + x0] * (1.0 - tx) + image[line * width + x1] * tx;
-    across(y0) * (1.0 - ty) + across(y1) * ty
+        },
+    );
+    Small { width: half_w, height: half_h, pixels }
 }
 
 fn encode_u8(v: f32) -> u8 {
@@ -1666,10 +1795,84 @@ mod tests {
     /// Glare is off unless asked for, and only in Photographic, as the other
     /// lens effects are.
     #[test]
-    fn glare_is_off_until_it_is_asked_for() {
+    fn a_picture_with_no_look_has_no_glare() {
         assert!(!ImageStyle { mode: ToneMode::Photographic, ..ImageStyle::default() }.needs_neighbourhood());
         assert!(!ImageStyle { glare: 0.5, ..ImageStyle::default() }.needs_neighbourhood());
         assert!(ImageStyle { mode: ToneMode::Photographic, glare: 0.5, ..ImageStyle::default() }.needs_neighbourhood());
+    }
+
+    /// A new project looks through a camera, and no look is still no look:
+    /// Neutral with nothing done, which every saved project counts on.
+    #[test]
+    fn a_new_project_looks_through_a_camera() {
+        let (starting, none) = (ImageStyle::starting(), ImageStyle::default());
+        assert_eq!((starting.mode, starting.glare, starting.display), (ToneMode::Photographic, 0.25, DisplayTransform::Camera));
+        assert_eq!((none.mode, none.glare, none.display), (ToneMode::Basic, 0.0, DisplayTransform::PbrNeutral));
+        // Nothing else is adjusted.
+        assert_eq!(ImageStyle { mode: none.mode, glare: none.glare, display: none.display, ..starting }, none);
+        assert_eq!(ImageStyle::unadjusted(DisplayTransform::Camera), starting);
+        for display in DisplayTransform::ALL.into_iter().filter(|d| *d != DisplayTransform::Camera) {
+            assert_eq!(ImageStyle::unadjusted(display), ImageStyle { display, ..none });
+            assert_eq!(starting.through(display), ImageStyle { display, ..none });
+            let adjusted = ImageStyle { contrast: 1.1, ..starting };
+            assert_eq!(adjusted.through(display), ImageStyle { display, ..adjusted });
+        }
+    }
+
+    /// A picture whose light differs from pixel to pixel, with small very
+    /// bright spots in it.
+    fn sparkling(width: usize, height: usize) -> Vec<Spectrum> {
+        (0..width * height)
+            .map(|i| {
+                let (x, y) = (i % width, i / width);
+                let grain = ((x * 7919 + y * 104_729) % 97) as f32 / 97.0;
+                let spot = if (x / 9 + y / 11) % 23 == 0 { 140.0 * grain } else { 0.0 };
+                Spectrum { r: x as f32 / width as f32 * 2.0 * grain + spot, g: y as f32 / height as f32 * grain + 0.6 * spot, b: 0.02 + 0.2 * spot }
+            })
+            .collect()
+    }
+
+    /// Glare and the vignette in one pass, as a live view develops them, are
+    /// the picture the general path makes, at even sizes and odd.
+    #[test]
+    fn glare_in_one_pass_is_the_general_paths_picture() {
+        let display = DisplayPipeline::Builtin(DisplayTransform::Camera);
+        for (width, height) in [(640, 360), (637, 411), (97, 55), (33, 801), (5, 4), (3, 9)] {
+            let pixels = sparkling(width, height);
+            for (glare, vignette) in [(0.25, 0.0), (1.0, 0.5), (0.0, 0.4)] {
+                let style = ImageStyle { glare, vignette, exposure: 0.3, saturation: 1.1, ..ImageStyle::starting() };
+                let once = style.develop_through(width, height, &pixels, &display);
+                for (i, v) in style.encoded(width, height, &pixels, &display).into_iter().enumerate() {
+                    let threshold = dither_threshold(i % width, i / width);
+                    let general = [v.x, v.y, v.z].map(|c| quantize_dithered(c, threshold));
+                    assert_eq!(once[i * 4..i * 4 + 3], general, "{width}x{height}, glare {glare}, vignette {vignette}, pixel {i}");
+                }
+            }
+        }
+    }
+
+    /// What a new project's look costs a live view on every frame. Measured
+    /// 2026-12-28 on an i9-14900HX at 1920 x 1080: 9.8 ms with no look and
+    /// 16.4 with it, where holding whole pictures for the glare took 24.8.
+    #[test]
+    #[ignore = "a measurement: run by hand, alone, with --release"]
+    fn a_new_projects_look_costs_under_twice_no_look() {
+        let (width, height) = (1920, 1080);
+        let pixels = sparkling(width, height);
+        let middle = |style: ImageStyle| {
+            let mut times: Vec<f64> = (0..41)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(style.develop(width, height, &pixels));
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            times[20]
+        };
+        let (none, starting) = (middle(ImageStyle::default()), middle(ImageStyle::starting()));
+        println!("{width}x{height}: no look {none:.1} ms, a new project's {starting:.1} ms");
+        assert!(starting < 2.0 * none, "{starting:.1} ms against {none:.1}");
     }
 
     #[test]

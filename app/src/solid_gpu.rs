@@ -986,8 +986,8 @@ vec2 environment_brdf(float roughness, float n_dot_v) {
     return vec2(-1.04, 1.04) * a004 + r.zw;
 }
 
-// Khronos PBR Neutral, the renderer's default display transform, on linear
-// sRGB.
+// Khronos PBR Neutral on linear sRGB: Camera's too, a new project's, for
+// every colour that fits the screen.
 vec3 pbr_neutral(vec3 color) {
     const float start = 0.8 - 0.04;
     const float desaturation = 0.15;

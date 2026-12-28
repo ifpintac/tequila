@@ -226,6 +226,9 @@ reader and the writer being edited separately.
 | `glare` | number | 0 to 1, off at 0: the share of all the light a lens spreads over the picture, 12% at 1. |
 | `display_transform` | string | `AgX`, `ACES`, `PBR Neutral`, `Camera`, `sRGB` or `Raw`. |
 
+A field left out is neutral, and not what a new project starts with (`Camera`
+and a `glare` of 0.25): a project saved before there was glare has none.
+
 An image style is never part of the render: §01 §9.3 classifies every field
 here as re-developing the existing samples, so changing one costs a pass over
 the accumulation buffer and no rays at all. The same is true of

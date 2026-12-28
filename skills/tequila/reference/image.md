@@ -37,8 +37,8 @@ How the scene's light, which has no upper limit, is brought into a picture:
 
 | Value | Look |
 |---|---|
-| `PBR Neutral` | True product colour: a brand red stays that red. The default, and right for catalogue and e-commerce |
-| `Camera` | `PBR Neutral`'s colours, with a camera's highlights: light too bright for the picture goes gold and then white, where `PBR Neutral` can turn it pink. For glowing amber, lamps, sunsets, a photographed look |
+| `PBR Neutral` | True product colour: a brand red stays that red. Right for catalogue and e-commerce |
+| `Camera` | `PBR Neutral`'s colours, with a camera's highlights: light too bright for the picture goes gold and then white, where `PBR Neutral` can turn it pink. For glowing amber, lamps, sunsets, a photographed look. What a new project starts with, together with `Photographic` and `glare` 0.25 |
 | `AgX` | Filmic: bright highlights roll off softly and go pale rather than clipping. For dramatic light, glowing parts, hot highlights on metal |
 | `ACES` | The film industry's curve: contrasty, saturated, a little darker |
 | `sRGB` | No curve: what lights above white there are simply clip. Matches other software's "Standard" view |

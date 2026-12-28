@@ -124,7 +124,7 @@ impl ImageTab {
                             });
                         })
                         .response
-                        .on_hover_text("How the render's light is fitted to a screen. PBR Neutral keeps colours as the materials set them; Camera does too, and lets light too bright for the screen go gold and then white as a photograph does; AgX and Filmic roll bright areas off like film; sRGB is the plain curve other programs' Standard view uses.");
+                        .on_hover_text("How the render's light is fitted to a screen. PBR Neutral keeps colours as the materials set them; Camera, which a new project starts with, does too, and lets light too bright for the screen go gold and then white as a photograph does; AgX and Filmic roll bright areas off like film; sRGB is the plain curve other programs' Standard view uses.");
                         self.color_management(ui, project);
                     });
                 }),
@@ -143,10 +143,7 @@ impl ImageTab {
             // *output device and pipeline*, not part of the look, and having it
             // snap back to AgX every time the grade is cleared would be an
             // unrelated change the user did not ask for.
-            style = ImageStyle {
-                display: style.display,
-                ..ImageStyle::default()
-            };
+            style = ImageStyle::unadjusted(style.display);
         }
 
         if style != before {

@@ -68,7 +68,8 @@ class Studio:
 
     def grade(self, exposure=0.0, transform='PBR Neutral'):
         style = self.c.context()['document']['image_style']
-        style.update({'exposure': exposure, 'display_transform': transform})
+        # The samples' own look, whatever a new project starts with.
+        style.update({'exposure': exposure, 'display_transform': transform, 'type': 'Basic', 'glare': 0})
         self.c.apply('image.set_style', style=style)
 
     def opaque(self):

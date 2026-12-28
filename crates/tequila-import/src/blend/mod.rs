@@ -570,6 +570,7 @@ fn setup(answer: &Json, scene: &RawScene, notes: &mut Notes) -> Option<Box<RawSe
             }
             other => {
                 notes.add(format!("Blender's {other} view has no counterpart; Tequila's own was kept"));
+                style = tequila_color::ImageStyle::starting();
                 style.display
             }
         };

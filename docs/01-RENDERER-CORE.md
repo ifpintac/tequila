@@ -419,6 +419,8 @@ Display transforms available: **ACES 1.3 sRGB**, **AgX**, **Filmic**, **Khronos 
 
 **Glare** (`ImageStyle::add_glare`, before the display transform) is a lens's: an equal share of all the light at each doubling of the distance, eight of them from a four-hundredth of the picture's height, 12% in all at the slider's top. It has no threshold and moves light rather than adding it; bloom, which has and does not, stays for the look it gives.
 
+A new project starts with Camera and a glare of 0.25, a clean modern lens's (`ImageStyle::starting`, the owner's choice of 2026-12-28 from pictures of both). `ImageStyle::default` is still no look at all, Neutral with nothing done: it is what a field missing from a file means, so every project saved before opens as it was. Of the built-in studios, the four photographers' ones start so too; the Catalogue, White Seamless and Flat Lay keep the plain sRGB curve, for true colours. A live view develops glare on every frame, so it is made in the one pass with the rest, half the picture's size being the most it holds: 6 ms more than no glare at 1920 x 1080 for 15 before.
+
 32-bit EXR outputs are written **before** the display transform (scene-linear), with the display transform recorded as metadata. 8-bit outputs are written after.
 
 ### 7.4 Spectral rendering (optional, on by default for dispersive materials)

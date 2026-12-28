@@ -464,7 +464,7 @@ impl SceneDocument {
             environment: EnvironmentSettings::default(),
             lighting: LightingSettings::default(),
             cameras: CameraStore::new(),
-            image_style: ImageStyle::default(),
+            image_style: ImageStyle::starting(),
             ocio: None,
             render: RenderSettings::default(),
             measurements: Vec::new(),

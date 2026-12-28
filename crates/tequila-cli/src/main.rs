@@ -1340,11 +1340,11 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
         config.adaptive_sampling_threshold = 0.0;
     }
     let mut style = document.image_style.clone();
+    if let Some(display) = options.display {
+        style = style.through(display);
+    }
     if let Some(exposure) = options.exposure {
         style.exposure = exposure;
-    }
-    if let Some(display) = options.display {
-        style.display = display;
     }
     let denoise = options.denoise && (!project || settings.denoise);
     let denoise_strength = if project { settings.denoise_strength } else { 1.0 };

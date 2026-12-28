@@ -180,7 +180,9 @@ pub fn run(options: &Options, name: &str) -> Result<(), String> {
     } else {
         framing(&options, &document, aspect).0
     };
-    let mut style = document.image_style.clone();
+    // The generated scenes with no look, so that their figures stay
+    // comparable whatever a new project starts with.
+    let mut style = if generated.is_some() { tequila_color::ImageStyle::default() } else { document.image_style.clone() };
     style = tequila_scene::lighting::developed_style(style, &camera);
 
     let mut config = document.lighting.config();

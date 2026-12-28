@@ -4006,12 +4006,12 @@ mod forward_compatibility_tests {
 mod display_default_tests {
     use super::*;
 
-    /// New scenes get PBR Neutral; a file saved before the transform was
+    /// New scenes get the Camera look; a file saved before the transform was
     /// written keeps AgX, which it was rendered with — changing the default
     /// must not change how an old project looks.
     #[test]
-    fn new_scenes_are_neutral_and_old_files_keep_agx() {
-        assert_eq!(ImageStyle::default().display, DisplayTransform::PbrNeutral);
+    fn new_scenes_look_through_a_camera_and_old_files_keep_agx() {
+        assert_eq!(SceneDocument::new().image_style, ImageStyle::starting());
         let old = json::parse(br#"{"type":"Basic","exposure":0}"#).unwrap();
         assert_eq!(read_image_style_value(&old).display, DisplayTransform::AgX);
         let saved = image_style_to_json(&ImageStyle {
@@ -4019,6 +4019,21 @@ mod display_default_tests {
             ..ImageStyle::default()
         });
         assert_eq!(read_image_style_value(&saved).display, DisplayTransform::Aces);
+    }
+
+    /// A project saved before 2026-12-28 has no glare in it and says PBR
+    /// Neutral, and opens so: the samples are three. One with no look at all
+    /// has none, and a new project's comes back as it was saved.
+    #[test]
+    fn a_saved_project_keeps_its_look() {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples");
+        for name in ["Headphones", "Perfume bottle", "palma P8"] {
+            let look = load(&samples.join(format!("{name}.tequila"))).expect("the sample opens").document.image_style;
+            assert_eq!(look, ImageStyle { exposure: look.exposure, ..ImageStyle::default() }, "{name}");
+        }
+        assert_eq!(read_image_style(&json::parse(b"{}").unwrap()), ImageStyle::default());
+        let starting = ImageStyle::starting();
+        assert_eq!(read_image_style_value(&image_style_to_json(&starting)), starting);
     }
 }
 
