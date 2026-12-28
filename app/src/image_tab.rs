@@ -105,6 +105,8 @@ impl ImageTab {
                                     .logarithmic(true),
                             );
                         }
+                        ui.add(crate::field::Slider::new(&mut style.glare, 0.0..=1.0).text("Glare"))
+                            .on_hover_text("Spreads a little of all the light softly over the picture, as a real lens does. A clean modern lens is about 0.25.");
                         ui.add(crate::field::Slider::new(&mut style.sharpening, 0.0..=1.0).text("Sharpening"));
                         ui.add(
                             crate::field::Slider::new(&mut style.chromatic_aberration, 0.0..=1.0)
@@ -122,7 +124,7 @@ impl ImageTab {
                             });
                         })
                         .response
-                        .on_hover_text("How the render's light is fitted to a screen. PBR Neutral keeps colours as the materials set them; AgX and Filmic roll bright areas off like film; sRGB is the plain curve other programs' Standard view uses.");
+                        .on_hover_text("How the render's light is fitted to a screen. PBR Neutral keeps colours as the materials set them; Camera does too, and lets light too bright for the screen go gold and then white as a photograph does; AgX and Filmic roll bright areas off like film; sRGB is the plain curve other programs' Standard view uses.");
                         self.color_management(ui, project);
                     });
                 }),

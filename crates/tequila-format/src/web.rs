@@ -104,6 +104,7 @@ pub fn write(folder: &Path, document: &SceneDocument, environment: &Environment,
     // PBR Neutral, the closest of the others.
     data.set("display", match document.image_style.display {
         tequila_color::DisplayTransform::Aces => "aces",
+        tequila_color::DisplayTransform::Camera => "camera",
         tequila_color::DisplayTransform::Srgb | tequila_color::DisplayTransform::Raw => "srgb",
         _ => "neutral",
     });

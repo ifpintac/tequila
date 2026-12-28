@@ -275,8 +275,8 @@ usage: tequila [options]
       --sky NAME        light with a physical sky: midday | afternoon |
                         golden hour | overcast
   -e, --exposure F      exposure in stops (default 0)
-  -t, --tonemap NAME    agx | aces | neutral | srgb | raw (default: the
-                        project's look, else the application's)
+  -t, --tonemap NAME    agx | aces | neutral | camera | srgb | raw
+                        (default: the project's look, else the application's)
       --no-denoise      skip the denoiser
       --alpha           keep the background transparent
       --engine NAME     tequila or cycles: render with Blender's Cycles,
@@ -553,6 +553,7 @@ fn parse_args() -> Result<Options, String> {
                     "agx" => DisplayTransform::AgX,
                     "aces" => DisplayTransform::Aces,
                     "neutral" => DisplayTransform::PbrNeutral,
+                    "camera" => DisplayTransform::Camera,
                     "srgb" => DisplayTransform::Srgb,
                     "raw" => DisplayTransform::Raw,
                     _ => return Err(format!("unknown tone map {name:?}")),

@@ -413,6 +413,10 @@ Pipeline: `accumulated scene-linear → Image Style (exposure/tone/grade) → OC
 
 Display transforms available: **ACES 1.3 sRGB**, **AgX**, **Filmic**, **Khronos PBR Neutral**, plain sRGB (for technical/QA work), and Raw. Default: AgX or ACES — both handle the extreme highlight ranges of studio lighting gracefully, which naive sRGB clipping does not. This is a large part of why a physically correct render can still look wrong; the tone mapping is not cosmetic.
 
+*Changed 2026-12-28:* **Camera** is the sixth. It is PBR Neutral to the bit for every colour that fits the screen, and past the shoulder 0.6 of the way to each channel rolling off on its own, with 3% of the excess spilt into the other two (`camera`). Neutral holds the hue of a highlight and fades it to white, and amber halfway to white is salmon: the glow through the Perfume bottle was pink. Film and sensors fill red, then green, then blue, so the same light goes gold, then cream. AgX does that as well, but moves every colour below the highlights to do it - a black is grey and the bottle's gold cap silver.
+
+**Glare** (`ImageStyle::add_glare`, before the display transform) is a lens's: an equal share of all the light at each doubling of the distance, eight of them from a four-hundredth of the picture's height, 12% in all at the slider's top. It has no threshold and moves light rather than adding it; bloom, which has and does not, stays for the look it gives.
+
 32-bit EXR outputs are written **before** the display transform (scene-linear), with the display transform recorded as metadata. 8-bit outputs are written after.
 
 ### 7.4 Spectral rendering (optional, on by default for dispersive materials)

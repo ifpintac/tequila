@@ -223,7 +223,8 @@ reader and the writer being edited separately.
 | `tint` | number | -1 to 1, green against magenta. |
 | `vignette`, `bloom`, `sharpening`, `chromatic_aberration` | number | 0 to 1, off at 0. |
 | `bloom_radius` | number | Fraction of the image's smaller side. |
-| `display_transform` | string | `AgX`, `ACES`, `PBR Neutral`, `sRGB` or `Raw`. |
+| `glare` | number | 0 to 1, off at 0: the share of all the light a lens spreads over the picture, 12% at 1. |
+| `display_transform` | string | `AgX`, `ACES`, `PBR Neutral`, `Camera`, `sRGB` or `Raw`. |
 
 An image style is never part of the render: §01 §9.3 classifies every field
 here as re-developing the existing samples, so changing one costs a pass over

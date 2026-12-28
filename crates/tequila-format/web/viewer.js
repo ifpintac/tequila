@@ -290,8 +290,9 @@
         return max(e, vec3(0.0)) * uEnvGain;
       }
       // Tequila's display transforms: Khronos PBR Neutral (0), ACES by
-      // the Narkowicz fit on a 0.6-scaled input (1), clipped sRGB (2).
-      vec3 neutral(vec3 c) {
+      // the Narkowicz fit on a 0.6-scaled input (1), clipped sRGB (2), and
+      // Neutral with a camera's highlights (3; tequila-color's camera).
+      vec3 neutral(vec3 c, bool camera) {
         const float start = 0.8 - 0.04, desaturation = 0.15;
         float x = min(c.r, min(c.g, c.b));
         float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
@@ -299,15 +300,18 @@
         float peak = max(c.r, max(c.g, c.b));
         if (peak < start) return c;
         float d = 1.0 - start;
+        if (camera) c += (1.0 - c / peak) * 0.03 * (peak - start);
+        vec3 own = mix(c, 1.0 - d * d / (max(c, start) + d - start), step(start, c));
         float next = 1.0 - d * d / (peak + d - start);
         c *= next / peak;
         float g = 1.0 - 1.0 / (desaturation * (peak - next) + 1.0);
-        return mix(c, vec3(next), g);
+        c = mix(c, vec3(next), g);
+        return camera ? mix(c, own, 0.6) : c;
       }
       vec3 tone(vec3 c) {
         c = max(c * exp2(uExposure), vec3(0.0));
         if (uDisplay == 1) { c *= 0.6; c = (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14); }
-        else if (uDisplay == 0) c = neutral(c);
+        else if (uDisplay != 2) c = neutral(c, uDisplay == 3);
         c = clamp(c, 0.0, 1.0);
         return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
       }`;
@@ -415,7 +419,7 @@
       draw();
     }));
     let envRot = 0, envGain = 1, exposure = D.exposure || 0;
-    const display = { neutral: 0, aces: 1, srgb: 2 }[D.display] || 0;
+    const display = { neutral: 0, aces: 1, srgb: 2, camera: 3 }[D.display] || 0;
     // The backdrop, behind the product.
     const backdropTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, backdropTex);

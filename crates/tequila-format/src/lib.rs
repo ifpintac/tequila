@@ -2202,6 +2202,7 @@ pub(crate) fn image_style_to_json(style: &ImageStyle) -> Value {
         .set("vignette", style.vignette)
         .set("bloom", style.bloom)
         .set("bloom_radius", style.bloom_radius)
+        .set("glare", style.glare)
         .set("sharpening", style.sharpening)
         .set("chromatic_aberration", style.chromatic_aberration)
         .set("display_transform", style.display.label());
@@ -2557,6 +2558,7 @@ pub(crate) fn read_image_style_value(value: &Value) -> ImageStyle {
         vignette: number("vignette", default.vignette),
         bloom: number("bloom", default.bloom),
         bloom_radius: number("bloom_radius", default.bloom_radius),
+        glare: number("glare", default.glare),
         sharpening: number("sharpening", default.sharpening),
         chromatic_aberration: number("chromatic_aberration", default.chromatic_aberration),
         display: value
