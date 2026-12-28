@@ -6,6 +6,7 @@ use crate::{base, metal_ior, micro, noise, pattern, plus, preset, rgb, srgb, wea
 use tequila_core::spectrum::Spectrum;
 use tequila_materials::material_type::{MaterialType, Param};
 use tequila_texture::procedural::Procedural;
+use tequila_texture::wear::Scratches;
 
 pub fn metal(ior: &str, tint: Spectrum, roughness: f32) -> tequila_materials::openpbr::Material {
     base(MaterialType::Metal, |m| {
@@ -16,18 +17,34 @@ pub fn metal(ior: &str, tint: Spectrum, roughness: f32) -> tequila_materials::op
 }
 
 /// Hairline scratches, sparse and every way, the marks any handled metal
-/// gathers: each a little rougher than the metal around it and the faintest
-/// groove, which is all it takes for a highlight to show them.
+/// gathers: each a little rougher than the metal around it, which is all it
+/// takes for a highlight to show them, from close to. They follow the
+/// surface, whichever way it faces. They are in the gloss and not in the
+/// relief: read for the bump as well they look the same and cost Cycles a
+/// fifth more time.
 pub fn hairlines(r: &mut Recipe, gloss: crate::Out, density: f32) -> crate::Out {
-    let scratches = pattern(r, Procedural::Scratches { frequency: 110.0, width: 0.012, density, spread: 0.25 }, 11);
-    let sunk = r.math("multiply", scratches, -1.0);
-    // And the slow waviness a buffing wheel leaves, a hundredth of a
-    // millimetre over a few centimetres: enough to bend a softbox's edge
-    // in the mirror, which a flat computed face never does.
+    let scratches = pattern(
+        r,
+        Procedural::WearScratches(Scratches {
+            frequency: 70.0,
+            density,
+            width: 0.004,
+            taper: 0.7,
+            fade: 0.4,
+            bend: 0.15,
+            wobble: 0.15,
+            depth_variation: 0.8,
+            layers: 1,
+            ..Scratches::default()
+        }),
+        11,
+    );
+    // The slow waviness a buffing wheel leaves, a hundredth of a millimetre
+    // over a few centimetres: enough to bend a softbox's edge in the mirror,
+    // which a flat computed face never does.
     let wave = noise(r, 30.0, 2.0, 0.4);
-    let height = plus(r, wave, 30.0, sunk);
-    r.bump(height, 4e-7);
-    plus(r, scratches, 0.12, gloss)
+    r.bump(wave, 1.2e-5);
+    plus(r, scratches, 0.2, gloss)
 }
 
 /// A polished metal: a mirror, with the faint haze of handling and the
@@ -35,7 +52,7 @@ pub fn hairlines(r: &mut Recipe, gloss: crate::Out, density: f32) -> crate::Out 
 pub fn polished(name: &'static str, tags: &'static [&'static str], ior: &str, tint: Spectrum, low: f32, high: f32) -> Preset {
     let mut r = Recipe::new(metal(ior, tint, low));
     let gloss = wear(&mut r, low, high, 22.0);
-    let gloss = hairlines(&mut r, gloss, 0.18);
+    let gloss = hairlines(&mut r, gloss, 0.36);
     r.to(Param::SpecularRoughness, gloss);
     preset(name, "Metal", tags, MaterialType::Metal, r)
 }
@@ -45,7 +62,7 @@ pub fn polished(name: &'static str, tags: &'static [&'static str], ior: &str, ti
 pub fn satin(name: &'static str, tags: &'static [&'static str], ior: &str, tint: Spectrum, low: f32, high: f32) -> Preset {
     let mut r = Recipe::new(metal(ior, tint, (low + high) * 0.5));
     let gloss = wear(&mut r, low, high, 15.0);
-    let gloss = hairlines(&mut r, gloss, 0.25);
+    let gloss = hairlines(&mut r, gloss, 0.5);
     r.to(Param::SpecularRoughness, gloss);
     preset(name, "Metal", tags, MaterialType::Metal, r)
 }

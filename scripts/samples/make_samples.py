@@ -72,15 +72,6 @@ def headphones(c, s, models):
             c.library.apply(preset, *made_of[name])
         return next(x for x in c.query('materials')['materials'] if x['name'] == preset)
 
-    def unhandled(preset, *names):
-        """A metal without the library's fine scratches: new out of its box.
-        They lie level, so an upright side shows one as a straight line."""
-        metal = library(preset, *names)
-        for node in metal['definition']['graph']['nodes']:
-            if node['kind'] == 'procedural' and node['procedural']['kind'] == 'scratches':
-                node['procedural']['density'] = 0.0
-        c.apply('material.set_graph', material=metal['id'], definition=metal['definition'])
-
     def set_(material, **params):
         for k, v in params.items():
             c.apply('material.set_parameter', material=material, parameter=k, value=v)
@@ -94,11 +85,11 @@ def headphones(c, s, models):
     library('Soft Touch Black', 'Shell', 'Button')
     library('Aluminium Anodised Black', 'Plate')
     library('Plastic Satin Black', 'Housing', 'Inner band', 'Port plastic')
-    unhandled('Gunmetal', 'Ring', 'Bracket', 'Collar')
-    unhandled('Black Nickel', 'Bezel')
+    library('Gunmetal', 'Ring', 'Bracket', 'Collar')
+    library('Black Nickel', 'Bezel')
     library('Grille Cloth Black', 'Cloth')
-    unhandled('Stainless Polished', 'Pin', 'Port metal', 'Name')
-    unhandled('Gold Polished', 'Contacts')
+    library('Stainless Polished', 'Pin', 'Port metal', 'Name')
+    library('Gold Polished', 'Contacts')
     set_(library('Stainless Hairline', 'Steel')['id'], base_color=[0.5, 0.505, 0.515])
     set_(library('Thread Bonded Black', 'Thread')['id'], base_color=[0.09, 0.09, 0.093])
     set_(library('Wire Mesh Nickel Fine', 'Mesh')['id'], base_color=[0.12, 0.12, 0.125])
