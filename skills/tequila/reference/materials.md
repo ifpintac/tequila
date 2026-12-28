@@ -146,7 +146,7 @@ Give hex sRGB strings everywhere a colour goes: material parameters, environment
 
 ## Good to know
 
-- A liquid in a glass is modelled a fraction of a millimetre into the glass wall; the `liquid` type's higher priority makes it the medium there.
+- A liquid in a glass is modelled a fraction of a millimetre into the glass wall; the `liquid` type's higher priority makes it the medium there. A straw, a tube or ice standing in it needs nothing: it pushes the liquid aside. Model it whole, through the liquid, without cutting a hole.
 - Glass reaches its colour over `transmission_depth` metres and patterns are sized in metres, so check the part's `size` before tuning either.
 - FDM presets build their layer lines along the part's own Z, as STL and STEP have it; a part drawn Y up needs the FDM Layer Lines node's Build Along Z set to 0 (page `graph`).
 - Several materials for one part to switch between are colourways: page `variants`.

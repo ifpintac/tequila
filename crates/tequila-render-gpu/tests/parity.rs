@@ -371,6 +371,13 @@ fn glass_before_a_backdrop_is_the_processors_picture() {
     same_picture("glass_before_a_backdrop");
 }
 
+/// A straw and a ball of ice in a liquid in a glass: what stands in a liquid
+/// is there, and three media are along one path.
+#[test]
+fn a_straw_in_a_drink_is_the_processors_picture() {
+    same_picture("straw_in_a_drink");
+}
+
 /// A background colour: seen past the parts and through glass, behind the
 /// floor and in its reflection through the glass; not in chrome.
 #[test]

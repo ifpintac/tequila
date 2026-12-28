@@ -66,7 +66,7 @@ Mixing within the base is by weight, not by adding lobes: `base = lerp(dielectri
 | `transmission_scatter` | RGB | Volumetric scattering coefficient inside the medium |
 | `transmission_scatter_anisotropy` | -1–1 | HG phase `g` |
 | `transmission_dispersion_abbe` | 0–100 | Abbe number; 0 = no dispersion. Triggers spectral mode (§01 §7.4) |
-| `medium_priority` | 0–10 | Which medium wins where two overlap (§01 §6.1); Liquid is 1, everything else 0. Tequila's addition: OpenPBR has no nested media |
+| `medium_priority` | 0–10 | Which medium wins where two overlap (§01 §6.1); Liquid is 1, everything else 0; what stands in a liquid, a straw or ice, goes over it while both are left at those. Tequila's addition: OpenPBR has no nested media |
 | `subsurface_weight` | 0–1 | Random-walk SSS strength |
 | `subsurface_color` | RGB | Diffuse-equivalent albedo of the SSS medium: what a part much thicker than the radius returns |
 | `subsurface_radius` | RGB (scene units) | Per-channel mean free path |

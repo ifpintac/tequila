@@ -236,6 +236,12 @@ impl Mesh {
         self.bounds
     }
 
+    /// The edges only one triangle has, by their ends: none for a closed
+    /// surface, however its vertices are split for normals or UVs.
+    pub fn open_edges(&self) -> Vec<(Vec3, Vec3)> {
+        open_edges(self)
+    }
+
     /// Vertex indices of triangle `i`.
     #[inline]
     pub fn triangle(&self, i: usize) -> [u32; 3] {
@@ -958,11 +964,31 @@ fn panes(each: impl Iterator<Item = Option<Pane>>) -> Vec<Option<Pane>> {
 /// place them, to a step far finer than anything is modelled to, so pieces
 /// placed by different transforms still meet.
 fn solids(scene: &SceneSnapshot) -> Vec<InstanceId> {
-    use std::collections::hash_map::Entry;
-    use std::collections::HashMap;
     if !scene.has_transmissive() {
         return Vec::new();
     }
+    let mut open: std::collections::HashMap<usize, Arc<Vec<(Vec3, Vec3)>>> = std::collections::HashMap::new();
+    let pieces: Vec<_> = scene
+        .instances
+        .iter()
+        .map(|instance| {
+            let material = scene.materials.get(instance.material.index())?;
+            let mesh = scene.meshes.get(instance.mesh.index()).filter(|_| material.is_transmissive() && !material.geometry_thin_walled)?;
+            Some((instance.transform, open.entry(instance.mesh.index()).or_insert_with(|| Arc::new(open_edges(mesh))).clone()))
+        })
+        .collect();
+    joined_pieces(&pieces, scene.bounds.diagonal().length())
+        .map(|roots| roots.into_iter().map(|root| InstanceId(root as u32)).collect())
+        .unwrap_or_default()
+}
+
+/// Which of some parts are pieces of one solid, each named by its first
+/// piece, from where each stands and the edges its mesh leaves open
+/// ([`Mesh::open_edges`]); `None` for a part that bounds nothing, and for the
+/// whole where no two are joined. `across` is the size of the scene.
+pub fn joined_pieces(pieces: &[Option<(Transform, Arc<Vec<(Vec3, Vec3)>>)>], across: f32) -> Option<Vec<usize>> {
+    use std::collections::hash_map::Entry;
+    use std::collections::HashMap;
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
             parent[i] = parent[parent[i]];
@@ -970,24 +996,19 @@ fn solids(scene: &SceneSnapshot) -> Vec<InstanceId> {
         }
         i
     }
-    let step = scene.bounds.diagonal().length().max(1e-6) / (1u32 << 22) as f32;
-    let mut open: HashMap<usize, Vec<(Vec3, Vec3)>> = HashMap::new();
+    let step = across.max(1e-6) / (1u32 << 22) as f32;
     let mut owner: HashMap<[i64; 6], usize> = HashMap::new();
-    let mut parent: Vec<usize> = (0..scene.instances.len()).collect();
+    let mut parent: Vec<usize> = (0..pieces.len()).collect();
     let mut joined = false;
-    for (i, instance) in scene.instances.iter().enumerate() {
-        let bounds_medium = scene
-            .materials
-            .get(instance.material.index())
-            .is_some_and(|m| m.is_transmissive() && !m.geometry_thin_walled);
-        let Some(mesh) = scene.meshes.get(instance.mesh.index()).filter(|_| bounds_medium) else {
+    for (i, piece) in pieces.iter().enumerate() {
+        let Some((transform, open)) = piece else {
             continue;
         };
         let key = |p: Vec3| {
-            let p = instance.transform.point(p);
+            let p = transform.point(p);
             [p.x, p.y, p.z].map(|c| (c / step).round() as i64)
         };
-        for &(a, b) in open.entry(instance.mesh.index()).or_insert_with(|| open_edges(mesh)).iter() {
+        for &(a, b) in open.iter() {
             let (a, b) = (key(a), key(b));
             let (a, b) = if a <= b { (a, b) } else { (b, a) };
             match owner.entry([a[0], a[1], a[2], b[0], b[1], b[2]]) {
@@ -1006,10 +1027,7 @@ fn solids(scene: &SceneSnapshot) -> Vec<InstanceId> {
             }
         }
     }
-    if !joined {
-        return Vec::new();
-    }
-    (0..parent.len()).map(|i| InstanceId(root(&mut parent, i) as u32)).collect()
+    joined.then(|| (0..parent.len()).map(|i| root(&mut parent, i)).collect())
 }
 
 /// The edges of a mesh that only one of its triangles has, as their end

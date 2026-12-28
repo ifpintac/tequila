@@ -454,6 +454,19 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "straw_in_a_drink",
+    covers: "Parts that stand in a liquid (the scene's media.rs): liquid_in_glass with a straw of rough red plastic \
+             leaning through its glass and down into the liquid and a ball of clear ice under its surface, each left at \
+             Priority 0 and put over the liquid by the snapshot - three media along one path, and the liquid met \
+             from inside the straw and the ice",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: straw_in_a_drink,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
     name: "background_colour",
     covers: "R3 tier A, a background colour: glass_ball_floor and a mirror-smooth chrome ball beside the glass, the \
              camera seeing a flat blue past the parts where its ray escapes and through the glass as far as a \
@@ -1864,6 +1877,34 @@ fn liquid_in_glass() -> SceneDocument {
         vec![
             ("Glass Shell", hollow_ball(0.15, 0.14), MaterialType::GlassSolid, glass, at),
             ("Liquid", ball(0.142), MaterialType::Liquid, liquid, at),
+        ],
+    );
+    document
+}
+
+/// liquid_in_glass with a straw and a ball of ice in its liquid.
+fn straw_in_a_drink() -> SceneDocument {
+    let mut document = liquid_in_glass();
+    let mut bus = crate::command::CommandBus::new();
+    let plastic = Material {
+        transmission_weight: 0.9,
+        transmission_color: Spectrum { r: 0.9, g: 0.2, b: 0.15 },
+        transmission_depth: 0.03,
+        specular_ior: 1.5,
+        specular_roughness: 0.12,
+        ..MaterialType::PlasticTransparent.defaults()
+    };
+    let ice = Material { specular_ior: 1.31, specular_roughness: 0.0, transmission_depth: 1.0, ..MaterialType::GlassSolid.defaults() };
+    // A ball drawn out into a rod, through the liquid's middle and out of
+    // the glass above it.
+    let thin = Transform::from_matrix(tequila_core::math::Mat4::scale(vec3(0.1, 1.0, 0.1))).expect("it can be undone");
+    let straw = Transform::translation(vec3(0.33, 0.24, 0.87)) * Transform::rotation(vec3(0.0, 0.0, 1.0), -0.35) * thin;
+    add_parts(
+        &mut document,
+        &mut bus,
+        vec![
+            ("Straw", ball(0.17), MaterialType::PlasticTransparent, plastic, straw),
+            ("Ice", ball(0.045), MaterialType::GlassSolid, ice, Transform::translation(vec3(0.24, 0.17, 0.9))),
         ],
     );
     document

@@ -155,6 +155,8 @@ pub struct MeshCache {
     /// mesh: what a part asks of the scene's budget of fibres, found before
     /// any are grown.
     fuzz_areas: BTreeMap<usize, (Arc<RenderMesh>, f64)>,
+    /// What was worked out of the parts that stand in a liquid.
+    media: crate::media::MediaCache,
     /// The ground quad, with what it was asked for as and the extent it was
     /// built to.
     ///
@@ -515,6 +517,7 @@ pub fn snapshot_with(
     let mut materials: Vec<Material> = Vec::new();
     let mut programs: Vec<Option<Arc<CompiledGraph>>> = Vec::new();
     let mut material_ids: BTreeMap<MaterialKey, MaterialId> = BTreeMap::new();
+    let mut liquids: Vec<MaterialId> = Vec::new();
     let mut instances = Vec::new();
     // The document mesh behind each instance, for the displacement pass;
     // `None` for a light's stand-in.
@@ -679,6 +682,9 @@ pub fn snapshot_with(
                         ))
                     });
                 let definition = soloed.as_ref().or(definition);
+                if definition.is_some_and(|d| d.material_type == tequila_materials::material_type::MaterialType::Liquid) {
+                    liquids.push(id);
+                }
                 materials.push(
                     definition
                         .map(|d| d.material().clone())
@@ -771,6 +777,7 @@ pub fn snapshot_with(
     cache.keep_textures(|id| asked.contains(&id));
 
     displace_instances(&mut meshes, &mut instances, &instance_meshes, &programs, &textures, cache);
+    let copied = crate::media::displace_liquids(&meshes, &mut instances, &liquids, &mut materials, &mut programs, &mut cache.media);
     occlude_instances(&mut meshes, &mut instances, &programs, cache);
     measure_closeness(&mut meshes, &mut instances, &programs, cache);
     let densities = density_fields(&meshes, &instances, &programs, &textures);
@@ -826,6 +833,11 @@ pub fn snapshot_with(
         let mut keys = vec![None; materials.len()];
         for (key, id) in &material_ids {
             keys[id.index()] = Some(key.0);
+        }
+        // A copy for the parts that stand in a liquid is its material's, and
+        // stays so from one snapshot to the next.
+        for copied in &copied {
+            keys[copied.copy.index()] = keys[copied.of.index()].map(|key| key | 1 << 63);
         }
         let mut hidden: Vec<u64> = hidden.iter().map(|node| node.id.0).collect();
         hidden.sort_unstable();
@@ -1734,6 +1746,24 @@ mod tests {
     /// This is asserted by pointer identity because that is exactly what the
     /// backend compares. Without it the slow path is taken silently — nothing
     /// fails, the render is just an order of magnitude more expensive.
+    /// A straw and ice in a drink are over it in the renderers' scene, and
+    /// the glass round it is not; the document is as it was; and a scene
+    /// made again gives a copied material the same key.
+    #[test]
+    fn what_stands_in_a_liquid_is_over_it_in_the_snapshot() {
+        let document = crate::parity::scene("straw_in_a_drink").expect("in the set").document();
+        let mut cache = MeshCache::new();
+        let (scene, mapping) = snapshot(&document, environment(), &mut cache);
+        let priority = |name: &str| {
+            let node = document.tree.iter().find(|n| n.name == name).expect(name).id;
+            scene.materials[scene.instances[mapping.instance_of(node).unwrap().index()].material.index()].medium_priority
+        };
+        assert_eq!(["Glass Shell", "Liquid", "Straw", "Ice"].map(priority), [0.0, 1.0, crate::media::IN_A_LIQUID, crate::media::IN_A_LIQUID]);
+        assert!(document.materials.iter().all(|(_, d)| d.material().medium_priority.fract() == 0.0), "the document's own were changed");
+        let (again, _) = snapshot(&document, environment(), &mut cache);
+        assert_eq!(scene.origins().unwrap(), again.origins().unwrap());
+    }
+
     #[test]
     fn a_transform_only_change_reuses_the_converted_meshes() {
         let (mut document, mut bus, ids) = assembly(3);

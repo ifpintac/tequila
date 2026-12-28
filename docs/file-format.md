@@ -445,7 +445,7 @@ is spelled exactly as the parameter is named there.
 | `transmission_scatter_anisotropy` | number | Henyey-Greenstein `g`, -1 to 1. |
 | `volume_density` | number | How thick the medium is, as a multiple of what its colour, depth and scatter describe; scales absorption and scattering together. 1 by default; 0 is clear. A Volume Map node drives it to make the medium heterogeneous. Not an OpenPBR parameter. |
 | `transmission_dispersion_abbe` | number | Abbe number. 0 disables dispersion. |
-| `medium_priority` | number | Which medium is present where two overlap: the higher wins (a liquid over its glass). Whole numbers, 0 to 10. |
+| `medium_priority` | number | Which medium is present where two overlap: the higher wins (a liquid over its glass). Whole numbers, 0 to 10. A part left at 0 that stands in a liquid left at 1, as a straw or ice does, is over it. |
 
 **Subsurface**
 

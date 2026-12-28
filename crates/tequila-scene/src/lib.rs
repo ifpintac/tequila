@@ -34,6 +34,7 @@ pub mod lighting;
 pub mod livelink;
 pub mod material;
 pub mod measure;
+mod media;
 pub mod metadata;
 pub mod model_size;
 pub mod occlusion;

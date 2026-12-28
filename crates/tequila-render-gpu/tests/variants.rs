@@ -57,6 +57,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
         ("lamp_lit", F::LAMPS | F::GLOW),
         ("glass_ball", F::GLASS | F::PANES),
         ("liquid_in_glass", F::GLASS | F::PANES),
+        ("straw_in_a_drink", F::GLASS | F::PANES),
         ("textured_product", F::PROGRAMS | F::op(24)),
         ("headphones", F::FLOOR | F::PRODUCT_LIGHT | F::PROGRAMS | F::BUMPS | headphones_ops),
     ] {
@@ -139,7 +140,7 @@ fn each_scene_keeps_the_parts_it_reaches() {
     // And no scene that is not glass keeps glass. The labelled product and
     // the mixed one have a glass ball.
     for (name, features) in &chosen {
-        if !["glass", "liquid", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways", "labelled", "mixed", "half_there", "deep_relief"].iter().any(|g| name.contains(g)) {
+        if !["glass", "liquid", "straw_in_a_drink", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways", "labelled", "mixed", "half_there", "deep_relief"].iter().any(|g| name.contains(g)) {
             assert!(!features.contains(F::GLASS), "{name} keeps glass");
         }
     }
