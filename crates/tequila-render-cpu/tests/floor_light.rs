@@ -5,7 +5,7 @@
 //! it goes.
 
 use tequila_core::ids::{InstanceId, MaterialId, MeshId};
-use tequila_core::math::{vec3, Transform, Vec3};
+use tequila_core::math::{vec2, vec3, Transform, Vec2, Vec3};
 use tequila_core::spectrum::Spectrum;
 use tequila_materials::material_type::MaterialType;
 use tequila_materials::openpbr::Material;
@@ -385,4 +385,121 @@ fn a_documents_floor_is_a_hair_below_what_stands_on_it() {
     let at_nought = tequila_scene::demo::ground_plane(2.0);
     let whole = SceneSnapshot::floor_gap(&at_nought);
     assert_eq!(SceneSnapshot::floor_to_lower(&at_nought), whole, "one modelled at nought is lowered whole");
+}
+
+/// Where a ray straight down onto the slope of a wedge whose sides are
+/// `outline`, `across` its width, comes to the floor, and how much of it by
+/// each way through: what a side throws back goes on inside.
+fn through_the_wedge(outline: [Vec2; 4], index: f32, across: f32) -> Vec<(f32, f32)> {
+    // Out of each side, the way it faces.
+    let faces = |side: usize| {
+        let along = outline[(side + 1) % 4] - outline[side];
+        vec2(along.y, -along.x) * (1.0 / along.length())
+    };
+    let bent = |d: Vec2, n: Vec2, from: f32, into: f32| {
+        let cos = -d.dot(n);
+        let ratio = from / into;
+        let k = 1.0 - ratio * ratio * (1.0 - cos * cos);
+        (k > 0.0).then(|| d * ratio + n * (ratio * cos - k.sqrt()))
+    };
+    let back = |cos: f32, from: f32, into: f32| fresnel(cos, from, into).map_or(1.0, |(back, _)| back);
+    let mut at = outline[3] + (outline[2] - outline[3]) * across;
+    let slope = faces(2);
+    let down = vec2(0.0, -1.0);
+    let mut weight = 1.0 - back(-down.dot(slope), 1.0, index);
+    let mut d = bent(down, slope, 1.0, index).expect("into glass there is always a way");
+    let mut out = Vec::new();
+    for _ in 0..40 {
+        // The side it meets next is the nearest of those it is going out by.
+        let (t, side) = (0..4)
+            .filter(|&side| d.dot(faces(side)) > 1e-6)
+            .map(|side| ((outline[side] - at).dot(faces(side)) / d.dot(faces(side)), side))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("a way out");
+        at = at + d * t;
+        let n = -faces(side);
+        let thrown = back(-d.dot(n), index, 1.0);
+        if let Some(gone) = bent(d, n, index, 1.0).filter(|gone| gone.y < -1e-3) {
+            out.push((at.x + gone.x * (at.y - FLOOR) / -gone.y, weight * (1.0 - thrown)));
+        }
+        weight *= thrown;
+        d = d - n * (2.0 * d.dot(n));
+        if weight < 1e-5 {
+            break;
+        }
+    }
+    out
+}
+
+/// Sunlight straight down through a wedge of glass that disperses lands
+/// beside the wedge, each colour as far along as Snell's law sends it, and is
+/// white altogether.
+#[test]
+fn a_wedge_parts_sunlight_into_its_colours() {
+    const ABBE: f32 = 12.0;
+    let slope = 30.0f32.to_radians();
+    let (half, low) = (0.3f32, 0.4f32);
+    // The wedge: flat below, and above it rises along x.
+    let rise = 2.0 * half * slope.tan();
+    let corner = |x: f32, top: bool, z: f32| vec3(x, if top { low + 0.02 + (x + half) / (2.0 * half) * rise } else { low }, z);
+    let quads = [
+        [corner(-half, true, -half), corner(-half, true, half), corner(half, true, half), corner(half, true, -half)],
+        [corner(-half, false, -half), corner(half, false, -half), corner(half, false, half), corner(-half, false, half)],
+        [corner(-half, false, half), corner(half, false, half), corner(half, true, half), corner(-half, true, half)],
+        [corner(half, false, -half), corner(-half, false, -half), corner(-half, true, -half), corner(half, true, -half)],
+        [corner(half, false, half), corner(half, false, -half), corner(half, true, -half), corner(half, true, half)],
+        [corner(-half, false, -half), corner(-half, false, half), corner(-half, true, half), corner(-half, true, -half)],
+    ];
+    let (mut positions, mut normals, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+    for quad in quads {
+        let first = positions.len() as u32;
+        let normal = (quad[1] - quad[0]).cross(quad[2] - quad[0]).normalize();
+        positions.extend(quad);
+        normals.extend([normal; 4]);
+        indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+    }
+    let glass = Material { transmission_dispersion_abbe: ABBE, ..glass() };
+    let ball = [Ball { centre: Vec3::ZERO, radius: 0.1, glass: true }];
+    let mut scene = scene(&ball, glass, Environment::uniform(Spectrum::ZERO), vec![lamp(vec3(0.0, 60.0, 0.0), Vec3::ZERO)]);
+    scene.meshes[1] = Arc::new(tequila_render_core::scene::Mesh::new(positions, indices).with_normals(normals));
+    let light = light_on(&scene).expect("there is light");
+
+    // How much of each colour lands, and where.
+    let (mut all, mut along) = ([0.0f64; 3], [0.0f64; 3]);
+    let step = 0.005;
+    for i in 0..1600 {
+        for j in 0..160 {
+            let (x, z) = ((i as f32 + 0.5) * step - 4.0, (j as f32 + 0.5) * step - 0.4);
+            let found = light.at(x, z).to_array();
+            for c in 0..3 {
+                all[c] += f64::from(found[c]);
+                along[c] += f64::from(found[c] * x);
+            }
+        }
+    }
+    // And where Snell's and Fresnel's laws have each, by every way there is
+    // through the wedge.
+    let outline = [vec2(-half, low), vec2(half, low), vec2(half, low + 0.02 + rise), vec2(-half, low + 0.02)];
+    let (mut due, mut share) = ([0.0f64; 3], [0.0f64; 3]);
+    for i in 0..400 {
+        let (wavelength, colour) = tequila_render_core::spectral::alone_within((i as f32 + 0.5) / 400.0);
+        let index = tequila_materials::dispersion::ior_at(GLASS_INDEX, ABBE, wavelength);
+        for place in 0..100 {
+            let across = (place as f32 + 0.5) / 100.0;
+            for (lands, weight) in through_the_wedge(outline, index, across) {
+                for (c, colour) in colour.to_array().into_iter().enumerate() {
+                    due[c] += f64::from(colour * weight * lands);
+                    share[c] += f64::from(colour * weight);
+                }
+            }
+        }
+    }
+    let found = [0, 1, 2].map(|c| along[c] / all[c]);
+    let due = [0, 1, 2].map(|c| due[c] / share[c]);
+    println!("red, green and blue land at {found:.4?}, and Snell's law has them at {due:.4?}; of light {:.3?}", all.map(|a| a / all[1]));
+    assert!(due[2] - due[0] > 0.02, "the glass hardly parts them: {due:?}");
+    for c in 0..3 {
+        assert!((found[c] - due[c]).abs() < 0.05 * (due[2] - due[0]), "colour {c} lands at {:.4}, and Snell's law has it at {:.4}", found[c], due[c]);
+        assert!((all[c] / all[1] - 1.0).abs() < 0.02, "the light is tinted: {all:?}");
+    }
 }

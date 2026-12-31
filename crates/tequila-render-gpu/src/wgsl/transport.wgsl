@@ -2338,6 +2338,8 @@ struct PathState {
     clear: bool,
     through: bool,
     catcher_view: bool,
+    // Whether the path has met something matte (ic's met_matte).
+    met_matte: bool,
     bounce: u32,
     crossings: u32,
     max_bounces: u32,
@@ -2423,6 +2425,7 @@ fn path_start(origin: vec3<f32>, direction: vec3<f32>, max_bounces: u32, reflect
     st.clear = true;
     st.through = false;
     st.catcher_view = !in_floor;
+    st.met_matte = false;
     st.bounce = 0u;
     st.crossings = 0u;
     st.max_bounces = max_bounces;
@@ -3845,6 +3848,7 @@ fn walk_carry(st: ptr<function, PathState>, s: ptr<function, Sampler>, chance: v
 // (ic:1200-1240): guided about the entry's normal, or by the phase function
 // about the way the path was going; one call of the turn.
 fn walk_turn(st: ptr<function, PathState>, s: ptr<function, Sampler>, at: vec3<f32>, g: f32, guiding: bool) {
+    (*st).met_matte = true;
     // Through a local: naga's SPIR-V writer cannot pass a pointer to a
     // member.
     var guide = (*st).guide;
@@ -4161,6 +4165,7 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     var sample = no_sample();
     var chosen: ReflectionSample;
     chosen.roughness = -1.0;
+    chosen.slot = LOBE_TRANSMISSION;
     var splits = false;
     var share = 0.0;
     // Carrying wavelengths, only while they all share one weight, which the
@@ -4396,6 +4401,7 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     } else {
         (*st).ray = select(RAY_GLOSSY, RAY_DIFFUSE, chosen.slot == LOBE_DIFFUSE);
     }
+    (*st).met_matte = (*st).met_matte || chosen.slot == LOBE_DIFFUSE || chosen.slot == LOBE_SUBSURFACE || chosen.slot == LOBE_FUZZ;
     // ic:2510-2511: through a mirror the catcher is still seen as the camera
     // sees it; off a reflection that is not one, by a draw of the open
     // stream against how near a mirror it is; and through glass that is not
@@ -4655,8 +4661,9 @@ fn floor_met(st: ptr<function, PathState>, c: GpuCatcher, raw: Surface, open: f3
         }
         return MET_END;
     }
-    // Ground illumination shades the floor as its material.
-    if (frame.ground_illumination != 0u) {
+    // Ground illumination shades the floor as its material, but in a
+    // reflection or through glass, which see the backdrop the picture shows.
+    if (frame.ground_illumination != 0u && ((*st).met_matte || c.part != 0u)) {
         return MET_SHADE;
     }
     // Else straight on through it, to what lies below the horizon. The
@@ -5639,7 +5646,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 let raw = seg_raw;
                 let inst = scene_instances[seg_hit.instance_custom_data];
                 let c = scene_catchers[inst.catcher];
-                if (st.catcher_view) {
+                if (st.catcher_view && !(st.met_matte && frame.ground_illumination != 0u)) {
                     // Seen as the camera would see it (ic:1396-1471): what it
                     // stands in front of, by the rule an escaping path follows,
                     // with its shadow and its reflection on it; and nothing

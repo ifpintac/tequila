@@ -140,12 +140,23 @@ pub const SET: &[ParityScene] = &[ParityScene {
 }, ParityScene {
     name: "product_floor_lit",
     covers: "R3 tier A, ground illumination: the default ground's shadow, with the floor a bounce meets shaded as \
-             the unassigned grey rather than passed",
+             its own white rather than passed",
     width: 320,
     height: 180,
     samples: 256,
     seed: 7,
     build: product_floor_lit,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
+    name: "looks_over_a_lit_floor",
+    covers: "ground illumination, which paths the floor lights: satin metal and glass, clear and frosted, see the \
+             backdrop in it, and felt, wax and milk have its light, the milk through a clear surface",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: looks_over_a_lit_floor,
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
@@ -1529,6 +1540,41 @@ fn product_floor_studio() -> SceneDocument {
 /// The default ground under the Product preset with ground illumination on.
 fn product_floor_lit() -> SceneDocument {
     on_the_environments_ground_with(&[], Some(IntegratorConfig { ground_illumination: true, ..IntegratorConfig::product() }))
+}
+
+/// [`product_floor_lit`] with a row of balls before the product: satin metal,
+/// clear and frosted glass, felt, wax and milk.
+fn looks_over_a_lit_floor() -> SceneDocument {
+    let mut document = product_floor_lit();
+    let mut bus = crate::command::CommandBus::new();
+    let frosted = Material { specular_roughness: 0.4, ..MaterialType::GlassSolid.defaults() };
+    let felt = Material { fuzz_weight: 1.0, fuzz_color: Spectrum { r: 0.9, g: 0.7, b: 0.3 }, ..Material::diffuse(Spectrum { r: 0.3, g: 0.1, b: 0.05 }) };
+    let wax = Material {
+        subsurface_weight: 1.0,
+        subsurface_color: Spectrum { r: 0.9, g: 0.75, b: 0.55 },
+        subsurface_radius: Spectrum::splat(0.01),
+        ..Material::plastic(Spectrum::splat(0.8), 0.3)
+    };
+    let milk = Material {
+        transmission_color: Spectrum { r: 0.96, g: 0.9, b: 0.75 },
+        transmission_depth: 0.05,
+        transmission_scatter: Spectrum { r: 4.0, g: 5.0, b: 6.0 },
+        ..MaterialType::Liquid.defaults()
+    };
+    let at = |i: usize| Transform::translation(vec3(-0.55 + 0.22 * i as f32, 0.1, 0.85));
+    add_parts(
+        &mut document,
+        &mut bus,
+        vec![
+            ("Satin", ball(0.1), MaterialType::Metal, Material::metal(tequila_materials::fresnel::metals::SILVER, 0.35), at(0)),
+            ("Frosted", ball(0.1), MaterialType::GlassSolid, frosted, at(1)),
+            ("Clear", ball(0.1), MaterialType::GlassSolid, MaterialType::GlassSolid.defaults(), at(5)),
+            ("Felt", ball(0.1), MaterialType::Velvet, felt, at(2)),
+            ("Wax", ball(0.1), MaterialType::Translucent, wax, at(3)),
+            ("Milk", ball(0.1), MaterialType::Liquid, milk, at(4)),
+        ],
+    );
+    document
 }
 
 /// `simple_product` under the environment and lamp_lit's key, with two lamps

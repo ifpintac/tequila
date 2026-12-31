@@ -27,6 +27,7 @@
   ],
   "transmission_color": [0.9734, 0.9734, 0.9734],
   "transmission_depth": 0.08,
+  "transmission_dispersion_abbe": 57,
   "type": "glass_solid"
 }
 

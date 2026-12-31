@@ -339,6 +339,8 @@ fn preview_scene(
                     reflection_fresnel: true,
                     occlusion_only: false,
                     occlusion_radius: 0.5 * radius,
+                    // With a look of its own, which polished metal mirrors.
+                    part: true,
                     ..Default::default()
                 }),
         ],

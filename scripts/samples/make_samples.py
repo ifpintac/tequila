@@ -172,6 +172,68 @@ def bottle(c, s, models):
     return dict(engine='tequila', target=target, eye=eye, focal=58, pins=pins, reflections=0.55, exposure=-0.15)
 
 
+def lantern(c, s, models):
+    """The ORVEL scent lantern: a little of everything a renderer has to get
+    right, in low sun, which its glass and metal throw about the floor."""
+    c.import_model(str(models / 'lantern.glb'))
+    m = s.materials()
+    made_of = {name: [p.id for p in c.parts() if p.material == i] for name, i in m.items()}
+
+    def set_(material, **params):
+        for k, v in params.items():
+            c.apply('material.set_parameter', material=material, parameter=k, value=v)
+
+    def library(preset, *names, **params):
+        for name in names:
+            c.library.apply(preset, *made_of[name])
+        material = next(x for x in c.query('materials')['materials'] if x['name'] == preset)
+        set_(material['id'], **params)
+        return material
+
+    def kind(name, type_, **params):
+        c.apply('material.set_type', material=m[name], type=type_)
+        set_(m[name], **params)
+
+    library('Glass Crystal', 'Crystal', medium_priority=2.0)
+    library('Glass Amber Bottle', 'Amber glass', medium_priority=2.0, specular_roughness=0.0, transmission_color=[0.88, 0.58, 0.20], transmission_depth=0.010)
+    kind('Oil', 'liquid', specular_roughness=0.0, specular_ior=1.46, medium_priority=1.0, transmission_color=[0.93, 0.74, 0.36], transmission_depth=0.03)
+    library('Glass Frosted', 'Frosted glass')
+    kind('Light', 'emissive', emission_color=[1.0, 0.62, 0.30], emission_luminance=5.0)
+    library('Silicone Translucent', 'Silicone')
+    library('Aluminium Spun', 'Aluminium', 'Deck')
+    library('Stainless Polished', 'Polished', 'Steel')
+    library('Stainless Brushed', 'Badge')
+    library('Nickel Satin', 'Knurled')
+    library('Speaker Fabric Grey Melange', 'Fabric')
+    library('Rubber Black', 'Rubber', 'Washer')
+    library('Plastic Satin Black', 'Plate', 'Port plastic')
+    library('Leather Cognac', 'Leather')
+    library('Gold Polished', 'Contacts')
+    library('Nickel Plated Satin', 'Port metal')
+    kind('Wick', 'diffuse', base_color=[0.78, 0.74, 0.64])
+    kind('Thread', 'plastic', base_color=[0.72, 0.60, 0.40], specular_roughness=0.6)
+    kind('Edge paint', 'plastic', base_color=[0.06, 0.022, 0.012], specular_roughness=0.35)
+    kind('Print white', 'plastic', base_color=[0.86, 0.86, 0.84], specular_roughness=0.45)
+    kind('Print dark', 'plastic', base_color=[0.02, 0.02, 0.022], specular_roughness=0.5)
+    kind('Indicator', 'emissive', emission_color=[0.55, 1.0, 0.62], emission_luminance=6.0)
+    c.apply('lighting.set_preset', preset='Jewelry')         # with what glass and metal throw on the floor
+
+    # Late sun from behind, low enough that what the glass throws lies out in
+    # front, on a floor dark enough to show it.
+    target = [-0.070, 0.062, 0.070]
+    eye, view = orbit(target, 24, 20, 1.37)
+    pins = [seamless(view, 1.0, [(0.0, (0.270, 0.300, 0.318)), (0.025, (0.235, 0.262, 0.279)), (0.055, (0.125, 0.141, 0.152)), (0.10, (0.045, 0.052, 0.057)), (1.0, (0.008, 0.009, 0.010))]),
+            light('Key', around(-52, 36), (0.45, 1.2), 3.0, softness=0.6),
+            light('Edge', around(112, 14), (0.12, 1.4), 9.0, softness=0.3),
+            light('Back', around(200, 30), (1.0, 0.5), 2.2, softness=0.7),
+            light('Fill', around(30, 30), (2.0, 1.2), 0.15, softness=1.0)]
+    lamps = [dict(name='Sun', shape='Sun', at=orbit([0, 0, 0], 176, 34, 1.0)[0], towards=[0, 0, 0], amount=20.0, unit='lx', angle_degrees=0.5, color=[1.0, 0.93, 0.83])]
+    cameras = {'Crystal': ([0.0, 0.150, 0.0], -20, 10, 0.50, 100), 'Base': ([0.0, 0.040, 0.02], -20, 14, 0.42, 90),
+               'Grip': ([0.0, 0.222, 0.0], -30, 12, 0.30, 90), 'Port': ([0.0, 0.028, -0.03], 172, 10, 0.32, 90)}
+    return dict(engine='cycles-gpu', target=target, eye=eye, focal=70, pins=pins, lamps=lamps, reflections=0.05, exposure=0.0,
+                grade=dict(transform='Camera', glare=0.25), cameras=cameras, floor=dict(ground_reflection_blur=0.45, ground_reflection_fade_distance=0.10))
+
+
 def palma(c, s, models):
     """The palma P8, a handheld designed for Tequila (models/palma-p8.glb,
     which comes with its own materials): its clear lime shell made solid,
@@ -256,8 +318,8 @@ def main():
     samples = int(sys.argv[3]) if len(sys.argv) > 3 else 512
     only = set(sys.argv[4].split(',')) if len(sys.argv) > 4 else None
     out.mkdir(parents=True, exist_ok=True)
-    for name, build, engine in (('Headphones', headphones, 'cycles'), ('Perfume bottle', bottle, 'tequila'),
-                                ('palma P8', palma, 'cycles')):
+    for name, build, engine in (('Headphones', headphones, 'cycles'), ('Scent lantern', lantern, 'cycles'),
+                                ('Perfume bottle', bottle, 'tequila'), ('palma P8', palma, 'cycles')):
         if only and name not in only:
             continue
         with session(CLI, engine) as c:
@@ -265,6 +327,8 @@ def main():
             s.clear()
             look = build(c, s, models)
             s.environment(look['pins'], brightness=1.0, reflections=look['reflections'], ground_size=3.0)
+            for lamp in look.get('lamps', []):
+                s.lamp(**lamp)
             for parameter, value in look.get('floor', {}).items():
                 c.apply('environment.set_parameter', parameter=parameter, value=value)
             s.grade(exposure=look['exposure'], **look.get('grade', {}))

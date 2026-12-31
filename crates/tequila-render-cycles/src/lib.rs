@@ -61,6 +61,13 @@ pub fn has_curve_attributes() -> bool {
     ffi::api().is_ok_and(|api| api.fsc_curves_attribute.is_some())
 }
 
+/// Whether the installed library can have an object move, which is what glass
+/// needs to spread light into all its colours (`translate::rainbow`): with
+/// one from before, it parts red, green and blue alone.
+pub fn has_object_motion() -> bool {
+    ffi::api().is_ok_and(|api| api.fsc_object_motion.is_some())
+}
+
 /// The devices Cycles can render on, as (type, description, id).
 pub fn devices() -> Result<Vec<(String, String, String)>, String> {
     let api = ffi::api()?;
@@ -176,6 +183,10 @@ pub struct Session {
     /// Made by [`Session::watched`] from a library that hands out a final
     /// render's picture as it goes.
     watched: bool,
+    /// The objects that move, and whether others do than when they were last
+    /// all told where ([`Session::movers_changed`]).
+    movers: std::collections::HashSet<Node>,
+    movers_changed: bool,
 }
 
 // The library serializes scene edits under Cycles' own scene mutex, and a
@@ -304,7 +315,7 @@ impl Session {
         if raw.is_null() {
             return Err(ffi::last_error(api));
         }
-        Ok(Session { api, raw, watched: watched.is_some() })
+        Ok(Session { api, raw, watched: watched.is_some(), movers: Default::default(), movers_changed: false })
     }
 
     fn check(&self, ok: c_int) -> Result<(), String> {
@@ -355,6 +366,30 @@ impl Session {
     /// A 3x4 row-major transform.
     pub fn set_transform(&mut self, node: Node, socket: &str, matrix: &[f32; 12]) -> Result<(), String> {
         self.check(unsafe { (self.api.fsc_set_transform)(node.0, c(socket).as_ptr(), matrix.as_ptr()) })
+    }
+
+    /// Whether this library can have an object move (`Session::object_motion`).
+    pub fn has_object_motion(&self) -> bool {
+        self.api.fsc_object_motion.is_some()
+    }
+
+    /// Where `object` is at each of a few moments, evenly from when a picture
+    /// is begun to when it is done, as 3x4 row-major transforms; with none, it
+    /// stays where its transform says.
+    pub fn object_motion(&mut self, object: Node, places: &[[f32; 12]]) -> Result<(), String> {
+        let Some(set) = self.api.fsc_object_motion else {
+            return Err("this Cycles library has no moving objects".to_string());
+        };
+        self.movers_changed |= if places.len() > 1 { self.movers.insert(object) } else { self.movers.remove(&object) };
+        self.check(unsafe { set(object.0, places.len() as c_int, places.as_ptr().cast()) })
+    }
+
+    /// Whether other objects move than when this was last asked. Cycles keeps
+    /// where they all go in one list, end to end, and as objects join and
+    /// leave it writes only the places of those told anew: the rest read
+    /// another's, or nothing's. So then each is to be told again.
+    fn movers_changed(&mut self) -> bool {
+        std::mem::take(&mut self.movers_changed)
     }
 
     pub fn shader(&mut self, name: &str) -> Result<Shader, String> {
@@ -797,6 +832,7 @@ impl Session {
     /// Remove every object, mesh, light and shader, keeping the device and its
     /// loaded kernels: cheaper than a new session for a new scene.
     pub fn clear_scene(&mut self) {
+        self.movers.clear();
         unsafe { (self.api.fsc_clear_scene)(self.raw) }
     }
 
@@ -868,6 +904,7 @@ impl Session {
 
     /// Drop everything added, to build a different scene.
     pub fn clear(&mut self) {
+        self.movers.clear();
         unsafe { (self.api.fsc_clear)(self.raw) }
     }
 }

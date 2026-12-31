@@ -65,12 +65,12 @@ fn each_scene_keeps_the_parts_it_reaches() {
     }
     // And only a scene with a volume that scatters keeps the walk.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::SCATTERING), ["milk_in_glass", "scattering_volumes", "split_shell", "spectral_media"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::SCATTERING), ["milk_in_glass", "scattering_volumes", "split_shell", "spectral_media", "looks_over_a_lit_floor"].contains(name), "{name}: {}", features.names());
     }
     // And only a scene with subsurface scattering keeps the walk under a
     // surface.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::SUBSURFACE), ["subsurface_product", "backlit_translucency", "mixed_product", "spectral_media", "half_there", "deep_relief"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::SUBSURFACE), ["subsurface_product", "backlit_translucency", "mixed_product", "spectral_media", "half_there", "deep_relief", "looks_over_a_lit_floor"].contains(name), "{name}: {}", features.names());
     }
     // And only a scene that rounds its edges keeps the bevel.
     for (name, features) in &chosen {
@@ -137,10 +137,10 @@ fn each_scene_keeps_the_parts_it_reaches() {
         assert_eq!(features.contains(F::CUT_PROGRAMS), ["cutout_grille", "mixed_cutouts"].contains(name), "{name}: {}", features.names());
         assert_eq!(features.contains(F::CUTS_HERE), ["perforated_sheets", "mixed_cutouts"].contains(name), "{name}: {}", features.names());
     }
-    // And no scene that is not glass keeps glass. The labelled product and
-    // the mixed one have a glass ball.
+    // And no scene that is not glass keeps glass. The labelled product, the
+    // mixed one and the looks over a lit floor have a glass ball.
     for (name, features) in &chosen {
-        if !["glass", "liquid", "straw_in_a_drink", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways", "labelled", "mixed", "half_there", "deep_relief"].iter().any(|g| name.contains(g)) {
+        if !["glass", "liquid", "straw_in_a_drink", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways", "labelled", "mixed", "half_there", "deep_relief", "looks_over"].iter().any(|g| name.contains(g)) {
             assert!(!features.contains(F::GLASS), "{name} keeps glass");
         }
     }

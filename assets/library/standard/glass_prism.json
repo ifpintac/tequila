@@ -1,0 +1,31 @@
+{
+  "category": "Glass & Clear Plastic",
+  "description": "A clear glass that throws vivid rainbows, stronger than any real glass, for artful pictures of prisms, lenses and faceted shapes.",
+  "name": "Glass Prism",
+  "specular_ior": 1.6,
+  "tags": [
+    "glass",
+    "prism",
+    "rainbow",
+    "clear",
+    "dispersion",
+    "caustics",
+    "spectrum",
+    "light patterns",
+    "art glass",
+    "colorless",
+    "colourless",
+    "transparent",
+    "iridescent edges",
+    "glossy",
+    "creative",
+    "interior",
+    "lighting",
+    "prototyping"
+  ],
+  "transmission_color": [0.996, 0.997, 0.997],
+  "transmission_depth": 0.05,
+  "transmission_dispersion_abbe": 12,
+  "type": "dielectric"
+}
+

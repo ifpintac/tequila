@@ -725,8 +725,16 @@ fn trace_photon(
             let lambda = match wavelength {
                 Some(lambda) => lambda,
                 None => {
-                    let lambda = tequila_materials::dispersion::sample(sampler.next_unstructured());
-                    power *= tequila_materials::dispersion::weight(lambda);
+                    // For a picture of the floor, drawn and coloured as the
+                    // glass itself is in Cycles (`spectral`).
+                    let u = sampler.next_unstructured();
+                    let (lambda, colour) = if floor.is_some() {
+                        crate::spectral::alone_within(u)
+                    } else {
+                        let lambda = tequila_materials::dispersion::sample(u);
+                        (lambda, tequila_materials::dispersion::weight(lambda))
+                    };
+                    power *= colour;
                     wavelength = Some(lambda);
                     lambda
                 }

@@ -36,6 +36,9 @@ def shot(name, engine, target, azimuth, elevation, focal, height, across, crop=F
 
 SHOTS = [
     shot('Headphones', 'cycles', [0.0, 0.094, 0.0], 30, 6, 58, 0.27, 0.68),
+    # From close by, so the light behind it is no wider than the right of the
+    # picture.
+    shot('Scent lantern', 'cycles', [0.0, 0.098, 0.0], 24, 15, 40, 0.33, 0.66),
     shot('Perfume bottle', 'tequila', [0.0, 0.054, 0.0], 18, 4, 58, 0.155, 0.70),
     shot('palma P8', 'cycles', [0.0, 0.0707, -0.0111], -24, 8, 80, 0.2, 0.68, crop=True),
 ]

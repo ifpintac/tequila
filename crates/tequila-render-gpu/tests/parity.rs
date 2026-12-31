@@ -190,6 +190,11 @@ fn the_product_on_a_lit_floor_is_the_processors_picture() {
     same_picture("product_floor_lit");
 }
 
+#[test]
+fn looks_over_a_lit_floor_match() {
+    same_picture("looks_over_a_lit_floor");
+}
+
 /// The lamps: a key, a fill and a rim, chosen down the light hierarchy, two
 /// with stand-ins; the bounces that meet them, the mirrors that show them,
 /// Filter Glossy.
@@ -556,11 +561,12 @@ fn the_options_by_wavelength_are_the_processors_picture() {
 }
 
 /// The library's presets of glass that disperses light, every one of them,
-/// on the Headphones' parts, rendered by wavelength as Auto renders them.
+/// on the Headphones' parts, rendered by wavelength as Auto renders them: as
+/// many walls as they fill.
 #[test]
 fn a_wall_of_dispersive_presets_is_the_processors_picture() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
-    let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
+    let document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let mut pictures = tequila_render_gpu::textures::CardPictures::default();
     pictures.finish();
@@ -577,16 +583,20 @@ fn a_wall_of_dispersive_presets_is_the_processors_picture() {
         })
         .collect();
     let keys: Vec<_> = document.materials.keys().collect();
-    assert!(!dispersive.is_empty() && dispersive.len() <= keys.len(), "{} dispersive presets for {} parts", dispersive.len(), keys.len());
-    let mut names = Vec::new();
-    for (j, key) in keys.iter().enumerate() {
-        let entry = &dispersive[j % dispersive.len()];
-        names.push(entry.name.clone());
-        document.materials.insert_with_key(*key, entry.definition());
+    assert!(!dispersive.is_empty(), "no dispersive presets");
+    for wall in 0..dispersive.len().div_ceil(keys.len()) {
+        let mut document = document.clone();
+        let mut names = Vec::new();
+        for (j, key) in keys.iter().enumerate() {
+            let entry = &dispersive[(wall * keys.len() + j) % dispersive.len()];
+            names.push(entry.name.clone());
+            document.materials.insert_with_key(*key, entry.definition());
+        }
+        eprintln!("dispersive wall {wall} (of {} presets): {}", dispersive.len(), names.join(", "));
+        let camera = document.cameras.active().camera;
+        let name = if wall == 0 { "dispersive_wall".into() } else { format!("dispersive_wall_{wall}") };
+        same_shot(Shot { name, document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
     }
-    eprintln!("dispersive wall ({} presets): {}", dispersive.len(), names.join(", "));
-    let camera = document.cameras.active().camera;
-    same_shot(Shot { name: "dispersive_wall".into(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
 }
 
 /// The library's presets with metallic flakes (`flakes.rs`) on the
@@ -857,6 +867,8 @@ fn a_third_subsurface_wall_is_the_processors_picture() {
 /// Measured on 2026-11-27 (docs/07 R3, "the processor's own floor"):
 /// - `dispersive_wall`: paths bounce ten times and more inside small curved
 ///   gems; the processor is 65 pixels (0.113%) from itself, the card 59.
+///   Since the library's clear glass disperses too (2027-01-01) there are two
+///   such walls: 78 and 73 on the first, 207 and 245 on `dispersive_wall_1`.
 /// - `subsurface_wall_2`: bumped faces lying square to z, where Duff's
 ///   frame turns over as the normal's z changes sign; the processor is 63
 ///   pixels (0.109%) from itself, the card 79.
@@ -877,7 +889,7 @@ fn a_third_subsurface_wall_is_the_processors_picture() {
 /// the clear glass at the third surface, and the guides were the gem's own
 /// face. Taken deep they are as good or better: a wall of gems at 32
 /// samples, denoised, is 1.06% from a long render for 1.09%.)
-const CHAOTIC: &[&str] = &["dispersive_wall", "subsurface_wall_2"];
+const CHAOTIC: &[&str] = &["dispersive_wall", "dispersive_wall_1", "subsurface_wall_2"];
 
 /// The pixels of `a` and `b` more than 0.02 apart in any channel.
 fn pixels_apart(a: &Framebuffer, b: &Framebuffer) -> usize {

@@ -111,9 +111,18 @@ impl Builder<'_> {
         let last = self.float_op(shader, "maximum", last, panes)?;
         let shadowed = self.either(shader, last, shadowed, unshadowed)?;
         let plain = if view.ground_illumination { (camera, "BSDF") } else { glow };
-        // One for a reflection, none or less once a matte surface was met; a
-        // mix takes its share between none and all.
-        let share = self.float_op(shader, "subtract", Slot::Link(path, "Is Glossy Ray"), Slot::Link(path, "Diffuse Depth"))?;
+        // One for a reflection or a view through glass, none or less once
+        // something matte was met; a mix takes its share between none and
+        // all. To a floor that lights the product the inside of milk is
+        // matte too, and its bounces are what is neither off a gloss nor
+        // through glass.
+        let matte = if view.ground_illumination {
+            let clear = self.float_op(shader, "add", Slot::Link(path, "Glossy Depth"), Slot::Link(path, "Transmission Depth"))?;
+            self.float_op(shader, "subtract", Slot::Link(path, "Ray Depth"), clear)?
+        } else {
+            Slot::Link(path, "Diffuse Depth")
+        };
+        let share = self.float_op(shader, "subtract", Slot::Link(path, "Is Glossy Ray"), matte)?;
         let look = self.either(shader, share, plain, shadowed)?;
         let look = self.either(shader, Slot::Link(path, "Is Camera Ray"), look, (camera, "BSDF"))?;
         let output = self.session.node(shader, "output")?;

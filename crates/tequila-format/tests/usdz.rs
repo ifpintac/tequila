@@ -404,7 +404,7 @@ fn a_plain_material_comes_back_whole() {
 /// open in other tools.
 #[test]
 fn the_samples_export() {
-    for name in ["Headphones.tequila", "palma P8.tequila", "Perfume bottle.tequila"] {
+    for name in ["Headphones.tequila", "Scent lantern.tequila", "palma P8.tequila", "Perfume bottle.tequila"] {
         let document = sample(name);
         let stem = name.trim_end_matches(".tequila").replace(' ', "_");
         let exported = export(&document, &UsdzOptions { name: stem.clone(), ..Default::default() });

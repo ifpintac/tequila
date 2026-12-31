@@ -170,7 +170,9 @@ pub struct GpuCatcher {
     /// 1 where the floor shows the light the product sends onto it
     /// (`ShadowCatcher::product_light`).
     pub product_light: u32,
-    pub _pad: [u32; 2],
+    /// 1 for a part made a catcher (`ShadowCatcher::part`).
+    pub part: u32,
+    pub _pad: u32,
 }
 
 /// [`GpuCatcher::fade`]: a reflection that never fades.
@@ -204,7 +206,8 @@ impl GpuCatcher {
             shadows: c.shadows as u32,
             bounce_falloff: c.bounce_falloff,
             product_light: c.product_light as u32,
-            _pad: [0; 2],
+            part: c.part as u32,
+            _pad: 0,
         }
     }
 }

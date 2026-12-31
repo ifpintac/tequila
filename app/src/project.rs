@@ -393,6 +393,13 @@ impl Project {
                 .iter()
                 .map(|(_, definition)| definition.name.clone()),
         );
+        // And after the document's, the copy of a material for the part of
+        // it that stands in a liquid, and the ground's own.
+        for index in materials.len()..self.scene.materials.len() {
+            let key = self.scene.origins().and_then(|origins| origins.materials.get(index).copied().flatten());
+            let copied = key.and_then(|key| self.document.materials.get(MaterialKey(key & !(1 << 63))));
+            materials.push(copied.map_or_else(|| "Ground".to_string(), |definition| definition.name.clone()));
+        }
         (objects, materials)
     }
 
@@ -1382,6 +1389,18 @@ mod tests {
         assert!(Arc::ptr_eq(&queued.scene, &original_scene));
         assert!(queued.settings.output_directory.contains("original"));
         assert!(project.take_queued_snapshot(id).is_none());
+    }
+
+    /// Every material the renderers have is named in the material pass, the
+    /// ground's own last.
+    #[test]
+    fn every_material_of_the_scene_has_a_name() {
+        let project = demo();
+        let (objects, materials) = project.render_names();
+        assert_eq!((objects.len(), materials.len()), (project.scene.instances.len(), project.scene.materials.len()));
+        let ground = project.scene.instances.iter().find(|i| i.shadow_catcher.is_some()).expect("a floor");
+        assert_eq!(materials[ground.material.index()], "Ground");
+        assert_eq!(materials.iter().filter(|name| *name == "Ground").count(), 1);
     }
 
     /// The Render window's Spectral reaches the integrator, for the

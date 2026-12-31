@@ -202,7 +202,7 @@ impl Bsdf for Sheen {
     }
 
     fn flags(&self) -> BsdfFlags {
-        BsdfFlags::REFLECTION | BsdfFlags::GLOSSY
+        BsdfFlags::REFLECTION | BsdfFlags::GLOSSY | BsdfFlags::FUZZ
     }
 }
 

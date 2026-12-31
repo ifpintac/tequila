@@ -38,10 +38,12 @@ mod backdrop;
 mod floor;
 mod held;
 mod lamps;
+mod rainbow;
 mod thrown;
 mod wear;
 
 pub use held::{Held, Plan};
+pub use rainbow::follow as follow_glass;
 pub use thrown::{lay_floor_light, Thrown};
 use held::LookOf;
 
@@ -847,6 +849,7 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
     builder.surroundings(view, None)?;
     builder.backdrop(view, None)?;
     builder.camera(view)?;
+    follow_glass(builder.session, scene, &builder.out.objects)?;
     builder.images.sweep(builder.session);
     Ok(out)
 }
@@ -1253,6 +1256,7 @@ pub fn parts_came_or_went(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
 /// ([`crate::media`]), and moved alone, bent light where the other had been.
 pub fn only_moved(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
     same_stage(old, new, true)
+        && old.has_dispersion() == new.has_dispersion()
         && changed_materials_of(old, new).is_some_and(|changed| changed.is_empty())
         && !moved_a_joined_part(old, new)
         && !crate::media::meet_otherwise(old, new)
@@ -1261,9 +1265,10 @@ pub fn only_moved(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
 /// The materials `new` changed from `old`, when nothing else differs - a
 /// label resized, a colour picked - for [`update_materials`] to build again
 /// in place; `None` when anything else changed too, the parts' places among
-/// them.
+/// them, or where the first glass that spreads light into its colours came or
+/// the last one went: every other clear glass is another with it (`rainbow`).
 pub fn changed_materials(old: &SceneSnapshot, new: &SceneSnapshot) -> Option<Vec<usize>> {
-    if !same_stage(old, new, false) {
+    if !same_stage(old, new, false) || old.has_dispersion() != new.has_dispersion() {
         return None;
     }
     changed_materials_of(old, new)
@@ -1369,7 +1374,7 @@ pub fn move_objects(session: &mut Session, scene: &SceneSnapshot, objects: &[Opt
             session.set_float3(*object, "color", object_colour(instance))?;
         }
     }
-    Ok(())
+    follow_glass(session, scene, objects)
 }
 
 /// Move the camera alone, for a view whose scene has not changed. Cheap: no
@@ -4076,7 +4081,16 @@ impl Builder<'_> {
         roughness: Slot,
         normal: Option<(Node, &'static str)>,
     ) -> Result<Option<(Node, &'static str)>, String> {
-        if m.transmission_dispersion_abbe <= 0.0 {
+        let spreads = m.transmission_dispersion_abbe > 0.0;
+        // Every colour by its own index, where the library has what it
+        // takes; and then all clear glass has a part in it (`rainbow`). A
+        // thin film's own colours only Cycles' whole glass has.
+        if plain && m.thin_film_weight <= 0.0 && rainbow::wanted(self.session, self.scene) {
+            let clear = matches!(base, Slot::Value(Value::Color(c)) if c == Spectrum::ONE);
+            let tint = if clear { base } else { self.colour_root(shader, base)? };
+            return self.rainbow_glass(shader, m.specular_ior, m.transmission_dispersion_abbe, tint, roughness, normal).map(Some);
+        }
+        if !spreads {
             return Ok(None);
         }
         if !plain {

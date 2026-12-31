@@ -141,6 +141,7 @@ api! {
         fsc_session_devices: fn(*mut Session) -> *const c_char;
         // Builds a device's kernels ahead, with no session (`prepare`).
         fsc_prepare_kernels: fn(*const c_char, *const c_char) -> c_int;
+        fsc_object_motion: fn(Node, c_int, *const f32) -> c_int;
     }
 }
 

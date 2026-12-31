@@ -101,6 +101,11 @@ FSC_API int fsc_set_int(FscNode node, const char *socket, int value);
 FSC_API int fsc_set_bool(FscNode node, const char *socket, int value);
 FSC_API int fsc_set_string(FscNode node, const char *socket, const char *value);
 FSC_API int fsc_set_transform(FscNode node, const char *socket, const float *matrix12);
+/* Where an object is at `count` moments, evenly from when the picture is
+ * begun to when it is done: a matrix of twelve each. None, or one: it stays
+ * where its "tfm" says. Read only while the integrator's "motion_blur" is
+ * set. */
+FSC_API int fsc_object_motion(FscNode object, int count, const float *matrices12);
 
 /* Shaders. A shader collects nodes until fsc_shader_commit hands its graph to
  * the scene. "output" is the graph's output node and always exists. A shader

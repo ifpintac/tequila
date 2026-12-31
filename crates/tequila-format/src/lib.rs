@@ -4036,6 +4036,7 @@ mod display_default_tests {
             assert_eq!(look, ImageStyle { exposure: look.exposure, ..ImageStyle::default() }, "{name}");
         }
         assert_eq!(look("../../assets/samples/Headphones.tequila"), ImageStyle::starting());
+        assert_eq!(look("../../assets/samples/Scent lantern.tequila"), ImageStyle::starting());
         assert_eq!(read_image_style(&json::parse(b"{}").unwrap()), ImageStyle::default());
         let starting = ImageStyle::starting();
         assert_eq!(read_image_style_value(&image_style_to_json(&starting)), starting);

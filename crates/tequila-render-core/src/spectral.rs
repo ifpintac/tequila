@@ -286,6 +286,39 @@ fn sample_with_density(u: f32) -> (f32, f32) {
     ((SHORTEST as f64 + (bin as f64 + t) * SAMPLING_BIN) as f32, sampling.density[bin])
 }
 
+/// A wavelength from `u` in `[0, 1)`, as [`sample_wavelength`] draws it, and
+/// the colour a path that carries it alone adds to the film for each unit of
+/// light: over all `u`, white. Of a colour no display shows, some of it is
+/// below nothing.
+pub fn alone(u: f32) -> (f32, Spectrum) {
+    let (wavelength, density) = sample_with_density(u);
+    let [r, g, b] = response().at(wavelength);
+    let weight = 1.0 / density.max(1e-12);
+    (wavelength, Spectrum { r: r * weight, g: g * weight, b: b * weight })
+}
+
+/// As [`alone`], for a renderer with no less than nothing of a colour: a
+/// colour stronger than the rendering space has is brought to its edge, and
+/// they come to white all the same.
+pub fn alone_within(u: f32) -> (f32, Spectrum) {
+    static SCALE: OnceLock<[f32; 3]> = OnceLock::new();
+    let within = |u: f32| {
+        let (wavelength, colour) = alone(u);
+        (wavelength, colour.to_array().map(|c| c.max(0.0)))
+    };
+    let scale = SCALE.get_or_init(|| {
+        const STEPS: usize = 4096;
+        let mut sum = [0.0f64; 3];
+        for i in 0..STEPS {
+            let (_, colour) = within((i as f32 + 0.5) / STEPS as f32);
+            (0..3).for_each(|c| sum[c] += f64::from(colour[c]));
+        }
+        sum.map(|sum| (STEPS as f64 / sum) as f32)
+    });
+    let (wavelength, [r, g, b]) = within(u);
+    (wavelength, Spectrum { r: r * scale[0], g: g * scale[1], b: b * scale[2] })
+}
+
 /// The density [`sample_wavelength`] draws `wavelength` with, per nanometre.
 pub fn wavelength_pdf(wavelength: f32) -> f32 {
     if !(SHORTEST..=LONGEST).contains(&wavelength) {

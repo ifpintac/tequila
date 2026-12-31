@@ -800,8 +800,16 @@ pub fn snapshot_with(
         }) {
             let mesh_id = MeshId(meshes.len() as u32);
             meshes.push(ground);
+            // What it is to the product where the lighting has the ground
+            // light it: a white sweep, as it is in Cycles. It was the grey
+            // plastic of a part with no material, half as bright and shiny.
+            let sweep = MaterialId(materials.len() as u32);
+            let mut white = Material::plastic(tequila_core::spectrum::Spectrum::splat(0.8), 1.0);
+            white.specular_weight = 0.0;
+            materials.push(white);
+            programs.push(None);
             instances.push(
-                Instance::new(InstanceId(instances.len() as u32), mesh_id, MaterialId(0))
+                Instance::new(InstanceId(instances.len() as u32), mesh_id, sweep)
                     .with_shadow_catcher(catcher),
             );
         }
@@ -1482,6 +1490,19 @@ mod tests {
         document.environment.ground.reflection_length = 0.5;
         let top = visible_bounds(&document).max.y;
         assert_eq!(floor(&document).reflection_fade, Some(top));
+    }
+
+    /// The ground is a white matte sweep to what it lights, of its own, and
+    /// not the grey plastic of a part that has no material.
+    #[test]
+    fn the_ground_is_a_white_sweep_of_its_own() {
+        let document = crate::demo::demo_document(crate::demo::DemoMaterial::Plastic, 0.2);
+        let (scene, _) = snapshot(&document, crate::environment::EnvironmentCache::new().environment(&document.environment), &mut MeshCache::new());
+        let ground = &scene.instances[scene.ground().expect("a floor")];
+        let sweep = scene.material(ground.material);
+        assert_eq!((sweep.base_color, sweep.specular_weight, sweep.base_metalness), (tequila_core::spectrum::Spectrum::splat(0.8), 0.0, 0.0));
+        assert!(scene.instances.iter().filter(|i| i.shadow_catcher.is_none()).all(|i| i.material != ground.material), "no part wears it");
+        assert!(scene.program(ground.material).is_none());
     }
 
     /// A fade distance is the same height under a product of any size, where

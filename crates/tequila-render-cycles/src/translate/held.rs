@@ -292,6 +292,11 @@ impl Held {
         {
             return None;
         }
+        // With the first glass that spreads light into its colours, or without
+        // the last, all clear glass is another (`rainbow`).
+        if old.has_dispersion() != new.has_dispersion() {
+            return None;
+        }
         let (relit, world) = (!same_lamps(old, new), !same_world(old, new));
         if world && self.world.is_none() {
             return None;
@@ -547,10 +552,14 @@ impl Held {
         }
         for &i in plan.hide.iter().chain(&plan.delete).chain(&plan.replace) {
             if let Some(object) = self.objects[i] {
+                if session.has_object_motion() {
+                    session.object_motion(object, &[])?;
+                }
                 session.set_transform(object, "tfm", &shrunk(&rows(&(Y_UP_TO_Z_UP * old.instances[i].transform.matrix))))?;
             }
         }
         self.settle(old, plan, after).ok_or_else(gone)?;
+        follow_glass(session, new, &self.objects)?;
         self.keep_backdrop(session, new, images, view)?;
         if let Some(sheet) = &mut self.sheet {
             sheet.follow(session, new, view)?;

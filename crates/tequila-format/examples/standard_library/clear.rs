@@ -16,7 +16,16 @@ pub fn all() -> Vec<Preset> {
             m.transmission_depth = depth;
         })
     };
-    out.push(glass("Glass Clear", &["glass", "clear", "window"], rgb(0.9799, 0.9897, 0.983), 0.05, 0.0));
+    // The clear ones spread light into its colours by as much as the real
+    // ones do: a hair at every edge. In a tinted or a frosted glass there is
+    // nothing of it to see.
+    out.push(plain("Glass Clear", "Glass", &["glass", "clear", "window"], MaterialType::GlassSolid, |m| {
+        m.specular_ior = 1.52;
+        m.specular_roughness = 0.0;
+        m.transmission_color = rgb(0.9799, 0.9897, 0.983);
+        m.transmission_depth = 0.05;
+        m.transmission_dispersion_abbe = 59.0;
+    }));
     out.push(glass("Glass Amber Bottle", &["glass", "bottle", "amber"], rgb(0.408, 0.2238, 0.0536), 0.02, 0.04));
     out.push(glass("Glass Green Bottle", &["glass", "bottle", "green"], rgb(0.241, 0.3818, 0.2106), 0.02, 0.03));
     out.push(glass("Glass Blue Tint", &["glass", "blue", "tinted", "decorative"], srgb("#6E9AC8"), 0.02, 0.0));
@@ -25,6 +34,7 @@ pub fn all() -> Vec<Preset> {
         m.specular_roughness = 0.01;
         m.transmission_color = rgb(0.9734, 0.9734, 0.9734);
         m.transmission_depth = 0.08;
+        m.transmission_dispersion_abbe = 57.0;
     }));
     out.push(plain("Acrylic Smoked", "Glass", &["acrylic", "smoked", "tinted"], MaterialType::GlassSolid, |m| {
         m.specular_ior = 1.49;
@@ -35,7 +45,25 @@ pub fn all() -> Vec<Preset> {
     out.push(plain("Sapphire Crystal", "Glass", &["sapphire", "watch", "crystal", "clear"], MaterialType::Gem, |m| {
         m.specular_ior = 1.77;
         m.transmission_color = rgb(0.964, 0.9726, 0.9962);
+        m.transmission_dispersion_abbe = 72.0;
     }));
+
+    // Glass by its optics: its index and its Abbe number, of a glass with as
+    // much lead as cut crystal, of the two a lens is made of, and of one that
+    // no furnace makes, for a rainbow to be seen from across the room.
+    let optical = |name: &'static str, tags: &'static [&'static str], ior: f32, abbe: f32, colour, depth| {
+        plain(name, "Glass", tags, MaterialType::Dielectric, move |m| {
+            m.specular_ior = ior;
+            m.specular_roughness = 0.0;
+            m.transmission_dispersion_abbe = abbe;
+            m.transmission_color = colour;
+            m.transmission_depth = depth;
+        })
+    };
+    out.push(optical("Glass Crystal", &["glass", "crystal", "clear", "cut"], 1.545, 47.0, rgb(0.99, 0.991, 0.99), 0.05));
+    out.push(optical("Glass Optical Crown", &["glass", "optical", "lens", "clear"], 1.517, 64.0, rgb(0.996, 0.997, 0.996), 0.05));
+    out.push(optical("Glass Optical Flint", &["glass", "optical", "lens", "prism"], 1.785, 25.7, rgb(0.985, 0.982, 0.945), 0.05));
+    out.push(optical("Glass Prism", &["glass", "prism", "rainbow", "clear"], 1.6, 12.0, rgb(0.996, 0.997, 0.997), 0.05));
 
     // Frosted: acid-etched, a fine satin over the whole face.
     let mut r = Recipe::new(base(MaterialType::GlassSolid, |m| {
@@ -52,6 +80,7 @@ pub fn all() -> Vec<Preset> {
         m.specular_ior = 1.52;
         m.transmission_color = rgb(0.97, 0.985, 0.98);
         m.transmission_depth = 0.05;
+        m.transmission_dispersion_abbe = 59.0;
     }));
     let flutes = r.node("wave_texture").f("Scale", 52.0).out("Fac");
     r.bump(flutes, 3e-4);

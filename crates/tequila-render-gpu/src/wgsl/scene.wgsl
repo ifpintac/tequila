@@ -102,7 +102,9 @@ struct GpuCatcher {
     bounce_falloff: f32,
     // 1 where the floor shows the light the product sends onto it.
     product_light: u32,
-    _pad: array<u32, 2>,
+    // 1 for a part made a catcher, which is no ground.
+    part: u32,
+    _pad: u32,
 };
 
 @group(0) @binding(0) var scene_tlas: acceleration_structure;

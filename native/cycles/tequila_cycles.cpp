@@ -1073,6 +1073,21 @@ int fsc_set_transform(FscNode handle, const char *socket, const float *m)
   return 1;
 }
 
+int fsc_object_motion(FscNode handle, int count, const float *m)
+{
+  Node *node = static_cast<Node *>(handle);
+  if (node->type != Object::get_node_type()) {
+    fail("only an object moves");
+    return 0;
+  }
+  array<Transform> motion(count > 1 ? count : 0);
+  for (size_t i = 0; i < motion.size(); i++) {
+    motion[i] = to_transform(m + 12 * i);
+  }
+  static_cast<Object *>(node)->set_motion(motion);
+  return 1;
+}
+
 FscNode fsc_shader_new(FscSession *s, const char *name)
 {
   const EditLock lock(s);

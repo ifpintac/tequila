@@ -458,6 +458,54 @@ fn a_part_imported_deleted_or_in_another_material_in_place_gives_the_picture_a_t
     ]);
 }
 
+/// Glass that spreads light into its colours (`translate::rainbow`), which
+/// keeps something of its own on every clear part, moved, hidden, deleted
+/// and joined by more; and with the first such glass, or without the last,
+/// the scene is translated again, all clear glass being another.
+#[test]
+fn glass_that_spreads_colours_follows_edits_in_place() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let spreading = || Material {
+        transmission_weight: 1.0,
+        transmission_dispersion_abbe: 18.0,
+        specular_ior: 1.7,
+        ..Material::plastic(Spectrum::ONE, 0.0)
+    };
+    let mut edited = Edited::new(document());
+    edited.import(MaterialDefinition::new("Prism", MaterialType::Glass, spreading()), 0.45, 0.2, 1.3);
+    let prism = edited.document.tree.iter().filter(|n| n.mesh().is_some()).last().expect("the prism").id;
+    edited.parts.push(prism);
+    const PRISM: usize = 5;
+
+    // In place, into a scene that spreads none, it cannot come.
+    let mut live = Live::new();
+    let (without, with) = (Edited::new(document()).scene(), edited.scene());
+    assert!(!without.has_dispersion() && with.has_dispersion());
+    live.translated(&without);
+    assert!(live.rearranged(&without, &with, None).is_none(), "the first glass to spread light came in place");
+    live.translated(&with);
+    assert!(live.rearranged(&with, &without, None).is_none(), "the last went in place");
+
+    walk(&mut edited, &[
+        ("the plain glass hidden", |e| e.see(&[GLASS], false)),
+        ("and shown", |e| e.see(&[GLASS], true)),
+        ("the prism moved", |e| e.run(Command::set_transform(e.parts[PRISM], Transform::translation(vec3(-0.2, 0.5, 1.25))))),
+        ("the plain glass moved", |e| e.run(Command::set_transform(e.parts[GLASS], Transform::translation(vec3(-1.3, 0.4, 0.9))))),
+        ("another that spreads light imported", |e| {
+            let glass = Material { transmission_weight: 1.0, transmission_dispersion_abbe: 25.0, ..Material::plastic(Spectrum::ONE, 0.0) };
+            e.import(MaterialDefinition::new("Flint", MaterialType::Glass, glass), 0.25, 1.2, 1.2)
+        }),
+        ("the first deleted", |e| e.run(Command::DeleteNodes { nodes: vec![e.parts[PRISM]] })),
+        ("that undone", |e| e.undo()),
+        ("the mirror in the plain glass", |e| e.run(Command::AssignMaterial { nodes: vec![e.parts[MIRROR]], material: e.material_of(GLASS) })),
+        ("that undone", |e| e.undo()),
+        ("the body hidden, seen through both", |e| e.see(&[BODY], false)),
+    ]);
+}
+
 /// Lamps of each kind added, changed and taken away, and the environment.
 #[test]
 fn a_lamp_or_the_environment_changed_in_place_gives_the_picture_a_translation_does() {

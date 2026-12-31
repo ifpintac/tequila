@@ -1015,6 +1015,10 @@ fn trace<C: PathColour>(
     } else {
         Seen::Camera
     };
+    // Whether the path has met something matte: a diffuse surface, fuzz, the
+    // inside of wax or milk. Since then it is light on its way to that, and no
+    // view in a reflection or through glass.
+    let mut met_matte = false;
     // What the reflection split off the first glass the camera sees brings,
     // added to the film with the rest (see "Splitting" below).
     let mut split_light = Spectrum::ZERO;
@@ -1394,6 +1398,7 @@ fn trace<C: PathColour>(
                 // turn, and what a guided one is weighed against.
                 lit_phase_pdf = henyey_greenstein(ray.direction.dot(next), walk.anisotropy);
                 least_pdf = least_pdf.min(lit_phase_pdf);
+                met_matte = true;
                 ray = Ray::new(at, next);
                 // The sky this reaches straight out of a lit medium is
                 // weighted against the direct sample above; anything else it
@@ -1557,7 +1562,9 @@ fn trace<C: PathColour>(
             .get(hit.instance.0 as usize)
             .and_then(|i| i.shadow_catcher)
         {
-            if catcher_view {
+            // (Out of milk through its clear surface is no view of a floor
+            // that lights it.)
+            if catcher_view && !(met_matte && config.ground_illumination) {
                 // What the catcher stands in front of, which is what the
                 // camera would have seen through it: what this path would
                 // have met had the floor not been there, by the rule an
@@ -1671,8 +1678,12 @@ fn trace<C: PathColour>(
             }
             // Unless ground illumination is on, in which case the floor is
             // deliberately a real diffuse surface bouncing light back into the
-            // product, and shading falls through to it.
-            if !config.ground_illumination {
+            // product, and shading falls through to it. Not in a reflection
+            // or through glass, however blurred: the floor the picture shows
+            // is the backdrop, and over a dark one satin metal and frosted
+            // glass were as white as the sheet that lights the product
+            // (Cycles: `translate::floor`).
+            if !config.ground_illumination || !(met_matte || catcher.part) {
                 if crossings >= MAX_CUTOUT_CROSSINGS {
                     break;
                 }
@@ -1720,7 +1731,11 @@ fn trace<C: PathColour>(
             // wavelength, and it narrows a dye's spectrum the deeper it goes,
             // so a coloured liquid came out dE 6 from its RGB render — and
             // an Auto render would recolour the liquid whenever a gem was
-            // added to the scene beside it.
+            // added to the scene beside it. Over several stretches, a wall of
+            // amber glass and the oil behind it, the spectra still multiply,
+            // and the deepest ambers come out more golden than in RGB, as a
+            // dye with a soft edge does; RGB has them redder, as one with a
+            // sharp edge would be (docs/07 §2.6).
             throughput *= colour.reflectance(volume.transmittance_over(hit.t));
             if !throughput.is_finite() || throughput.is_black() {
                 break;
@@ -2606,6 +2621,7 @@ fn trace<C: PathColour>(
         } else {
             Seen::Glossy
         };
+        met_matte |= sample.flags.intersects(BsdfFlags::DIFFUSE | BsdfFlags::FUZZ);
         // What the photons cover from here on. A mirror-smooth lobe of this
         // surface (a clear coat) was not in their estimate, which reads the
         // BSDF, so a path leaving by one is still this path's to count.

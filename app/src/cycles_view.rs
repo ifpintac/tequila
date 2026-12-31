@@ -471,7 +471,14 @@ impl CyclesView {
             // A library that cannot rebuild a shader in place, or a shader that
             // would not build, translates everything instead.
             match translate::update_materials(&mut self.session, &request.scene, &self.held.shaders, changed, &mut self.images, &view) {
-                Ok(true) => self.held.repainted(&request.scene),
+                Ok(true) => {
+                    self.held.repainted(&request.scene);
+                    // A part come to be of glass, or no more.
+                    if let Err(error) = translate::follow_glass(&mut self.session, &request.scene, &self.held.objects) {
+                        eprintln!("Cycles: {error}; translating the scene again");
+                        rescene = true;
+                    }
+                }
                 Ok(false) => rescene = true,
                 Err(error) => {
                     eprintln!("Cycles: a material update failed ({error}); translating the scene again");
