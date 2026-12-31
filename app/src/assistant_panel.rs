@@ -663,9 +663,9 @@ impl Assistant {
 
     /// How hard the model thinks, where the one answering offers that.
     fn thinking_picker(&mut self, ui: &mut egui::Ui) {
-        let Some((kind, agent)) = &self.agent else { return };
+        let Some(Backend::Agent(kind)) = self.backend() else { return };
+        let Some((_, agent)) = self.agent.as_ref().filter(|(running, _)| *running == kind) else { return };
         let Some(level) = agent.setting("thought_level").cloned() else { return };
-        let kind = *kind;
         let mut chosen = None;
         let shown = pill(ui, level.current_name(), |ui| {
             ui.label(egui::RichText::new("How hard it thinks").small().color(theme::dim()));
@@ -1035,7 +1035,9 @@ impl Assistant {
                     ui.add(egui::Label::new(egui::RichText::new(caveat).small().color(theme::dim())).wrap());
                 }
             }
-            if let (Some((kind, label)), true) = (&self.account, items.is_empty()) {
+            // And what pays for it: an agent's to say, so not said of a
+            // provider, whose key does.
+            if let (Some(Backend::Agent(_)), Some((kind, label)), true) = (self.backend(), &self.account, items.is_empty()) {
                 ui.add_space(8.0);
                 let paid = match kind.as_str() {
                     "account" => "a subscription",
