@@ -3842,7 +3842,7 @@ mod tests {
 
     /// A service that is not there: what would have been sent to it is what
     /// is looked at.
-    fn service(kind: Kind, vision: bool) -> Provider {
+    fn nowhere(kind: Kind, vision: bool) -> Provider {
         Provider { id: "one".into(), name: "One".into(), kind, base_url: "https://service.invalid".into(), model: "m".into(), key: Key::None, vision, ..Provider::presets()[0].clone() }
     }
 
@@ -3860,7 +3860,7 @@ mod tests {
     fn attached_files_reach_a_service_of_either_kind() {
         for kind in Kind::ALL {
             for vision in [true, false] {
-                let provider = service(kind, vision);
+                let provider = nowhere(kind, vision);
                 let mut assistant = with_provider(provider.clone());
                 assert_eq!(assistant.sees(), if vision { None } else { Some(false) });
                 let (files, _) = attached("Finish.txt", "Body: satin black");
@@ -3915,7 +3915,7 @@ mod tests {
     #[test]
     fn a_message_waits_for_its_files() {
         let mut app = TequilaApp::for_tests();
-        let mut assistant = with_provider(service(Kind::OpenAi, true));
+        let mut assistant = with_provider(nowhere(Kind::OpenAi, true));
         let (_, path) = attached("Slow.txt", "Feet: rubber");
         assistant.attach([path]);
         assistant.input = "Read this".into();
@@ -3936,7 +3936,7 @@ mod tests {
         // And files that cannot be read are nothing to send.
         let (mut files, _) = attached("Empty.txt", "");
         files.items.truncate(1);
-        assistant = with_provider(service(Kind::OpenAi, true));
+        assistant = with_provider(nowhere(Kind::OpenAi, true));
         assistant.panel.attached = files;
         assistant.send(&Around::default());
         assert!(assistant.chat.is_empty() && assistant.panel.attached.items.len() == 1);
@@ -3946,7 +3946,7 @@ mod tests {
     /// chat is opened later, and never passed on to another.
     #[test]
     fn a_file_stays_with_whom_it_was_given_to() {
-        let mut assistant = with_provider(service(Kind::OpenAi, true));
+        let mut assistant = with_provider(nowhere(Kind::OpenAi, true));
         let (files, _) = attached("Secret.txt", "Launch in spring");
         assistant.ask("Read this".into(), "", files, &Around::default());
         assistant.stop();
@@ -3956,7 +3956,7 @@ mod tests {
         let retold = assistant.retold().unwrap();
         assert!(retold.contains("Person: Read this (attached: Secret.txt, Photo)") && retold.contains("Launch in spring"), "{retold}");
         // Another takes over.
-        let mut other = service(Kind::Anthropic, true);
+        let mut other = nowhere(Kind::Anthropic, true);
         (other.id, other.name) = ("two".into(), "Two".into());
         assistant.settings.providers.push(other.clone());
         assistant.choose(&Backend::Provider(other));
