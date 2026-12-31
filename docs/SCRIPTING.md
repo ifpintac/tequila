@@ -335,6 +335,7 @@ request if wanted:
 | `new_chat` | `true` starts a new chat |
 | `chat` | opens a past chat by its id |
 | `suggestion` | sends one of the ideas an empty chat offers, by its number from 1 |
+| `draw` | `true` and `false` start and stop drawing on the view; `{"marks": [...], "add": true}` puts marks on it and adds the picture to the message. A mark is `{"circle": [x, y, x, y]}`, `{"arrow": [x, y, x, y]}`, `{"line": [[x, y], ...]}` or `{"text": "more shine", "at": [x, y]}`, from 0 to 1 across and down the picture, with a `colour` of red, yellow, green or blue. While it is on, the answer's `drawing` has the number of `marks` and the parts `marked` |
 | `queue` | what the row of a waiting message does, by its id: `{"remove": N}`, `{"edit": N}` (back in the message box), `{"send": N}` (now, stopping what it is doing) or `{"move": N, "to": 1}` |
 | `answer` | `{"id": N, "allow": true}`: the person's answer to a question |
 | `draft` | puts words in the message box, without sending them |

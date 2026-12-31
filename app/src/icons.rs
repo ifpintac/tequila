@@ -229,6 +229,11 @@ pub enum Icon {
     Checklist,
     ArrowRight,
     ChevronLeft,
+    /// Drawing on the view: a marker pen, a ring, an arrow, words.
+    Marker,
+    Ring,
+    ArrowUpRight,
+    Letter,
 }
 
 impl Icon {
@@ -392,6 +397,10 @@ impl Icon {
             Icon::Checklist => 0xe1cf,
             Icon::ArrowRight => 0xe04d,
             Icon::ChevronLeft => 0xe072,
+            Icon::Marker => 0xe0f7,
+            Icon::Ring => 0xe07a,
+            Icon::ArrowUpRight => 0xe497,
+            Icon::Letter => 0xe197,
         };
         char::from_u32(code)
     }
@@ -1198,6 +1207,21 @@ fn drawn(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             }
         }
         Icon::Stop => rounded_fill(3.5, 3.5, 12.5, 12.5, 1.5),
+        Icon::Marker => {
+            closed(&[(6.0, 7.0), (10.6, 2.4), (13.6, 5.4), (9.0, 10.0)]);
+            poly(&[(6.0, 7.0), (4.4, 10.0), (6.0, 11.6), (9.0, 10.0)]);
+            line((2.0, 14.0), (5.2, 10.8));
+        }
+        Icon::Ring => circle(8.0, 8.0, 6.4),
+        Icon::ArrowUpRight => {
+            line((4.0, 12.0), (12.0, 4.0));
+            poly(&[(5.6, 4.0), (12.0, 4.0), (12.0, 10.4)]);
+        }
+        Icon::Letter => {
+            poly(&[(3.0, 5.0), (3.0, 3.0), (13.0, 3.0), (13.0, 5.0)]);
+            line((8.0, 3.0), (8.0, 13.0));
+            line((6.2, 13.0), (9.8, 13.0));
+        }
         Icon::NewChat => {
             closed(&[(2.0, 2.4), (14.0, 2.4), (14.0, 11.0), (6.0, 11.0), (2.0, 14.0)]);
             line((8.0, 4.6), (8.0, 8.8));
@@ -1835,7 +1859,7 @@ mod tests {
             Icon::Relax, Icon::Circle, Icon::Grow, Icon::Shrink, Icon::Weld, Icon::MatchSeams, Icon::CutAngle,
             Icon::Symmetrize, Icon::OneSide, Icon::MirrorPick, Icon::ZoomIn, Icon::ZoomOut, Icon::Stop, Icon::Crosshair,
             Icon::NewChat, Icon::PanelRight, Icon::Undo, Icon::Alert, Icon::Shield, Icon::Brain, Icon::Checklist, Icon::ArrowRight, Icon::ChevronLeft,
-            Icon::PlaceMaterial,
+            Icon::PlaceMaterial, Icon::Marker, Icon::Ring, Icon::ArrowUpRight, Icon::Letter,
         ]
     }
 

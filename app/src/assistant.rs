@@ -28,6 +28,7 @@
 use crate::assistant_agents::{self as agents, Found, Missing};
 use crate::assistant_later::Waits;
 use crate::attachments::{self, Attachments, Reader, Sent as Carried};
+use crate::sketch::Told;
 use crate::TequilaApp;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -221,6 +222,8 @@ pub enum Action {
     DeleteChat(String),
     /// Attach a picture of the viewport as it is now.
     SendViewport,
+    /// Draw on the view, or stop.
+    Draw,
     /// Into a window of its own, or back beside the viewport.
     Detach(bool),
     Close,
@@ -308,6 +311,8 @@ pub struct Assistant {
     pub(crate) later: crate::assistant_later::Lineup,
     /// A picture of the viewport the person asked to attach, on its way.
     viewport: Option<(PathBuf, std::time::Instant)>,
+    /// What they drew on it (`sketch`).
+    marked: Option<Told>,
     /// What the panel keeps between frames.
     pub(crate) panel: crate::assistant_panel::State,
     /// The agents as the Connections page finds them, while it is open.
@@ -489,8 +494,8 @@ impl Assistant {
             return;
         }
         let text = std::mem::take(&mut self.input).trim().to_string();
-        let context = self.panel.named(&text);
         let attached = std::mem::take(&mut self.panel.attached);
+        let context = self.meant(&text, &attached);
         self.ask(text, &context, attached, around);
     }
 
@@ -535,11 +540,22 @@ impl Assistant {
         (sent, files, notes)
     }
 
+    /// What goes with the person's words: what the names in them stand for,
+    /// or, sent without any, that the words are on the picture.
+    pub(crate) fn meant(&mut self, text: &str, attached: &Attachments) -> String {
+        if text.is_empty() && attached.speaks() {
+            return "(The person sent this without a message beside it: what they wrote on the picture of the view is what they ask.)".into();
+        }
+        self.panel.named(text)
+    }
+
     /// The person's words as the model gets them, with what the names in
     /// them stand for.
     pub(crate) fn worded(text: &str, context: &str) -> String {
         match (text.is_empty(), context.is_empty()) {
-            (true, _) => "(The person sent the files above without a message. Say in a sentence or two what they are, and ask what to do with them. Change nothing yet.)".into(),
+            // What they wrote on a picture is the message.
+            (true, false) => context.into(),
+            (true, true) => "(The person sent the files above without a message. Say in a sentence or two what they are, and ask what to do with them. Change nothing yet.)".into(),
             (false, true) => text.into(),
             (false, false) => format!("{text}\n\n{context}"),
         }
@@ -1016,19 +1032,47 @@ impl Assistant {
         self.viewport = Some((path, std::time::Instant::now()));
     }
 
+    /// The same with the person's marks on it. Whether it is on its way: one
+    /// picture of the window is taken at a time.
+    pub fn send_marked(&mut self, app: &mut TequilaApp, told: Told) -> bool {
+        if app.pending_screenshot.is_some() || self.viewport.is_some() {
+            return false;
+        }
+        self.send_viewport(app);
+        self.marked = Some(told);
+        true
+    }
+
     /// Attach the viewport's picture once the window has written it.
-    fn collect_viewport(&mut self) {
+    fn collect_viewport(&mut self, app: &mut TequilaApp) {
         let Some((path, asked)) = &self.viewport else { return };
         match std::fs::read(path).ok().filter(|bytes| bytes.ends_with(b"IEND\xaeB`\x82")) {
             Some(bytes) => {
                 let _ = std::fs::remove_file(path);
                 self.viewport = None;
-                match read_png(&bytes) {
-                    Some((width, height, rgba)) => self.panel.attached.add_picture("The view", width, height, &rgba),
-                    None => self.panel.attached.notice = Some("The picture of the view could not be read.".into()),
+                match (read_png(&bytes), self.marked.take()) {
+                    (Some((width, height, rgba)), Some(told)) => {
+                        self.panel.attached.add_marked(width, height, &rgba, told);
+                        app.sketch.put_away();
+                        // To say what about it.
+                        self.focus_input = true;
+                    }
+                    (Some((width, height, rgba)), None) => {
+                        self.panel.attached.add_picture("The view", width, height, &rgba);
+                    }
+                    (None, _) => {
+                        app.sketch.give_back();
+                        self.panel.attached.notice = Some("The picture of the view could not be read.".into());
+                    }
                 }
             }
-            None if asked.elapsed() > std::time::Duration::from_secs(10) => self.viewport = None,
+            None if asked.elapsed() > std::time::Duration::from_secs(10) => {
+                self.viewport = None;
+                if self.marked.take().is_some() {
+                    app.sketch.give_back();
+                    app.toasts.warn("The picture of the view could not be taken. Try again in a moment.");
+                }
+            }
             None => {}
         }
     }
@@ -1483,7 +1527,7 @@ impl Assistant {
         }
 
         self.collect_screenshot();
-        self.collect_viewport();
+        self.collect_viewport(app);
         if self.viewport.is_some() {
             ctx.request_repaint();
         }

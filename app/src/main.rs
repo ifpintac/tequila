@@ -102,6 +102,7 @@ mod sections;
 mod self_test;
 mod shape_panel;
 mod shortcuts;
+mod sketch;
 mod spacemouse;
 mod procedural_gpu;
 mod solid_gpu;
@@ -584,6 +585,8 @@ struct TequilaApp {
     measure: measure_tool::MeasureTool,
     /// The Camera tab's Pick focus, armed: a click on the model focuses there.
     focus_pick: focus_pick::FocusPick,
+    /// What the person is drawing on the view for the Assistant.
+    pub(crate) sketch: sketch::Sketch,
     studio_tab: studio_tab::StudioTab,
     templates_panel: templates_panel::TemplatesPanel,
     /// A 3D mouse, and its preferences (`spacemouse`).
@@ -1268,6 +1271,7 @@ impl TequilaApp {
             pin_gizmo: pin_gizmo::PinGizmo::default(),
             measure: measure_tool::MeasureTool::default(),
             focus_pick: focus_pick::FocusPick::default(),
+            sketch: sketch::Sketch::default(),
             studio_tab: studio_tab::StudioTab::default(),
             templates_panel: templates_panel::TemplatesPanel::default(),
             spacemouse: spacemouse::SpaceMouse::default(),
@@ -1890,6 +1894,8 @@ impl eframe::App for TequilaApp {
         // tree and the material editor are never both being read at the same
         // moment, and a tab strip says so where two panels insist otherwise.
         self.assistant.panel.rect = None;
+        self.sketch_ends();
+        self.assistant.panel.drawing = self.sketch.on();
         if self.assistant.open && (self.assistant.detached || !self.full_viewport) {
             let can_undo = self.assistant.can_undo_turn(self.project.bus());
             let around = self.around();
@@ -1934,6 +1940,14 @@ impl eframe::App for TequilaApp {
                 assistant::Action::OpenChat(id) => assistant.open_chat(&id),
                 assistant::Action::DeleteChat(id) => assistant.delete_chat(&id),
                 assistant::Action::SendViewport => assistant.send_viewport(self),
+                assistant::Action::Draw if self.sketch.on() => self.sketch.put_away(),
+                assistant::Action::Draw => {
+                    self.sketch.start();
+                    // The keys are the drawing's now, not the message box's.
+                    ctx.memory_mut(|m| if let Some(field) = m.focused() { m.surrender_focus(field) });
+                    // From a window of its own, the view may be behind it.
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                }
                 assistant::Action::Detach(detached) => assistant.detached = detached,
                 assistant::Action::Close => assistant.open = false,
                 assistant::Action::None => {}
@@ -2221,6 +2235,9 @@ impl TequilaApp {
 
         // ---- Navigation (`TEQUILA_SPEC.md` §1.7) -----------------------
         let mut moved = resized;
+        // Being drawn on, the view holds still, and its own tools and
+        // handles wait: the pointer is the pen's (`sketch`).
+        let drawn_on = self.sketch.on();
         let height = rect.height().max(1.0);
         let aspect = rect.width().max(1.0) / height;
         let modifiers = ui.input(|i| i.modifiers);
@@ -2232,7 +2249,7 @@ impl TequilaApp {
         // is armed the primary button belongs to it, and two things claiming
         // the same drag is how a gizmo becomes unusable.
         let mut pin_gizmo = std::mem::take(&mut self.pin_gizmo);
-        let aiming_pin = pin_gizmo.interact(
+        let aiming_pin = !drawn_on && pin_gizmo.interact(
             ui,
             rect,
             &self.camera.camera,
@@ -2245,7 +2262,7 @@ impl TequilaApp {
         // Measuring takes clicks only, so the view can still be turned
         // between placing one end and the other.
         let mut measure = std::mem::take(&mut self.measure);
-        let measuring = measure.interact(
+        let measuring = !drawn_on && measure.interact(
             ui,
             rect,
             &self.camera.camera,
@@ -2260,10 +2277,10 @@ impl TequilaApp {
         // on a handle turns the view rather than moving the part.
         let picking_focus = self.focus_pick.armed();
         let blur_shown = self.view_mode == view_mode::ViewMode::Rendered;
-        let focused = self.focus_pick.interact(ui, rect, &mut self.camera, &mut self.project, &self.orchestrator, &response, &mut self.toasts, blur_shown);
+        let focused = !drawn_on && self.focus_pick.interact(ui, rect, &mut self.camera, &mut self.project, &self.orchestrator, &response, &mut self.toasts, blur_shown);
 
         let mut label_gizmo = std::mem::take(&mut self.label_gizmo);
-        let placing_label = label_gizmo.interact(
+        let placing_label = !drawn_on && label_gizmo.interact(
             ui,
             rect,
             &self.camera.camera,
@@ -2273,10 +2290,10 @@ impl TequilaApp {
         );
         self.label_gizmo = label_gizmo;
         let mut mapping_gizmo = std::mem::take(&mut self.mapping_gizmo);
-        let placing_mapping = mapping_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
+        let placing_mapping = !drawn_on && mapping_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
         self.mapping_gizmo = mapping_gizmo;
         let mut material_gizmo = std::mem::take(&mut self.material_gizmo);
-        let placing_material = material_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
+        let placing_material = !drawn_on && material_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
         self.material_gizmo = material_gizmo;
 
         let mut gizmo = std::mem::take(&mut self.gizmo);
@@ -2287,7 +2304,7 @@ impl TequilaApp {
         let gizmo_shown = self.show_gizmo || gizmo.is_dragging();
         let over_gizmo = taken
             || picking_focus
-            || (gizmo_shown && gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &response));
+            || (gizmo_shown && !drawn_on && gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &response));
         let gizmo_dragging = taken || gizmo.is_dragging();
         self.gizmo = gizmo;
 
@@ -2302,6 +2319,8 @@ impl TequilaApp {
         if dropping {
             self.material_drag(ui, rect, &response);
         }
+        // From here on, whatever holds the view holds it the same way.
+        let dropping = dropping || drawn_on;
 
         // ---- The axis legend (§2.2) --------------------------------------
         //
@@ -2309,6 +2328,7 @@ impl TequilaApp {
         // the gizmo is: it sits on top of the image, so a click on it is a
         // click on it and not on whatever is behind.
         let over_legend = self.show_axis_legend
+            && !drawn_on
             && response
                 .hover_pos()
                 .is_some_and(|at| axis_legend::contains(area, at));
@@ -2490,7 +2510,7 @@ impl TequilaApp {
         // included — could be opened, hovered and clicked, and did nothing.
         // Nesting and dismissal are precisely the parts of a menu that have to
         // be right, and egui already has them.
-        if !presenting {
+        if !presenting && !drawn_on {
             response.context_menu(|ui| {
                 ui.set_min_width(190.0);
                 if self.context_target.is_some() {
@@ -2515,7 +2535,7 @@ impl TequilaApp {
 
         // A box being drawn moves nothing: the picture goes on settling
         // under it.
-        let dragging = (response.dragged() && self.box_drawing.is_none()) || gestures.moves() || ui.input(|i| i.raw_scroll_delta.y != 0.0);
+        let dragging = (response.dragged() && self.box_drawing.is_none() && !drawn_on) || gestures.moves() || ui.input(|i| i.raw_scroll_delta.y != 0.0 && !drawn_on);
         if dragging != self.interacting {
             self.interacting = dragging;
             moved = true;
@@ -2595,7 +2615,7 @@ impl TequilaApp {
         // layer, and the image covers the whole viewport.
         // A presentation shows the product and nothing of the tools.
         let presenting = self.presenting.is_some();
-        if !presenting {
+        if !presenting && !drawn_on {
             cutaway_panel::draw_outlines(ui, rect, &self.camera.camera, &self.project);
             self.draw_light_outlines(ui, rect);
             self.measure.draw(ui, rect, &self.camera.camera, &self.project);
@@ -2637,14 +2657,16 @@ impl TequilaApp {
             render_frame::draw(ui.painter(), area, rect);
         }
 
-        if self.show_axis_legend {
+        if self.show_axis_legend && !drawn_on {
             if let Some(view) = axis_legend::show(ui, area, &self.camera.camera, Vec3::Y) {
                 self.camera.set_standard_view(view);
                 self.submit();
             }
         }
 
-        if !presenting {
+        if drawn_on {
+            self.sketch_frame(ui, area, rect, &response);
+        } else if !presenting {
             self.viewport_overlays(ui, area);
             self.size_chip(ui, area);
             if self.show_hud {
@@ -5145,7 +5167,8 @@ impl TequilaApp {
         // or a label, not a part: only undo, redo and save reach through,
         // which mean the same everywhere. Undo stopped working altogether
         // over the graph editor before this.
-        let elsewhere = self.graph_editor.hovered || self.uv_editor.hovered;
+        // The same while the view is drawn on, where a key is the drawing's.
+        let elsewhere = self.graph_editor.hovered || self.uv_editor.hovered || self.sketch.on();
         // The actions this frame's keys give, as Preferences › Keyboard has
         // them (`shortcuts`).
         let mut actions = self.shortcuts.pressed(ctx);
@@ -5158,8 +5181,11 @@ impl TequilaApp {
             actions.retain(|action| *action != loser);
         }
         for action in actions {
-            if !elsewhere || action.info().everywhere {
-                self.perform(ctx, action);
+            match action {
+                shortcuts::Action::Undo if self.sketch.on() => self.sketch.undo(),
+                shortcuts::Action::Redo if self.sketch.on() => self.sketch.redo(),
+                _ if !elsewhere || action.info().everywhere => self.perform(ctx, action),
+                _ => {}
             }
         }
     }

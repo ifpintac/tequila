@@ -43,6 +43,8 @@ pub struct Thing {
 /// What the panel keeps between frames.
 #[derive(Default)]
 pub struct State {
+    /// The view is being drawn on.
+    pub drawing: bool,
     /// The list of past chats is showing, in place of the conversation.
     history: bool,
     /// The past chats, and when they were read from disk.
@@ -565,7 +567,9 @@ impl Assistant {
         if writing {
             match ui.input_mut(|i| self.panel.pasting.frame(i, std::time::Instant::now(), paste::clipboard)) {
                 Some(Pasted::Files(paths)) => self.attach(paths),
-                Some(Pasted::Picture { width, height, rgba }) => self.panel.attached.add_picture("Pasted picture", width, height, &rgba),
+                Some(Pasted::Picture { width, height, rgba }) => {
+                    self.panel.attached.add_picture("Pasted picture", width, height, &rgba);
+                }
                 None => {}
             }
         }
@@ -636,6 +640,10 @@ impl Assistant {
                 }
                 if quiet(ui, Icon::Camera, false).on_hover_text("Add a picture of the view as it is now").clicked() {
                     *action = Action::SendViewport;
+                }
+                let says = if self.panel.drawing { "Stop drawing on the view" } else { "Draw on the view to show what you mean: circle a part, point at it, write on it" };
+                if quiet(ui, Icon::Marker, self.panel.drawing).on_hover_text(says).clicked() {
+                    *action = Action::Draw;
                 }
                 if at_sign(ui, self.panel.naming).on_hover_text("Name a part, a material or the selection").clicked() {
                     self.panel.naming = !self.panel.naming;

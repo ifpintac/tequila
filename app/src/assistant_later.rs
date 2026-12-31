@@ -133,8 +133,8 @@ impl Assistant {
     pub(crate) fn line_up(&mut self) {
         let Some(backend) = self.backend() else { return };
         let text = std::mem::take(&mut self.input).trim().to_string();
-        let context = self.panel.named(&text);
         let attached = std::mem::take(&mut self.panel.attached);
+        let context = self.meant(&text, &attached);
         self.later.next += 1;
         let later = Later { id: self.later.next, text, context, attached, to: backend.id(), going: None };
         // Written after Stop, while the agent is still coming to a halt, it
