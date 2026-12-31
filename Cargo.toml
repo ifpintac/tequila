@@ -12,6 +12,7 @@ members = [
     "crates/tequila-render-gpu",
     "crates/tequila-render-cycles",
     "crates/tequila-denoise",
+    "crates/tequila-documents",
     "crates/tequila-color",
     "crates/tequila-animation",
     "crates/tequila-studio",
@@ -46,6 +47,7 @@ tequila-render-cycles = { path = "crates/tequila-render-cycles" }
 tequila-render-cpu = { path = "crates/tequila-render-cpu" }
 tequila-render-gpu = { path = "crates/tequila-render-gpu" }
 tequila-denoise = { path = "crates/tequila-denoise" }
+tequila-documents = { path = "crates/tequila-documents" }
 tequila-color = { path = "crates/tequila-color" }
 tequila-animation = { path = "crates/tequila-animation" }
 tequila-studio = { path = "crates/tequila-studio" }
