@@ -164,6 +164,9 @@ struct Options {
     machine: bool,
     viewport: Option<String>,
     crashed: Option<String>,
+    /// Set up the short command `tequila`, or take it away.
+    install_command: bool,
+    remove_command: bool,
     /// Render the self-test's references into this folder.
     self_test_references: Option<String>,
 }
@@ -240,6 +243,8 @@ impl Default for Options {
             machine: false,
             viewport: None,
             crashed: None,
+            install_command: false,
+            remove_command: false,
             self_test_references: None,
         }
     }
@@ -248,7 +253,13 @@ impl Default for Options {
 const USAGE: &str = "\
 tequila - headless renderer
 
-usage: tequila [options]
+usage: tequila [project] [options]
+
+  tequila shoe.tequila -o shoe.png
+                        render a project as the application would: its own
+                        camera, lighting, look, size and samples. The Render
+                        window writes this line for the project that is open
+                        (Command line, in its sidebar)
 
       --bench NAME      measure a reference scene instead of rendering:
                         simple_product | cad_assembly, against the targets.
@@ -257,7 +268,8 @@ usage: tequila [options]
                         clean picture (-w -h -s set the size and samples,
                         -o keeps the first picture)
       --json FILE       with --bench: append the measurement to FILE
-  -i, --input PATH      a .tequila project, a KeyShot scene (.ksp .bip,
+  -i, --input PATH      what to render, the same with or without the -i:
+                        a .tequila project, a KeyShot scene (.ksp .bip,
                         rendered with its own camera, lighting and look),
                         or a model to import (.obj .stl .ply .3mf .fbx
                         .gltf .glb .step .igs .3dm .usda .ifc); omit for
@@ -280,13 +292,14 @@ usage: tequila [options]
       --no-denoise      skip the denoiser
       --alpha           keep the background transparent
       --engine NAME     tequila or cycles: render with Blender's Cycles,
-                        when tequila_cycles.dll is installed (default: a
-                        project's own engine, else tequila; a project saved
-                        with Tequila on the graphics card renders there,
-                        on the processor where the card would make its
-                        picture otherwise)
-      --device NAME     Cycles: CPU, OPTIX, CUDA; Tequila's renderer: CPU,
-                        or GPU (experimental, docs/07) - or the devices
+                        when it is installed; it comes with Tequila
+                        (default: a project's own engine, else tequila; a
+                        project saved with Tequila on the graphics card
+                        renders there, on the processor where the card would
+                        make its picture otherwise)
+      --device NAME     Cycles: CPU, OPTIX, CUDA, or METAL on a Mac;
+                        Tequila's renderer: CPU, or GPU (experimental,
+                        docs/07) - or the devices
                         --devices lists, between commas: cpu, gpu:2, or a
                         card's name; Cycles renders on all of them, and
                         Tequila's renderer on the first card (default: the
@@ -375,6 +388,13 @@ Scripting:
                         panel; requests carry MARK, and the application
                         asks the person before one leaves the scene
 
+Setting up:
+      --version         this Tequila's version, and stop
+      --install-command make `tequila`, typed in any terminal, start this
+                        copy. Windows' installer does it, and so does the
+                        Render window (Command line, in its sidebar)
+      --remove-command  take that away again
+
 Testing this computer:
       --self-test       render a small built-in scene with every engine and
                         device here - Tequila's renderer, Cycles on the
@@ -420,8 +440,15 @@ fn parse_args() -> Result<Options, String> {
                 print!("{USAGE}");
                 std::process::exit(0);
             }
+            "--version" => {
+                println!("tequila {}", self_test::build_line());
+                std::process::exit(0);
+            }
+            "--install-command" => options.install_command = true,
+            "--remove-command" => options.remove_command = true,
             "-o" | "--output" => {
                 options.output = value()?;
+                writable(&options.output)?;
                 options.output_set = true;
             }
             "--silhouette" => options.silhouette = true,
@@ -581,6 +608,11 @@ fn parse_args() -> Result<Options, String> {
                 options.hdri_rotation =
                     Some(value()?.parse().map_err(|_| "--hdri-rotation must be a number of degrees")?)
             }
+            // The project on its own: `tequila shoe.tequila`.
+            other if !other.starts_with('-') => match &options.input {
+                None => options.input = Some(other.to_string()),
+                Some(first) => return Err(format!("one project or model at a time: {first:?}, then {other:?} (a name with spaces needs quotes round it)")),
+            },
             other => return Err(format!("unknown option {other:?}")),
         }
     }
@@ -601,7 +633,8 @@ fn main() {
     let options = match parse_args() {
         Ok(options) => options,
         Err(error) => {
-            eprintln!("tequila: {error}\n\n{USAGE}");
+            // The error alone: under the whole of the help it scrolled away.
+            eprintln!("tequila: {error}\n`tequila --help` lists the options.");
             std::process::exit(2);
         }
     };
@@ -614,6 +647,7 @@ fn main() {
             _ => noise_bench::run(&options, name),
         },
         None if options.self_test_references.is_some() => self_test::make_references(std::path::Path::new(options.self_test_references.as_deref().unwrap_or("."))),
+        None if options.install_command || options.remove_command => short_command(options.install_command),
         None if options.self_test => test_this_computer(&options),
         None if options.list_devices => devices::list(),
         None if options.substance_info.is_some() => substance_info(options.substance_info.as_deref().unwrap_or_default()),
@@ -626,6 +660,32 @@ fn main() {
         eprintln!("tequila: {error}");
         std::process::exit(1);
     }
+}
+
+/// The formats this program writes, told by the name: any other was a PNG
+/// under the wrong name, which nothing would open.
+fn writable(path: &str) -> Result<(), String> {
+    let extension = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if matches!(extension.as_str(), "tif" | "tiff" | "exr" | "psd" | "webp") {
+        return Err(format!("{path}: without the window pictures are .png or .jpg, not .{extension}; the application's Render window writes TIFF, EXR and PSD"));
+    }
+    Ok(())
+}
+
+/// `--install-command` and `--remove-command`.
+fn short_command(install: bool) -> Result<(), String> {
+    use tequila_format::short_command;
+    let place = short_command::place().ok_or("there is no home folder to put the command in")?;
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    if install {
+        short_command::install(&place, &program)?;
+        println!("`tequila` now starts this copy from any terminal opened from now on ({})", place.display());
+    } else if short_command::remove(&place, &program)? {
+        println!("removed {}", place.display());
+    } else {
+        println!("no `tequila` command starts this copy, so there was nothing to remove");
+    }
+    Ok(())
 }
 
 /// `--self-test`: the checks, with the exit code saying whether any failed.
@@ -1295,6 +1355,7 @@ fn is_project(options: &Options) -> bool {
 /// One render of `document` to `output`, from `camera` when given, else
 /// the project's own or one framed on the scene.
 fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output: &str, camera_override: Option<Camera>) -> Result<(), String> {
+    writable(output)?;
     let start = Instant::now();
     tequila_materials::energy::prewarm();
     let prewarm = start.elapsed();

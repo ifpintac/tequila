@@ -379,6 +379,8 @@ pub struct RenderWindow {
     relight: Option<Relighting>,
     /// Render nodes, and what has been sent to them.
     network: crate::network_panel::NetworkPanel,
+    /// This render as a line for a terminal.
+    command_line: crate::command_line::CommandLinePanel,
 }
 
 /// A render being relit: its light groups and what each is turned to.
@@ -434,6 +436,7 @@ impl Default for RenderWindow {
             unreadable: Default::default(),
             relight: None,
             network: Default::default(),
+            command_line: Default::default(),
         }
     }
 }
@@ -1091,8 +1094,27 @@ impl RenderWindow {
                 for entry in self.network.finished() {
                     self.add(entry);
                 }
+                section(ui, "Command line", false, |ui| self.command_line_section(ui, settings, project));
                 ui.add_space(8.0);
             });
+    }
+
+    fn command_line_section(&mut self, ui: &mut egui::Ui, settings: &RenderSettings, project: &Project) {
+        let document = project.document();
+        let frames = document.animation.as_ref().map(|a| self.frames.unwrap_or((0, a.frames.saturating_sub(1))));
+        let subject = crate::command_line::Subject {
+            project: project.path.as_deref(),
+            unsaved: project.has_unsaved_changes(),
+            settings,
+            folder: &output_directory(settings, project.path.as_deref()),
+            fields: self.preview_fields(project, settings),
+            snapshots: document.studios.len(),
+            configurations: !document.configurator.is_empty(),
+            frames,
+            program: crate::connect_apps::server_program(),
+            place: tequila_format::short_command::place(),
+        };
+        self.command_line.ui(ui, &subject);
     }
 
     /// The size, as the viewport's chip shows it too (`image_size`), and
