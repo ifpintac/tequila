@@ -1465,12 +1465,15 @@ made to inflate without end, folders and every limit, a drop on the chat
 and one beside it, and what an agent and both API formats are sent, with
 and without sight. In a copy of the application, driven through its
 channel, against the stand-in agent and stand-in services that see, do not
-see, or take three pictures at most.
+see, or take three pictures at most. Pasting was tried on a Mac with the
+real clipboard and real key presses: a copied picture, a screenshot, files
+and a folder were attached, however the keys were let go; copied words and
+spreadsheet cells went in as words.
 
 **Not tried:** a drag by hand from the Finder or Explorer (the drop itself
-was put in through the channel, `docs/SCRIPTING.md`); pasting from the
-real clipboard; Windows, beyond its tests in CI; a presentation written by
-PowerPoint itself.
+was put in through the channel, `docs/SCRIPTING.md`); Windows, beyond its
+tests in CI, pasting there included; a presentation written by PowerPoint
+itself.
 
 **Left:** the pages of a long PDF past the eighth are sent as words only,
 and the assistant cannot ask to see one. Old PowerPoint files (.ppt), and
