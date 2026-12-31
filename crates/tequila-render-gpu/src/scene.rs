@@ -144,6 +144,9 @@ pub const INSTANCE_INSIDE_OUT: u32 = 256;
 pub const MASK_SURFACE: u8 = 1;
 pub const MASK_SHADOW: u8 = 2;
 pub const MASK_FLOOR: u8 = 4;
+/// Such a floor whether or not it casts a shadow itself: for the query that
+/// looks for it alone (`Intersector::floor_along`).
+pub const MASK_PASSED: u8 = 8;
 
 /// A shadow catcher (`tequila_render_core::scene::ShadowCatcher`) as the card
 /// reads it: the floor the environment's ground puts in, or a part made one.
@@ -598,12 +601,13 @@ const TREE_USAGES: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE.union(wgpu::
 
 /// The rays' masks an instance answers.
 fn mask_of(instance: &tequila_render_core::scene::Instance) -> u8 {
-    let shadow = match (instance.casts_shadows, instance.shadow_catcher.as_ref().is_some_and(|c| c.bounce.is_none())) {
+    let floor = instance.shadow_catcher.as_ref().is_some_and(|c| c.bounce.is_none());
+    let shadow = match (instance.casts_shadows, floor) {
         (false, _) => 0,
         (true, false) => MASK_SHADOW,
         (true, true) => MASK_FLOOR,
     };
-    MASK_SURFACE | shadow
+    MASK_SURFACE | shadow | if floor { MASK_PASSED } else { 0 }
 }
 
 impl Placed {

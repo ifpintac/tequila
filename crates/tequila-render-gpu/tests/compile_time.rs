@@ -380,6 +380,10 @@ fn what_driven_transmission_costs_to_compile() {
 /// The renderer for a scene of the parity set, or for the Headphones
 /// sample ("headphones"), with the whole kernel built.
 fn renderer_for(name: &str) -> Option<GpuRenderer> {
+    renderer_with(name, Some(KernelFeatures::ALL))
+}
+
+fn renderer_with(name: &str, kernel: Option<KernelFeatures>) -> Option<GpuRenderer> {
     let gpu = device::for_test(Needs::RayQueries)?;
     // A parity scene with the pictures it reads (its own cache).
     let (document, mut cache) = if name == "headphones" {
@@ -392,7 +396,7 @@ fn renderer_for(name: &str) -> Option<GpuRenderer> {
     let mut environments = tequila_scene::environment::EnvironmentCache::new();
     let environment = environments.environment(&document.environment);
     let (snapshot, _) = snapshot(&document, environment, &mut cache);
-    Some(GpuRenderer::with_kernel(gpu, &snapshot, Some(KernelFeatures::ALL)))
+    Some(GpuRenderer::with_kernel(gpu, &snapshot, kernel))
 }
 
 /// Each joined source in `TEQUILA_KERNEL_FILES` (separated by `;`) as the
@@ -481,6 +485,41 @@ fn what_the_variants_cost_to_compile() {
         let full = compile_time_of(r, KernelFeatures::ALL);
         let variant = compile_time_of(r, r.features);
         eprintln!("{name} built again, unsalted: whole kernel {:.3} s, its variant {:.3} s", full.as_secs_f64(), variant.as_secs_f64());
+    }
+}
+
+/// What a change to the kernel costs each scene's own variant to compile
+/// cold: the joined source `TEQUILA_KERNEL_BEFORE` names (main's, say)
+/// against this one, taking turns, `TEQUILA_ROUNDS` (3) times. `TEQUILA_KERNEL_WRITE` names a file to write this one to instead.
+/// Run by hand: `cargo test --test compile_time -- --ignored --nocapture
+/// what_a_change`; `TEQUILA_SCENES`, a comma list, names the scenes.
+#[test]
+#[ignore]
+fn what_a_change_costs_the_variants() {
+    let names = std::env::var("TEQUILA_SCENES").unwrap_or_else(|_| "grey_product,product_floor,headphones".to_string());
+    let salt = salt();
+    if let Ok(path) = std::env::var("TEQUILA_KERNEL_WRITE") {
+        return std::fs::write(&path, tequila_render_gpu::shader::source("transport")).expect("the kernel is written");
+    }
+    let rounds: u32 = std::env::var("TEQUILA_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let before = std::fs::read_to_string(std::env::var("TEQUILA_KERNEL_BEFORE").expect("TEQUILA_KERNEL_BEFORE names the joined source before")).expect("it reads");
+    for (i, name) in names.split(',').enumerate() {
+        let Some(r) = renderer_with(name.trim(), None) else { return };
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..rounds {
+            for turn in 0..2 {
+                let new = (round + turn) % 2 == 1;
+                let salt = salt.wrapping_add((i as u32 * 2 * rounds + round * 2 + turn) * 7919);
+                let edit = |source: String| if new { source } else { before.clone() };
+                times[usize::from(new)].push(cold_compile_time_edited_of(&r, salt, &edit, r.features).as_secs_f64());
+            }
+        }
+        let median = |t: &mut Vec<f64>| {
+            t.sort_by(f64::total_cmp);
+            t[t.len() / 2]
+        };
+        let [old, new] = &mut times;
+        eprintln!("{name}, its variant cold: {:.2} s before, {:.2} s now ({old:.2?}, {new:.2?})", median(old), median(new));
     }
 }
 

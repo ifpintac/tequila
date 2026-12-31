@@ -992,14 +992,22 @@ fn openpbr_seeing_share(r: f32, up_to: f32, passed_from: f32) -> f32 {
     return 1.0 - t * t * (3.0 - 2.0 * t);
 }
 
+// Whether a lobe is matte - the diffuse substrate, the fuzz, the walk's
+// doorway - and shows nothing of what lies the way it sends a path.
+fn openpbr_matte(slot: u32) -> bool {
+    return slot == LOBE_DIFFUSE || slot == LOBE_SUBSURFACE || slot == LOBE_FUZZ;
+}
+
 // The stack's density for `wi` (openpbr_pdf), and pdf_reflection's: the
 // density the reflections sample_reflection names a roughness for - the
 // coat, the metal, the interface - give it, each weighed by the share
 // openpbr_seeing_share keeps of its roughness (a mirror-smooth lobe has no
-// density and adds none). Both from one density of each lobe.
-fn openpbr_densities(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>, up_to: f32, passed_from: f32) -> vec2<f32> {
+// density and adds none); and pdf_shown's, every lobe's but the matte ones'.
+// All from one density of each lobe.
+fn openpbr_densities(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>, up_to: f32, passed_from: f32) -> vec3<f32> {
     var total = 0.0;
     var seen = 0.0;
+    var shown = 0.0;
     for (var slot = 0u; slot < OPENPBR_LOBES; slot++) {
         let p = b.probabilities[slot];
         if (!openpbr_has(b, slot) || !(p > 0.0)) {
@@ -1007,6 +1015,9 @@ fn openpbr_densities(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>, up_to: f32, passe
         }
         let density = openpbr_lobe_pdf(b, slot, wo, wi);
         total += p * density;
+        if (!openpbr_matte(slot)) {
+            shown += p * density;
+        }
         let roughness = openpbr_reflection_roughness(b, slot);
         if (roughness >= 0.0) {
             let kept = openpbr_seeing_share(roughness, up_to, passed_from);
@@ -1015,7 +1026,7 @@ fn openpbr_densities(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>, up_to: f32, passe
             }
         }
     }
-    return vec2<f32>(total, seen);
+    return vec3<f32>(total, seen, shown);
 }
 
 // OpenPbrBsdf::pdf_reflection (see openpbr_densities).

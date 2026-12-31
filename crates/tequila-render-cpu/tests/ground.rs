@@ -608,9 +608,13 @@ fn a_dark_reflection_stays_in_an_image_with_alpha() {
 /// Claim 3, towards the environment: a catcher that is not a surface hides
 /// nothing. What a product sees below the horizon is the environment's own
 /// ground (§1.5's Flatten Ground projects exactly that onto the floor), so a
-/// metal sphere above a catcher looks as it does with no floor at all. The
-/// catcher used to end every path that reached it by a bounce, which made it
-/// a black floor to reflections: a chrome part's lower half rendered black.
+/// metal sphere above a catcher looks as it does with no floor at all, but
+/// for its shadow there. The catcher used to end every path that reached it
+/// by a bounce, which made it a black floor to reflections: a chrome part's
+/// lower half rendered black.
+///
+/// The shadow used to be missing at this roughness, and this test asked for
+/// that. How dark it is to be is `satin_floor.rs`' to say.
 #[test]
 fn a_catcher_hides_nothing_below_the_horizon() {
     let sphere = || Arc::new(tequila_scene::demo::uv_sphere(0.8, 64, 32));
@@ -621,12 +625,12 @@ fn a_catcher_hides_nothing_below_the_horizon() {
         ..MaterialType::Metal.defaults()
     };
     let lifted = Transform::from_matrix(tequila_core::math::Mat4::translation(vec3(0.0, 1.0, 0.0))).unwrap();
-    let render_sphere = |with_catcher: bool| {
+    let render_sphere = |catcher: Option<ShadowCatcher>| {
         let mut meshes = vec![sphere()];
         let mut instances = vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0)).with_transform(lifted)];
-        if with_catcher {
+        if let Some(catcher) = catcher {
             meshes.push(Arc::new(ground(8.0)));
-            instances.push(Instance::new(InstanceId(1), MeshId(1), MaterialId(0)).with_shadow_catcher(ShadowCatcher::default()));
+            instances.push(Instance::new(InstanceId(1), MeshId(1), MaterialId(0)).with_shadow_catcher(catcher));
         }
         let scene = SceneSnapshot::new(meshes, instances, vec![metal.clone()], Arc::new(Environment::uniform(Spectrum::ONE)));
         let device = Device::shared().expect("an Embree device");
@@ -640,7 +644,11 @@ fn a_catcher_hides_nothing_below_the_horizon() {
         render_pass(&intersector, &mut framebuffer, &context, &ProgressiveSchedule::default(), 128);
         framebuffer
     };
-    let (with, without) = (render_sphere(true), render_sphere(false));
+    let (shadowed, with, without) = (
+        render_sphere(Some(ShadowCatcher::default())),
+        render_sphere(Some(ShadowCatcher { shadows: false, ..ShadowCatcher::default() })),
+        render_sphere(None),
+    );
     // The sphere's lower half, which faces the floor.
     let lower = |image: &Framebuffer| -> f32 {
         let (mut total, mut n) = (0.0, 0.0);
@@ -652,15 +660,17 @@ fn a_catcher_hides_nothing_below_the_horizon() {
         }
         total / n
     };
-    let (a, b) = (lower(&with), lower(&without));
+    let (a, b, dark) = (lower(&with), lower(&without), lower(&shadowed));
+    println!("the sphere's lower half: {a} above a catcher, {b} with no floor, {dark} over its own shadow");
     assert!(b > 0.5, "the control is not lit: {b}");
-    assert!((a - b).abs() < 0.04 * b, "the sphere's lower half reads {a} above a catcher and {b} with no floor");
+    assert!((a - b).abs() < 0.01 * b, "the sphere's lower half reads {a} above a catcher and {b} with no floor");
+    assert!(dark < 0.95 * b && dark > 0.5 * b, "over its own shadow it reads {dark}, and {b} with no floor");
 }
 
 /// A shadow on the floor shows through glass as the camera sees it: all of
 /// it through clear glass and through glass a hair rougher, as amber bottle
-/// glass is, and not through frosted glass, whose paths shade the floor as
-/// any other surface's do. The hair used to hide the whole shadow.
+/// glass is, and blurred through frosted glass, which mixes it with the lit
+/// floor round it. The hair used to hide the whole shadow.
 #[test]
 fn a_shadow_shows_through_glass_a_little_rough() {
     // A plate a little above the floor, lit from the left, so that its shadow

@@ -80,6 +80,7 @@ const INSTANCE_INSIDE_OUT: u32 = 256u;
 const MASK_SURFACE: u32 = 1u;
 const MASK_SHADOW: u32 = 2u;
 const MASK_FLOOR: u32 = 4u;
+const MASK_PASSED: u32 = 8u;
 // GpuCatcher's fade.
 const FADE_NONE: u32 = 0u;
 const FADE_BY_HEIGHT: u32 = 1u;

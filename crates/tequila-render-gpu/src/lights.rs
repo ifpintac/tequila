@@ -398,6 +398,8 @@ pub struct LampScene {
     met_specular_only: bool,
     met_specular_or_camera: bool,
     shadowless_parts: bool,
+    /// One of them is no shadow-catching floor.
+    shadowless_beside_floors: bool,
     met_past_parts: bool,
     /// The sky is infinitely far away (no dome of a size).
     infinite_dome: bool,
@@ -413,6 +415,7 @@ impl LampScene {
             met_specular_only: lights.iter().filter(met).any(|l| l.visibility.specular && !l.visibility.diffuse),
             met_specular_or_camera: lights.iter().filter(met).any(|l| l.visibility.specular || l.visibility.camera),
             shadowless_parts: scene.has_shadowless_parts(),
+            shadowless_beside_floors: scene.has_shadowless_parts_beside_floors(),
             met_past_parts: lights.iter().filter(met).any(|l| !l.visibility.shadow || !l.shadow_links.is_all()),
             infinite_dome: scene.environment.dome().is_infinite(),
         }
@@ -425,7 +428,8 @@ impl LampScene {
         let for_reflections = meets_lamps && self.met_specular_only;
         let in_mirrors = config.direct_lighting && self.met_specular_or_camera;
         let passes_parts = config.shadows && (self.shadowless_parts || self.met_past_parts);
-        let sky_past_floors = tequila_render_core::integrator::sky_past_floors_of(config, passes_parts, self.panes, self.infinite_dome);
+        let sky_passes_parts = config.shadows && (self.shadowless_beside_floors || self.met_past_parts);
+        let sky_past_floors = tequila_render_core::integrator::sky_past_floors_of(config, sky_passes_parts, self.panes, self.infinite_dome);
         let mut flags = 0;
         for (on, flag) in [
             (meets_glass || meets_lamps, LAMPS_SEEN),

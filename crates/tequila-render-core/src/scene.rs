@@ -558,6 +558,8 @@ pub struct SceneSnapshot {
     bending: BendingCache,
     /// Whether a part casts no shadow ([`SceneSnapshot::has_shadowless_parts`]).
     shadowless: ShadowlessCache,
+    /// Whether a floor catches shadows ([`SceneSnapshot::has_floors`]).
+    floors: ShadowlessCache,
     /// Which parts are pieces of one solid ([`SceneSnapshot::solid`]).
     solids: SolidCache,
     /// What the instances and materials are in the document
@@ -1105,6 +1107,7 @@ impl SceneSnapshot {
             inside_out: InsideOutCache::default(),
             bending: BendingCache::default(),
             shadowless: ShadowlessCache::default(),
+            floors: ShadowlessCache::default(),
             solids: SolidCache::default(),
             origins: None,
             materials,
@@ -1252,6 +1255,15 @@ impl SceneSnapshot {
         *self.shadowless.0.get_or_init(|| self.instances.iter().any(|i| !i.casts_shadows && !i.light_proxy))
     }
 
+    /// Whether one of them is something other than a floor the bounces pass
+    /// ([`Self::floor_passes`]). The sky's light samples pass such a floor
+    /// whether it casts a shadow or not, and so do its bounces, so it takes
+    /// nothing from `integrator::sky_past_floors`.
+    pub fn has_shadowless_parts_beside_floors(&self) -> bool {
+        self.has_shadowless_parts()
+            && self.instances.iter().enumerate().any(|(i, part)| !part.casts_shadows && !part.light_proxy && !self.floor_passes(InstanceId(i as u32)))
+    }
+
     /// Whether a surface of this instance stops a shadow ray. One with its
     /// shadow switched off — a light's visible stand-in, say — is passed by
     /// every query that asks what is in the way, however it asks.
@@ -1272,6 +1284,12 @@ impl SceneSnapshot {
         self.instances
             .get(instance.0 as usize)
             .is_some_and(|i| i.shadow_catcher.as_ref().is_some_and(|c| c.bounce.is_none()))
+    }
+
+    /// Whether there is a floor, or a part, the bounces pass
+    /// ([`Self::floor_passes`]).
+    pub fn has_floors(&self) -> bool {
+        *self.floors.0.get_or_init(|| self.instances.iter().any(|i| i.shadow_catcher.as_ref().is_some_and(|c| c.bounce.is_none())))
     }
 
     /// The height of the floor that catches shadows, not of a part made to.

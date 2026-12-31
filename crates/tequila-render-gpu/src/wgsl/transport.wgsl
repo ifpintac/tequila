@@ -1454,6 +1454,9 @@ struct Walk {
     // WALK_FIRST: whether `stopped` is to say that a label's ink lies over
     // the clear glass it meets.
     asks: bool,
+    // WALK_FIRST: among those floors alone (Intersector::floor_along), which
+    // no cutter cuts.
+    floors: bool,
 };
 
 // What a walk found: the light it lets through (a shadow ray's, the light
@@ -1473,7 +1476,7 @@ struct WalkEnd {
 };
 
 fn walk_new(mode: u32, origin: vec3<f32>, direction: vec3<f32>, reach: f32) -> Walk {
-    return Walk(mode, origin, direction, reach, GLASS_SOLID, NO_LIGHT, false, NO_SOLID, vec3<f32>(0.0), false, 0.0, false, false);
+    return Walk(mode, origin, direction, reach, GLASS_SOLID, NO_LIGHT, false, NO_SOLID, vec3<f32>(0.0), false, 0.0, false, false, false);
 }
 
 // A shadow ray's walk (WALK_SHADOW) along `ray`.
@@ -1533,9 +1536,12 @@ fn walk_ray(w: Walk) -> WalkEnd {
     // Where there are cutters (cutaway.rs), every query is for the closest
     // surface, the cutters' to judge - a solid shadow ray's too
     // (cutaway::occluded).
-    let cutting = FEATURE_CUTAWAYS && frame.cutters != 0u;
+    let cutting = FEATURE_CUTAWAYS && frame.cutters != 0u && !(FEATURE_FLOOR && w.floors);
     let flags = select(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, solid && !cutting);
-    let mask = select(MASK_SURFACE, select(MASK_SHADOW | MASK_FLOOR, MASK_SHADOW, FEATURE_FLOOR && w.past_floors), solid);
+    var mask = select(MASK_SURFACE, select(MASK_SHADOW | MASK_FLOOR, MASK_SHADOW, FEATURE_FLOOR && w.past_floors), solid);
+    if (FEATURE_FLOOR && w.floors) {
+        mask = MASK_PASSED;
+    }
     let sigma = w.sigma;
     let majorant = max(max(sigma.x, sigma.y), sigma.z);
     var origin = w.origin;
@@ -2866,27 +2872,6 @@ fn facing(raw: Surface, direction: vec3<f32>) -> Surface {
     return surf;
 }
 
-// catcher_view_through: the chance a path reflected off `m` still sees a
-// shadow catcher as the camera would - always off a mirror, fading out by a
-// roughness of 0.15. The material's own roughness, not the floored one.
-const CATCHER_SMOOTH: f32 = 0.0316;
-const CATCHER_BLURRED: f32 = 0.15;
-
-fn catcher_view_through(m: GpuMaterial) -> f32 {
-    var roughness = m.specular_roughness;
-    if (m.coat_weight > 0.0) {
-        roughness = min(roughness, m.coat_roughness);
-    }
-    return catcher_view_past(roughness);
-}
-
-// catcher_view_past: the same of a lobe of `roughness`, and through glass
-// that rough.
-fn catcher_view_past(roughness: f32) -> f32 {
-    let t = clamp((roughness - CATCHER_SMOOTH) / (CATCHER_BLURRED - CATCHER_SMOOTH), 0.0, 1.0);
-    return 1.0 - t * t * (3.0 - 2.0 * t);
-}
-
 // integrator.rs's seeing_share: up to this roughness a reflection's bounce
 // sees - meets the lamps it is turned to - and from this one on it does not.
 const SEEN_UP_TO: f32 = 0.5;
@@ -2981,7 +2966,18 @@ struct LightSampleAt {
     // sky's light through it is then what is seen past glass.
     sees_past: bool,
     view: vec3<f32>,
+    // Whether its bounces see a shadow-catching floor with the shadow on it
+    // (Floored): none of them, its reflections, or those and the ways
+    // through it (FLOORED_*); its bounce, and the open stream where the sky
+    // was drawn, which the look at the floor goes on from.
+    floored: u32,
+    bounce: u32,
+    fallback: Pcg32,
 };
+
+const FLOORED_NONE: u32 = 0u;
+const FLOORED_SHOWN: u32 = 1u;
+const FLOORED_THROUGH: u32 = 2u;
 
 // What a collision in a medium leaves for its light sample, of the above:
 // kept over the turns to the one place it is taken, where the whole of a
@@ -3036,6 +3032,17 @@ fn clear_of(face: vec3<f32>, direction: vec3<f32>) -> vec3<f32> {
     let along = direction + face * (0.01 - up);
     return along * (1.0 / sqrt(dot(along, along)));
 }
+
+// The walks of a light sample of the sky that a floor may darken, in order:
+// its shadow ray, the floor along it, what is over the floor, then for its
+// reflection how near the product is and what it meets first.
+const LEAVES_SHADOW_RAY: u32 = 0u;
+const LEAVES_FLOOR: u32 = 1u;
+const LEAVES_COVERAGE: u32 = 2u;
+const LEAVES_MIRROR: u32 = 3u;
+const LEAVES_NEARNESS: u32 = 4u;
+const LEAVES_FIRST: u32 = 5u;
+const LEAVES_MET: u32 = 6u;
 
 fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
     let bsdf = here.bsdf;
@@ -3226,12 +3233,132 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
             // MASK_FLOOR, and either mask is the same).
             var walk = shadow_walk_of(frame.shadow_glass, ray, medium, instance, here.sigma, blockers);
             walk.past_floors = FEATURE_FLOOR && sky && !medium && (frame.lamp_flags & LAMPS_SKY_PAST_FLOORS) != 0u;
-            let v = walk_ray(walk);
-            if (!medium && all(v.through == vec3<f32>(0.0))) {
+            // Then, of the sky, what a floor it went by leaves of it
+            // (floor_leaves): for the share of the bounces that way that see
+            // the floor as the camera would, less its shadow and what its
+            // reflection hides. Each of its walks another turn here, by a
+            // sampler of its own.
+            var left = 1.0;
+            var step = LEAVES_SHADOW_RAY;
+            var own: Sampler;
+            var c: GpuCatcher;
+            var place: Surface;
+            var normal = vec3<f32>(0.0);
+            var mirrored: MirrorRay;
+            var near = 1.0;
+            loop {
+                let v = walk_ray(walk);
+                if (step == LEAVES_SHADOW_RAY) {
+                    visibility = v.through;
+                    bent = v.bent;
+                    var share = 0.0;
+                    if (FEATURE_FLOOR && walk.past_floors && here.floored != FLOORED_NONE && any(visibility != vec3<f32>(0.0))) {
+                        if (wi.z < 0.0) {
+                            share = select(0.0, 1.0, here.floored == FLOORED_THROUGH);
+                        } else if (densities.x > 0.0) {
+                            share = min(densities.z / densities.x, 1.0);
+                        }
+                    }
+                    if (!(share > 0.0)) {
+                        break;
+                    }
+                    left = share;
+                    walk = walk_new(WALK_FIRST, walk.origin, walk.direction, walk.reach);
+                    walk.floors = true;
+                    step = LEAVES_FLOOR;
+                    continue;
+                }
+                if (!FEATURE_FLOOR) {
+                    break;
+                }
+                if (step == LEAVES_FLOOR) {
+                    let share = left;
+                    left = 1.0;
+                    if (v.hit.kind == RAY_QUERY_INTERSECTION_NONE) {
+                        break;
+                    }
+                    let floor = scene_instances[v.hit.instance_custom_data];
+                    if (floor.catcher == NO_CATCHER) {
+                        break;
+                    }
+                    own = *s;
+                    own.fallback = here.fallback;
+                    sampler_begin_bounce(&own, here.bounce + 1u);
+                    if (share < 1.0 && sampler_russian_roulette(&own) >= share) {
+                        break;
+                    }
+                    c = scene_catchers[floor.catcher];
+                    place = hit_place(v.hit);
+                    normal = select(-place.geometric, place.geometric, dot(place.geometric, -draw.direction) > 0.0);
+                    step = LEAVES_MIRROR;
+                    if (c.shadows != 0u) {
+                        if (c.occlusion_only != 0u) {
+                            walk = occlusion_walk(place.position, place.magnitude, normal, c.occlusion_radius, &own);
+                            step = LEAVES_COVERAGE;
+                            continue;
+                        }
+                        let shadow = shadow_at(place.position, place.magnitude, normal, here.bounce + 1u, &own, floor.instance, true, false);
+                        if (shadow.walks) {
+                            walk = shadow.walk;
+                            step = LEAVES_COVERAGE;
+                            continue;
+                        }
+                        sampler_begin_bounce(&own, here.bounce + 1u);
+                    }
+                } else if (step == LEAVES_COVERAGE) {
+                    if (c.occlusion_only != 0u) {
+                        left = 1.0 - blocked_of(v);
+                    } else {
+                        left = 1.0 - shadow_at_of(v);
+                        sampler_begin_bounce(&own, here.bounce + 1u);
+                    }
+                    step = LEAVES_MIRROR;
+                }
+                if (step == LEAVES_MIRROR) {
+                    if (c.reflections <= 0.0 || left <= 0.0) {
+                        break;
+                    }
+                    mirrored = mirror_ray(c, normal, draw.direction, &own);
+                    if (!mirrored.ok) {
+                        break;
+                    }
+                    step = LEAVES_FIRST;
+                    if (c.fade == FADE_BY_DISTANCE) {
+                        if (FEATURE_PASSES_PARTS && (frame.lamp_flags & LAMPS_SHADOWLESS) != 0u) {
+                            walk = nearness_walk(place.position, place.magnitude, normal, c.reflection_fade, &own);
+                        } else {
+                            walk = occlusion_walk(place.position, place.magnitude, normal, c.reflection_fade, &own);
+                        }
+                        step = LEAVES_NEARNESS;
+                        continue;
+                    }
+                } else if (step == LEAVES_NEARNESS) {
+                    if (FEATURE_PASSES_PARTS && (frame.lamp_flags & LAMPS_SHADOWLESS) != 0u) {
+                        near = v.through.x;
+                    } else {
+                        near = blocked_of(v);
+                    }
+                    if (near <= 0.0) {
+                        break;
+                    }
+                    step = LEAVES_FIRST;
+                } else if (step == LEAVES_MET) {
+                    let first = v.hit;
+                    if (first.kind != RAY_QUERY_INTERSECTION_NONE) {
+                        left *= 1.0 - max(mirror_share(c, near, mirrored.rise, dot(-draw.direction, normal), first.t), 0.0);
+                    }
+                    break;
+                }
+                // Left at LEAVES_FIRST: what its reflection meets.
+                walk = walk_new(WALK_FIRST, offset_at(place.position, normal, place.magnitude), mirrored.direction, 3.0e38);
+                step = LEAVES_MET;
+            }
+            if (FEATURE_FLOOR) {
+                visibility = visibility * left;
+            }
+            if (!medium && all(visibility == vec3<f32>(0.0))) {
                 continue;
             }
-            visibility = v.through;
-            bent = v.bent;
         }
         if (medium) {
             var lit: vec3<f32>;
@@ -4140,9 +4267,13 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         // lamp's where it lights this part, the glowing part's.
         var lit = surf;
         lit.shading = side;
-        *light = LightSampleAt(true, false, bsdf, f, wo, lit, inst.instance, transmissive, (*st).sky_facing, (*st).throughput, light_ceiling((*st).specular_chain, bounce, (*st).roulette), vec3<f32>(0.0), 0.0, (*st).tp4, (*st).alone, disperses, vec2<f32>(0.0), LampChoice(false, 0u, 0.0), vec2<f32>(0.0), 0.0, vec2<f32>(0.0), (*st).clear && glassy, (*st).view);
+        *light = LightSampleAt(true, false, bsdf, f, wo, lit, inst.instance, transmissive, (*st).sky_facing, (*st).throughput, light_ceiling((*st).specular_chain, bounce, (*st).roulette), vec3<f32>(0.0), 0.0, (*st).tp4, (*st).alone, disperses, vec2<f32>(0.0), LampChoice(false, 0u, 0.0), vec2<f32>(0.0), 0.0, vec2<f32>(0.0), (*st).clear && glassy, (*st).view, FLOORED_NONE, bounce, (*s).fallback);
         if (frame.env_intensity > 0.0) {
             (*light).u_sky = sampler_light_sample(s);
+        }
+        if (FEATURE_FLOOR && (*st).catcher_view) {
+            (*light).floored = select(FLOORED_SHOWN, FLOORED_THROUGH, glassy);
+            (*light).fallback = (*s).fallback;
         }
         if (FEATURE_LAMPS && frame.light_count > 0u) {
             let choice = lamps_select_at(frame.light_count, frame.light_hierarchy != 0u, surf.position, side, transmissive, sampler_light_select(s));
@@ -4401,19 +4532,12 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     } else {
         (*st).ray = select(RAY_GLOSSY, RAY_DIFFUSE, chosen.slot == LOBE_DIFFUSE);
     }
-    (*st).met_matte = (*st).met_matte || chosen.slot == LOBE_DIFFUSE || chosen.slot == LOBE_SUBSURFACE || chosen.slot == LOBE_FUZZ;
-    // ic:2510-2511: through a mirror the catcher is still seen as the camera
-    // sees it; off a reflection that is not one, by a draw of the open
-    // stream against how near a mirror it is; and through glass that is not
-    // clear, the same, with no draw through glass too rough for it.
-    if ((*st).catcher_view && !sample.is_delta) {
-        if (!sample.is_transmission) {
-            (*st).catcher_view = sampler_next_unstructured(s) < catcher_view_through(material);
-        } else {
-            let seen_past = select(0.0, catcher_view_past(material.specular_roughness), glassy);
-            (*st).catcher_view = seen_past > 0.0 && sampler_next_unstructured(s) < seen_past;
-        }
-    }
+    let matte = openpbr_matte(chosen.slot);
+    (*st).met_matte = (*st).met_matte || matte;
+    // Off a reflection and through glass, however blurred, a catcher is
+    // still seen as the camera sees it, its shadow on it; past a matte
+    // bounce it is not.
+    (*st).catcher_view = (*st).catcher_view && (sample.is_delta || select(!matte, glassy, sample.is_transmission));
 //#aov     // The event the path just made (ic:2606), by what the sample did.
 //#aov     let scattered = select(select(2u, 0u, chosen.slot == LOBE_DIFFUSE || chosen.slot == LOBE_SUBSURFACE), 1u, sample.is_delta);
 //#aov     pass_scatter(select(0u, 3u, sample.is_transmission) + scattered);
@@ -4760,6 +4884,9 @@ struct FloorSeen {
     aov_albedo: vec3<f32>,
     aov_normal: vec3<f32>,
     shading: vec3<f32>,
+    // What the floor's light is held to, as the sky's beside it is; nought,
+    // nothing, at the camera's own hit.
+    ceiling: f32,
 };
 
 // floor_reflection after its path (ic:3034-3054): nothing (below nought)
@@ -4767,13 +4894,19 @@ struct FloorSeen {
 // strength, by nearness, fading by the height of what it met first,
 // weakened by Fresnel.
 fn reflected_share(floor: FloorSeen, escaped: bool, depth: f32) -> f32 {
-    let c = scene_catchers[floor.catcher];
     if (escaped) {
         return -1.0;
     }
-    var share = clamp(c.reflections, 0.0, 1.0) * floor.near;
+    return mirror_share(scene_catchers[floor.catcher], floor.near, floor.rise, dot(-floor.view, floor.normal), depth);
+}
+
+// floor_mirror_share: how much of what a floor shows is its reflection, seen
+// at `cosine` to it, which rises by `rise` and met something `depth` along;
+// below nought where that has faded out.
+fn mirror_share(c: GpuCatcher, near: f32, rise: f32, cosine: f32, depth: f32) -> f32 {
+    var share = clamp(c.reflections, 0.0, 1.0) * near;
     if (c.fade == FADE_BY_HEIGHT) {
-        let height = depth * floor.rise;
+        let height = depth * rise;
         let t = clamp(height / max(c.reflection_fade, 1e-6), 0.0, 1.0);
         share *= 1.0 - t * t * (3.0 - 2.0 * t);
         if (share <= 0.0) {
@@ -4781,8 +4914,7 @@ fn reflected_share(floor: FloorSeen, escaped: bool, depth: f32) -> f32 {
         }
     }
     if (c.reflection_fresnel != 0u) {
-        let cosine = clamp(abs(dot(-floor.view, floor.normal)), 0.0, 1.0);
-        let m = 1.0 - cosine;
+        let m = 1.0 - clamp(abs(cosine), 0.0, 1.0);
         share *= 0.04 + 0.96 * (m * m * m * m * m);
     }
     return share;
@@ -5646,7 +5778,11 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 let raw = seg_raw;
                 let inst = scene_instances[seg_hit.instance_custom_data];
                 let c = scene_catchers[inst.catcher];
-                if (st.catcher_view && !(st.met_matte && frame.ground_illumination != 0u)) {
+                // (But a floor that glows for the product does so in its
+                // reflections, mirrors too: floor_met, below. Reflected: any
+                // bounce of the path that was no way through.)
+                let glows = c.bounce.w != 0.0 && (st.reflected || st.transmission_bounces != st.bounce);
+                if (st.catcher_view && !(st.met_matte && frame.ground_illumination != 0u) && !glows) {
                     // Seen as the camera would see it (ic:1396-1471): what it
                     // stands in front of, by the rule an escaping path follows,
                     // with its shadow and its reflection on it; and nothing
@@ -5694,8 +5830,21 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     }
                     if (at_step == 2u) {
                         share = clamp(share, 0.0, 1.0);
-                        let caught = Caught(lerp3(floor.behind, c.shadow_color.xyz, share), share);
-                        floor = FloorSeen(st.radiance, st.throughput, st.rad4, st.tp4, st.alone, st.bounce, floor.behind, caught, inst.catcher, normal, view, 0.0, 1.0, !st.reflected, st.aov_set, st.aov_albedo, st.aov_normal, raw.shading);
+                        // What is this path's of the sky behind the floor, as
+                        // where it escapes: all of it, unless the light sample
+                        // where the path last scattered sees past the floor
+                        // too, and found its share there, less the same shadow
+                        // (direct_light's floor_leaves).
+                        var part = 1.0;
+                        if (!st.specular_chain && (frame.lamp_flags & LAMPS_UNSAMPLED) == 0u && (frame.lamp_flags & LAMPS_SKY_PAST_FLOORS) != 0u && c.bounce.w == 0.0) {
+                            part = mis_power(st.prev_pdf, env_pdf_sky(view, st.sky_facing));
+                        }
+                        var held = 0.0;
+                        if (st.bounce > 0u) {
+                            held = light_ceiling(st.specular_chain, st.bounce - 1u, st.roulette);
+                        }
+                        let caught = Caught(lerp3(floor.behind * part, c.shadow_color.xyz, share), share);
+                        floor = FloorSeen(st.radiance, st.throughput, st.rad4, st.tp4, st.alone, st.bounce, floor.behind, caught, inst.catcher, normal, view, 0.0, 1.0, !st.reflected, st.aov_set, st.aov_albedo, st.aov_normal, raw.shading, held);
                         on_floor = true;
                         at_step = 8u;
                         // What the product sends onto the floor (#171,
@@ -6312,6 +6461,11 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             st.reflected = floor_reflected;
             st.in_floor = false;
             st.catcher_view = true;
+            // Met past nothing matte, and one that glows for the product in
+            // no reflection: else it would not have been seen so.
+            st.bounce = floor.bounce;
+            st.transmission_bounces = floor.bounce;
+            st.met_matte = false;
             st.alone = floor_alone_at;
             st.wavelength = floor_wavelength_at;
             continue;
@@ -6363,15 +6517,17 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 for (var k = 0u; k < (select(1u, 2u, backdrop) | cy_zero); k++) {
                     let c4 = spectral_of(select(caught.radiance, floor.behind, k == 1u), true);
                     if (k == 0u) {
-                        result = spectral_rgb(floor.rad4 + cy_exact4(floor.tp4 * c4));
-//#aov                         pass_floor(spectral_rgb(floor.tp4 * c4));
+                        let shown = clamp_light4(cy_exact4(floor.tp4 * c4), floor.ceiling);
+                        result = spectral_rgb(floor.rad4 + shown);
+//#aov                         pass_floor(spectral_rgb(shown));
                     } else {
                         background = spectral_rgb(floor.tp4 * c4 * (1.0 - caught.coverage));
                     }
                 }
             } else {
-                result = floor.radiance + floor.throughput * caught.radiance;
-//#aov                 pass_floor(floor.throughput * caught.radiance);
+                let shown = clamp_light(floor.throughput * caught.radiance, floor.ceiling);
+                result = floor.radiance + shown;
+//#aov                 pass_floor(shown);
             }
             if (floor.bounce == 0u && floor.camera) {
                 if (!(FEATURE_SPECTRAL && spectral_on)) {

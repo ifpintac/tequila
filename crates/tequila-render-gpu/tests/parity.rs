@@ -12,6 +12,7 @@
 
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_core::scheduler::ProgressiveSchedule;
+use tequila_render_core::settings::IntegratorConfig;
 use tequila_render_cpu::{render_pass, Device, EmbreeIntersector, RenderContext};
 use tequila_render_gpu::device::{self, Needs};
 use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, Whole};
@@ -278,8 +279,8 @@ fn rough_glass_on_the_floor_is_the_processors_picture() {
 }
 
 /// Glass a little rougher than clear on the floor, as amber bottle glass is:
-/// the floor through it, shadow and all, by the share of paths that see it
-/// as the camera does.
+/// the floor through it, shadow and all, by its light samples and by the
+/// paths that go on through it.
 #[test]
 fn glass_a_little_rough_on_the_floor_is_the_processors_picture() {
     use tequila_materials::material_type::MaterialType;
@@ -300,6 +301,105 @@ fn glass_a_little_rough_on_the_floor_is_the_processors_picture() {
     assert_eq!(blocks, 1, "the glass block is another");
     let camera = scene.camera(&document);
     same_shot(Shot { name: "slightly_rough_glass_floor".into(), document, camera, width: scene.width, height: scene.height, samples: scene.samples, seed: scene.seed, cache: scene.cache() });
+}
+
+/// Metal from polished to rough, gloss, frosted glass and felt on a floor
+/// that `ground` sets: what each sees of its shadow and its reflection, by a
+/// bounce and by the light sample past it, or of its glow
+/// (`integrator::floor_leaves`; `tequila-render-cpu`'s `satin_floor.rs` holds
+/// the processor's to a real floor).
+fn looks_over_a_floor(name: &str, lighting: IntegratorConfig, ground: &[tequila_scene::command::EnvironmentParameter]) {
+    looks_over(name, lighting, ground, |_| {});
+}
+
+/// [`looks_over_a_floor`], the document changed once more at the end.
+fn looks_over(name: &str, lighting: IntegratorConfig, ground: &[tequila_scene::command::EnvironmentParameter], change: impl FnOnce(&mut tequila_scene::SceneDocument)) {
+    use tequila_core::spectrum::Spectrum;
+    use tequila_materials::{fresnel::metals::ALUMINIUM, material_type::MaterialType, openpbr::Material};
+    use tequila_scene::command::{Command, CommandBus, EnvParam, EnvironmentParameter};
+    let scene = parity::scene("looks_over_a_lit_floor").expect("the parity set has it");
+    let mut document = scene.document();
+    // The set's row of balls, in other materials: no clear glass, past which
+    // the sky's light sample does not look for the floor.
+    let looks = [
+        Material::metal(ALUMINIUM, 0.0),
+        Material::metal(ALUMINIUM, 0.08),
+        Material::metal(ALUMINIUM, 0.2),
+        Material::metal(ALUMINIUM, 0.45),
+        Material { specular_roughness: 0.25, ..MaterialType::GlassSolid.defaults() },
+        Material { coat_weight: 1.0, coat_roughness: 0.05, ..Material::plastic(Spectrum { r: 0.05, g: 0.05, b: 0.06 }, 0.3) },
+    ];
+    for (ball, look) in ["Satin", "Frosted", "Clear", "Felt", "Wax", "Milk"].into_iter().zip(looks) {
+        let key = document.tree.iter().find(|n| n.name == ball).and_then(|n| n.material).expect("the row of balls has it");
+        let mut definition = document.materials.get(key).expect("its own key").clone();
+        *definition.graph.material_mut() = look;
+        document.materials.insert_with_key(key, definition);
+    }
+    let mut bus = CommandBus::new();
+    let on = [EnvironmentParameter::flag(EnvParam::GroundEnabled, true), EnvironmentParameter::flag(EnvParam::GroundShadows, true)];
+    for parameter in on.into_iter().chain(ground.iter().cloned()) {
+        bus.apply(&mut document, Command::SetEnvironmentParameter { parameter }).expect("the ground is set");
+    }
+    bus.apply(&mut document, Command::SetLightingConfig { config: Box::new(lighting) }).expect("the lighting is set");
+    let camera = scene.camera(&document);
+    change(&mut document);
+    same_shot(Shot { name: name.into(), document, camera, width: scene.width, height: scene.height, samples: scene.samples, seed: scene.seed, cache: scene.cache() });
+}
+
+#[test]
+fn satin_metal_on_the_floor_is_the_processors_picture() {
+    looks_over_a_floor("satin_floor", IntegratorConfig::product(), &[]);
+}
+
+#[test]
+fn satin_metal_on_a_glossy_floor_is_the_processors_picture() {
+    use tequila_scene::command::{EnvParam, EnvironmentParameter};
+    looks_over_a_floor("satin_floor_glossy", IntegratorConfig::product(), &[
+        EnvironmentParameter::scalar(EnvParam::GroundReflections, 0.8),
+        EnvironmentParameter::scalar(EnvParam::GroundReflectionBlur, 0.1),
+        EnvironmentParameter::scalar(EnvParam::GroundReflectionFadeDistance, 0.15),
+    ]);
+}
+
+#[test]
+fn satin_metal_on_a_studio_floor_is_the_processors_picture() {
+    use tequila_scene::command::{EnvParam, EnvironmentParameter};
+    looks_over_a_floor("satin_floor_studio", IntegratorConfig::product(), &[
+        EnvironmentParameter::flag(EnvParam::GroundOcclusion, true),
+        EnvironmentParameter::scalar(EnvParam::GroundReflections, 0.5),
+        EnvironmentParameter::scalar(EnvParam::GroundReflectionFadeDistance, 0.08),
+        EnvironmentParameter::new(EnvParam::GroundReflectionFadeBy, tequila_scene::command::EnvValue::Choice("distance")),
+    ]);
+}
+
+/// A part made to catch the shadows in the ground's place, which casts none
+/// itself: the light samples pass it as any part that casts none, and find
+/// the shadow on it.
+#[test]
+fn satin_metal_on_a_part_that_catches_shadows_is_the_processors_picture() {
+    use tequila_core::math::{vec3, Transform};
+    use tequila_scene::command::{EnvParam, EnvironmentParameter};
+    use tequila_scene::tree::{MeshKey, NodeKind, Rays};
+    looks_over("satin_floor_part", IntegratorConfig::product(), &[EnvironmentParameter::flag(EnvParam::GroundEnabled, false)], |document| {
+        let key = MeshKey(document.geometry.next_key());
+        let corners = vec![vec3(-1.5, 0.0, -1.5), vec3(1.5, 0.0, -1.5), vec3(1.5, 0.0, 1.5), vec3(-1.5, 0.0, 1.5)];
+        document.geometry.insert_with_key(key, tequila_scene::Mesh::new(corners, vec![0, 2, 1, 0, 3, 2]));
+        let roots = document.tree.roots().to_vec();
+        let mut nodes: Vec<_> = document.tree.iter().cloned().collect();
+        let table = nodes.iter_mut().find(|n| n.name == "Milk").expect("the row of balls has it");
+        (table.kind, table.transform) = (NodeKind::Part { mesh: key }, Transform::IDENTITY);
+        table.rays = Rays { catcher: true, shadow: false, ..Rays::default() };
+        document.tree.restore(nodes, roots).expect("the table is in the tree");
+    });
+}
+
+/// A floor that is lit as well, and reflects: its reflection is taken up again
+/// once the light the product throws on it is traced, whatever that path met.
+#[test]
+fn satin_metal_on_a_lit_glossy_floor_is_the_processors_picture() {
+    use tequila_scene::command::{EnvParam, EnvironmentParameter};
+    let lit = IntegratorConfig { ground_illumination: true, ..IntegratorConfig::product() };
+    looks_over_a_floor("satin_floor_lit", lit, &[EnvironmentParameter::scalar(EnvParam::GroundReflections, 0.8)]);
 }
 
 /// Thin panes, clear and frosted, in front of the product and its lamps.

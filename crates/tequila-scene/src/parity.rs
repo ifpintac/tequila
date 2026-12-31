@@ -104,8 +104,9 @@ pub const SET: &[ParityScene] = &[ParityScene {
     covers: "R3 tier A, the floor: product_materials standing on the environment's ground, a shadow catcher with \
              the Headphones' settings - shadows in black, reflections at 0.35, 3 m across - its shadow drawn from \
              the sky's light onto a floor facing up, its mirror reflection a path of its own (three bounces, the \
-             same sampler), the backdrop behind it and the coverage it takes, the catcher's view through mirrors \
-             and near mirrors (a draw of the open stream), and a floor a bounce meets passed straight through",
+             same sampler), the backdrop behind it and the coverage it takes, the catcher's view through every \
+             reflection, by its bounces and by the sky's light samples, and a floor a matte bounce meets passed \
+             straight through",
     width: 320,
     height: 180,
     samples: 256,
@@ -201,7 +202,7 @@ pub const SET: &[ParityScene] = &[ParityScene {
     pictures: no_pictures,
 }, ParityScene {
     name: "rough_glass_floor",
-    covers: "R3 tier B, rough glass: product_floor and a block of rough (0.25) tinted glass on the floor under a              mirror-smooth coat, a tenth of it diffuse - the rough transmission lobe's evaluation, density and              sampling from both sides, compensated by the interface's table; the coat over glass trapping light              against the transmission colour; the interface and the diffuse sharing what the transmission leaves;              light sampled from both sides of a surface that transmits, the whole sky and the shadow rays leaving              from the side the light is on; the catcher's view through the reflections and not through the              refractions; no clear glass, so shadow rays stop at it",
+    covers: "R3 tier B, rough glass: product_floor and a block of rough (0.25) tinted glass on the floor under a              mirror-smooth coat, a tenth of it diffuse - the rough transmission lobe's evaluation, density and              sampling from both sides, compensated by the interface's table; the coat over glass trapping light              against the transmission colour; the interface and the diffuse sharing what the transmission leaves;              light sampled from both sides of a surface that transmits, the whole sky and the shadow rays leaving              from the side the light is on; the catcher's view through the reflections and the refractions; no clear glass, so shadow rays stop at it",
     width: 320,
     height: 180,
     samples: 256,
