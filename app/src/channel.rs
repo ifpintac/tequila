@@ -638,6 +638,18 @@ fn assistant(app: &mut TequilaApp, request: &Value) -> Reply {
         assistant.answer(app, question as u64, allow);
         app.assistant = assistant;
     }
+    let facts = app.assistant_facts();
+    app.assistant.look(facts);
+    // One of the ideas an empty chat offers, as its card clicked.
+    if let Some(number) = request.get("suggestion") {
+        let offered = app.assistant.offered();
+        let Some(idea) = number.as_index().and_then(|n| offered.get((n as usize).wrapping_sub(1))).cloned() else {
+            return Reply::Failed(if offered.is_empty() { "the ideas are those of an empty chat, with someone chosen to answer: start one with new_chat=true".into() } else { format!("`suggestion` is 1 to {}", offered.len()) });
+        };
+        app.assistant.open = true;
+        let around = app.around();
+        app.assistant.ask(idea.ask, &idea.context, Default::default(), &around);
+    }
     if let Some(text) = request.get("ask").and_then(Value::as_str) {
         if app.assistant.is_working() {
             return Reply::Failed("the Assistant is still working on the last request; stop it first (stop=true)".into());

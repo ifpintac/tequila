@@ -189,7 +189,7 @@ class Session:
             nodes, _ = self.tool("tequila_nodes", {"parts_only": True})
             first = json.loads(nodes)["nodes"][0]
             self.tool("tequila_apply", {"command": {"command": "scene.rename", "node": first["id"], "name": "Renamed by the stand-in"}})
-            self.say("\n\nI renamed `%s`. Undo request takes it back." % first["name"])
+            self.say("\n\nI renamed `%s`. Undo this request takes it back." % first["name"])
         if "save a copy" in text:
             answer, failed = self.tool("tequila_save", {"path": os.path.join(self.folder, "copy.tequila")})
             self.say("\n\n" + ("The copy was not saved: " + answer if failed else "Saved a copy beside the project."))

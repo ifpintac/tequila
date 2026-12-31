@@ -13,28 +13,41 @@ The Assistant is a chat, docked on the right of the window. The button at
 its top right moves it into **a window of its own**, to put beside Tequila
 or on another display; the same button brings it back.
 
-- **The conversation** shows your messages, the reply as it is written,
-  the model's reasoning folded away under *Thought for …*, and each step it
-  takes in the scene with a tick when it worked. A screenshot it took is
-  shown under its step.
+- **An empty chat has ideas for the scene you have open**, one click each:
+  three colour ideas, a hero shot, catalogue views, something for the part
+  you selected or the parts that have no material yet. **Check it before I
+  render** looks for floating parts, missing materials and a logo that is
+  too dark, and only tells you. A click sends the idea; the pencil on a
+  card puts its words in the message box to change first. *Other ideas*
+  shows the next ones.
+- **The conversation** shows your messages and the answers in full. What it
+  did for a request - its steps, its reasoning, what it said in passing -
+  is folded into one line above the answer: *Worked for 1 min 20 s · 14
+  steps*. Click that to see every step, and why one didn't work. The
+  pictures it took are in a row beneath; click one to see it large, with
+  the arrow keys to go through the others.
+- **While it works**, that line says what it is doing and for how long,
+  with the last few steps under it, and Send becomes **Stop**, which ends
+  the request at once. **Carry on** picks it up again. Scroll back up
+  while it works, and a button at the bottom takes you to the latest.
+- **Undo this request**, under the last answer, takes back everything that
+  request changed, as long as you haven't edited by hand since. Each step
+  can also be undone on its own, and shows in the console (in amber, with
+  the assistant's name). The button beside it copies the answer.
 - **Past chats** are kept. The clock button at the top left lists them,
-  newest first; click one to read it and carry on. The pencil starts a
-  **new chat**.
+  newest first, each with its last picture; search finds one by its title
+  or by what you wrote. Click one to read it and carry on. The speech
+  bubble with a plus starts a **new chat**.
 - **The message box**, from left to right: **+** attaches files or a
   folder (or drop them on the chat; see *Giving it files*), the camera
   sends **the viewport as it is now**, and
   **@** names a part, a material or the selection - or type `@` and the
-  first letters. On the right: how hard the model **thinks**, where it
-  offers that, the **model**, and Send. Enter sends; Shift+Enter is a new
-  line.
-- While it works, the line above the box says what it is doing and for how
-  long, and Send becomes **Stop**, which ends the request at once.
-- **Undo request** takes back everything one request changed, as long as
-  you haven't edited by hand since. Each step can also be undone on its
-  own, and shows in the console (in amber, with the assistant's name).
+  first letters, choose with the arrow keys and press Enter. On the right:
+  **who answers** and how hard it **thinks**, in one menu, and Send. Enter
+  sends; Shift+Enter is a new line.
 
 If something fails, the message says what helps, and the conversation is
-kept: ask again to carry on from where it stopped.
+kept: **Try again** goes on from where it stopped.
 
 ## Giving it files
 
@@ -93,7 +106,7 @@ folder, and what you attach. It cannot run commands, reach the internet, or
 touch a file anywhere else on the computer.
 
 **Changes to the scene happen at once**, and can be undone. Before anything
-that leaves the scene, the chat asks, with **Allow** and **Deny**:
+that leaves the scene, the chat asks, with **Allow** and **Don't allow**:
 
 - importing a file, or bringing in a texture pack;
 - saving the project to a new place (saving it where it already is does
@@ -107,7 +120,7 @@ that leaves the scene, the chat asks, with **Allow** and **Deny**:
   not ask.
 
 Tequila asks these itself, on the request as it arrives, whichever AI sent
-it and whatever that AI's own settings say. Deny tells the assistant you
+it and whatever that AI's own settings say. *Don't allow* tells the assistant you
 said no, and it carries on without. Stop refuses whatever was waiting.
 
 It can also make **materials of your own** from a description (*"blue
@@ -118,7 +131,7 @@ before its code is written, and again before it starts.
 
 ## Who answers
 
-The model picker at the bottom right of the message box lists everything
+The menu at the bottom right of the message box lists everything
 connected, and **Connections…** at its foot opens the page where each is
 set up:
 
@@ -553,7 +566,7 @@ already have: Claude here, then ChatGPT (`codex-acp`) and Gemini.
   started for the agent as `tequila-cli --mcp --assistant MARK`, and every
   request it sends carries the mark (`Request::agent`). The application
   names those requests for the Assistant in the console, counts their
-  changes as the request's for Undo request, and keeps the ones
+  changes as the request's for Undo this request, and keeps the ones
   `approval::question` has a question for (`Channel::drain_taken`,
   `Assistant::hold`) until the person answers. The bridge waits as long as
   that takes (`Connection::set_patience`).

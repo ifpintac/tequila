@@ -502,6 +502,21 @@ pub fn strong(size: f32) -> egui::FontId {
     }
 }
 
+/// The font family for words that must stand out from those around them.
+const BOLD: &str = "bold";
+
+/// A face plainly bolder than the interface's, for headings and emphasis
+/// in the Assistant's answers. On a Mac [`strong`] is the interface's own
+/// weight - its file opens at that one - and this is a real semibold made
+/// from it ([`crate::bold_font`]); on Windows both are Segoe's semibold.
+pub fn bold(size: f32) -> egui::FontId {
+    if SEMIBOLD_INSTALLED.load(Ordering::Relaxed) {
+        egui::FontId::new(size, egui::FontFamily::Name(BOLD.into()))
+    } else {
+        egui::FontId::proportional(size)
+    }
+}
+
 /// The font family the interface's icons are drawn from (Lucide).
 pub const ICONS: &str = "icons";
 
@@ -685,18 +700,34 @@ pub(crate) fn font_definitions() -> egui::FontDefinitions {
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "system-ui".into());
     }
     let mut heavy = proportional.clone();
+    #[cfg(target_os = "macos")]
+    let semibold_from = semibold.clone();
     if let Some(bytes) = semibold {
         fonts.font_data.insert("system-ui-semibold".into(), egui::FontData::from_owned(bytes));
         heavy.insert(0, "system-ui-semibold".into());
     } else if fonts.font_data.contains_key("system-ui") {
         heavy.insert(0, "system-ui".into());
     }
+    #[cfg(target_os = "macos")]
+    let bold = {
+        let made = semibold_from.and_then(|bytes| crate::bold_font::at_weight(&bytes, 600.0));
+        let mut faces = heavy.clone();
+        if let Some(bytes) = made {
+            fonts.font_data.insert("system-ui-bold".into(), egui::FontData::from_owned(bytes));
+            faces.insert(0, "system-ui-bold".into());
+        }
+        faces
+    };
+    #[cfg(not(target_os = "macos"))]
+    let bold = heavy.clone();
+    fonts.families.insert(egui::FontFamily::Name(BOLD.into()), bold);
     fonts.families.insert(egui::FontFamily::Name(SEMIBOLD.into()), heavy);
     if let Some(bytes) = mono {
         fonts.font_data.insert("system-mono".into(), egui::FontData::from_owned(bytes));
         fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "system-mono".into());
     }
     crate::fallback_fonts::add(&mut fonts, &egui::FontFamily::Name(SEMIBOLD.into()));
+    crate::fallback_fonts::add(&mut fonts, &egui::FontFamily::Name(BOLD.into()));
     // Lucide's icons (ISC licence, scripts/notices/lucide): a family of
     // their own, so their private-use codepoints never meet text.
     fonts.font_data.insert("lucide".into(), egui::FontData::from_static(include_bytes!("../assets/fonts/lucide.ttf")));

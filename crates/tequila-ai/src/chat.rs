@@ -15,6 +15,8 @@
 //! quickly, and a picture or a file is written once however often the chat
 //! is saved.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -154,6 +156,9 @@ pub struct Chat {
     pub created: u64,
     pub updated: u64,
     pub items: Vec<Item>,
+    /// How many seconds each finished request took, by its message's place
+    /// among the items. A chat kept before this was has none.
+    pub took: BTreeMap<usize, f32>,
     /// When the reasoning now streaming began. Not kept.
     thinking_since: Option<Instant>,
     /// Whether anything has changed since it was last saved. Not kept.
@@ -168,6 +173,12 @@ pub struct Summary {
     pub backend: String,
     pub model: String,
     pub updated: u64,
+    /// How many messages the person sent in it, and their words, to find a
+    /// chat again by.
+    pub messages: usize,
+    pub words: String,
+    /// Its last picture's file.
+    pub picture: Option<PathBuf>,
 }
 
 pub fn now() -> u64 {
@@ -203,6 +214,7 @@ impl Chat {
             created: now(),
             updated: now(),
             items: Vec::new(),
+            took: BTreeMap::new(),
             thinking_since: None,
             unsaved: false,
         }
@@ -266,6 +278,14 @@ impl Chat {
             }
         }
         self.touch();
+    }
+
+    /// The last request is over, `seconds` after it was asked.
+    pub fn finished(&mut self, seconds: f32) {
+        if let Some(asked) = self.items.iter().rposition(|item| matches!(item, Item::You { .. })) {
+            self.took.insert(asked, seconds);
+            self.touch();
+        }
     }
 
     /// Whether the last thing in the chat is reasoning still streaming.
@@ -364,11 +384,12 @@ impl Chat {
         };
         let mut texts = 0usize;
         let mut items = Vec::new();
-        for item in &self.items {
+        for (index, item) in self.items.iter().enumerate() {
             let mut out = Object::new();
             match item {
                 Item::You { text, pictures, files } => {
                     out.set("kind", "you").set("text", text.clone()).set("pictures", names(pictures));
+                    out.set_some("took", self.took.get(&index).copied());
                     let files: Vec<Value> = files
                         .iter()
                         .map(|file| {
@@ -438,10 +459,14 @@ impl Chat {
                 .collect()
         };
         let mut items = Vec::new();
+        let mut took = BTreeMap::new();
         for (index, item) in value.get("items").map(Value::as_array).unwrap_or(&[]).iter().enumerate() {
             let text = word(item, "text");
             items.push(match item.get("kind").and_then(Value::as_str).unwrap_or_default() {
                 "you" => {
+                    if let Some(seconds) = item.get("took").and_then(Value::as_f32).filter(|s| s.is_finite() && *s >= 0.0) {
+                        took.insert(items.len(), seconds);
+                    }
                     let files = item.get("files").map(Value::as_array).unwrap_or(&[]).iter().map(|file| Attached {
                         name: word(file, "name"),
                         kind: word(file, "kind"),
@@ -489,6 +514,7 @@ impl Chat {
             created: number("created"),
             updated: number("updated"),
             items,
+            took,
             thinking_since: None,
             unsaved: false,
         })
@@ -535,6 +561,16 @@ fn safe(id: &str) -> Result<&str, String> {
     fine.then_some(id).ok_or_else(|| format!("{id:?} is not a chat"))
 }
 
+/// Whether `name` is a number and `kind`, and nothing else: what a chat's
+/// pictures and files are called in its folder.
+fn numbered(name: &str, kind: &str) -> bool {
+    name.strip_suffix(kind).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn picture_name(name: &str) -> bool {
+    numbered(name, ".png")
+}
+
 impl Store {
     pub fn new(folder: impl Into<PathBuf>) -> Store {
         Store { folder: folder.into() }
@@ -557,14 +593,27 @@ impl Store {
                 if path.extension()? != "json" {
                     return None;
                 }
-                let chat = Chat::from_json(&std::fs::read_to_string(&path).ok()?, |_| None).ok()?;
+                // Its pictures are only named here, the last one last.
+                let last = RefCell::new(None);
+                let chat = Chat::from_json(&std::fs::read_to_string(&path).ok()?, |name| {
+                    if picture_name(name) {
+                        *last.borrow_mut() = Some(name.to_string());
+                    }
+                    None
+                })
+                .ok()?;
                 safe(&chat.id).ok()?;
+                let asked = || chat.items.iter().filter_map(|item| if let Item::You { text, .. } = item { Some(text.as_str()) } else { None });
+                let (messages, words) = (asked().count(), asked().collect::<Vec<_>>().join("\n"));
                 (path.file_stem()?.to_str()? == chat.id).then_some(Summary {
                     id: chat.id,
                     title: chat.title,
                     backend: chat.backend,
                     model: chat.model,
                     updated: chat.updated,
+                    messages,
+                    words,
+                    picture: last.into_inner().map(|name| self.folder.join(path.file_stem().unwrap_or_default()).join(name)),
                 })
             })
             .collect();
@@ -577,8 +626,7 @@ impl Store {
         let text = std::fs::read_to_string(self.file(id)).map_err(|e| format!("the chat could not be opened: {e}"))?;
         let pictures = self.folder.join(id);
         let chat = Chat::from_json(&text, |name| {
-            // A name here is a number and what it is, and nothing else.
-            let fine = name.strip_suffix(".png").or(name.strip_suffix(".txt")).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            let fine = picture_name(name) || numbered(name, ".txt");
             fine.then(|| std::fs::read(pictures.join(name)).ok()).flatten()
         })?;
         if chat.id != id {
@@ -813,5 +861,27 @@ mod tests {
         store.delete(&chat.id).unwrap();
         assert!(!store.folder().join(&chat.id).exists(), "and go with it");
         let _ = std::fs::remove_dir_all(store.folder());
+    }
+
+    #[test]
+    fn a_chat_keeps_how_long_each_request_took_and_the_list_says_what_is_in_it() {
+        let store = Store::new(folder("took"));
+        let mut chat = Chat::new();
+        chat.finished(1.0);
+        assert!(chat.took.is_empty(), "nothing was asked yet");
+        let you = |text: &str| Item::You { text: text.into(), pictures: Vec::new(), files: Vec::new() };
+        chat.push(you("Make it tan"));
+        chat.step(StepNews { id: "a".into(), title: Some("Looked at the viewport".into()), pictures: vec![Picture::new(vec![1, 2, 3])], ..Default::default() });
+        chat.finished(80.5);
+        chat.push(you("And the logo gold"));
+        chat.step(StepNews { id: "b".into(), title: Some("Looked at the viewport".into()), pictures: vec![Picture::new(vec![4, 5, 6])], ..Default::default() });
+        chat.finished(4.0);
+        store.save(&mut chat).unwrap();
+
+        let read = store.load(&chat.id).unwrap();
+        assert_eq!(read.took.iter().map(|(at, seconds)| (*at, *seconds)).collect::<Vec<_>>(), [(0, 80.5), (2, 4.0)]);
+        let listed = store.list().remove(0);
+        assert_eq!((listed.messages, listed.words.as_str()), (2, "Make it tan\nAnd the logo gold"));
+        assert_eq!(std::fs::read(listed.picture.unwrap()).unwrap(), [4, 5, 6], "the last picture is the one shown");
     }
 }
