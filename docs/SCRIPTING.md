@@ -321,7 +321,10 @@ its `text`; an `asked` one has its `id`, `detail` and, once answered, its
 is, or why it could not be read, as `detail`; `reading` is `true` until
 all of it has been read. `suggestions` lists the ideas an empty chat
 offers for the scene as it is, each with its `title`, `detail` and the
-`ask` it sends.
+`ask` it sends. An `ask` sent while it works lines up, as what a person
+types does: `queue` lists those waiting, each with its `id`, `text`, number
+of `files`, and `on_its_way` once it is too late to change; `queue_goes`
+says when they go, in words.
 
 More for a script to set the panel up with, all optional and in one
 request if wanted:
@@ -332,6 +335,7 @@ request if wanted:
 | `new_chat` | `true` starts a new chat |
 | `chat` | opens a past chat by its id |
 | `suggestion` | sends one of the ideas an empty chat offers, by its number from 1 |
+| `queue` | what the row of a waiting message does, by its id: `{"remove": N}`, `{"edit": N}` (back in the message box), `{"send": N}` (now, stopping what it is doing) or `{"move": N, "to": 1}` |
 | `answer` | `{"id": N, "allow": true}`: the person's answer to a question |
 | `draft` | puts words in the message box, without sending them |
 | `viewport` | `true` attaches the viewport's picture to the message |

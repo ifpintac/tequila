@@ -295,6 +295,15 @@ impl State {
         self.suggested.take().into_iter().chain(named).collect::<Vec<_>>().join("\n")
     }
 
+    /// A message is back in the box, as `input`: what its names stand for
+    /// is kept with it, and they are not asked about again.
+    pub(crate) fn recall(&mut self, context: &str, input: &str) {
+        if !context.is_empty() {
+            self.suggested = Some([context].into_iter().chain(self.suggested.as_deref()).collect::<Vec<_>>().join("\n"));
+        }
+        self.unlisted = input.rfind('@');
+    }
+
     /// Forget drawn pictures no chat on screen has any more.
     pub(crate) fn forget_textures(&mut self, kept: &HashSet<u64>) {
         self.textures.retain(|id, _| kept.contains(id));
@@ -412,6 +421,7 @@ impl Assistant {
         if !self.panel.history {
             let sides = side(ui.available_width());
             egui::TopBottomPanel::bottom("assistant-prompt").show_separator_line(false).frame(egui::Frame::none().inner_margin(egui::Margin { left: sides - 4.0, right: sides - 4.0, top: 4.0, bottom: 12.0 })).show_inside(ui, |ui| {
+                self.lineup(ui);
                 self.message_box(ui, around, things, &mut action);
             });
         }
@@ -544,6 +554,12 @@ impl Assistant {
         if let Some(thing) = self.names(ui, writing, things) {
             self.name(thing);
         }
+        // In an empty box the up arrow fetches the last message lined up.
+        if writing && self.input.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+            if let Some(last) = self.later.items.last().map(|later| later.id) {
+                self.take_back(last);
+            }
+        }
         // Enter sends; Shift+Enter is a new line.
         let enter = writing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         if writing {
@@ -589,7 +605,7 @@ impl Assistant {
                         .margin(egui::Margin { left: 5.0, right: 4.0, top: 1.0, bottom: 3.0 })
                         .desired_rows(1)
                         .desired_width(f32::INFINITY)
-                        .hint_text(egui::RichText::new("Ask for anything").color(p.text_dim)),
+                        .hint_text(egui::RichText::new(if working { "Add something else\u{2026}" } else { "Ask for anything" }).color(p.text_dim)),
                 )
             });
             let response = response.inner;
@@ -627,32 +643,41 @@ impl Assistant {
                     self.focus_input = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Send, or Stop while it works: one round button.
+                    // Send, or Stop while it works: one round button. With
+                    // something written meanwhile, both.
                     let ready = !self.input.trim().is_empty() || self.panel.attached.sendable();
-                    let (rect, button) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-                    let live = working || ready;
-                    let ease = ui.ctx().animate_bool_with_time(button.id.with("ease"), live, 0.12);
-                    let fill = theme::mix(p.control, p.accent, ease);
-                    ui.painter().circle_filled(rect.center(), 15.0, if live && button.hovered() { theme::mix(fill, p.text, 0.14) } else { fill });
-                    let ink = theme::mix(p.text_dim, p.on_accent, ease);
-                    if self.sending {
-                        ui.put(rect.shrink(7.0), egui::Spinner::new().size(16.0).color(ink));
-                    } else if working {
-                        ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(10.0)), 2.5, ink);
-                    } else {
-                        icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0)), Icon::ArrowUp, ink);
+                    if !working || ready {
+                        let (rect, button) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                        let ease = ui.ctx().animate_bool_with_time(button.id.with("ease"), ready, 0.12);
+                        let fill = theme::mix(p.control, p.accent, ease);
+                        ui.painter().circle_filled(rect.center(), 15.0, if ready && button.hovered() { theme::mix(fill, p.text, 0.14) } else { fill });
+                        let ink = theme::mix(p.text_dim, p.on_accent, ease);
+                        if self.sending {
+                            ui.put(rect.shrink(7.0), egui::Spinner::new().size(16.0).color(ink));
+                        } else {
+                            icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0)), Icon::ArrowUp, ink);
+                        }
+                        let button = button.on_hover_text(match (self.sending, working) {
+                            (true, _) => "Sends when your files have been read. Click to wait.",
+                            (_, true) => "Add this to what it is doing (Enter)",
+                            _ => "Send (Enter)",
+                        });
+                        if self.sending && button.clicked() {
+                            self.sending = false;
+                        } else if ready && (button.clicked() || enter) {
+                            send = true;
+                        }
                     }
-                    let button = button.on_hover_text(match (self.sending, working) {
-                        (true, _) => "Sends when your files have been read. Click to wait.",
-                        (_, true) => "Stop",
-                        _ => "Send (Enter)",
-                    });
-                    if self.sending && button.clicked() {
-                        self.sending = false;
-                    } else if working && button.clicked() {
-                        *action = Action::Stop;
-                    } else if !working && ready && (button.clicked() || enter) {
-                        send = true;
+                    if working {
+                        // The one thing to press while nothing is written;
+                        // quieter beside Send.
+                        let (rect, button) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                        let fill = if ready { p.control } else { p.accent };
+                        ui.painter().circle_filled(rect.center(), 15.0, if button.hovered() { theme::mix(fill, p.text, 0.14) } else { fill });
+                        ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(10.0)), 2.5, if ready { p.text } else { p.on_accent });
+                        if button.on_hover_text("Stop").clicked() {
+                            *action = Action::Stop;
+                        }
                     }
                     ui.add_space(4.0);
                     self.who_answers(ui, around);

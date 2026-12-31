@@ -261,6 +261,25 @@ impl Attachments {
         self.items.push(item);
     }
 
+    /// Take in what was attached to another message, before what is here.
+    pub fn take_in(&mut self, mut other: Attachments) {
+        // Numbered on from this one's.
+        let from = self.next;
+        self.next += other.next;
+        for item in &mut other.items {
+            item.id += from;
+            item.folder = item.folder.map(|folder| folder + from);
+        }
+        other.folders.iter_mut().for_each(|folder| folder.id += from);
+        other.looking.iter_mut().for_each(|(id, _, _)| *id += from);
+        let twice = |item: &Attached| item.path.is_some() && other.items.iter().any(|same| same.path == item.path);
+        self.items.retain(|item| !twice(item));
+        self.items.splice(0..0, other.items);
+        self.folders.splice(0..0, other.folders);
+        self.looking.extend(other.looking);
+        self.notice = self.notice.take().or(other.notice);
+    }
+
     pub fn remove(&mut self, id: u64) {
         self.items.retain(|item| item.id != id);
         // A folder with nothing left in it and nothing to say goes with the

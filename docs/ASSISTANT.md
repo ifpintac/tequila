@@ -30,8 +30,20 @@ or on another display; the same button brings it back.
   with the last few steps under it, and Send becomes **Stop**, which ends
   the request at once. **Carry on** picks it up again. Scroll back up
   while it works, and a button at the bottom takes you to the latest.
+- **Keep typing while it works.** What you send lines up over the message
+  box and goes at the first chance: *"Actually, make it matte"* reaches it
+  at its next step, and it carries on with the rest. An AI that can't take
+  anything in while it works gets it as the next request; the line over
+  the messages says which. Until one has gone you can drag it to another
+  place, take it off, put it back in the message box to change (the
+  pencil, or the up arrow in an empty box), or **send it now**, which stops
+  what it is doing and keeps what is done. After Stop, or when a request
+  fails, they wait for you. Leave the chat, and they are put back in the
+  message box.
 - **Undo this request**, under the last answer, takes back everything that
-  request changed, as long as you haven't edited by hand since. Each step
+  request changed, as long as you haven't edited by hand since. With
+  messages that reached it on the way it is **Undo these 2 requests**, and
+  goes back to before the first. Each step
   can also be undone on its own, and shows in the console (in amber, with
   the assistant's name). The button beside it copies the answer.
 - **Past chats** are kept. The clock button at the top left lists them,
@@ -720,6 +732,41 @@ Held by tests: `the_own_loops_tools_that_leave_the_scene_ask_first`,
 `a_plugin_run_by_the_assistant_answers_with_its_log` (now through the
 question), and in `tequila-ai`
 `what_leaves_the_scene_is_a_request_the_application_can_ask_about`.
+
+## As built, January 1: messages written while it works
+
+`app/src/assistant_later.rs`. A message sent while a request runs joins
+the line (`Assistant::later`) with what is attached to it and what its
+names stand for, and goes at the first of these:
+
+- **Tequila's own loop**: with the results of the step just carried out
+  (`Session::answer_with`), after them and their pictures, where a model
+  looks for what to do next. The request then has its full number of steps
+  again.
+- **An agent that takes more in**: between two steps, never in the middle
+  of one, through `_session/steering`, an extension of the Agent Client
+  Protocol that an agent announces in the `_meta` of its answer to
+  `initialize` (`Agent::takes_more`, `Agent::say_more`), as Claude's
+  adapter does (read in 0.106.0). It is asked not to start a request of its
+  own (`idleBehavior: promptRequired`): a message that comes too late comes
+  back, and is asked next. An agent that announces it and then refuses is
+  not offered it again.
+- **Any other agent**: as the next request, once this one is done.
+
+What reaches a request on the way starts with a sentence saying so, that
+it is to be taken in and what was asked before still finished. The chat
+shows it from the moment it is taken in, and **Undo** goes back to before
+the first of the messages that made up the request (`Lineup::joined`).
+
+Stop, a request that fails, and choosing somebody else to answer hold the
+line until the person sends something: a message and its files go only to
+the one it was written to, unless the person sends it to another.
+
+Tested against stand-ins for an agent that takes more in, one that does
+not and one that is too late, and against a stand-in service
+(`python/stand_in_agent.py` takes more in as well; the word `steps` in a
+message makes it work long enough to try it). Not tried yet with a real
+agent or model.
 
 ## As built, November 13: the Connections page
 

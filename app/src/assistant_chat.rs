@@ -526,6 +526,10 @@ impl Assistant {
         let top = ui.cursor().min;
         if let Some(Item::You { text, pictures, files }) = turn.you.map(|at| &items[at]) {
             self.bubble(ui, text, pictures, files);
+            // Said together with the next, or right after it.
+            if turn.pieces.is_empty() && !last {
+                return;
+            }
             ui.add_space(14.0);
         }
         // The time a request took is said of its work where that is in one
@@ -584,6 +588,10 @@ impl Assistant {
             _ => None,
         };
         let answer: Vec<String> = turn.pieces.iter().filter_map(said_in).collect();
+        if answer.is_empty() && !last {
+            ui.add_space(10.0);
+            return;
+        }
         ui.add_space(5.0);
         let (foot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::hover());
         let all = egui::Rect::from_min_max(top, foot.max);
@@ -598,7 +606,12 @@ impl Assistant {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(1650));
                 }
             }
-            if last && can_undo_turn && small(&mut under, Icon::Undo, "Undo this request").on_hover_text("Take back everything it changed in the scene for this request").clicked() {
+            // One run of work, however many messages joined it on the way.
+            let (undo, hint) = match self.later.joined {
+                0 => ("Undo this request".to_string(), "Take back everything it changed in the scene for this request"),
+                more => (format!("Undo these {} requests", more + 1), "Take back everything it changed in the scene since the first of them"),
+            };
+            if last && can_undo_turn && small(&mut under, Icon::Undo, &undo).on_hover_text(hint).clicked() {
                 *action = Action::UndoTurn;
             }
         }

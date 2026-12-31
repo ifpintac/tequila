@@ -175,6 +175,8 @@ pub enum Event {
     Title(String),
     /// Something worth telling the person, that is not part of the reply.
     Notice(String),
+    /// Whether what was said meanwhile ([`Agent::say_more`]) was taken in.
+    More(bool),
     Finished(Stop),
     /// The request failed; the conversation is still there.
     Failed(String),
@@ -210,6 +212,7 @@ enum Asked {
     Open { resumed: bool },
     Authenticate,
     Prompt,
+    More,
     Setting,
 }
 
@@ -227,6 +230,8 @@ struct Abilities {
     load: bool,
     resume: bool,
     instructions: bool,
+    /// Something can be added to a request while it is worked on.
+    more: bool,
 }
 
 /// A running agent and the conversation with it.
@@ -516,23 +521,47 @@ impl Agent {
                 _ => "the assistant is still starting".into(),
             });
         };
-        let content: Vec<Value> = blocks
-            .iter()
-            .map(|block| match block {
-                Block::Text(text) => text_block(text),
-                Block::Picture(png) if self.abilities.pictures => {
-                    let mut out = Object::new();
-                    out.set("type", "image").set("mimeType", "image/png").set("data", crate::base64::encode(png));
-                    out.build()
-                }
-                Block::Picture(_) => text_block(crate::conversation::UNSEEN),
-            })
-            .collect();
         let mut params = Object::new();
-        params.set("sessionId", session).set("prompt", Value::Array(content));
+        params.set("sessionId", session).set("prompt", self.content(blocks));
         self.phase = Phase::Working;
         self.request("session/prompt", params.build(), Asked::Prompt);
         Ok(())
+    }
+
+    fn content(&self, blocks: &[Block]) -> Value {
+        let block = |block: &Block| match block {
+            Block::Text(text) => text_block(text),
+            Block::Picture(png) if self.abilities.pictures => {
+                let mut out = Object::new();
+                out.set("type", "image").set("mimeType", "image/png").set("data", crate::base64::encode(png));
+                out.build()
+            }
+            Block::Picture(_) => text_block(crate::conversation::UNSEEN),
+        };
+        Value::Array(blocks.iter().map(block).collect())
+    }
+
+    /// Whether something more can be said while a request is worked on.
+    pub fn takes_more(&self) -> bool {
+        self.abilities.more
+    }
+
+    /// Say something more of the request being worked on: an extension of
+    /// the protocol ([`Agent::takes_more`]). [`Event::More`] says whether it
+    /// was taken in. It interrupts what is being written, so it is best said
+    /// between two steps. False when there is no request to add to.
+    pub fn say_more(&mut self, blocks: &[Block]) -> bool {
+        let Some(session) = self.session.clone().filter(|_| self.phase == Phase::Working && self.abilities.more) else { return false };
+        // Should the request end first, the message comes back to be sent
+        // as one of its own, rather than start one nobody is told of.
+        let mut steering = Object::new();
+        steering.set("idleBehavior", "promptRequired");
+        let mut meta = Object::new();
+        meta.set("steering", steering.build());
+        let mut params = Object::new();
+        params.set("sessionId", session).set("prompt", self.content(blocks)).set("_meta", meta.build());
+        self.request("_session/steering", params.build(), Asked::More);
+        true
     }
 
     /// Stop the request being worked on. The turn is over when the agent
@@ -675,6 +704,7 @@ impl Agent {
                     load: flag(capabilities.get("loadSession")),
                     resume: flag(sessions.and_then(|s| s.get("resume"))),
                     instructions: flag(sessions.and_then(|s| s.get("systemPrompt"))),
+                    more: flag(result.get("_meta").and_then(|m| m.get("steering")).and_then(|s| s.get("supported"))),
                 };
                 self.sign_ins = result.get("authMethods").map(Value::as_array).unwrap_or(&[]).iter().filter_map(sign_in).collect();
                 if let Some(info) = result.get("agentInfo") {
@@ -706,6 +736,7 @@ impl Agent {
                     other => Stop::Other(other.to_string()),
                 }));
             }
+            Asked::More => events.push(Event::More(result.get("outcome").and_then(Value::as_str).is_some_and(|outcome| outcome != "promptRequired"))),
             Asked::Setting => {
                 if let Some(options) = result.get("configOptions") {
                     self.settings = settings(Some(options));
@@ -753,6 +784,11 @@ impl Agent {
                 self.phase = Phase::Idle;
                 self.permissions.clear();
                 events.push(Event::Failed(if said.is_empty() { "The request failed.".into() } else { said }));
+            }
+            // It says it can and does not: not tried again.
+            Asked::More => {
+                self.abilities.more = false;
+                events.push(Event::More(false));
             }
             // The setting stays as the agent has it.
             Asked::Setting => events.push(Event::Settings),
@@ -1075,6 +1111,38 @@ mod tests {
             version: "1.2.3".into(),
             ..Launch::default()
         }
+    }
+
+    /// Something more is said of a running request where the agent takes
+    /// that in, and it says whether it did; one that then refuses is not
+    /// offered it again.
+    #[test]
+    fn more_is_said_of_a_request_while_it_runs() {
+        let mut answers = vec![r#""error":{"code":-32601,"message":"Method not found"}"#, r#""result":{"outcome":"promptRequired","reason":"noRunningTurn"}"#, r#""result":{"outcome":"injected"}"#];
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let record = seen.clone();
+        let mut agent = stand_in(launch(), move |message, write| match message.get("method").and_then(Value::as_str) {
+            Some("initialize") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1,"_meta":{{"steering":{{"supported":true}}}}}}}}"#, id(message))),
+            Some("session/new") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},{OPENED}}}"#, id(message))),
+            Some("_session/steering") => {
+                record.lock().unwrap().push(message.get("params").unwrap().clone());
+                write(&format!(r#"{{"jsonrpc":"2.0","id":{},{}}}"#, id(message), answers.pop().unwrap()));
+            }
+            _ => {}
+        });
+        until(&mut agent, |e| e.iter().any(|e| matches!(e, Event::Ready { .. })));
+        let more = [Block::Text("Matte".into())];
+        assert!(agent.takes_more() && !agent.say_more(&more), "nothing is being worked on");
+        agent.prompt(&[Block::Text("Make it tan".into())]).unwrap();
+        for taken in [true, false, false] {
+            assert!(agent.say_more(&more));
+            assert_eq!(until(&mut agent, |e| !e.is_empty()), [Event::More(taken)]);
+        }
+        assert!(!agent.takes_more() && !agent.say_more(&more) && agent.phase() == Phase::Working);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].get("sessionId").and_then(Value::as_str), Some("s-1"));
+        assert_eq!(seen[0].get("prompt").unwrap().as_array()[0].get("text").and_then(Value::as_str), Some("Matte"));
+        assert_eq!(seen[0].get("_meta").and_then(|m| m.get("steering")).and_then(|s| s.get("idleBehavior")).and_then(Value::as_str), Some("promptRequired"));
     }
 
     /// The whole of a turn: the conversation opened with Tequila's bridge

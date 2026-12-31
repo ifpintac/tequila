@@ -26,6 +26,7 @@
 //! found and started in [`crate::assistant_agents`].
 
 use crate::assistant_agents::{self as agents, Found, Missing};
+use crate::assistant_later::Waits;
 use crate::attachments::{self, Attachments, Reader, Sent as Carried};
 use crate::TequilaApp;
 use std::collections::{HashMap, VecDeque};
@@ -303,6 +304,8 @@ pub struct Assistant {
     /// Send was pressed while a file was still being read: the message goes
     /// when it has been.
     pub(crate) sending: bool,
+    /// What was written while it worked, waiting to go.
+    pub(crate) later: crate::assistant_later::Lineup,
     /// A picture of the viewport the person asked to attach, on its way.
     viewport: Option<(PathBuf, std::time::Instant)>,
     /// What the panel keeps between frames.
@@ -325,7 +328,7 @@ impl Assistant {
     }
 
     /// The request being worked on is over: how long it took is kept with it.
-    fn finished(&mut self) {
+    pub(crate) fn finished(&mut self) {
         if let Some(asked) = self.asked.take() {
             self.chat.finished(asked.elapsed().as_secs_f32());
         }
@@ -469,10 +472,16 @@ impl Assistant {
     }
 
     /// Send what is in the message box: now, or when the files attached to
-    /// it have been read.
+    /// it have been read. While it works, the message lines up to go at the
+    /// first chance ([`crate::assistant_later`]).
     pub fn send(&mut self, around: &Around) {
-        if self.working() || (self.input.trim().is_empty() && !self.panel.attached.sendable()) {
+        if self.input.trim().is_empty() && !self.panel.attached.sendable() {
             self.sending = false;
+            return;
+        }
+        if self.working() {
+            self.sending = false;
+            self.line_up();
             return;
         }
         self.sending = self.panel.attached.reading();
@@ -499,37 +508,60 @@ impl Assistant {
             self.panel.attached = attached;
             return;
         };
-        let attachments::Composed { sent: carried, files, notes } = attachments::compose(&attached, &reader);
-        self.chat.push(Item::You { text: text.clone(), pictures: Vec::new(), files });
+        // Those lined up follow, whatever was holding them.
+        self.later.held = None;
+        self.later.joined = 0;
+        let (carried, files, notes) = Assistant::composed(&attached, &reader);
+        let sent = Assistant::worded(&text, context);
+        self.chat.push(Item::You { text, pictures: Vec::new(), files });
         for note in notes {
             self.chat.push(Item::Note(note));
         }
         self.chat.backend = backend.id();
-        let sent = match (text.is_empty(), context.is_empty()) {
-            (true, _) => "(The person sent the files above without a message. Say in a sentence or two what they are, and ask what to do with them. Change nothing yet.)".into(),
-            (false, true) => text,
-            (false, false) => format!("{text}\n\n{context}"),
-        };
         self.turn_start = Some(around.depth);
         self.turn_end = None;
         self.asked = Some(std::time::Instant::now());
         match backend {
             Backend::Provider(provider) => self.ask_provider(provider, carried, sent),
-            Backend::Agent(kind) => {
-                // The files first and the person's words last, which is
-                // where a model looks for what it is to do.
-                let mut blocks: Vec<Block> = carried
-                    .into_iter()
-                    .map(|part| match part {
-                        Carried::Words(words) => Block::Text(words),
-                        Carried::Picture(picture) => Block::Picture(picture.png.to_vec()),
-                    })
-                    .collect();
-                blocks.push(Block::Text(sent));
-                self.ask_agent(kind, blocks, around);
-            }
+            Backend::Agent(kind) => self.ask_agent(kind, Assistant::as_blocks(carried, sent), around),
         }
         self.keep_chat();
+    }
+
+    /// What is attached, as `reader` can read it: what it is sent, the same
+    /// as the chat keeps it, and what the person should know.
+    pub(crate) fn composed(attached: &Attachments, reader: &Reader) -> (Vec<Carried>, Vec<chat::Attached>, Vec<String>) {
+        let attachments::Composed { sent, files, notes } = attachments::compose(attached, reader);
+        (sent, files, notes)
+    }
+
+    /// The person's words as the model gets them, with what the names in
+    /// them stand for.
+    pub(crate) fn worded(text: &str, context: &str) -> String {
+        match (text.is_empty(), context.is_empty()) {
+            (true, _) => "(The person sent the files above without a message. Say in a sentence or two what they are, and ask what to do with them. Change nothing yet.)".into(),
+            (false, true) => text.into(),
+            (false, false) => format!("{text}\n\n{context}"),
+        }
+    }
+
+    /// A message to an agent: the files first and the person's words last,
+    /// which is where a model looks for what it is to do.
+    pub(crate) fn as_blocks(carried: Vec<Carried>, sent: String) -> Vec<Block> {
+        let block = |part| match part {
+            Carried::Words(words) => Block::Text(words),
+            Carried::Picture(picture) => Block::Picture(picture.png.to_vec()),
+        };
+        carried.into_iter().map(block).chain([Block::Text(sent)]).collect()
+    }
+
+    /// The same for Tequila's own loop.
+    pub(crate) fn as_parts(carried: Vec<Carried>, sent: String) -> Vec<Part> {
+        let part = |part| match part {
+            Carried::Words(words) => Part::File(words),
+            Carried::Picture(picture) => Part::Image(tequila_ai::base64::encode(&picture.png)),
+        };
+        carried.into_iter().map(part).chain([Part::Text(sent)]).collect()
     }
 
     fn ask_provider(&mut self, provider: Provider, carried: Vec<Carried>, sent: String) {
@@ -543,14 +575,11 @@ impl Assistant {
         // mid-conversation just sends it to the other one.
         session.provider = provider;
         let mut parts: Vec<Part> = retold.into_iter().map(Part::Text).collect();
-        parts.extend(carried.into_iter().map(|part| match part {
-            Carried::Words(words) => Part::File(words),
-            Carried::Picture(picture) => Part::Image(tequila_ai::base64::encode(&picture.png)),
-        }));
-        parts.push(Part::Text(sent));
+        parts.extend(Assistant::as_parts(carried, sent));
         if let Err(error) = session.ask_with(parts) {
             self.chat.push(Item::Problem(error));
             self.asked = None;
+            self.later.held = Some(Waits::Failed);
         }
     }
 
@@ -582,6 +611,7 @@ impl Assistant {
         if let Err(error) = agent.prompt(&blocks) {
             self.chat.push(Item::Problem(format!("The message was not sent: {error}.")));
             self.asked = None;
+            self.later.held = Some(Waits::Failed);
         }
     }
 
@@ -679,6 +709,7 @@ impl Assistant {
     /// person's answer is refused.
     fn end_agent(&mut self) {
         self.agent = None;
+        self.said_more(false);
         self.refuse_held("The assistant was closed before the person answered.");
         self.waiting.clear();
     }
@@ -732,7 +763,16 @@ impl Assistant {
         }
     }
 
+    /// Stop, at the person's word: what they had lined up waits for them.
     pub fn stop(&mut self) {
+        self.halt();
+        self.later.held = Some(Waits::Stopped);
+        self.chat.push(Item::Note("Stopped.".into()));
+        self.keep_chat();
+    }
+
+    /// End the request being worked on where it is.
+    pub(crate) fn halt(&mut self) {
         if let Some(session) = &mut self.session {
             session.cancel();
         }
@@ -750,8 +790,6 @@ impl Assistant {
         self.live = None;
         self.finished();
         self.chat.settle();
-        self.chat.push(Item::Note("Stopped.".into()));
-        self.keep_chat();
     }
 
     /// Whether a request is being worked on: waiting for the model, or
@@ -895,6 +933,9 @@ impl Assistant {
             }
         }
         out.set("transcript", Value::Array(entries));
+        if !self.later.items.is_empty() {
+            out.set("queue", Value::Array(self.later.items.iter().map(crate::assistant_later::Later::status).collect())).set("queue_goes", self.when());
+        }
         let offered = self.offered();
         if !offered.is_empty() {
             let ideas = offered.iter().map(|idea| {
@@ -1015,6 +1056,7 @@ impl Assistant {
         if self.working() {
             self.stop();
         }
+        self.take_all_back();
         self.sending = false;
         self.keep_chat();
         self.session = None;
@@ -1170,6 +1212,8 @@ impl Assistant {
         let Some((kind, agent)) = &mut self.agent else { return };
         let kind = *kind;
         let events = agent.poll();
+        // Between two steps is when something more is best said.
+        let stepped = events.iter().any(|event| matches!(event, acp::Event::Tool(tool) if tool.status.is_some_and(|status| status != Status::Running)));
         for event in events {
             match event {
                 acp::Event::Ready { resumed } => {
@@ -1230,6 +1274,7 @@ impl Assistant {
                     let subscription = self.agent.as_ref().is_some_and(|(_, agent)| agent.signed_out_because == "claude_subscription_not_supported");
                     self.setup = Some(Setup::SignIn { ways, subscription });
                     self.asked = None;
+                    self.said_more(false);
                 }
                 acp::Event::Account { kind, label } => {
                     // Signed out while it was running: said at once. While
@@ -1272,6 +1317,7 @@ impl Assistant {
                         }
                     }
                 }
+                acp::Event::More(taken) => self.said_more(taken),
                 acp::Event::Plan(_) | acp::Event::Settings => {}
                 acp::Event::Title(title) => {
                     self.chat.title = title;
@@ -1306,6 +1352,7 @@ impl Assistant {
                         self.chat.push(Item::Problem(error));
                         self.chat.push(Item::Note("The conversation is kept: ask again to carry on.".into()));
                     }
+                    self.later.held = Some(Waits::Failed);
                     self.queued = None;
                     self.finished();
                     self.keep_chat();
@@ -1328,6 +1375,7 @@ impl Assistant {
                             format!("{}'s program stopped as it started: {said}", kind.name())
                         }));
                     } else if was_working {
+                        self.later.held = Some(Waits::Failed);
                         let said = said.trim();
                         self.chat.push(Item::Problem(if said.is_empty() {
                             format!("{}'s program stopped.", kind.name())
@@ -1337,6 +1385,7 @@ impl Assistant {
                         self.chat.push(Item::Note("The conversation is kept: ask again to carry on.".into()));
                     }
                     self.agent = None;
+                    self.said_more(false);
                     self.rested = opened;
                     // A message that never reached it waits for Try again.
                     if opened {
@@ -1346,6 +1395,9 @@ impl Assistant {
                     self.keep_chat();
                 }
             }
+        }
+        if stepped && self.agent_working() {
+            self.say_more();
         }
     }
 
@@ -1365,7 +1417,11 @@ impl Assistant {
     pub fn pump(&mut self, app: &mut TequilaApp, ctx: &egui::Context) {
         self.window = Some(ctx.clone());
         let window = ctx.clone();
-        self.panel.attached.poll(move || window.request_repaint());
+        let wake = move || window.request_repaint();
+        for later in &mut self.later.items {
+            later.attached.poll(wake.clone());
+        }
+        self.panel.attached.poll(wake);
         if self.sending && !self.panel.attached.reading() {
             self.send(&app.around());
         }
@@ -1412,6 +1468,7 @@ impl Assistant {
             Some(Err(error)) => {
                 self.live = None;
                 if error != tequila_ai::http::STOPPED {
+                    self.later.held = Some(Waits::Failed);
                     let again = error.to_lowercase().contains("ask again");
                     self.chat.push(Item::Problem(error));
                     if !again {
@@ -1442,9 +1499,11 @@ impl Assistant {
         let answered = self.calls.is_empty() && self.shot.is_none() && self.plugin_wait.is_none() && self.call_waiting.is_none() && !self.results.is_empty();
         if answered {
             let results = std::mem::take(&mut self.results);
+            let said = self.meanwhile();
             if let Some(session) = &mut self.session {
-                if let Err(error) = session.answer(results) {
+                if let Err(error) = session.answer_with(results, said) {
                     self.chat.push(Item::Problem(error));
+                    self.later.held = Some(Waits::Failed);
                 }
             }
         }
@@ -1461,6 +1520,7 @@ impl Assistant {
             self.finished();
             self.live = None;
             self.keep_chat();
+            self.next_in_line(&app.around());
         }
     }
 
@@ -3078,8 +3138,27 @@ mod tests {
         assert_eq!(status.get("tokens").and_then(|v| v.as_f64()), Some(1312.0));
         let kinds: Vec<&str> = status.get("transcript").unwrap().as_array().iter().filter_map(|e| e.get("kind").and_then(|k| k.as_str())).collect();
         assert_eq!(kinds, ["you", "thought"]);
+        // Lined up behind it: what goes next, one with no words, and more
+        // than show at once; then held by Stop.
+        for words in ["Then make the logo gold", "", "Three\nlines\nof words", "Four", "Five", "Six"] {
+            assistant.input = words.into();
+            assistant.panel.attached.add_picture("reference.png", 1, 1, &[0; 4]);
+            assistant.line_up();
+        }
+        let ctx = egui::Context::default();
+        let shown = |assistant: &mut Assistant| {
+            drawn(&ctx, Vec::new(), |ui| {
+                assistant.show(ui, true, &Around::default(), &Vec::new, &Default::default);
+            })
+        };
+        shown(&mut assistant);
+        let words = shown(&mut assistant);
+        let said = |words: &[(String, egui::Pos2)], what: &str| words.iter().any(|(word, _)| word.contains(what));
+        assert!(said(&words, "Then make the logo gold") && said(&words, "at its next step") && said(&words, "1 file") && said(&words, "Add something else"), "{words:?}");
         assistant.stop();
         assert!(!assistant.is_working(), "Stop frees the panel at once");
+        shown(&mut assistant);
+        assert!(said(&shown(&mut assistant), "since you stopped"));
     }
 
     #[test]
@@ -3326,6 +3405,219 @@ mod tests {
         assistant.set_claude_subscription(false);
         assert!(!Settings::load(&home.join("assistant.json")).0.claude_subscription);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An agent that asks once, in the middle of a step, before it answers
+    /// its first message; and what it was sent, the way it came first.
+    /// `outcome` is what it says of a message added to a request, where it
+    /// takes any.
+    fn asking_once(outcome: Option<&'static str>) -> (Agent, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = sent.clone();
+        let mut prompt = String::new();
+        let mut first = true;
+        let agent = stand_in(move |message, write| {
+            let update = |body: &str| format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{body}}}}}"#);
+            let done = |id: &str| format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#);
+            let words = || message.get("params").and_then(|p| p.get("prompt")).map(|p| p.as_array().iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("|")).unwrap_or_default();
+            match message.get("method").and_then(|m| m.as_str()) {
+                Some("initialize") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1,"_meta":{{"steering":{{"supported":{}}}}}}}}}"#, id_of(message), outcome.is_some())),
+                Some("session/new") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"sessionId":"s"}}}}"#, id_of(message))),
+                Some("session/prompt") => {
+                    heard.lock().unwrap().push(("asked".into(), words()));
+                    prompt = id_of(message);
+                    if std::mem::take(&mut first) {
+                        write(r#"{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"t1","title":"Write a.txt","name":"Write","kind":"edit","locations":[{"path":"a.txt"}]},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}"#);
+                    } else {
+                        write(&update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}"#));
+                        write(&done(&prompt));
+                    }
+                }
+                Some("_session/steering") => {
+                    heard.lock().unwrap().push(("added".into(), words()));
+                    if outcome == Some("promptRequired") {
+                        write(&done(&prompt));
+                    }
+                    write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"outcome":"{}"}}}}"#, id_of(message), outcome.unwrap_or_default()));
+                    if outcome != Some("promptRequired") {
+                        write(&update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Both done."}}"#));
+                        write(&done(&prompt));
+                    }
+                }
+                Some("session/cancel") => write(&format!(r#"{{"jsonrpc":"2.0","id":{prompt},"result":{{"stopReason":"cancelled"}}}}"#)),
+                None => {
+                    write(&update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}"#));
+                    if outcome.is_none() {
+                        write(&done(&prompt));
+                    }
+                }
+                _ => {}
+            }
+        });
+        (agent, sent)
+    }
+
+    /// An Assistant with that agent, asked something and waiting for the
+    /// person's answer in the middle of it, with `more` written meanwhile.
+    fn busy_with(app: &mut TequilaApp, agent: Agent, more: &[&str]) -> Assistant {
+        let mut assistant = Assistant::default();
+        assistant.settings.active = Some(agents::Kind::Claude.id().into());
+        assistant.agent = Some((agents::Kind::Claude, agent));
+        assistant.agent_folder = std::env::temp_dir();
+        assistant.input = "Make it tan".into();
+        assistant.send(&app.around());
+        pump_until(&mut assistant, app, |a| a.is_asking());
+        for words in more {
+            assistant.input = words.to_string();
+            assistant.send(&app.around());
+            assert!(assistant.input.is_empty() && assistant.is_working());
+        }
+        assistant
+    }
+
+    fn lined_up(assistant: &Assistant) -> Vec<String> {
+        assistant.later.items.iter().map(|later| later.text.clone()).collect()
+    }
+
+    fn allow(assistant: &mut Assistant, app: &mut TequilaApp) {
+        let question = *assistant.waiting.keys().next().unwrap();
+        assistant.answer(app, question, true);
+    }
+
+    /// What is written while an agent works waits for the step it is in,
+    /// then reaches the same request, and the chat shows it from there.
+    #[test]
+    fn what_is_written_meanwhile_reaches_an_agent_between_two_steps() {
+        let mut app = TequilaApp::for_tests();
+        let (agent, sent) = asking_once(Some("injected"));
+        let mut assistant = busy_with(&mut app, agent, &["Actually, make it matte", "And the logo gold"]);
+        for _ in 0..5 {
+            assistant.pump(&mut app, &egui::Context::default());
+        }
+        assert_eq!(lined_up(&assistant), ["Actually, make it matte", "And the logo gold"], "not in the middle of a step");
+        assert_eq!(assistant.when(), "Reaches Claude at its next step");
+        allow(&mut assistant, &mut app);
+        pump_until(&mut assistant, &mut app, |a| !a.is_working());
+        assert_eq!(kinds(&assistant), ["you", "step", "asked", "you", "you", "said"]);
+        assert!(assistant.later.items.is_empty() && assistant.later.joined == 2);
+        assert_eq!(assistant.chat.took.len(), 3, "each message has its time");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent[0], ("asked".into(), "Make it tan".into()));
+        assert_eq!((sent.len(), sent[1].0.as_str()), (2, "added"));
+        assert!(sent[1].1.starts_with("(Said while you were working.") && sent[1].1.contains("matte") && sent[1].1.contains("gold"), "{}", sent[1].1);
+    }
+
+    /// An agent that takes nothing in gets each as a request of its own, in
+    /// the order the person put them.
+    #[test]
+    fn with_any_other_agent_they_go_one_after_another() {
+        let mut app = TequilaApp::for_tests();
+        let (agent, sent) = asking_once(None);
+        let mut assistant = busy_with(&mut app, agent, &["One", "Two", "Three"]);
+        assert_eq!(assistant.when(), "Goes when Claude is done");
+        let ids: Vec<u64> = assistant.later.items.iter().map(|later| later.id).collect();
+        assert!(assistant.later.move_to(ids[2], 0) && assistant.later.remove(ids[1]).is_some());
+        assert_eq!(lined_up(&assistant), ["Three", "One"]);
+        allow(&mut assistant, &mut app);
+        pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+        assert_eq!(kinds(&assistant), ["you", "step", "asked", "you", "said", "you", "said"]);
+        assert_eq!(sent.lock().unwrap().iter().map(|(_, words)| words.as_str()).collect::<Vec<_>>(), ["Make it tan", "Three", "One"]);
+        assert_eq!(assistant.later.joined, 0);
+    }
+
+    /// One that came too late to be added is not lost: it is asked next.
+    #[test]
+    fn a_message_the_request_ended_before_is_asked_next() {
+        let mut app = TequilaApp::for_tests();
+        let (agent, sent) = asking_once(Some("promptRequired"));
+        let mut assistant = busy_with(&mut app, agent, &["Now matte"]);
+        allow(&mut assistant, &mut app);
+        pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+        assert_eq!(kinds(&assistant), ["you", "step", "asked", "you", "said"]);
+        assert_eq!(sent.lock().unwrap().last().unwrap(), &("asked".into(), "Now matte".into()));
+    }
+
+    /// Stop holds what is lined up until the person sends one of them, or
+    /// something else; "Send now" stops the request and goes at once.
+    #[test]
+    fn stop_holds_what_is_lined_up_and_send_now_does_not_wait() {
+        let mut app = TequilaApp::for_tests();
+        let (agent, sent) = asking_once(Some("injected"));
+        let mut assistant = busy_with(&mut app, agent, &["One", "Two"]);
+        assistant.stop();
+        pump_until(&mut assistant, &mut app, |a| !a.is_working());
+        for _ in 0..5 {
+            assistant.pump(&mut app, &egui::Context::default());
+        }
+        assert_eq!((lined_up(&assistant), sent.lock().unwrap().len()), (vec!["One".to_string(), "Two".into()], 1));
+        assert_eq!(assistant.when(), "Waiting for you, since you stopped");
+        let last = assistant.later.items[1].id;
+        assert!(assistant.send_now(last) && !assistant.send_now(99));
+        pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+        assert_eq!(sent.lock().unwrap().iter().map(|(_, words)| words.as_str()).collect::<Vec<_>>(), ["Make it tan", "Two", "One"]);
+
+        // Written after Stop, before the agent has come to a halt: next.
+        let (agent, sent) = asking_once(Some("injected"));
+        let mut assistant = busy_with(&mut app, agent, &["One"]);
+        assistant.stop();
+        assert!(assistant.is_working());
+        assistant.input = "Something else".into();
+        assistant.send(&app.around());
+        pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+        assert_eq!(sent.lock().unwrap().iter().map(|(_, words)| words.as_str()).collect::<Vec<_>>(), ["Make it tan", "Something else", "One"]);
+
+        let (agent, sent) = asking_once(Some("injected"));
+        let mut assistant = busy_with(&mut app, agent, &["At once"]);
+        let id = assistant.later.items[0].id;
+        assert!(assistant.send_now(id) && !assistant.is_asking());
+        pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+        assert_eq!(sent.lock().unwrap().last().unwrap(), &("asked".into(), "At once".into()));
+        assert!(!kinds(&assistant).contains(&"note".to_string()), "nobody pressed Stop");
+    }
+
+    /// Leaving the chat puts what was lined up back in the message box,
+    /// with its files, in order and before what was being written.
+    #[test]
+    fn nothing_lined_up_is_lost_with_the_chat() {
+        let mut app = TequilaApp::for_tests();
+        let (agent, _) = asking_once(Some("injected"));
+        let mut assistant = busy_with(&mut app, agent, &["One"]);
+        assistant.panel.attached.add_picture("a", 1, 1, &[0; 4]);
+        assistant.input = "Two".into();
+        assistant.send(&app.around());
+        assistant.panel.attached.add_picture("b", 1, 1, &[0; 4]);
+        assistant.input = "Three".into();
+        assistant.new_chat();
+        assert_eq!(assistant.input, "One\nTwo\nThree");
+        let names: Vec<&str> = assistant.panel.attached.items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_ne!(assistant.panel.attached.items[0].id, assistant.panel.attached.items[1].id);
+        assert!(assistant.later.items.is_empty() && assistant.later.held.is_none());
+    }
+
+    /// Tequila's own loop hands them over with a step's results; one written
+    /// to somebody else waits for the person, files and all.
+    #[test]
+    fn what_is_written_meanwhile_goes_with_a_steps_results() {
+        let mut assistant = with_provider(nowhere(Kind::Anthropic, true));
+        assistant.input = "Actually, matte".into();
+        assistant.panel.attached.add_picture("reference", 1, 1, &[0; 4]);
+        assistant.line_up();
+        let parts = assistant.meanwhile();
+        assert!(matches!(&parts[..], [Part::File(_), Part::Image(_), .., Part::Text(words)] if words.starts_with("(Said while") && words.ends_with("Actually, matte")), "{parts:?}");
+        assert!(matches!(assistant.chat.items.last(), Some(Item::You { text, files, .. }) if text == "Actually, matte" && files.len() == 1));
+
+        assistant.input = "Then gold".into();
+        assistant.line_up();
+        assistant.settings.providers.push(Provider { id: "two".into(), name: "Two".into(), ..nowhere(Kind::OpenAi, true) });
+        assistant.settings.active = Some("two".into());
+        assert!(assistant.meanwhile().is_empty());
+        assistant.next_in_line(&Around::default());
+        assert_eq!((lined_up(&assistant).len(), assistant.when()), (1, "Written to someone else. Send it to give it to Two".to_string()));
+        let id = assistant.later.items[0].id;
+        assert!(assistant.send_now(id));
+        assistant.next_in_line(&Around::default());
+        assert!(assistant.later.items.is_empty() && assistant.chat.items.iter().any(|item| matches!(item, Item::You { text, .. } if text == "Then gold")), "{:?}", kinds(&assistant));
     }
 
     /// What an agent signed in with a subscription, with a conversation

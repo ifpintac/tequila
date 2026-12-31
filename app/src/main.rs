@@ -19,6 +19,7 @@ mod assistant_agents;
 mod assistant_chat;
 mod assistant_connections;
 mod assistant_ideas;
+mod assistant_later;
 mod assistant_panel;
 mod assistant_words;
 mod attachments;
