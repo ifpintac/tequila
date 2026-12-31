@@ -1276,9 +1276,38 @@ impl SceneSnapshot {
 
     /// The height of the floor that catches shadows, not of a part made to.
     pub fn ground_height(&self) -> Option<f32> {
-        let ground = self.instances.iter().find(|i| i.shadow_catcher.is_some_and(|c| !c.part))?;
+        let ground = &self.instances[self.ground()?];
         let corner = *self.meshes.get(ground.mesh.index())?.positions.first()?;
         Some(ground.transform.matrix.transform_point(corner).y)
+    }
+
+    /// Which instance is the floor that catches shadows, not a part made to.
+    pub fn ground(&self) -> Option<usize> {
+        self.instances.iter().position(|i| i.shadow_catcher.is_some_and(|c| !c.part))
+    }
+
+    /// How far the floor `mesh` is to be below what stands on it, for a ray to
+    /// tell the one from the other: of a floor fitted to a product a metre
+    /// across, a twentieth of a millimetre.
+    ///
+    /// Glass standing on a floor of the same height as its underside showed it
+    /// in stripes, and amber glass without its colour: from inside the glass a
+    /// ray met the one or the other as it came.
+    pub fn floor_gap(mesh: &Mesh) -> f32 {
+        Self::floor_gap_of(mesh.positions.iter().fold(0.0f32, |far, p| far.max(p.x.abs()).max(p.z.abs())))
+    }
+
+    /// [`Self::floor_gap`] of a floor that goes `extent` each way.
+    pub fn floor_gap_of(extent: f32) -> f32 {
+        extent * 1.5e-5
+    }
+
+    /// How much of [`Self::floor_gap`] the floor `mesh` is still short of: all
+    /// of it for one modelled at its own nought, and nothing for a document's
+    /// floor, which is modelled that far below it.
+    pub fn floor_to_lower(mesh: &Mesh) -> f32 {
+        let top = mesh.positions.iter().fold(f32::NEG_INFINITY, |top, p| top.max(p.y));
+        (Self::floor_gap(mesh) + top.min(0.0)).max(0.0)
     }
 
     pub fn with_lights(mut self, lights: Arc<LightSet>) -> Self {

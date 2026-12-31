@@ -10,10 +10,13 @@ use tequila_render_core::camera::Camera;
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_core::aov::AovSet;
 use tequila_render_core::framebuffer::AovBuffers;
+use crate::{Device, EmbreeIntersector};
 use tequila_render_core::integrator::caustics::{self, CausticMap};
+use tequila_render_core::integrator::floor_light::{self, FloorLight};
 use tequila_render_core::integrator::{trace_path_with_caustics, PathAovs, PathResult};
 use tequila_render_core::intersect::Intersector;
 use tequila_render_core::preview;
+use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::scheduler::{tiles, tiles_of, ProgressiveSchedule, Tile, TILE_SIZE};
 use tequila_render_core::settings::IntegratorConfig;
 use rayon::prelude::*;
@@ -402,6 +405,28 @@ pub fn build_caustics(
         })
         .collect();
     Some(CausticMap::build(intersector, chunks.concat(), plan.radius(pass)))
+}
+
+/// `scene` as the light its glass and metal throw on its floor is traced in
+/// ([`floor_light::stage`]), with the meshes `like` has as they are there:
+/// `None` where there is none to trace. `rough` as for [`floor_light::throws`].
+pub fn floor_stage(scene: &SceneSnapshot, rough: bool, like: Option<&EmbreeIntersector>) -> Result<Option<EmbreeIntersector>, String> {
+    floor_light::stage(scene, rough).map(|stage| EmbreeIntersector::build_from(&Device::shared()?, stage, like)).transpose()
+}
+
+/// The light `scene`'s glass and metal throw on its floor
+/// ([`FloorLight`]), in a ray-tracing structure of its own: `None` where
+/// there is none, or `stop` said so. `rough` as for [`floor_light::throws`].
+pub fn floor_light(
+    scene: &SceneSnapshot,
+    config: &IntegratorConfig,
+    rough: bool,
+    detail: floor_light::Detail,
+    clean: Option<floor_light::Clean>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<FloorLight>, String> {
+    let Some(intersector) = floor_stage(scene, rough, None)? else { return Ok(None) };
+    Ok(FloorLight::trace(scene, &intersector, config, rough, detail, 0, clean, stop))
 }
 
 /// Fill `framebuffer` with [`tequila_render_core::preview`]'s fast shading.

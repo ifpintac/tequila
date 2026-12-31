@@ -710,6 +710,9 @@ fn render_loop(shared: Arc<Shared>) {
     // Tequila's floor reflection under Cycles, refined a sample a frame
     // alongside it, a layer for each view it goes over.
     let mut floors = crate::cycles_view::FloorLayers::default();
+    // The light the product throws on the floor, for the renderers that are
+    // told of it.
+    let mut thrown = crate::thrown_light::ThrownLight::default();
     // Since when the viewport has shown something other than the Cycles view
     // it still keeps; let go after `CYCLES_KEPT`.
     let mut cycles_away: Option<Instant> = None;
@@ -795,6 +798,7 @@ fn render_loop(shared: Arc<Shared>) {
                 cycles_frames = 0;
                 cycles_clean = false;
                 floors.clear();
+                thrown.clear();
             }
             if let Some(gpu) = gpu_denoiser.take() {
                 gpu.release();
@@ -955,6 +959,9 @@ fn render_loop(shared: Arc<Shared>) {
             if cycles_frames > 0 && !cycles_noted {
                 say(resting.clone());
             }
+            let rough = tequila_render_core::integrator::floor_light::shows_rough(&state.request.scene);
+            thrown.follow(&state.request.scene, &state.request.config, rough, &state.intersector);
+            view.throw(thrown.light());
             match crate::profile::time("render: sync cycles", || view.sync(&state.request)) {
                 Ok(true) => cycles_clean = false,
                 Ok(false) => {}
@@ -1247,6 +1254,7 @@ fn render_loop(shared: Arc<Shared>) {
                     cycles_clean = false;
                     // The floor reflection laid over Cycles' frames, at their size.
                     floors.clear();
+                    thrown.clear();
                 }
                 // The graphics card's denoiser, its buffers and its filters'
                 // working memory, at the Rendered view's size; kept while
@@ -3680,6 +3688,68 @@ mod tests {
         };
         let (plain, mirrored) = (floor(&shot(0.0)), floor(&shot(1.0)));
         assert!(mirrored > plain + 5.0, "the floor's reflection did not show under Cycles: {mirrored} against {plain} without");
+    }
+
+    /// The light a glass ball throws on the floor comes into a Cycles view by
+    /// itself, a moment after the first picture; follows the ball; and goes
+    /// with caustics switched off. An orbit traces none.
+    #[test]
+    fn the_cycles_viewport_shows_the_light_glass_throws_on_the_floor() {
+        use tequila_core::math::vec3;
+        use tequila_core::spectrum::Spectrum;
+        use tequila_render_core::light::{Light, LightKind, LightSet, PointLight};
+        if let Err(why) = tequila_render_cycles::available() {
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let mut req = request();
+        (req.width, req.height, req.denoise) = (96, 72, false);
+        req.engine = tequila_scene::render::RenderEngine::CyclesCpu;
+        req.config.caustics = true;
+        req.camera = Camera::look_at(vec3(2.2, 6.5, 3.5), vec3(0.9, 0.0, 0.2), Vec3::Y);
+        let mut scene = (*req.scene).clone().with_lights(Arc::new(LightSet::new(vec![Light::new(LightKind::Point(PointLight {
+            position: vec3(-5.0, 6.0, -1.0),
+            intensity: Spectrum::splat(60.0),
+            radius: 0.1,
+        }))])));
+        scene.environment = Arc::new(tequila_render_core::environment::Environment::uniform(Spectrum::splat(0.25)));
+        scene.background = tequila_render_core::environment::Background::Color(Spectrum::splat(0.2));
+        scene.instances[1].shadow_catcher = Some(Default::default());
+        scene.materials[0] =
+            tequila_render_core::material::Material { specular_roughness: 0.0, ..tequila_materials::material_type::MaterialType::GlassSolid.defaults() };
+        scene.programs.clear();
+        req.scene = Arc::new(scene);
+        // How much brighter than the floor in the open, in a corner, a block
+        // of six pixels is; and the brightest of them.
+        let above = |image: &DisplayImage, (bx, by): (usize, usize)| {
+            let mean = |bx: usize, by: usize| {
+                let of = |i: usize| (by * 6 + i / 6) * image.width + bx * 6 + i % 6;
+                (0..36).map(|i| image.pixels[of(i) * 4..of(i) * 4 + 3].iter().map(|&v| f64::from(v)).sum::<f64>()).sum::<f64>() / 108.0
+            };
+            mean(bx, by) - mean(0, 0)
+        };
+        let spot = |image: &DisplayImage| {
+            (0..12 * 16).map(|b| (b % 16, b / 16)).map(|b| (b, above(image, b))).fold(((0, 0), 0.0), |most, b| if b.1 > most.1 { b } else { most })
+        };
+        let settled = |image: &DisplayImage| image.width == 96 && image.samples >= 32;
+        let renderer = Orchestrator::new();
+        renderer.submit(req.clone());
+        let (lit, _) = pictures_until(&renderer, 120, |i| settled(i) && spot(i).1 > 20.0);
+        let first = spot(&lit).0;
+        // The ball moved: the spot goes with it.
+        let mut moved = (*req.scene).clone();
+        moved.instances[0].transform = tequila_core::math::Transform::translation(vec3(-0.8, 1.0, 0.0));
+        req.scene = Arc::new(moved);
+        req.scene_generation += 1;
+        renderer.submit(req.clone());
+        let (after, _) = pictures_until(&renderer, 120, |i| settled(i) && spot(i).1 > 20.0 && spot(i).0 != first);
+        let second = spot(&after).0;
+        assert!(second.0 < first.0, "the ball went left and its light from {first:?} to {second:?}");
+        // And with caustics off there is none: the glass's shadow is there.
+        req.config.caustics = false;
+        renderer.submit(req);
+        let (dark, _) = pictures_until(&renderer, 120, |i| settled(i) && above(i, second) < 0.0);
+        println!("the spot {:.1} brighter than the open floor at {first:?}, {:.1} at {second:?}, and without caustics {:.1}", spot(&lit).1, spot(&after).1, above(&dark, second));
     }
 
     /// With the Cycles engine, a Rendered viewport shows Cycles' frames, with

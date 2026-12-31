@@ -19,6 +19,7 @@ use tequila_format::output::{
 use tequila_render_core::aov::AovSet;
 use tequila_render_core::camera::Camera;
 use tequila_render_core::framebuffer::{AovBuffers, Framebuffer};
+use tequila_render_core::integrator::floor_light::{self, FloorLight};
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::scheduler::ProgressiveSchedule;
 use tequila_render_core::settings::IntegratorConfig;
@@ -528,7 +529,9 @@ fn run(
                 .then(|| FloorReflection::start(scope, job, cancel, begun, &floor_progress));
             // A render that fails stops it rather than waiting on it.
             let _stop = StopOnDrop(&floor_progress.stop);
-            let frame = match render_cycles(job, engine, events, cancel, previews, begun) {
+            // The light the product throws on the floor, likewise.
+            let thrown = ThrownLight::start(scope, job, cancel, &floor_progress.stop);
+            let frame = match render_cycles(job, engine, &thrown, events, cancel, previews, begun) {
                 // A graphics card Cycles could open but not render on -
                 // older than the kernels shipped, or with a driver too old
                 // for them - failed the render; the processor can make it.
@@ -544,7 +547,7 @@ fn run(
                 {
                     eprintln!("Tequila: Cycles could not render on the graphics card, so it renders on the processor: {why}");
                     let _ = events.send(BatchEvent::Stage { id: job.id, label: "The graphics card failed: rendering on the processor" });
-                    render_cycles(job, RenderEngine::CyclesCpu, events, cancel, previews, begun)?
+                    render_cycles(job, RenderEngine::CyclesCpu, &thrown, events, cancel, previews, begun)?
                 }
                 other => other?,
             };
@@ -1188,6 +1191,7 @@ fn cycles_passes(
 fn render_cycles(
     job: &BatchJob,
     engine: RenderEngine,
+    thrown: &ThrownLight,
     events: &Sender<BatchEvent>,
     cancel: &AtomicBool,
     previews: &Previews,
@@ -1237,12 +1241,16 @@ fn render_cycles(
         manifold_caustics: job.config.manifold_caustics(),
         bounces: translate::BounceLimits::of(&job.config),
     };
+    let images = &mut translate::Images::default();
     let translation = if keeping {
         let names = translate::Names { objects: job.object_names.clone(), materials: job.material_names.clone() };
-        translate::build_named(&mut session, &job.scene, &view, &names)?
+        translate::build_named(&mut session, &job.scene, &view, images, &names)?
     } else {
-        translate::build(&mut session, &job.scene, &view)?
+        translate::build_with(&mut session, &job.scene, &view, images)?
     };
+    if let Some(light) = thrown.wait(job, events) {
+        translate::lay_floor_light(&mut session, &job.scene, &view, images, light)?;
+    }
     if keeping {
         session.add_pass("Depth", "depth", 1, None)?;
         session.add_pass("Position", "position", 3, None)?;
@@ -1573,6 +1581,51 @@ struct FloorReflection<'scope> {
     pool: Option<Arc<rayon::ThreadPool>>,
 }
 
+/// The light the product's glass and metal throw on the floor, for a Cycles
+/// render with caustics (`integrator::floor_light`), traced on a thread of its
+/// own from the job's start: Cycles takes as long to open its device and take
+/// in the scene, and does little on the processor meanwhile.
+struct ThrownLight<'scope> {
+    thread: Mutex<Option<std::thread::ScopedJoinHandle<'scope, Option<FloorLight>>>>,
+    /// Once it is done: a render the graphics card failed is made again on the
+    /// processor, with the same light.
+    light: std::sync::OnceLock<Option<FloorLight>>,
+}
+
+impl<'scope> ThrownLight<'scope> {
+    fn start<'env>(scope: &'scope std::thread::Scope<'scope, 'env>, job: &'env BatchJob, cancel: &'env AtomicBool, stop: &'env AtomicBool) -> ThrownLight<'scope> {
+        let thread = job.config.photon_caustics().then(|| {
+            scope.spawn(move || {
+                let started = Instant::now();
+                let stopping = || stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
+                let rough = floor_light::shows_rough(&job.scene);
+                let light = tequila_render_cpu::floor_light(&job.scene, &job.config, rough, floor_light::Detail::FINAL, Some(&tequila_denoise::clean_light), &stopping);
+                if tracing() {
+                    eprintln!("Tequila: the light thrown on the floor took {:.1} s", started.elapsed().as_secs_f64());
+                }
+                light.unwrap_or_else(|error| {
+                    eprintln!("Tequila: the light thrown on the floor could not be traced: {error}");
+                    None
+                })
+            })
+        });
+        ThrownLight { thread: Mutex::new(thread), light: std::sync::OnceLock::new() }
+    }
+
+    /// The light, once it is there: `None` without caustics, or where nothing
+    /// throws any.
+    fn wait(&self, job: &BatchJob, events: &Sender<BatchEvent>) -> Option<&FloorLight> {
+        let traced = || {
+            let thread = self.thread.lock().unwrap().take()?;
+            if !thread.is_finished() {
+                let _ = events.send(BatchEvent::Stage { id: job.id, label: "Tracing the light on the floor" });
+            }
+            thread.join().ok().flatten()
+        };
+        self.light.get_or_init(traced).as_ref()
+    }
+}
+
 /// What the floor's thread says of itself, and is told.
 #[derive(Default)]
 struct FloorProgress {
@@ -1799,7 +1852,7 @@ fn tracing() -> bool {
 /// The calling thread's priority: normal, or lowered, for work that should
 /// have only what the rest leaves - below normal on Windows, niceness 10 on
 /// Linux (where it is the thread's own), the utility class on a Mac.
-fn set_priority(normal: bool) {
+pub(crate) fn set_priority(normal: bool) {
     #[cfg(windows)]
     {
         extern "system" {
@@ -2631,6 +2684,73 @@ mod tests {
                 (cycles / tequila - 1.0).abs() < 0.04,
                 "with a lamp of {intensity} cd, the shadow darkened Tequila's render by {tequila:.2} and Cycles' by {cycles:.2}"
             );
+        }
+    }
+
+    /// A glass ball focuses a lamp to a bright spot on the floor beside it, in
+    /// a finished Cycles render as in Tequila's own, which finds it by photons
+    /// all the way to the picture; and with caustics off there is none. Over a
+    /// clear floor, where the picture's alpha is all there is of the floor,
+    /// the two agree as well.
+    #[test]
+    fn a_glass_ball_throws_its_light_on_the_floor_in_both_renderers() {
+        use tequila_core::spectrum::Spectrum;
+        use tequila_render_core::environment::{Background, Environment};
+        use tequila_render_core::light::{Light, LightKind, LightSet, PointLight};
+        use tequila_render_core::scene::ShadowCatcher;
+        use tequila_scene::render::AlphaMode;
+        if let Err(why) = tequila_render_cycles::available() {
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let picture = |engine: RenderEngine, caustics: bool, alpha_mode: AlphaMode| {
+            let directory = scratch(&format!("tequila-thrown-{}-{caustics}-{alpha_mode:?}", engine.key()));
+            let renderer = BatchRenderer::new();
+            let mut render = job(1, &directory, RenderSettings { engine, width: 96, height: 72, max_samples: 256, denoise: false, alpha_mode, ..Default::default() });
+            let mut scene = (*render.scene).clone().with_lights(Arc::new(LightSet::new(vec![Light::new(LightKind::Point(PointLight {
+                position: vec3(-5.0, 6.0, -1.0),
+                intensity: Spectrum::splat(60.0),
+                radius: 0.1,
+            }))])));
+            scene.environment = Arc::new(Environment::uniform(Spectrum::splat(0.25)));
+            scene.background = Background::Color(Spectrum::splat(0.2));
+            scene.instances[1].shadow_catcher = Some(ShadowCatcher::default());
+            scene.materials[0] = tequila_render_core::material::Material { specular_roughness: 0.0, ..tequila_materials::material_type::MaterialType::GlassSolid.defaults() };
+            scene.programs.clear();
+            render.scene = Arc::new(scene);
+            render.camera = Camera::look_at(vec3(2.2, 6.5, 3.5), vec3(0.9, 0.0, 0.2), Vec3::Y);
+            render.config = IntegratorConfig { caustics, ..IntegratorConfig::product() };
+            renderer.submit(render);
+            match wait_for_finish(&renderer) {
+                BatchEvent::Finished { preview, note, .. } => {
+                    assert!(note.is_none_or(|note| !note.contains("Tequila")), "another renderer made it");
+                    preview
+                }
+                BatchEvent::Failed { message, .. } => panic!("{message}"),
+                _ => unreachable!(),
+            }
+        };
+        // By blocks of eight pixels, how much brighter the light makes the
+        // picture, laid over a grey page where it is clear: the colour of a
+        // pixel hardly there says nothing.
+        let blocks = |lit: &[u8], dark: &[u8]| -> Vec<f64> {
+            let over = |pixel: &[u8]| {
+                let alpha = f64::from(pixel[3]) / 255.0;
+                pixel[..3].iter().map(|&v| f64::from(v) * alpha + 128.0 * (1.0 - alpha)).sum::<f64>()
+            };
+            let mean = |p: &[u8], bx: usize, by: usize| (0..64).map(|i| (by * 8 + i / 8) * 96 + bx * 8 + i % 8).map(|i| over(&p[i * 4..i * 4 + 4])).sum::<f64>() / 192.0;
+            (0..9 * 12).map(|b| mean(lit, b % 12, b / 12) - mean(dark, b % 12, b / 12)).collect()
+        };
+        for alpha in [AlphaMode::None, AlphaMode::Straight] {
+            let [tequila, cycles] = [RenderEngine::Tequila, RenderEngine::CyclesCpu].map(|engine| blocks(&picture(engine, true, alpha), &picture(engine, false, alpha)));
+            let brightest = |b: &[f64]| b.iter().enumerate().fold((0, 0.0), |most, (i, &v)| if v > most.1 { (i, v) } else { most });
+            let apart = tequila.iter().zip(&cycles).map(|(a, b)| (a - b).abs()).sum::<f64>() / tequila.len() as f64;
+            let (of_tequila, of_cycles) = (brightest(&tequila), brightest(&cycles));
+            println!("{alpha:?}: the spot is {:.1} brighter in Tequila's picture and {:.1} in Cycles', {apart:.2} apart on the whole", of_tequila.1, of_cycles.1);
+            assert!(of_tequila.1 > 20.0, "{alpha:?}: there is no spot to compare: {:.1}", of_tequila.1);
+            assert_eq!(of_tequila.0, of_cycles.0, "{alpha:?}: the spot is elsewhere");
+            assert!((of_cycles.1 / of_tequila.1 - 1.0).abs() < 0.12, "{alpha:?}: the spot is {:.1} brighter in Tequila's picture and {:.1} in Cycles'", of_tequila.1, of_cycles.1);
+            assert!(apart < 1.5, "{alpha:?}: {apart:.2} apart on the whole");
         }
     }
 
@@ -4951,7 +5071,8 @@ mod tests {
         let (events, _heard) = std::sync::mpsc::channel();
         let (slot, size) = (Mutex::new(None), AtomicU64::new(0));
         let previews = Previews { slot: &slot, size: &size };
-        let frame = render_cycles(&job, RenderEngine::CyclesCpu, &events, &AtomicBool::new(false), &previews, Clock::start(&Hold::default())).expect("Cycles renders");
+        let thrown = ThrownLight { thread: Mutex::new(None), light: std::sync::OnceLock::new() };
+        let frame = render_cycles(&job, RenderEngine::CyclesCpu, &thrown, &events, &AtomicBool::new(false), &previews, Clock::start(&Hold::default())).expect("Cycles renders");
         let passes = frame.passes.as_ref().expect("the passes");
 
         // Along the same rays, through Tequila's own tracer.

@@ -2874,6 +2874,12 @@ fn catcher_view_through(m: GpuMaterial) -> f32 {
     if (m.coat_weight > 0.0) {
         roughness = min(roughness, m.coat_roughness);
     }
+    return catcher_view_past(roughness);
+}
+
+// catcher_view_past: the same of a lobe of `roughness`, and through glass
+// that rough.
+fn catcher_view_past(roughness: f32) -> f32 {
     let t = clamp((roughness - CATCHER_SMOOTH) / (CATCHER_BLURRED - CATCHER_SMOOTH), 0.0, 1.0);
     return 1.0 - t * t * (3.0 - 2.0 * t);
 }
@@ -4392,9 +4398,15 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     }
     // ic:2510-2511: through a mirror the catcher is still seen as the camera
     // sees it; off a reflection that is not one, by a draw of the open
-    // stream against how near a mirror it is; through rough glass, not.
+    // stream against how near a mirror it is; and through glass that is not
+    // clear, the same, with no draw through glass too rough for it.
     if ((*st).catcher_view && !sample.is_delta) {
-        (*st).catcher_view = !sample.is_transmission && sampler_next_unstructured(s) < catcher_view_through(material);
+        if (!sample.is_transmission) {
+            (*st).catcher_view = sampler_next_unstructured(s) < catcher_view_through(material);
+        } else {
+            let seen_past = select(0.0, catcher_view_past(material.specular_roughness), glassy);
+            (*st).catcher_view = seen_past > 0.0 && sampler_next_unstructured(s) < seen_past;
+        }
     }
 //#aov     // The event the path just made (ic:2606), by what the sample did.
 //#aov     let scattered = select(select(2u, 0u, chosen.slot == LOBE_DIFFUSE || chosen.slot == LOBE_SUBSURFACE), 1u, sample.is_delta);

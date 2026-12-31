@@ -17,6 +17,7 @@ use tequila_materials::openpbr::Material;
 use tequila_render_core::camera::Camera;
 use tequila_render_core::environment::Environment;
 use tequila_render_core::light::{Light, LightKind, LightSet, PointLight};
+use tequila_render_core::integrator::floor_light::{FloorLight, Patch};
 use tequila_render_core::scene::{Instance, Mesh, SceneSnapshot, ShadowCatcher};
 use tequila_render_core::settings::IntegratorConfig;
 use tequila_render_cycles::{translate, Session};
@@ -95,13 +96,15 @@ struct Test {
     environment: Environment,
     lamps: Vec<Light>,
     lighting: IntegratorConfig,
+    /// Whether the floor is told of the light thrown on it ([`told`]).
+    told: bool,
 }
 
 impl Test {
     /// A mirror over a floor, under an even white sky.
     fn mirror(ball: bool, floor: Floor) -> Test {
         let card = Material { base_metalness: 1.0, base_color: Spectrum::ONE, specular_color: Spectrum::ONE, specular_roughness: 0.0, ..Default::default() };
-        Test { card, ball, floor, environment: Environment::uniform(Spectrum::ONE), lamps: Vec::new(), lighting: IntegratorConfig::product() }
+        Test { card, ball, floor, environment: Environment::uniform(Spectrum::ONE), lamps: Vec::new(), lighting: IntegratorConfig::product(), told: false }
     }
 
     fn scene(self) -> SceneSnapshot {
@@ -146,7 +149,13 @@ impl Test {
             bounces: translate::BounceLimits::of(&lighting),
         };
         let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
-        let translation = translate::build(&mut session, &self.scene(), &view).expect("the scene translates");
+        let mut images = Default::default();
+        let told = self.told.then(told);
+        let scene = self.scene();
+        let translation = translate::build_with(&mut session, &scene, &view, &mut images).expect("the scene translates");
+        if let Some(light) = &told {
+            translate::lay_floor_light(&mut session, &scene, &view, &mut images, light).expect("the light is laid");
+        }
         for warning in &translation.warnings {
             eprintln!("translation: {warning}");
         }
@@ -207,6 +216,38 @@ fn a_mirror_shows_the_shadow_on_the_floor() {
         assert!(darkest < 0.75, "the shadow is too faint to tell ({darkest:.3})");
         assert!(mean < 0.01 && most < 0.04, "{what}: the shadow in the mirror is {mean:.4} off, {most:.4} at most");
     }
+}
+
+/// The light the floor is told of (`translate::lay_floor_light`) by where it
+/// falls, like nothing that is the same turned or mirrored.
+fn told_at(at: Vec3) -> [f32; 3] {
+    let (u, v) = (at.x - ball_at().x + 0.5, at.z - ball_at().z + 0.4);
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return [0.0; 3];
+    }
+    let edge = (16.0 * u * (1.0 - u) * v * (1.0 - v)).min(1.0);
+    [edge * 2.0 * u, edge * 1.5 * v, edge * (1.0 - u) * v]
+}
+
+fn told() -> FloorLight {
+    let low = vec2(ball_at().x - 0.5, ball_at().z - 0.4);
+    let light = (0..200 * 200).flat_map(|i| told_at(vec3(low.x + ((i % 200) as f32 + 0.5) / 200.0, 0.0, low.y + ((i / 200) as f32 + 0.5) / 200.0))).collect();
+    FloorLight { patches: vec![Patch { low, high: vec2(low.x + 1.0, low.y + 1.0), width: 200, height: 200, light }] }
+}
+
+/// And the light glass and metal throw there, with the shadow it falls in.
+#[test]
+fn a_mirror_shows_the_light_on_the_floor() {
+    if !installed() {
+        return;
+    }
+    let card = Test::mirror(false, Floor::None).render();
+    let lighting = IntegratorConfig { caustics: true, ..IntegratorConfig::product() };
+    let picture = Test { lighting, told: true, ..Test::mirror(true, Floor::Catcher(ShadowCatcher::default())) }.render();
+    let place = |x: usize, y: usize| floor_at(vec2((x as f32 + 0.5) / SIZE as f32, (y as f32 + 0.5) / SIZE as f32));
+    let (mean, most, _) = off(&picture, |x, y, c| Some((kept(x, y)? + told_at(place(x, y)?)[c]) * card[(y * SIZE + x) * 4 + c]));
+    println!("{mean:.4} off on the whole, {most:.4} at most");
+    assert!(mean < 0.015 && most < 0.06, "the light in the mirror is {mean:.4} off, {most:.4} at most");
 }
 
 /// Brushed and satin metal too: what a rough card shows over the catcher is

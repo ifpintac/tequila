@@ -27,7 +27,7 @@
 //!   matters because rotation is the primary tool for placing highlights.
 
 use tequila_core::math::{Mat4, Vec2, Vec3};
-use tequila_core::sampling::{direction_to_equirect, equirect_to_direction};
+use tequila_core::sampling::direction_to_equirect;
 use tequila_core::spectrum::Spectrum;
 use tequila_texture::Image;
 use std::f32::consts::{PI, TAU};
@@ -1019,8 +1019,7 @@ impl Environment {
         let across = row[x0] + ux * (row[x1] - row[x0]);
         let x = find_interval(row, across).clamp(x0, x1 - 1);
         let dx = segment_offset(row, x, across);
-        let uv = Vec2 { x: (x as f32 + dx) / self.width as f32, y: (y as f32 + dy) / self.height as f32 };
-        let direction = self.rotation.transform_vector(equirect_to_direction(uv)).normalize();
+        let direction = self.direction_in(x, dx, y, dy);
         let pdf = self.pdf_facing(origin, direction, facing);
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(pdf > 0.0) {
@@ -1107,10 +1106,9 @@ impl Environment {
     /// in the way, by colour, the dome infinitely far: its irradiance, and
     /// what [`Self::irradiance_bound`] says in luminance.
     pub fn light_onto_a_floor(&self) -> Spectrum {
-        use rayon::prelude::*;
         let whole = self.onto_a_floor.get_or_init(|| {
             let across = std::f64::consts::TAU / self.width as f64;
-            let rows = (0..self.height.div_ceil(2)).into_par_iter().map(|y| {
+            let light_of = |y: usize| {
                 let (top, bottom) = self.row_cosines(y);
                 let (top, bottom) = (f64::from(top), f64::from(bottom.max(0.0)));
                 let row = (0..self.width).fold([0.0f64; 3], |sum, x| {
@@ -1119,8 +1117,16 @@ impl Environment {
                 });
                 // The cosine over the row's solid angle, exactly.
                 row.map(|v| v * 0.5 * (top * top - bottom * bottom) * across)
+            };
+            // Plain threads rather than Rayon's, as `energy::table` has them
+            // and for its reason: asked first from inside a Rayon worker, this
+            // waited on the others, which waited on this.
+            let rows: Vec<usize> = (0..self.height.div_ceil(2)).collect();
+            let add = |a: [f64; 3], b: [f64; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+            let sum = std::thread::scope(|scope| {
+                let parts: Vec<_> = rows.chunks(rows.len().div_ceil(8).max(64)).map(|rows| scope.spawn(move || rows.iter().fold([0.0f64; 3], |sum, &y| add(sum, light_of(y))))).collect();
+                parts.into_iter().fold([0.0f64; 3], |sum, part| add(sum, part.join().expect("adds up")))
             });
-            let sum = rows.reduce(|| [0.0; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
             Spectrum::from_rendering_rgb(Vec3 { x: sum[0] as f32, y: sum[1] as f32, z: sum[2] as f32 })
         });
         *whole * self.intensity
@@ -1216,8 +1222,7 @@ impl Environment {
             });
         }
         let (x, y, dx, dy) = self.texel_at(&self.marginal_cdf, u);
-        let (top, bottom) = self.row_cosines(y);
-        let direction = self.direction_at(x, dx, top + dy * (bottom - top));
+        let direction = self.direction_in(x, dx, y, dy);
         if self.dome.is_infinite() {
             return Some(IrradianceSample {
                 direction,
@@ -1264,6 +1269,19 @@ impl Environment {
         self.rotation.transform_vector(local).normalize()
     }
 
+    /// The world direction `dx` across the texel in column `x` of row `y` and
+    /// `dy` down it, even over the solid angle the texel has, as the density
+    /// says ([`Self::pdf`]).
+    ///
+    /// Even over its angle, a row's directions crowd towards the pole: under
+    /// a sky of 16 by 8, an even one's, the light from right overhead was
+    /// counted several times, and a glass ball focused it into a spot on the
+    /// floor that is not there.
+    fn direction_in(&self, x: usize, dx: f32, y: usize, dy: f32) -> Vec3 {
+        let (top, bottom) = self.row_cosines(y);
+        self.direction_at(x, dx, top + dy * (bottom - top))
+    }
+
     /// The texel the CDFs put `u` in, with `marginal` choosing the row, and
     /// where in it.
     #[inline]
@@ -1288,12 +1306,7 @@ impl Environment {
 
         let (x, y, dx, dy) = self.texel_at(&self.marginal_cdf, u);
 
-        let uv = Vec2 {
-            x: (x as f32 + dx) / self.width as f32,
-            y: (y as f32 + dy) / self.height as f32,
-        };
-        let local = equirect_to_direction(uv);
-        let direction = self.rotation.transform_vector(local).normalize();
+        let direction = self.direction_in(x, dx, y, dy);
 
         let pdf = self.pdf(direction);
         // Negated deliberately, so that a NaN density is rejected too.
@@ -1985,6 +1998,32 @@ mod tests {
     /// every texel's total but not on where in it the light is, and with a
     /// one-texel sun six degrees across, that decides how much of it is above
     /// a horizon through it.
+    /// Light drawn from the sky, each draw over its density, adds up to the
+    /// light there is in every part of it: right overhead too, where a row of
+    /// a small picture is a wide cap.
+    #[test]
+    fn draws_from_the_sky_add_up_in_every_part_of_it() {
+        let sky = Environment::uniform(Spectrum::ONE);
+        // A row's share of the draws is what is to be told apart.
+        let (across, down) = (512, 1 << 13);
+        for facing in [None, Some(Vec3::Y), Some(vec3(1.0, 0.2, 0.0).normalize())] {
+            for (what, middle, reach) in [("overhead", Vec3::Y, 0.12f32), ("overhead, wider", Vec3::Y, 0.3), ("aslant", vec3(0.6, 0.8, 0.0), 0.3), ("aside", vec3(1.0, 0.02, 0.0).normalize(), 0.3)] {
+                let mut sum = 0.0f64;
+                for i in 0..across * down {
+                    let u = Vec2 { x: ((i % across) as f32 + 0.5) / across as f32, y: ((i / across) as f32 + 0.5) / down as f32 };
+                    if let Some(sample) = sky.sample_facing(Vec3::ZERO, facing, u) {
+                        if sample.direction.dot(middle) > reach.cos() {
+                            sum += f64::from(sample.radiance.g / sample.pdf);
+                        }
+                    }
+                }
+                let found = (sum / (across * down) as f64) as f32;
+                let whole = TAU * (1.0 - reach.cos());
+                assert!((found / whole - 1.0).abs() < 0.02, "{what}, facing {facing:?}: {found} of light, and there is {whole}");
+            }
+        }
+    }
+
     #[test]
     fn kept_irradiance_draws_add_up_to_the_irradiance() {
         let estimate = |env: &Environment, origin: Vec3, normal: Vec3| {

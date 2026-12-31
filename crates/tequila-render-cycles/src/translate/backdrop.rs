@@ -324,6 +324,26 @@ impl Builder<'_> {
         }
     }
 
+    /// What the camera sees behind the scene where it looks at the surface
+    /// being shaded ([`background`]).
+    pub(super) fn behind_the_scene(&mut self, shader: Shader, lens: Lens) -> Result<Slot, String> {
+        let geometry = self.session.node(shader, "geometry")?;
+        let along = self.vector_op(shader, "scale", (geometry, "Incoming"), None, Some(num(-1.0)))?;
+        let scene = self.scene;
+        match &scene.background {
+            Background::Environment => {
+                let image = scene.environment.camera_image().unwrap_or(scene.environment.image());
+                let seen = self.environment_node(shader, image, environment_turn(&scene.environment.rotation()), Some(along))?;
+                self.brightened(shader, seen, scene.environment.intensity())
+            }
+            Background::Color(colour) => Ok(Slot::Value(Value::Color(*colour))),
+            Background::Backplate { image } => {
+                let at = if matches!(lens, Lens::Plate { point: true, .. }) { along } else { (geometry, "Position") };
+                self.plate(shader, image, lens, at)
+            }
+        }
+    }
+
     /// `image` stretched over the picture, at the place on it `at` is: a way
     /// out from the camera, or for rays side by side a point
     /// ([`tequila_render_core::camera::PictureView`]).

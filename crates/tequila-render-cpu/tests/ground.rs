@@ -656,3 +656,49 @@ fn a_catcher_hides_nothing_below_the_horizon() {
     assert!(b > 0.5, "the control is not lit: {b}");
     assert!((a - b).abs() < 0.04 * b, "the sphere's lower half reads {a} above a catcher and {b} with no floor");
 }
+
+/// A shadow on the floor shows through glass as the camera sees it: all of
+/// it through clear glass and through glass a hair rougher, as amber bottle
+/// glass is, and not through frosted glass, whose paths shade the floor as
+/// any other surface's do. The hair used to hide the whole shadow.
+#[test]
+fn a_shadow_shows_through_glass_a_little_rough() {
+    // A plate a little above the floor, lit from the left, so that its shadow
+    // falls to the right of it; and a pane right before the lens, which
+    // shades none of what is looked at.
+    let plate = |half: f32, y: f32| {
+        let at = |x: f32, z: f32| vec3(x * half, y, z * half);
+        Mesh::new(vec![at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)], vec![0, 2, 1, 0, 3, 2]).with_normals(vec![Vec3::Y; 4])
+    };
+    let seen_through = |roughness: Option<f32>| {
+        let mut scene = scene(Some(ShadowCatcher::default()), false).with_lights(Arc::new(LightSet::new(vec![Light::new(LightKind::Point(PointLight {
+            position: vec3(-3.0, 5.0, 0.0),
+            intensity: Spectrum::splat(60.0),
+            radius: 0.0,
+        }))])));
+        scene.meshes.push(Arc::new(plate(0.6, 1.0)));
+        scene.instances.push(Instance::new(InstanceId(1), MeshId(1), MaterialId(0)));
+        if let Some(roughness) = roughness {
+            // Across the camera's line of sight, which looks down at 45
+            // degrees from (0, 4, 4).
+            let at = |x: f32, up: f32| vec3(0.0, 3.8, 3.8) + Vec3::X * x + vec3(0.0, 0.7071, -0.7071) * up;
+            let pane = Mesh::new(vec![at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)], vec![0, 1, 2, 0, 2, 3]).with_normals(vec![vec3(0.0, 0.7071, 0.7071); 4]);
+            scene.meshes.push(Arc::new(pane));
+            scene.materials.push(Material { specular_roughness: roughness, geometry_thin_walled: true, transmission_color: Spectrum::ONE, ..MaterialType::GlassSolid.defaults() });
+            scene.instances.push(Instance::new(InstanceId(2), MeshId(2), MaterialId(1)));
+        }
+        render(scene, 256)
+    };
+    let bare = seen_through(None);
+    let shadow: Vec<usize> = (0..SIZE * SIZE).filter(|&i| bare.pixels()[i].mean().b < 0.01).collect();
+    assert!(shadow.len() > 40, "there is hardly a shadow: {} pixels", shadow.len());
+    let shown = |roughness: f32| {
+        let through = seen_through(Some(roughness));
+        shadow.iter().map(|&i| through.pixels()[i].mean().b / 0.9).sum::<f32>() / shadow.len() as f32
+    };
+    let (clear, slight, frosted) = (shown(0.0), shown(0.04), shown(0.5));
+    println!("of the backdrop's light where the shadow is: {clear:.3} through clear glass, {slight:.3} through glass a hair rougher, {frosted:.3} through frosted");
+    assert!(clear < 0.02, "the shadow is not black through clear glass: {clear:.3}");
+    assert!(slight < 0.1, "the shadow is lost through glass a little rough: {slight:.3}");
+    assert!(frosted > 0.4, "frosted glass shows the floor as clear glass does: {frosted:.3}");
+}

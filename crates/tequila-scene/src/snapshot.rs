@@ -1400,14 +1400,17 @@ fn fitted_ground_extent(document: &SceneDocument) -> f32 {
     (bounds.diagonal().length() * 3.0).max(1e-3)
 }
 
-/// A quad in the ground plane, wound so its normal points up.
+/// A quad a hair below the ground plane, for a ray to tell it from the
+/// underside of what stands there ([`SceneSnapshot::floor_gap`]), wound so its
+/// normal points up.
 fn ground_mesh(extent: f32) -> RenderMesh {
+    let height = -SceneSnapshot::floor_gap_of(extent);
     let mut mesh = RenderMesh::new(
         vec![
-            tequila_core::math::vec3(-extent, 0.0, -extent),
-            tequila_core::math::vec3(extent, 0.0, -extent),
-            tequila_core::math::vec3(extent, 0.0, extent),
-            tequila_core::math::vec3(-extent, 0.0, extent),
+            tequila_core::math::vec3(-extent, height, -extent),
+            tequila_core::math::vec3(extent, height, -extent),
+            tequila_core::math::vec3(extent, height, extent),
+            tequila_core::math::vec3(-extent, height, extent),
         ],
         vec![0, 2, 1, 0, 3, 2],
     );

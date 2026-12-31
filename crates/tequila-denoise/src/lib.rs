@@ -161,6 +161,8 @@ struct Filters {
     normal: sys::OIDNFilter,
     /// An alpha channel's own filter: no guides, low dynamic range.
     alpha: sys::OIDNFilter,
+    /// Light on a surface, seen flat on ([`Denoiser::denoise_light`]).
+    light: sys::OIDNFilter,
     /// Dimensions the filters were last configured for, so that a resize
     /// reconfigures rather than silently reading the wrong extents.
     configured: Option<(usize, usize)>,
@@ -176,8 +178,15 @@ impl Drop for Filters {
             sys::oidnReleaseFilter(self.albedo);
             sys::oidnReleaseFilter(self.normal);
             sys::oidnReleaseFilter(self.alpha);
+            sys::oidnReleaseFilter(self.light);
         }
     }
+}
+
+/// `light` cleaned ([`Denoiser::denoise_light`]), or `None` where there is no
+/// denoiser to do it.
+pub fn clean_light(width: usize, height: usize, light: &[f32]) -> Option<Vec<f32>> {
+    Denoiser::shared().ok()?.denoise_light(width, height, light).ok()
 }
 
 static SHARED: std::sync::OnceLock<Result<Arc<Denoiser>, String>> = std::sync::OnceLock::new();
@@ -217,17 +226,19 @@ impl Denoiser {
         check_error(device.0)?;
 
         let rt = CString::new("RT").unwrap();
-        // SAFETY: "RT" is OIDN's ray-tracing filter, present on every build.
+        let lightmap = CString::new("RTLightmap").unwrap();
+        // SAFETY: OIDN's ray-tracing filters, present on every build.
         let filters = unsafe {
             Filters {
                 beauty: sys::oidnNewFilter(device.0, rt.as_ptr()),
                 albedo: sys::oidnNewFilter(device.0, rt.as_ptr()),
                 normal: sys::oidnNewFilter(device.0, rt.as_ptr()),
                 alpha: sys::oidnNewFilter(device.0, rt.as_ptr()),
+                light: sys::oidnNewFilter(device.0, lightmap.as_ptr()),
                 configured: None,
             }
         };
-        if filters.beauty.is_null() || filters.alpha.is_null() {
+        if filters.beauty.is_null() || filters.alpha.is_null() || filters.light.is_null() {
             return Err("OIDN filter creation failed".into());
         }
         check_error(device.0)?;
@@ -332,6 +343,34 @@ impl Denoiser {
             height,
             data: output,
         })
+    }
+
+    /// Denoise a picture of the light on a surface, scene-linear and without
+    /// guides, `width * height * 3` floats: by OIDN's filter for lightmaps,
+    /// trained on what falls on a wall and not on what a camera sees.
+    pub fn denoise_light(&self, width: usize, height: usize, light: &[f32]) -> Result<Vec<f32>, String> {
+        if light.len() != width * height * 3 {
+            return Err(format!("light size mismatch: expected {} values, got {}", width * height * 3, light.len()));
+        }
+        if light.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut noisy = light.to_vec();
+        let mut output = vec![0.0f32; light.len()];
+        let guard = self.filters.lock().map_err(|_| "denoiser mutex poisoned")?;
+        // SAFETY: both buffers live until the end of this function and the
+        // filter runs before either is dropped; the mutex keeps the filter
+        // to this call.
+        unsafe {
+            let filter = guard.light;
+            set_image(filter, "color", width, height, noisy.as_mut_ptr());
+            set_image(filter, "output", width, height, output.as_mut_ptr());
+            sys::oidnCommitFilter(filter);
+            sys::oidnExecuteFilter(filter);
+        }
+        check_error(self.device.0)?;
+        drop(guard);
+        Ok(output)
     }
 
     /// Denoise an alpha channel: how much of a transparent floor a shadow

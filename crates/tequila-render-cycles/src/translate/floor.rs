@@ -31,7 +31,6 @@
 //! twice, once unshadowed.)
 
 use super::*;
-use tequila_core::math::vec2;
 use tequila_render_core::scene::Instance;
 use tequila_texture::Image;
 
@@ -39,10 +38,6 @@ use tequila_texture::Image;
 /// A fitted floor is six of the product's diagonals across, so one is a
 /// fortieth of that.
 const LIT_BY_LAMPS: usize = 256;
-
-/// How far below its place the floor is, as a share of half its side: of a
-/// product a metre across, a twentieth of a millimetre.
-const GAP: f32 = 1.5e-5;
 
 /// The floor's shader in the session.
 #[derive(Clone, Copy, Debug)]
@@ -58,7 +53,8 @@ pub(super) fn mirrored(instance: &Instance) -> bool {
     instance.shadow_catcher.is_some_and(|c| c.shadows && !c.part && c.bounce.is_none())
 }
 
-/// Where `instance` is in Cycles' axes: a floor a hair lower than it is.
+/// Where `instance` is in Cycles' axes: a floor a hair lower than what stands
+/// on it ([`SceneSnapshot::floor_gap`]), if it is not already.
 ///
 /// Glass standing on the floor has its underside where the floor is, and
 /// from inside the glass a ray met the one or the other. Where it met the
@@ -69,16 +65,14 @@ pub(super) fn placed(instance: &Instance, mesh: &tequila_render_core::scene::Mes
     if !mirrored(instance) {
         return Y_UP_TO_Z_UP * matrix;
     }
-    let reach = mesh.positions.iter().fold(0.0f32, |far, p| far.max(p.x.abs()).max(p.z.abs()));
-    Y_UP_TO_Z_UP * Mat4::translation(vec3(0.0, -reach * GAP, 0.0)) * matrix
+    Y_UP_TO_Z_UP * Mat4::translation(vec3(0.0, -SceneSnapshot::floor_to_lower(mesh), 0.0)) * matrix
 }
 
 /// How much more of a reflection's view a floor returns than the light on it:
-/// the same all over, or a picture of it across `low` to `high`, corners in
-/// Cycles' axes.
+/// the same all over, or a picture of it.
 enum Gain {
     Even(Spectrum),
-    Picture { image: Image, low: [f32; 2], high: [f32; 2] },
+    Picture(thrown::Picture),
 }
 
 impl Builder<'_> {
@@ -193,21 +187,10 @@ impl Builder<'_> {
         self.session.connect(shader, past.0, past.1, colour, "Vector1")?;
         match floor_gain(self.scene, ground) {
             Gain::Even(gain) => self.session.set_float3(colour, "Vector2", rgb(gain))?,
-            Gain::Picture { image, low, high } => {
-                let image = std::sync::Arc::new(image);
-                let key = std::sync::Arc::as_ptr(&image) as usize;
-                let id = self.session.image("light on the ground", image.width, image.height, image.channels, &image.data)?;
-                self.images.insert(key, Kept::Picture(image), id);
-                *picture = Some(key);
-                let place = self.session.node(shader, "vector_math")?;
-                self.session.set_string(place, "math_type", "multiply_add")?;
-                let geometry = self.session.node(shader, "geometry")?;
-                self.session.connect(shader, geometry, "Position", place, "Vector1")?;
-                let across = [1.0 / (high[0] - low[0]).max(1e-9), 1.0 / (high[1] - low[1]).max(1e-9)];
-                self.session.set_float3(place, "Vector2", [across[0], across[1], 0.0])?;
-                self.session.set_float3(place, "Vector3", [-low[0] * across[0], -low[1] * across[1], 0.0])?;
-                let node = self.image_node(shader, id, &Mapping { wrap_u: tequila_texture::Wrap::Clamp, ..Mapping::default() }, false, Some((place, "Vector")))?;
-                self.session.connect(shader, node, "Color", colour, "Vector2")?;
+            Gain::Picture(light) => {
+                *picture = Some(std::sync::Arc::as_ptr(&light.image) as usize);
+                let (node, socket) = self.from_above(shader, "light in the open", &light)?;
+                self.session.connect(shader, node, socket, colour, "Vector2")?;
             }
         }
         self.session.connect(shader, colour, "Vector", lit, "Color")?;
@@ -227,14 +210,13 @@ fn floor_gain(scene: &SceneSnapshot, ground: usize) -> Gain {
     let sky = scene.environment.light_onto_a_floor();
     let over = |e: f32| if e > 0.0 { std::f32::consts::PI / e } else { 0.0 };
     let gain = |light: Spectrum| Spectrum { r: over(light.r), g: over(light.g), b: over(light.b) };
-    let lamps: Vec<&tequila_render_core::light::Light> =
-        scene.lights.lights().iter().filter(|light| light.enabled && light.visibility.diffuse && light.links.lights(ground as u32)).collect();
+    let lit = scene.lights.lights().iter().any(|light| light.enabled && light.visibility.diffuse && light.links.lights(ground as u32));
     let instance = &scene.instances[ground];
     let corners = scene.meshes.get(instance.mesh.index()).map(|mesh| {
         let all = mesh.positions.iter().map(|&p| instance.transform.matrix.transform_point(p));
         all.fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |(low, high), p| (low.min(p), high.max(p)))
     });
-    let Some((low, high)) = corners.filter(|(low, high)| !lamps.is_empty() && low.x < high.x && low.z < high.z) else {
+    let Some((low, high)) = corners.filter(|(low, high)| lit && low.x < high.x && low.z < high.z) else {
         return Gain::Even(gain(sky));
     };
     // Each lamp's light on each place of the floor, from all over the lamp.
@@ -245,31 +227,12 @@ fn floor_gain(scene: &SceneSnapshot, ground: usize) -> Gain {
         for (column, texel) in line.chunks_exact_mut(3).enumerate() {
             let at = |i: usize| (i as f32 + 0.5) / n as f32;
             let place = tequila_core::math::vec3(low.x + at(column) * (high.x - low.x), 0.5 * (low.y + high.y), low.z + at(row) * (high.z - low.z));
-            let light = lamps.iter().fold(sky, |sum, lamp| sum + light_of(lamp, place));
+            let light = tequila_render_core::integrator::floor_light::light_in_the_open(scene, ground, place);
             texel.copy_from_slice(&rgb(gain(light)));
         }
     });
     // The first row is the picture's top, which Cycles reads at one: the end
     // of the floor furthest along its own Y, against Tequila's Z.
     let image = Image { width: n, height: n, channels: 3, data, color_space: tequila_texture::ColorSpace::Raw };
-    Gain::Picture { image, low: [low.x, -high.z], high: [high.x, -low.z] }
-}
-
-/// The light `lamp` brings onto a floor facing up at `place`, with nothing in
-/// the way.
-fn light_of(lamp: &tequila_render_core::light::Light, place: Vec3) -> Spectrum {
-    const SIDE: usize = 4;
-    let mut sum = Spectrum::ZERO;
-    for i in 0..SIDE * SIDE {
-        let u = vec2(((i % SIDE) as f32 + 0.5) / SIDE as f32, ((i / SIDE) as f32 + 0.5) / SIDE as f32);
-        let Some(sample) = lamp.sample(place, u) else { continue };
-        let density = if sample.is_delta { 1.0 } else { sample.pdf };
-        if density > 0.0 {
-            sum += sample.radiance * (sample.direction.y.max(0.0) / density);
-        }
-        if sample.is_delta {
-            return sum;
-        }
-    }
-    sum * (1.0 / (SIDE * SIDE) as f32)
+    Gain::Picture(thrown::Picture { image: std::sync::Arc::new(image), low: [low.x, -high.z], high: [high.x, -low.z] })
 }

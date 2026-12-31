@@ -431,7 +431,11 @@ fn with_cycles(
         manifold_caustics: lighting.manifold_caustics(),
         bounces: translate::BounceLimits::of(lighting),
     };
-    let translation = translate::build(&mut session, scene, &view)?;
+    let images = &mut translate::Images::default();
+    let translation = translate::build_with(&mut session, scene, &view, images)?;
+    if let Some(light) = super::thrown_on_the_floor(scene, lighting)? {
+        translate::lay_floor_light(&mut session, scene, &view, images, &light)?;
+    }
     let under = translation.background_under.then(|| translate::background(scene, &camera, width, height));
     let quality = match project {
         Some(settings) => translate::Quality::with_lighting(false, false, None, lighting)

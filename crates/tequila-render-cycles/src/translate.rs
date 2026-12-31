@@ -38,9 +38,11 @@ mod backdrop;
 mod floor;
 mod held;
 mod lamps;
+mod thrown;
 mod wear;
 
 pub use held::{Held, Plan};
+pub use thrown::{lay_floor_light, Thrown};
 use held::LookOf;
 
 /// Tequila world (Y up) to Cycles world (Z up): x stays, y becomes z, and z
@@ -76,7 +78,9 @@ pub struct View {
     /// glowing parts `Emissive`.
     pub light_groups: bool,
     /// The clear glass shadow rays pass, as the lighting has Tequila's
-    /// renderer pass it (`IntegratorConfig::shadow_glass`).
+    /// renderer pass it (`IntegratorConfig::shadow_glass`). `Solid`, which is
+    /// how it is with caustics as photons, only the floor's stop at glass, and
+    /// the light thrown on it is to be laid over it ([`lay_floor_light`]).
     pub shadow_glass: tequila_render_core::settings::ShadowGlass,
     /// The lighting's manifold caustics: Cycles' own manifold next event
     /// estimation, from every lamp through the glass that bends light onto
@@ -532,6 +536,11 @@ pub struct Translation {
     floor: Option<floor::Floor>,
     /// What glass shows behind the scene ([`backdrop`]).
     backdrop: backdrop::Behind,
+    /// The height the floor's own rays start below, where it is told of the
+    /// light thrown on it ([`thrown`]).
+    floor_line: Option<f32>,
+    /// Whether the floor is told of that light at all.
+    told: bool,
 }
 
 /// The world in the session: its shader, and the light Cycles samples it by.
@@ -623,8 +632,8 @@ pub fn build_with(session: &mut Session, scene: &SceneSnapshot, view: &View, ima
 }
 
 /// [`build`], its objects and materials named for Cryptomatte.
-pub fn build_named(session: &mut Session, scene: &SceneSnapshot, view: &View, names: &Names) -> Result<Translation, String> {
-    build_inner(session, scene, view, &mut Images::default(), Some(names))
+pub fn build_named(session: &mut Session, scene: &SceneSnapshot, view: &View, images: &mut Images, names: &Names) -> Result<Translation, String> {
+    build_inner(session, scene, view, images, Some(names))
 }
 
 fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images: &mut Images, names: Option<&Names>) -> Result<Translation, String> {
@@ -645,7 +654,8 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
         turned: HashMap::new(),
         light_materials: view.light_materials,
         light_groups: view.light_groups,
-        shadow_glass: view.shadow_glass,
+        shadow_glass: thrown::shadow_glass(view),
+        floor_line: thrown::line(scene, view),
         manifold_caustics: view.manifold_caustics,
         placement: None,
     };
@@ -831,6 +841,8 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
         let film = builder.session.scene_node("film")?;
         builder.session.set_bool(film, "use_approximate_shadow_catcher", true)?;
     }
+    builder.out.floor_line = builder.floor_line;
+    builder.out.told = thrown::wanted(view);
     builder.lights()?;
     builder.surroundings(view, None)?;
     builder.backdrop(view, None)?;
@@ -1285,8 +1297,7 @@ pub fn update_materials(
     shaders: &[Node],
     changed: &[usize],
     images: &mut Images,
-    light_materials: bool,
-    shadow_glass: tequila_render_core::settings::ShadowGlass,
+    view: &View,
 ) -> Result<bool, String> {
     if !session.can_reopen() || changed.iter().any(|&i| i >= shaders.len()) {
         return Ok(false);
@@ -1295,20 +1306,7 @@ pub fn update_materials(
         return Ok(false);
     }
     let mut out = Translation::default();
-    let mut builder = Builder {
-        session,
-        scene,
-        out: &mut out,
-        images,
-        nodes: HashMap::new(),
-        points: HashMap::new(),
-        turned: HashMap::new(),
-        light_materials,
-        light_groups: false,
-        shadow_glass,
-        manifold_caustics: false,
-        placement: None,
-    };
+    let mut builder = Builder::changing(session, scene, view, images, &mut out);
     for &index in changed {
         builder.material(index, Some(shaders[index]))?;
     }
@@ -1379,21 +1377,7 @@ pub fn move_objects(session: &mut Session, scene: &SceneSnapshot, objects: &[Opt
 pub fn set_camera(session: &mut Session, scene: &SceneSnapshot, view: &View) -> Result<Translation, String> {
     let mut out = Translation::default();
     let mut images = Images::default();
-    let mut builder = Builder {
-        session,
-        scene,
-        out: &mut out,
-        images: &mut images,
-        nodes: HashMap::new(),
-        points: HashMap::new(),
-        turned: HashMap::new(),
-        light_materials: view.light_materials,
-        light_groups: false,
-        shadow_glass: view.shadow_glass,
-        manifold_caustics: view.manifold_caustics,
-        placement: None,
-    };
-    builder.camera(view)?;
+    Builder::changing(session, scene, view, &mut images, &mut out).camera(view)?;
     Ok(out)
 }
 
@@ -1421,8 +1405,11 @@ struct Builder<'a> {
     light_materials: bool,
     /// [`View::light_groups`].
     light_groups: bool,
-    /// [`View::shadow_glass`].
+    /// The clear glass shadow rays pass ([`View::shadow_glass`]), and the
+    /// height a ray that stops at it all the same starts below, the floor's
+    /// (`thrown`).
     shadow_glass: tequila_render_core::settings::ShadowGlass,
+    floor_line: Option<f32>,
     /// [`View::manifold_caustics`]: read only while a whole scene is built,
     /// where its objects and lights are made.
     manifold_caustics: bool,
@@ -1445,8 +1432,9 @@ impl<'a> Builder<'a> {
             points: HashMap::new(),
             turned: HashMap::new(),
             light_materials: view.light_materials,
-            light_groups: false,
-            shadow_glass: view.shadow_glass,
+            light_groups: view.light_groups,
+            shadow_glass: thrown::shadow_glass(view),
+            floor_line: thrown::line(scene, view),
             manifold_caustics: view.manifold_caustics,
             placement: None,
         }
@@ -4675,6 +4663,7 @@ impl Builder<'_> {
                 }
                 _ => surface,
             };
+            let surface = self.apart_from_the_floor(shader, index, value(Param::Opacity, Value::Float(m.geometry_opacity)), surface)?;
             // Where the surface is inside a medium that wins over it - a
             // glass's inner wall under its liquid - it is no boundary.
             let surface = if transmissive { self.with_media(shader, surface)? } else { surface };
@@ -4748,8 +4737,9 @@ impl Builder<'_> {
         };
         let shell = self.session.node(shader, "mix_closure")?;
         self.feed(shader, shell, "Fac", reflected, false)?;
+        let glossy = self.thrown_back(shader, index, (glossy, "BSDF"))?;
         self.session.connect(shader, through.0, through.1, shell, "Closure1")?;
-        self.session.connect(shader, glossy, "BSDF", shell, "Closure2")?;
+        self.session.connect(shader, glossy.0, glossy.1, shell, "Closure2")?;
         let body = self.session.node(shader, "mix_closure")?;
         self.feed(shader, body, "Fac", transmission, false)?;
         self.session.connect(shader, principled.0, principled.1, body, "Closure1")?;
@@ -4766,6 +4756,7 @@ impl Builder<'_> {
             Some(program) => self.layered(shader, program, body, normal)?,
             None => body,
         };
+        let body = self.apart_from_the_floor(shader, index, num(1.0), body)?;
         self.session.connect(shader, body.0, body.1, cut, "Closure2")?;
         self.with_fibres(shader, index, m, (cut, "Closure"))
     }

@@ -12,12 +12,13 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tequila_core::math::{vec3, Transform, Vec3};
+use tequila_core::math::{vec2, vec3, Transform, Vec3};
 use tequila_core::spectrum::Spectrum;
 use tequila_materials::material_type::MaterialType;
 use tequila_materials::openpbr::Material;
 use tequila_render_core::camera::Camera;
 use tequila_render_core::environment::Background;
+use tequila_render_core::integrator::floor_light::{FloorLight, Patch};
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_cycles::{translate, FrameBuffers, Session};
 use tequila_scene::command::Command;
@@ -99,11 +100,47 @@ struct Live {
     held: translate::Held,
     view: translate::View,
     seen: u64,
+    /// The light its glass and metal throw on the floor, where the view tells
+    /// the floor of any; laid as a finished render lays it, or as the view.
+    thrown: Option<FloorLight>,
+    finished: bool,
+}
+
+/// Light thrown on the floor beside the parts, another for each `which`: what
+/// it is to be is not asked here, only that it is the same in place.
+fn thrown(which: usize) -> FloorLight {
+    let (width, height) = (48, 40);
+    let at = which as f32 * 0.21;
+    let mut light = Vec::new();
+    for row in 0..height {
+        for column in 0..width {
+            let (u, v) = ((column as f32 + 0.5) / width as f32, (row as f32 + 0.5) / height as f32);
+            let there = (16.0 * u * (1.0 - u) * v * (1.0 - v)).min(1.0);
+            light.extend([there * 3.0 * u, there * 2.0 * v, there * (1.0 + at)]);
+        }
+    }
+    let low = vec2(-1.6 + at, 0.1);
+    FloorLight { patches: vec![Patch { low, high: low + vec2(2.2, 1.7), width, height, light }] }
 }
 
 impl Live {
     fn new() -> Live {
-        Live { session: Session::live(&device(), 0, None).expect("a live session"), images: Default::default(), held: Default::default(), view: view(), seen: 0 }
+        Live { session: Session::live(&device(), 0, None).expect("a live session"), images: Default::default(), held: Default::default(), view: view(), seen: 0, thrown: None, finished: false }
+    }
+
+    /// One whose floor is told of the light thrown on it.
+    fn with_light(finished: bool) -> Live {
+        let mut live = Live { thrown: Some(thrown(0)), finished, ..Live::new() };
+        live.view.shadow_glass = tequila_render_core::settings::ShadowGlass::Solid;
+        live
+    }
+
+    /// The light thrown on the floor of `scene`, laid in place.
+    fn lay(&mut self, scene: &SceneSnapshot) {
+        if let Some(light) = &self.thrown {
+            let light = Arc::new(translate::Thrown::of(light));
+            assert_eq!(self.held.lay_floor_light(&mut self.session, scene, &mut self.images, &self.view, light), Ok(true), "the light could not be laid");
+        }
     }
 
     /// `scene` translated whole, and its picture.
@@ -114,16 +151,24 @@ impl Live {
         translate::keep_raytrace_kernels(&mut self.session).expect("the kernels are kept");
         self.stop_early(true);
         self.held = translate::Held::of(scene, &made);
+        match self.thrown.as_ref().filter(|_| self.finished) {
+            Some(light) => translate::lay_floor_light(&mut self.session, scene, &self.view, &mut self.images, light).expect("the light is laid"),
+            None => self.lay(scene),
+        }
         self.picture()
     }
 
     /// `new` reached from `old` in place, and its picture; `None` where it
-    /// has to be translated.
-    fn rearranged(&mut self, old: &SceneSnapshot, new: &SceneSnapshot) -> Option<FrameBuffers> {
+    /// has to be translated. With `light`, another is thrown on the floor.
+    fn rearranged(&mut self, old: &SceneSnapshot, new: &SceneSnapshot, light: Option<&FloorLight>) -> Option<FrameBuffers> {
         let plan = self.held.plan(old, new)?;
         self.session.begin_edit();
         let done = self.held.rearrange(&mut self.session, old, new, &plan, &mut self.images, &self.view);
         assert_eq!(done, Ok(true), "the plan could not be carried out");
+        if let Some(light) = light {
+            self.thrown = Some(light.clone());
+            self.lay(new);
+        }
         Some(self.picture())
     }
 
@@ -301,7 +346,12 @@ type Step = (&'static str, fn(&mut Edited));
 /// two are not the same, they must come together as samples are added, which
 /// a picture that is wrong does not.
 fn walk(edited: &mut Edited, steps: &[Step]) {
-    let (mut live, mut whole) = (Live::new(), Live::new());
+    walk_in((Live::new(), Live::new()), edited, steps)
+}
+
+/// [`walk`], in these sessions: every other step another light is thrown on
+/// the floor, where it is told of any.
+fn walk_in((mut live, mut whole): (Live, Live), edited: &mut Edited, steps: &[Step]) {
     let mut old = edited.scene();
     let first = live.translated(&old);
     let again = whole.translated(&old);
@@ -311,14 +361,16 @@ fn walk(edited: &mut Edited, steps: &[Step]) {
     eprintln!("on {}: two translations of one scene differ by {noise:.2e}", device());
     let most = 1e-5 + noise * 2.0;
     let mut wrong = Vec::new();
-    for (what, step) in steps {
+    for (index, (what, step)) in steps.iter().enumerate() {
         step(edited);
         let new = edited.scene();
         let before = whole.translated(&old);
+        let light = whole.thrown.is_some().then(|| thrown(index / 2 + 1)).filter(|_| index % 2 == 1);
+        whole.thrown = light.clone().or(whole.thrown);
         let after = whole.translated(&new);
         let (changed, _) = apart(&before, &after);
         assert!(changed > most * 5.0, "{what}: the step changes nothing in the picture, so this proves nothing ({changed:.2e})");
-        let in_place = live.rearranged(&old, &new).unwrap_or_else(|| panic!("{what}: the whole scene would be translated again"));
+        let in_place = live.rearranged(&old, &new, light.as_ref()).unwrap_or_else(|| panic!("{what}: the whole scene would be translated again"));
         let (off, objects) = apart(&in_place, &after);
         eprintln!("{what}: the picture changed by {changed:.2e}, and in place is {off:.2e} off, {objects} pixels of another object");
         if objects > WIDTH * HEIGHT / 1000 {
@@ -641,12 +693,87 @@ fn an_environment_sampled_quickly_gives_the_same_picture_and_its_own_when_still(
     assert!(off <= most, "still again, the environment is not sampled as it was: {off:.2e} off");
 }
 
+/// The light glass and metal throw on the floor, laid over it as the view
+/// goes: another light, with an edit and without, a part that throws some
+/// where none did, what is behind the floor, and a floor fitted anew, which
+/// is at another height.
+#[test]
+fn the_light_on_the_floor_follows_edits_in_place() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let sessions = || (Live::with_light(false), Live::with_light(true));
+    let mut edited = Edited::new(document());
+    walk_in(sessions(), &mut edited, &[
+        ("the glass hidden", |e| e.see(&[GLASS], false)),
+        ("another light", |_| {}),
+        ("a colour behind", |e| e.background = Background::Color(Spectrum { r: 0.7, g: 0.2, b: 0.1 })),
+        ("the glass shown, with its light", |e| e.see(&[GLASS], true)),
+        ("the far part hidden, and the floor smaller", |e| e.see(&[FAR], false)),
+        ("the far part shown, with its light", |e| e.see(&[FAR], true)),
+        ("the body in the glass's glass", |e| e.run(Command::AssignMaterial { nodes: vec![e.parts[BODY]], material: e.material_of(GLASS) })),
+        ("that undone, with its light", |e| e.undo()),
+        ("a softbox", |e| e.lamp(LightShape::Area { width: 1.0, height: 0.6, disc: false, two_sided: false }, 900.0, |_| {})),
+        ("the environment behind again, with its light", |e| e.background = Background::Environment),
+        ("the environment dimmed", |e| Arc::make_mut(&mut e.environment).set_intensity(0.5)),
+    ]);
+    // No glass and no metal when it was translated: the first comes later.
+    let mut edited = Edited::new(document());
+    edited.see(&[GLASS, MIRROR], false);
+    walk_in(sessions(), &mut edited, &[
+        ("the mirror shown", |e| e.see(&[MIRROR], true)),
+        ("frosted glass imported, with its light", |e| {
+            e.import(MaterialDefinition::new("Frosted", MaterialType::Glass, Material { transmission_weight: 1.0, specular_roughness: 0.4, ..Material::plastic(Spectrum::ONE, 0.0) }), 0.3, -0.3, 1.2)
+        }),
+        ("the mirror deleted", |e| {
+            let mirror = e.parts[MIRROR];
+            e.run(Command::DeleteNodes { nodes: vec![mirror] })
+        }),
+    ]);
+}
+
+/// Where light falls on the floor it is still the floor that is picked, and
+/// what follows it there when it changes its number and its height.
+#[test]
+fn the_floor_under_the_light_on_it_is_the_floor() {
+    if let Err(why) = tequila_render_cycles::available() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let mut edited = Edited::new(document());
+    let old = edited.scene();
+    let (mut live, mut dark) = (Live::with_light(false), Live::with_light(false));
+    dark.thrown = None;
+    let (with, without) = (live.translated(&old), dark.translated(&old));
+    assert!(apart(&with, &without).0 > 1e-3, "no light is to be seen, so this proves nothing");
+    assert_eq!(apart(&with, &without).1, 0, "the light on the floor is picked for something else");
+    // Two parts gone: the floor is another by its place in the scene, and
+    // smaller, and so less far below what stands on it.
+    edited.see(&[FAR, BODY], false);
+    let new = edited.scene();
+    let after = live.rearranged(&old, &new, None).expect("in place");
+    let bare = dark.translated(&new);
+    assert!(apart(&after, &bare).0 > 1e-3, "the light is left below the floor");
+    assert_eq!(apart(&after, &bare).1, 0, "the light on the floor is picked for something else");
+}
+
 /// The same over a walk of edits in no order anyone thought of, several of
 /// them often in one step, as they are when Cycles is busy: whatever came
 /// before, the picture is the translated scene's. `TEQUILA_WALK` sets how
 /// many steps, and `TEQUILA_WALK_SEED` which.
 #[test]
 fn a_walk_of_edits_in_place_stays_the_scene_it_should_be() {
+    any_walk(Live::new, Live::new);
+}
+
+/// And with light thrown on the floor.
+#[test]
+fn a_walk_of_edits_in_place_keeps_the_light_on_the_floor() {
+    any_walk(|| Live::with_light(false), || Live::with_light(true));
+}
+
+fn any_walk(live: fn() -> Live, whole: fn() -> Live) {
     if let Err(why) = tequila_render_cycles::available() {
         eprintln!("skipped: {why}");
         return;
@@ -661,7 +788,7 @@ fn a_walk_of_edits_in_place_stays_the_scene_it_should_be() {
         (state >> 33) as usize % below
     };
     let mut edited = Edited::new(document());
-    let (mut live, mut whole) = (Live::new(), Live::new());
+    let (mut live, mut whole) = (live(), whole());
     let mut old = edited.scene();
     let (first, again) = (live.translated(&old), whole.translated(&old));
     // Cycles picks lights in the order it was given them, so a glowing part
@@ -756,12 +883,12 @@ fn a_walk_of_edits_in_place_stays_the_scene_it_should_be() {
         let new = edited.scene();
         let after = whole.translated(&new);
         // As the view goes about it: moved, in place, or whole.
-        let picture = if translate::only_moved(&old, &new) {
+        let picture = if translate::only_moved(&old, &new) && live.held.keeps_floor_line(&new) {
             unchanged += 1;
             live.session.begin_edit();
             translate::move_objects(&mut live.session, &new, &live.held.objects).expect("moved");
             live.picture()
-        } else if let Some(picture) = live.rearranged(&old, &new) {
+        } else if let Some(picture) = live.rearranged(&old, &new, None) {
             in_place += 1;
             picture
         } else {

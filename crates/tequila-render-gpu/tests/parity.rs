@@ -272,6 +272,31 @@ fn rough_glass_on_the_floor_is_the_processors_picture() {
     same_picture("rough_glass_floor");
 }
 
+/// Glass a little rougher than clear on the floor, as amber bottle glass is:
+/// the floor through it, shadow and all, by the share of paths that see it
+/// as the camera does.
+#[test]
+fn glass_a_little_rough_on_the_floor_is_the_processors_picture() {
+    use tequila_materials::material_type::MaterialType;
+    let scene = parity::scene("rough_glass_floor").expect("the parity set has it");
+    let mut document = scene.document();
+    let mut blocks = 0;
+    let keys: Vec<_> = document.materials.keys().collect();
+    for key in keys.iter() {
+        let mut definition = document.materials.get(*key).expect("its own key").clone();
+        let material = definition.graph.material_mut();
+        if material.transmission_weight == 0.9 {
+            let transmission_color = material.transmission_color;
+            *material = tequila_materials::openpbr::Material { specular_roughness: 0.06, transmission_color, transmission_depth: 0.15, ..MaterialType::GlassSolid.defaults() };
+            document.materials.insert_with_key(*key, definition);
+            blocks += 1;
+        }
+    }
+    assert_eq!(blocks, 1, "the glass block is another");
+    let camera = scene.camera(&document);
+    same_shot(Shot { name: "slightly_rough_glass_floor".into(), document, camera, width: scene.width, height: scene.height, samples: scene.samples, seed: scene.seed, cache: scene.cache() });
+}
+
 /// Thin panes, clear and frosted, in front of the product and its lamps.
 #[test]
 fn panes_in_front_of_the_lamps_are_the_processors_picture() {

@@ -6,6 +6,7 @@
 //! [`caustics`] traces from the lights when caustics are on.
 
 pub mod caustics;
+pub mod floor_light;
 pub mod manifold;
 
 use crate::intersect::{Hit, Intersector};
@@ -1001,8 +1002,9 @@ fn trace<C: PathColour>(
     // gathered for a floor is on its way to the floor and not to the camera.
     let mut sight = Sight { view: config.view.unwrap_or(ray.direction), clear: !config.gathering_for_floor, through: false };
     // Whether a shadow catcher met next is seen as the camera would see it
-    // (see `catcher_view_through`): through mirrors always, through near
-    // mirrors fading out with their roughness.
+    // (see `catcher_view_through`): in mirrors and through clear glass always,
+    // in near mirrors and through nearly clear glass fading out with their
+    // roughness.
     let mut catcher_view = !config.in_floor_reflection;
     // What kind of ray this is, for the parts some rays do not see
     // (`Instance::seen_by_diffuse` and the rest).
@@ -2794,7 +2796,15 @@ fn trace<C: PathColour>(
         sight.clear = sight.clear && (sample.is_delta || (sample.is_transmission && glassy));
         sight.through |= sample.is_transmission;
         catcher_view = catcher_view
-            && (sample.is_delta || (!sample.is_transmission && sampler.next_unstructured() < catcher_view_through(shaded)));
+            && (sample.is_delta || {
+                let share = match sample.is_transmission {
+                    false => catcher_view_through(shaded),
+                    true if glassy => catcher_view_past(shaded.specular_roughness),
+                    true => 0.0,
+                };
+                // No draw through glass too rough for it.
+                (!sample.is_transmission || share > 0.0) && sampler.next_unstructured() < share
+            });
 
         // The event the path just made, for the light path expressions. Taken
         // from the sample rather than from the material, because what an
@@ -3195,6 +3205,14 @@ fn catcher_view_through(material: &crate::material::Material) -> f32 {
     if material.coat_weight > 0.0 {
         roughness = roughness.min(material.coat_roughness);
     }
+    catcher_view_past(roughness)
+}
+
+/// [`catcher_view_through`] of a lobe of `roughness`, and the chance that a
+/// path on through glass that rough still sees a shadow catcher as the camera
+/// would. Glass a hair rougher than clear, as amber bottle glass is, never
+/// showed the shadow it stood in, nor the light it threw there.
+fn catcher_view_past(roughness: f32) -> f32 {
     let t = ((roughness - 0.0316) / (0.15 - 0.0316)).clamp(0.0, 1.0);
     1.0 - t * t * (3.0 - 2.0 * t)
 }

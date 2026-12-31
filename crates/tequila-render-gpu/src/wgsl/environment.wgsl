@@ -37,13 +37,6 @@ fn direction_to_equirect(d: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(rem_euclid1(phi / TAU + 0.5), theta / PI);
 }
 
-fn equirect_to_direction(uv: vec2<f32>) -> vec3<f32> {
-    let phi = (uv.x - 0.5) * TAU;
-    let theta = uv.y * PI;
-    let s = sin(theta);
-    return vec3<f32>(s * sin(phi), cos(theta), -s * cos(phi));
-}
-
 // A texel of the lit image, or from `at` on in the camera's buffer: what the
 // camera sees at 0, what clear glass shows at frame.glass_offset.
 fn env_texel(camera: bool, at: u32, x: u32, y: u32) -> vec3<f32> {
@@ -276,8 +269,7 @@ fn env_sample_facing(normal: vec3<f32>, u: vec2<f32>) -> EnvSample {
     let across = env_f32(row + x0) + ux * (env_f32(row + x1) - env_f32(row + x0));
     let x = clamp(find_interval(row, w, across), x0, x1 - 1u);
     let dx = segment_offset(row, x, across);
-    let uv = vec2<f32>((f32(x) + dx) / f32(w), (f32(y) + dy) / f32(h));
-    let direction = normalized(rows_vector(frame.env_rotation, equirect_to_direction(uv)));
+    let direction = env_direction_in(x, dx, y, dy);
     let pdf = env_pdf_facing(direction, normal);
     if (!(pdf > 0.0)) {
         return none;
@@ -329,8 +321,7 @@ fn env_sample_sky(normal: vec3<f32>, u: vec2<f32>) -> EnvSample {
     let row = frame.off_cdf + y * (w + 1u);
     let x = find_interval(row, w, u.x);
     let dx = segment_offset(row, x, u.x);
-    let uv = vec2<f32>((f32(x) + dx) / f32(w), (f32(y) + dy) / f32(h));
-    let direction = normalized(rows_vector(frame.env_rotation, equirect_to_direction(uv)));
+    let direction = env_direction_in(x, dx, y, dy);
     let pdf = env_pdf_whole(direction);
     if (!(pdf > 0.0)) {
         return none;
@@ -367,6 +358,13 @@ struct IrradianceSample {
 fn env_row_cosines(y: u32) -> vec2<f32> {
     let h = f32(frame.env_height);
     return vec2<f32>(cos(f32(y) / h * PI), cos(f32(y + 1u) / h * PI));
+}
+
+// Environment::direction_in: the world direction dx across the texel in
+// column x of row y and dy down it, even over its solid angle.
+fn env_direction_in(x: u32, dx: f32, y: u32, dy: f32) -> vec3<f32> {
+    let c = env_row_cosines(y);
+    return env_direction_at(x, dx, c.x + dy * (c.y - c.x));
 }
 
 // Environment::direction_at: the world direction dx across column x at
@@ -408,6 +406,6 @@ fn env_sample_irradiance(normal: vec3<f32>, u: vec2<f32>) -> IrradianceSample {
         let cos_theta = sqrt(max(bottom * bottom + dy * (top * top - bottom * bottom), 0.0));
         return IrradianceSample(true, env_direction_at(x, dx, cos_theta), 1.0);
     }
-    let direction = env_direction_at(x, dx, c.x + dy * (c.y - c.x));
+    let direction = env_direction_in(x, dx, y, dy);
     return IrradianceSample(true, direction, max(dot(normal, direction), 0.0));
 }

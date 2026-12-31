@@ -789,7 +789,10 @@ Every material parameter is now implemented; nothing is greyed out.
   each sample and lands as focused patterns on the floor and on parts, the
   shadow catcher included. The older notes below saying caustics is a
   stored setting without a solver are out of date. Thin-walled Glass passes
-  light straight through, so it makes none; use Glass Solid.
+  light straight through, so it makes none; use Glass Solid. Cycles shows
+  them too, in final renders and in the Rendered view, on the ground and not
+  on other parts: Tequila traces the light onto the ground and Cycles lays it
+  there (`docs/07` §2.6, item 30).
 
 - **Manifold caustics** (Lighting → Transport → Caustics: Off / Photons /
   Manifold; `--caustics-method manifold` on the command line;

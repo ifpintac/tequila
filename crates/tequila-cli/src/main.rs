@@ -1745,6 +1745,19 @@ fn engine_choice(
     }
 }
 
+/// The light glass and metal throw on the floor of `scene`, for a renderer
+/// that is told of it: `None` without caustics, or where nothing throws any.
+fn thrown_on_the_floor(
+    scene: &tequila_render_core::scene::SceneSnapshot,
+    lighting: &tequila_render_core::settings::IntegratorConfig,
+) -> Result<Option<tequila_render_core::integrator::floor_light::FloorLight>, String> {
+    use tequila_render_core::integrator::floor_light::{shows_rough, Detail};
+    if !lighting.photon_caustics() {
+        return Ok(None);
+    }
+    tequila_render_cpu::floor_light(scene, lighting, shows_rough(scene), Detail::FINAL, Some(&tequila_denoise::clean_light), &|| false)
+}
+
 /// The same image through Cycles: the scene translated, rendered, and then
 /// developed exactly as Tequila's own render is.
 #[allow(clippy::too_many_arguments)]
@@ -1767,6 +1780,10 @@ fn render_with_cycles(
     use std::io::Write;
 
     let start = Instant::now();
+    let thrown = thrown_on_the_floor(scene, lighting)?;
+    if thrown.is_some() {
+        println!("  the light glass and metal throw on the floor: {:.1} s", start.elapsed().as_secs_f64());
+    }
     let mut session = Session::new(device, 0, std::env::var_os("TEQUILA_CYCLES_KERNELS").map(std::path::PathBuf::from).as_deref())?;
     let view = translate::View {
         camera,
@@ -1780,9 +1797,13 @@ fn render_with_cycles(
         manifold_caustics: lighting.manifold_caustics(),
         bounces: translate::BounceLimits::of(lighting),
     };
-    let translation = translate::build(&mut session, scene, &view)?;
+    let images = &mut translate::Images::default();
+    let translation = translate::build_with(&mut session, scene, &view, images)?;
     for warning in &translation.warnings {
         println!("  cycles: {warning}");
+    }
+    if let Some(light) = &thrown {
+        translate::lay_floor_light(&mut session, scene, &view, images, light)?;
     }
     let under = translation.background_under.then(|| translate::background(scene, &camera, width, height));
     // A project's adaptive sampling, time limit, clamping and prefilter, as
