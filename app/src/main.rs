@@ -25,6 +25,7 @@ mod box_select;
 mod channel;
 use tequila_core::clock;
 mod color_picker;
+mod command_line;
 mod connect_apps;
 mod crash;
 mod console;

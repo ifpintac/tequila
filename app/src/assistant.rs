@@ -350,11 +350,19 @@ impl Assistant {
         if self.working() || self.backend().as_ref() == Some(backend) {
             return;
         }
-        self.settings.active = Some(backend.id());
+        self.hand_over(Some(backend.id()));
+    }
+
+    /// Someone else answers from here, or nobody does: whoever did is let
+    /// go, with all the panel says of them - what they need, and what pays
+    /// for them.
+    fn hand_over(&mut self, to: Option<String>) {
+        self.settings.active = to;
         self.save_settings();
         self.session = None;
         self.end_agent();
         self.setup = None;
+        self.account = None;
     }
 
     /// Choose who answers by name, for a script: `claude`, or a connected
@@ -1040,9 +1048,7 @@ impl Assistant {
                 let was = chat.backend.clone();
                 let known = agents::Kind::from_id(&was).is_some() || self.settings.providers.iter().any(|p| p.id == was);
                 if known && self.settings.active.as_deref() != Some(was.as_str()) {
-                    self.settings.active = Some(was);
-                    self.save_settings();
-                    self.setup = None;
+                    self.hand_over(Some(was));
                 }
                 self.chat = chat;
                 self.focus_input = true;
@@ -1796,6 +1802,38 @@ impl Assistant {
         }
     }
 
+    /// Keep a provider as the form has it: in place of the one it was opened
+    /// on, or new. It answers only where nobody has been chosen to, agent or
+    /// provider; otherwise it waits in the list for the person to choose it.
+    fn keep_provider(&mut self, original: Option<String>, provider: Provider) {
+        let kept = Backend::Provider(provider.clone());
+        match original.and_then(|o| self.settings.providers.iter().position(|p| p.id == o)) {
+            Some(index) => self.settings.providers[index] = provider,
+            None => self.settings.providers.push(provider),
+        }
+        if self.backend().is_none() {
+            self.choose(&kept);
+        } else {
+            self.save_settings();
+        }
+    }
+
+    /// Take a provider out of the list. Where it was the one answering,
+    /// what it was doing is stopped - its key is gone - and the next in the
+    /// list answers.
+    fn remove_provider(&mut self, id: &str) {
+        self.settings.providers.retain(|p| p.id != id);
+        if self.settings.active.as_deref() != Some(id) {
+            self.save_settings();
+            return;
+        }
+        if self.working() {
+            self.stop();
+        }
+        let next = self.settings.providers.first().map(|p| p.id.clone());
+        self.hand_over(next);
+    }
+
     /// Open or close the Connect an AI window.
     pub fn set_providers_open(&mut self, open: bool) {
         self.providers_open = open;
@@ -1865,11 +1903,7 @@ impl Assistant {
                     });
                 }
                 if let Some(id) = remove {
-                    self.settings.providers.retain(|p| p.id != id);
-                    if self.settings.active.as_deref() == Some(id.as_str()) {
-                        self.settings.active = self.settings.providers.first().map(|p| p.id.clone());
-                    }
-                    self.save_settings();
+                    self.remove_provider(&id);
                 }
                 if let Some(provider) = edit {
                     self.draft = Some(Draft::of(Some(provider.id.clone()), provider));
@@ -2219,14 +2253,8 @@ impl Assistant {
                 Ok(provider) => match provider.problem() {
                     Some(problem) => draft.status = Some(Err(format!("Not saved: {problem}"))),
                     None => {
-                        let id = provider.id.clone();
-                        match draft.original.clone().and_then(|o| self.settings.providers.iter().position(|p| p.id == o)) {
-                            Some(index) => self.settings.providers[index] = provider,
-                            None => self.settings.providers.push(provider),
-                        }
-                        if self.settings.active().is_none() {
-                            self.settings.active = Some(id);
-                        }
+                        let original = draft.original.clone();
+                        self.keep_provider(original, provider);
                         done = true;
                     }
                 },
@@ -2235,9 +2263,6 @@ impl Assistant {
         }
         if done {
             self.draft = None;
-            if save {
-                self.save_settings();
-            }
         }
     }
 }
@@ -3298,6 +3323,163 @@ mod tests {
         assistant.set_claude_subscription(false);
         assert!(!Settings::load(&home.join("assistant.json")).0.claude_subscription);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// What an agent signed in with a subscription, with a conversation
+    /// open, says of itself: who pays, and how hard it can think.
+    fn subscribed() -> Agent {
+        stand_in(|message, write| match message.get("method").and_then(|m| m.as_str()) {
+            Some("initialize") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1}}}}"#, id_of(message))),
+            Some("session/new") => {
+                write(r#"{"jsonrpc":"2.0","method":"_auth/status_update","params":{"authStatus":{"kind":"account","label":"Claude Max"}}}"#);
+                write(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":{{"sessionId":"s","configOptions":[{{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"medium","options":[{{"value":"low","name":"Low"}},{{"value":"medium","name":"Medium effort"}}]}}]}}}}"#,
+                    id_of(message)
+                ));
+            }
+            _ => {}
+        })
+    }
+
+    /// An Assistant that Claude answers in, on a subscription.
+    fn with_claude(app: &mut TequilaApp) -> Assistant {
+        let mut assistant = Assistant::default();
+        assistant.settings.active = Some(agents::Kind::Claude.id().into());
+        assistant.agent = Some((agents::Kind::Claude, subscribed()));
+        pump_until(&mut assistant, app, |a| a.chat.session.is_some() && a.account.is_some());
+        assistant
+    }
+
+    /// A service of the person's own, that needs no key.
+    fn service(id: &str) -> Provider {
+        Provider { id: id.into(), name: id.into(), base_url: "http://localhost:1/v1".into(), model: format!("{id}-model"), key: Key::None, ..Provider::preset("custom").unwrap() }
+    }
+
+    /// The words drawn in a frame of `draw`, and where each stands.
+    fn drawn(ctx: &egui::Context, events: Vec<egui::Event>, mut draw: impl FnMut(&mut egui::Ui)) -> Vec<(String, egui::Pos2)> {
+        fn read(shape: &egui::Shape, words: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => words.push((text.galley.text().to_string(), text.pos + text.galley.size() / 2.0)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| read(shape, words)),
+                _ => {}
+            }
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
+        let out = ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..egui::RawInput::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| draw(ui));
+        });
+        let mut words = Vec::new();
+        out.shapes.iter().for_each(|clipped| read(&clipped.shape, &mut words));
+        words
+    }
+
+    /// Fill the connection form with `provider` and click its Save.
+    fn save_in_the_form(assistant: &mut Assistant, provider: Provider) {
+        let ctx = egui::Context::default();
+        assistant.draft = Some(Draft::of(None, provider));
+        drawn(&ctx, Vec::new(), |ui| assistant.edit_draft(ui));
+        let words = drawn(&ctx, Vec::new(), |ui| assistant.edit_draft(ui));
+        let at = words.iter().find(|(word, _)| word == "Save").expect("the form has a Save button").1;
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            drawn(&ctx, events, |ui| assistant.edit_draft(ui));
+        }
+        assert!(assistant.draft.is_none(), "saved: {:?}", assistant.draft.as_ref().and_then(|d| d.status.clone()));
+    }
+
+    /// Whether the panel says what pays for the one answering, and offers
+    /// how hard it thinks.
+    fn labels(assistant: &mut Assistant) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            words = drawn(&ctx, Vec::new(), |ui| {
+                assistant.show(ui, false, &Around::default(), &Vec::new);
+            });
+        }
+        let said = |what: &str| words.iter().any(|(word, _)| word.starts_with(what));
+        (said("Paid for by a subscription (Claude Max)."), said("Medium effort"))
+    }
+
+    /// A connection saved while an agent answers waits in the list: the
+    /// person chose the agent, and it stays, running, with its labels.
+    #[test]
+    fn a_connection_saved_while_an_agent_answers_waits_in_the_list() {
+        let mut app = TequilaApp::for_tests();
+        let mut assistant = with_claude(&mut app);
+        assert_eq!(labels(&mut assistant), (true, true));
+
+        save_in_the_form(&mut assistant, service("mine"));
+        assert_eq!(assistant.settings.providers.len(), 1);
+        assert_eq!(assistant.backend(), Some(Backend::Agent(agents::Kind::Claude)));
+        assert!(assistant.agent.is_some(), "Claude's program was not let go");
+        assert_eq!(labels(&mut assistant), (true, true));
+    }
+
+    /// The first connection saved where nobody has been chosen answers, the
+    /// next waits; and one chosen that is no longer there is nobody.
+    #[test]
+    fn a_connection_saved_where_nobody_answers_is_chosen() {
+        let mut assistant = Assistant::default();
+        save_in_the_form(&mut assistant, service("first"));
+        assert_eq!(assistant.backend(), Some(Backend::Provider(service("first"))));
+        save_in_the_form(&mut assistant, service("second"));
+        assert_eq!(assistant.settings.providers.len(), 2);
+        assert_eq!(assistant.backend(), Some(Backend::Provider(service("first"))), "the person's choice stays");
+
+        let mut assistant = Assistant::default();
+        assistant.settings.active = Some("gone".into());
+        save_in_the_form(&mut assistant, service("mine"));
+        assert_eq!(assistant.backend(), Some(Backend::Provider(service("mine"))));
+    }
+
+    /// Choosing a provider lets the agent go, and the panel says neither
+    /// what paid for it nor how hard it thought - not even with the agent
+    /// still there.
+    #[test]
+    fn a_provider_answering_has_none_of_the_agents_labels() {
+        let mut app = TequilaApp::for_tests();
+        let mut assistant = with_claude(&mut app);
+        assistant.settings.providers.push(service("mine"));
+        assistant.settings.active = Some("mine".into());
+        assert!(assistant.agent.is_some() && assistant.account.is_some());
+        assert_eq!(labels(&mut assistant), (false, false));
+
+        assistant.settings.active = Some(agents::Kind::Claude.id().into());
+        assert_eq!(labels(&mut assistant), (true, true));
+        assistant.choose(&Backend::Provider(service("mine")));
+        assert!(assistant.agent.is_none() && assistant.account.is_none());
+        assert_eq!(labels(&mut assistant), (false, false));
+        assert!(assistant.status().get("account").is_none(), "nor is a script told of it");
+    }
+
+    /// Removing the provider that answers stops what it was doing and hands
+    /// over to the next in the list; removing another changes nobody.
+    #[test]
+    fn removing_the_provider_that_answers_hands_over_to_the_next() {
+        let mut assistant = Assistant::default();
+        assistant.settings.providers = vec![service("first"), service("second"), service("third")];
+        assistant.settings.active = Some("second".into());
+        assistant.remove_provider("third");
+        assert_eq!(assistant.backend(), Some(Backend::Provider(service("second"))));
+
+        assistant.session = Some(Session::new(service("second")));
+        assistant.call_waiting = Some((1, Call { id: "c".into(), name: "tequila_scene".into(), arguments: Err("not read".into()) }));
+        assert!(assistant.is_working());
+        assistant.remove_provider("second");
+        assert_eq!(assistant.backend(), Some(Backend::Provider(service("first"))));
+        assert!(!assistant.is_working() && assistant.session.is_none());
+
+        assistant.remove_provider("first");
+        assert_eq!((assistant.backend(), assistant.settings.active.as_deref()), (None, None));
+
+        // And an agent answering is not touched by any of it.
+        let mut app = TequilaApp::for_tests();
+        let mut assistant = with_claude(&mut app);
+        assistant.settings.providers.push(service("mine"));
+        assistant.remove_provider("mine");
+        assert!(assistant.settings.providers.is_empty() && assistant.agent.is_some());
+        assert_eq!(labels(&mut assistant), (true, true));
     }
 
     /// Claude told not to use a subscription names the account it found and

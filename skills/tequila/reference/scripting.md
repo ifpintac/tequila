@@ -82,6 +82,7 @@ Give the person the script as a file and say how to run it (`python my_script.py
 | The person wants | Write |
 |---|---|
 | Something done now, once | Nothing: do it with the tools |
+| This project rendered from a terminal, no window | One line: `tequila-cli project.tequila -o picture.png` (the Render window's **Command line** section copies it with the full path; `--all-studios`, `--all-configurations`, `--frames 0-35`). The project as last saved, PNG or JPEG |
 | The same job on many files overnight, no window | A Python script with `tequila.open` |
 | A button or panel inside Tequila, or something on every import | A plugin (page `plugins`) |
 | Tequila driven from their own pipeline or another program | The channel itself: one JSON request and reply per line over a local socket; Tequila's `docs/SCRIPTING.md` has the wire protocol |
