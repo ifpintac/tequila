@@ -26,6 +26,7 @@
 //! found and started in [`crate::assistant_agents`].
 
 use crate::assistant_agents::{self as agents, Found, Missing};
+use crate::attachments::{self, Attachments, Reader, Sent as Carried};
 use crate::TequilaApp;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -202,9 +203,11 @@ enum Waiting {
 
 pub enum Action {
     None,
-    /// Send a message: what the person wrote, what the panel adds for the
-    /// model about the things they mentioned, and the pictures attached.
-    Ask { text: String, context: String, pictures: Vec<Picture> },
+    /// Send what is in the message box, with what is attached to it.
+    Send,
+    /// Bring an attached file into Tequila rather than have it read: a
+    /// model imported, a project opened.
+    Bring(PathBuf),
     Stop,
     UndoTurn,
     /// The person's answer to a question in the chat.
@@ -294,6 +297,9 @@ pub struct Assistant {
     pub(crate) live: Option<Progress>,
     /// When the chat was last written down.
     saved: Option<std::time::Instant>,
+    /// Send was pressed while a file was still being read: the message goes
+    /// when it has been.
+    pub(crate) sending: bool,
     /// A picture of the viewport the person asked to attach, on its way.
     viewport: Option<(PathBuf, std::time::Instant)>,
     /// What the panel keeps between frames.
@@ -385,12 +391,17 @@ impl Assistant {
 
     /// The conversation so far, in words, for a backend that was not there
     /// for it: one chosen part-way, or an agent that no longer has it.
-    fn retold(&self) -> Option<String> {
+    fn retold(&mut self) -> Option<String> {
         let mut lines = Vec::new();
-        // All but the message being sent now.
-        for item in self.chat.items.iter().take(self.chat.items.len().saturating_sub(1)) {
+        // All but the message being sent now, and what was said of it.
+        let now = self.chat.items.iter().rposition(|item| matches!(item, Item::You { .. })).unwrap_or(0);
+        for item in &self.chat.items[..now] {
             match item {
-                Item::You { text, .. } => lines.push(format!("Person: {text}")),
+                Item::You { text, files, .. } if files.is_empty() => lines.push(format!("Person: {text}")),
+                Item::You { text, files, .. } => {
+                    let names: Vec<String> = files.iter().map(|file| file.name.clone()).collect();
+                    lines.push(format!("Person: {text} (attached: {})", names.join(", ")));
+                }
                 Item::Said(text) => lines.push(format!("Assistant: {text}")),
                 Item::Step(step) if step.status == Status::Done => lines.push(format!("(Assistant did: {})", step.title)),
                 _ => {}
@@ -407,38 +418,103 @@ impl Assistant {
             }
             told = format!("\u{2026}{}", &told[from..]);
         }
+        // The files given to it before are told to it again. Those given to
+        // another are that one's: the person chose whom to give them to.
+        let local = matches!(self.backend(), Some(Backend::Provider(provider)) if tequila_ai::provider::is_local(&provider.base_url));
+        let earlier = || self.chat.items[..now].iter().flat_map(|item| if let Item::You { files, .. } = item { files.as_slice() } else { &[] });
+        if let Some(files) = attachments::retell(earlier().filter(|file| file.to == self.chat.backend), local) {
+            told.push_str(&format!("\n\n{files}"));
+        }
+        let others: Vec<String> = earlier().filter(|file| file.to != self.chat.backend && file.kind != "other").map(|file| file.name.clone()).collect();
+        if !others.is_empty() {
+            let (them, are) = if others.len() == 1 { ("it", "was") } else { ("them", "were") };
+            let name = self.backend().map(|b| b.name()).unwrap_or_default();
+            self.chat.push(Item::Note(format!("{} {are} given to another assistant, not to {name}. Attach {them} again if {name} should read {them}.", attachments::listed(&others))));
+        }
         Some(format!("This conversation so far, which you were not part of. The scene may have changed since, so look before you rely on it.\n\n{told}\n\nThe person's new message follows."))
+    }
+
+    /// Who a message goes to, for what is attached to it.
+    pub(crate) fn reader(&self) -> Option<Reader> {
+        let backend = self.backend()?;
+        let local = matches!(&backend, Backend::Provider(provider) if tequila_ai::provider::is_local(&provider.base_url));
+        Some(Reader { id: backend.id(), name: backend.name(), local, blind: self.sees() == Some(false) })
+    }
+
+    /// Whether the one answering sees pictures, where that is known before
+    /// asking.
+    pub(crate) fn sees(&self) -> Option<bool> {
+        match self.backend()? {
+            Backend::Provider(provider) => (!provider.vision).then_some(false),
+            Backend::Agent(kind) => self.agent.as_ref().filter(|(running, agent)| *running == kind && agent.phase() != acp::Phase::Starting).map(|(_, agent)| agent.takes_pictures()),
+        }
+    }
+
+    /// Send what is in the message box: now, or when the files attached to
+    /// it have been read.
+    pub fn send(&mut self, around: &Around) {
+        if self.working() || (self.input.trim().is_empty() && !self.panel.attached.sendable()) {
+            self.sending = false;
+            return;
+        }
+        self.sending = self.panel.attached.reading();
+        if self.sending {
+            return;
+        }
+        let text = std::mem::take(&mut self.input).trim().to_string();
+        let context = self.panel.named(&text);
+        let attached = std::mem::take(&mut self.panel.attached);
+        self.ask(text, &context, attached, around);
     }
 
     /// Start a request: called by the application, which knows what is
     /// around ([`Around`]).
-    pub fn ask(&mut self, text: String, context: &str, pictures: Vec<Picture>, around: &Around) {
+    pub fn ask(&mut self, text: String, context: &str, attached: Attachments, around: &Around) {
         if self.working() {
             return;
         }
-        let Some(backend) = self.backend() else {
+        let (Some(backend), Some(reader)) = (self.backend(), self.reader()) else {
             self.chat.push(Item::Problem("Connect an AI first: Connections\u{2026}".into()));
             self.providers_open = true;
+            // The message is still theirs to send once one is connected.
+            self.input = text;
+            self.panel.attached = attached;
             return;
         };
-        self.chat.push(Item::You { text: text.clone(), pictures: pictures.clone() });
+        let attachments::Composed { sent: carried, files, notes } = attachments::compose(&attached, &reader);
+        self.chat.push(Item::You { text: text.clone(), pictures: Vec::new(), files });
+        for note in notes {
+            self.chat.push(Item::Note(note));
+        }
         self.chat.backend = backend.id();
-        let sent = if context.is_empty() { text } else { format!("{text}\n\n{context}") };
+        let sent = match (text.is_empty(), context.is_empty()) {
+            (true, _) => "(The person sent the files above without a message. Say in a sentence or two what they are, and ask what to do with them. Change nothing yet.)".into(),
+            (false, true) => text,
+            (false, false) => format!("{text}\n\n{context}"),
+        };
         self.turn_start = Some(around.depth);
         self.turn_end = None;
         self.asked = Some(std::time::Instant::now());
         match backend {
-            Backend::Provider(provider) => self.ask_provider(provider, sent, &pictures),
+            Backend::Provider(provider) => self.ask_provider(provider, carried, sent),
             Backend::Agent(kind) => {
-                let mut blocks = vec![Block::Text(sent)];
-                blocks.extend(pictures.iter().map(|picture| Block::Picture(picture.png.to_vec())));
+                // The files first and the person's words last, which is
+                // where a model looks for what it is to do.
+                let mut blocks: Vec<Block> = carried
+                    .into_iter()
+                    .map(|part| match part {
+                        Carried::Words(words) => Block::Text(words),
+                        Carried::Picture(picture) => Block::Picture(picture.png.to_vec()),
+                    })
+                    .collect();
+                blocks.push(Block::Text(sent));
                 self.ask_agent(kind, blocks, around);
             }
         }
         self.keep_chat();
     }
 
-    fn ask_provider(&mut self, provider: Provider, sent: String, pictures: &[Picture]) {
+    fn ask_provider(&mut self, provider: Provider, carried: Vec<Carried>, sent: String) {
         self.chat.model = provider.model.clone();
         // Until it has opened a page of the guide in this chat, or been
         // told to, its first change is held back with where to read.
@@ -448,12 +524,13 @@ impl Assistant {
         // The conversation is kept in a neutral form, so switching provider
         // mid-conversation just sends it to the other one.
         session.provider = provider;
-        let sent = match retold {
-            Some(retold) => format!("{retold}\n\n{sent}"),
-            None => sent,
-        };
-        let pictures: Vec<String> = pictures.iter().filter_map(|picture| prepare_image(&picture.png)).map(|png| tequila_ai::base64::encode(&png)).collect();
-        if let Err(error) = session.ask_with(&sent, &pictures) {
+        let mut parts: Vec<Part> = retold.into_iter().map(Part::Text).collect();
+        parts.extend(carried.into_iter().map(|part| match part {
+            Carried::Words(words) => Part::File(words),
+            Carried::Picture(picture) => Part::Image(tequila_ai::base64::encode(&picture.png)),
+        }));
+        parts.push(Part::Text(sent));
+        if let Err(error) = session.ask_with(parts) {
             self.chat.push(Item::Problem(error));
             self.asked = None;
         }
@@ -482,7 +559,7 @@ impl Assistant {
     fn prompt(&mut self, blocks: Vec<Block>) {
         let Some((_, agent)) = &mut self.agent else { return };
         if blocks.iter().any(|b| matches!(b, Block::Picture(_))) && !agent.takes_pictures() {
-            self.chat.push(Item::Note("This assistant does not take pictures: the ones attached were left out.".into()));
+            self.chat.push(Item::Note("This assistant can't see pictures. The ones attached were left out; what your files say in words was sent.".into()));
         }
         if let Err(error) = agent.prompt(&blocks) {
             self.chat.push(Item::Problem(format!("The message was not sent: {error}.")));
@@ -786,9 +863,14 @@ impl Assistant {
         };
         for item in &self.chat.items {
             match item {
-                Item::You { text, pictures } => {
+                Item::You { text, pictures, files } => {
                     entries.push(entry("you", text).build());
                     entries.extend(pictures.iter().map(|_| entry("picture", "").build()));
+                    for file in files {
+                        let mut item = entry("file", &file.name);
+                        item.set("detail", file.says.clone()).set("pictures", file.pictures.len() as f64).set("words", file.text.split_whitespace().count() as f64);
+                        entries.push(item.build());
+                    }
                 }
                 Item::Said(text) => entries.push(entry("said", text).build()),
                 Item::Thought { text, .. } => entries.push(entry("thought", text).build()),
@@ -812,6 +894,27 @@ impl Assistant {
             }
         }
         out.set("transcript", Value::Array(entries));
+        let attached = &self.panel.attached;
+        if !attached.is_empty() {
+            let mut rows = Vec::new();
+            for folder in &attached.folders {
+                let mut row = entry("folder", &folder.name);
+                row.set("left_out", Value::Array(folder.left_out.iter().map(|l| Value::String(format!("{}: {}", l.name, l.why))).collect()));
+                rows.push(row.build());
+            }
+            for item in &attached.items {
+                let kind = match item.state {
+                    attachments::State::Waiting | attachments::State::Reading(_) => "reading",
+                    attachments::State::Ready(_) => "ready",
+                    attachments::State::Failed(_) => "failed",
+                    attachments::State::Offer(_) => "to open",
+                };
+                let mut row = entry(kind, &item.name);
+                row.set("detail", item.says());
+                rows.push(row.build());
+            }
+            out.set("attached", Value::Array(rows)).set("reading", attached.reading());
+        }
         out.build()
     }
 
@@ -869,7 +972,10 @@ impl Assistant {
             Some(bytes) => {
                 let _ = std::fs::remove_file(path);
                 self.viewport = None;
-                self.attach(&bytes);
+                match read_png(&bytes) {
+                    Some((width, height, rgba)) => self.panel.attached.add_picture("The view", width, height, &rgba),
+                    None => self.panel.attached.notice = Some("The picture of the view could not be read.".into()),
+                }
             }
             None if asked.elapsed() > std::time::Duration::from_secs(10) => self.viewport = None,
             None => {}
@@ -899,6 +1005,7 @@ impl Assistant {
         if self.working() {
             self.stop();
         }
+        self.sending = false;
         self.keep_chat();
         self.session = None;
         self.end_agent();
@@ -1248,6 +1355,11 @@ impl Assistant {
     /// send results. Called every frame.
     pub fn pump(&mut self, app: &mut TequilaApp, ctx: &egui::Context) {
         self.window = Some(ctx.clone());
+        let window = ctx.clone();
+        self.panel.attached.poll(move || window.request_repaint());
+        if self.sending && !self.panel.attached.reading() {
+            self.send(&app.around());
+        }
         self.agent_events(app);
         if matches!(self.setup, Some(Setup::Installing(_))) {
             self.installing(&app.around());
@@ -2316,17 +2428,26 @@ fn step_label(call: &Call) -> String {
     }
 }
 
-/// A PNG shrunk for sending to a model, as a PNG again.
-pub(crate) fn prepare_image(png_bytes: &[u8]) -> Option<Vec<u8>> {
+/// A PNG of any kind, as 8-bit RGBA.
+pub(crate) fn read_png(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
     let mut buffer = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buffer).ok()?;
-    if info.color_type != png::ColorType::Rgba {
-        return None;
-    }
-    let (width, height, rgba) = crate::render_window::shrink(info.width as usize, info.height as usize, &buffer[..info.buffer_size()], SENT_SIZE);
+    buffer.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buffer,
+        png::ColorType::GrayscaleAlpha => buffer.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        _ => return None,
+    };
+    Some((info.width as usize, info.height as usize, rgba))
+}
+
+/// A PNG shrunk for sending to a model, as a PNG again.
+pub(crate) fn prepare_image(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    let (width, height, rgba) = read_png(png_bytes)?;
+    let (width, height, rgba) = crate::render_window::shrink(width, height, &rgba, SENT_SIZE);
     let mut encoded = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut encoded, width as u32, height as u32);
@@ -2886,12 +3007,6 @@ mod tests {
         assert!(shrunk.starts_with(b"\x89PNG"));
         let size = png::Decoder::new(std::io::Cursor::new(&shrunk)).read_info().unwrap().info().size();
         assert!(size.0 as usize <= SENT_SIZE && size.1 as usize <= SENT_SIZE, "{size:?}");
-        // Attached to a message, it is what the message box holds.
-        let mut assistant = Assistant::default();
-        assistant.attach(&png_bytes);
-        assert_eq!(assistant.panel.attached.len(), 1);
-        assistant.attach(b"not a picture");
-        assert_eq!(assistant.panel.attached.len(), 1, "what cannot be read is not attached");
     }
 
     /// The panel while a reply streams in, drawn for real: its reasoning
@@ -2912,7 +3027,7 @@ mod tests {
         assistant.open = true;
         let provider = Provider { model: "test".into(), base_url: url, ..Provider::preset("ollama").unwrap() };
         assistant.settings = Settings { providers: vec![provider.clone()], active: Some(provider.id.clone()), ..Settings::default() };
-        assistant.ask("Make the strap velvet".into(), "", Vec::new(), &Around::default());
+        assistant.ask("Make the strap velvet".into(), "", Attachments::default(), &Around::default());
         assistant.chat.push(Item::Thought { text: "Earlier.".into(), seconds: 3.0 });
         assistant.live = Some(Progress {
             phase: Phase::Thinking,
@@ -3051,7 +3166,7 @@ mod tests {
         assistant.agent_folder = folder.clone();
         assert_eq!(assistant.backend(), Some(Backend::Agent(agents::Kind::Claude)));
 
-        assistant.ask("Find the grille".into(), "(In this scene: @Grille is the part with id 12.)", Vec::new(), &app.around());
+        assistant.ask("Find the grille".into(), "(In this scene: @Grille is the part with id 12.)", Attachments::default(), &app.around());
         assert!(assistant.is_working(), "asked, and waiting for the agent to be ready");
         pump_until(&mut assistant, &mut app, |a| a.is_asking());
         // Its own tool went ahead and the command was refused, both without
@@ -3111,7 +3226,7 @@ mod tests {
         assistant.agent = Some((agents::Kind::Claude, opens(&["none"])));
         pump_until(&mut assistant, &mut app, |a| a.setup.is_some());
         assert!(matches!(&assistant.setup, Some(Setup::SignIn { ways, .. }) if ways.len() == 1));
-        assistant.ask("Hello".into(), "", Vec::new(), &app.around());
+        assistant.ask("Hello".into(), "", Attachments::default(), &app.around());
         assert!(assistant.queued.is_some() && !assistant.is_working(), "kept for after signing in, not sent to fail");
 
         let mut assistant = Assistant::default();
@@ -3231,7 +3346,7 @@ mod tests {
         let mut assistant = Assistant::default();
         assistant.settings.active = Some(agents::Kind::Claude.id().into());
         assistant.agent = Some((agents::Kind::Claude, agent));
-        assistant.ask("Hello".into(), "", Vec::new(), &app.around());
+        assistant.ask("Hello".into(), "", Attachments::default(), &app.around());
         pump_until(&mut assistant, &mut app, |a| a.setup.is_some());
         assert!(matches!(&assistant.setup, Some(Setup::Failed(text)) if text.contains("stopped as it started")));
         assert!(assistant.agent.is_none() && !assistant.is_working());
@@ -3446,13 +3561,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let mut assistant = Assistant::default();
         assistant.load(home.join("assistant.json"));
-        assistant.chat.push(Item::You { text: "Make the strap velvet".into(), pictures: Vec::new() });
+        assistant.chat.push(Item::You { text: "Make the strap velvet".into(), pictures: Vec::new(), files: Vec::new() });
         assistant.chat.push(Item::Said("Done.".into()));
         assistant.chat.backend = agents::Kind::Claude.id().into();
         let first = assistant.chat.id.clone();
         assistant.new_chat();
         assert!(assistant.chat.is_empty() && assistant.chat.id != first);
-        assistant.chat.push(Item::You { text: "Light it like a studio".into(), pictures: Vec::new() });
+        assistant.chat.push(Item::You { text: "Light it like a studio".into(), pictures: Vec::new(), files: Vec::new() });
         assistant.new_chat();
 
         let store = assistant.store.clone().unwrap();
@@ -3465,7 +3580,7 @@ mod tests {
         // It goes on with whoever answered it.
         assert_eq!(assistant.backend(), Some(Backend::Agent(agents::Kind::Claude)));
         // And whoever picks it up later is told how it went.
-        assistant.chat.push(Item::You { text: "Now the lenses".into(), pictures: Vec::new() });
+        assistant.chat.push(Item::You { text: "Now the lenses".into(), pictures: Vec::new(), files: Vec::new() });
         let retold = assistant.retold().unwrap();
         assert!(retold.contains("Person: Make the strap velvet") && retold.contains("Assistant: Done.") && !retold.contains("Now the lenses"), "{retold}");
 
@@ -3481,7 +3596,7 @@ mod tests {
     fn the_panel_draws_every_kind_of_thing() {
         let mut assistant = Assistant::default();
         assistant.open = true;
-        assistant.chat.push(Item::You { text: "Make @Grille brushed aluminium".into(), pictures: Vec::new() });
+        assistant.chat.push(Item::You { text: "Make @Grille brushed aluminium".into(), pictures: Vec::new(), files: Vec::new() });
         assistant.chat.push(Item::Thought { text: "The grille is part 12.".into(), seconds: 6.0 });
         assistant.chat.push(Item::Said("The **grille** is `part 12`.\n\n- one\n- two\n\n```\ncode\n```\n# Done".into()));
         assistant.chat.step(StepNews { id: "a".into(), title: Some("nodes \"grille\"".into()), status: Some(Status::Done), ..StepNews::default() });
@@ -3493,6 +3608,22 @@ mod tests {
         assistant.chat.push(Item::Note("Ask again.".into()));
         assistant.setup = Some(Setup::SignIn { ways: vec![acp::SignIn { id: "console".into(), name: "Anthropic Console".into(), description: String::new(), terminal: Some((Vec::new(), Vec::new())) }], subscription: true });
         assistant.settings.active = Some(agents::Kind::Claude.id().into());
+        // Files in each state, a folder, and a message that carried some.
+        let folder = std::env::temp_dir().join(format!("tequila-panel-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("Job")).unwrap();
+        for (name, words) in [("Job/spec.txt", "satin"), ("Job/film.mp4", "film"), ("broken.pdf", "%PDF-"), ("cube.obj", "v 0 0 0"), ("notes.md", "# Notes")] {
+            std::fs::write(folder.join(name), words).unwrap();
+        }
+        let (files, _) = attached("Sent.txt", "sent");
+        let reader = Reader { id: "claude".into(), name: "Claude".into(), local: false, blind: false };
+        assistant.chat.push(Item::You { text: String::new(), pictures: Vec::new(), files: attachments::compose(&files, &reader).files });
+        assistant.panel.attached = files;
+        assistant.attach(["Job", "broken.pdf", "cube.obj"].map(|name| folder.join(name)));
+        while assistant.panel.attached.reading() {
+            assistant.panel.attached.poll(|| {});
+        }
+        assistant.panel.attached.folders[0].open = true;
+        assistant.attach([folder.join("notes.md")]);
         let ctx = egui::Context::default();
         let things = || vec![crate::assistant_panel::Thing { label: "Grille".into(), kind: "part".into(), context: "@Grille is the part with id 12".into() }];
         for history in [false, true] {
@@ -3508,5 +3639,149 @@ mod tests {
         // Nothing is beside a test's application for an agent to reach the
         // scene through, and the panel says so rather than starting one.
         assert!(assistant.agent.is_none());
+    }
+
+    /// A file of this test's own, and an assistant that has read it.
+    fn attached(name: &str, text: &str) -> (Attachments, PathBuf) {
+        let folder = std::env::temp_dir().join(format!("tequila-assistant-files-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(name);
+        std::fs::write(&path, text).unwrap();
+        let mut attached = Attachments::default();
+        attached.add(&path);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while attached.reading() && std::time::Instant::now() < until {
+            attached.poll(|| {});
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        attached.add_picture("Photo", 2, 2, &[200; 16]);
+        (attached, path)
+    }
+
+    /// A service that is not there: what would have been sent to it is what
+    /// is looked at.
+    fn service(kind: Kind, vision: bool) -> Provider {
+        Provider { id: "one".into(), name: "One".into(), kind, base_url: "https://service.invalid".into(), model: "m".into(), key: Key::None, vision, ..Provider::presets()[0].clone() }
+    }
+
+    fn with_provider(provider: Provider) -> Assistant {
+        let mut assistant = Assistant::default();
+        assistant.settings.active = Some(provider.id.clone());
+        assistant.settings.providers = vec![provider];
+        assistant
+    }
+
+    /// Through a key of either kind: the file's words, then its pictures,
+    /// then the person's words last - in the very request that is sent. A
+    /// model that cannot see gets the words, and is told of the rest.
+    #[test]
+    fn attached_files_reach_a_service_of_either_kind() {
+        for kind in Kind::ALL {
+            for vision in [true, false] {
+                let provider = service(kind, vision);
+                let mut assistant = with_provider(provider.clone());
+                assert_eq!(assistant.sees(), if vision { None } else { Some(false) });
+                let (files, _) = attached("Finish.txt", "Body: satin black");
+                assistant.ask("Match this".into(), "", files, &Around::default());
+                let body = tequila_ai::wire::request_body(&provider, "s", &[], assistant.session.as_ref().unwrap().messages());
+                let at = |words: &str| body.find(words).unwrap_or_else(|| panic!("{words:?} is not in {body}"));
+                assert!(at("Finish.txt") < at("Body: satin black") && at("Body: satin black") < at("Photo, as a picture:") && at("Photo, as a picture:") < at("Match this"), "{body}");
+                assert_eq!(body.contains("image/png"), vision, "{kind:?}");
+                assert_eq!(body.contains("you cannot see pictures"), !vision);
+                assert!(matches!(&assistant.chat.items[0], Item::You { text, files, .. } if text == "Match this" && files.len() == 2 && files[0].to == "one"));
+                assistant.stop();
+            }
+        }
+    }
+
+    /// An agent on a subscription is given the same, whether or not it
+    /// takes pictures; where it does not, the person is told.
+    #[test]
+    fn attached_files_reach_an_agent() {
+        for takes in [true, false] {
+            let mut app = TequilaApp::for_tests();
+            let (tell, told) = std::sync::mpsc::channel();
+            let agent = stand_in(move |message, write| match message.get("method").and_then(|m| m.as_str()) {
+                Some("initialize") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1,"agentCapabilities":{{"promptCapabilities":{{"image":{takes}}}}}}}}}"#, id_of(message))),
+                Some("session/new") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"sessionId":"s"}}}}"#, id_of(message))),
+                Some("session/prompt") => {
+                    let blocks = message.get("params").and_then(|p| p.get("prompt")).unwrap().as_array().to_vec();
+                    let read: Vec<String> = blocks.iter().map(|b| b.get("text").and_then(|t| t.as_str()).unwrap_or("<picture>").to_string()).collect();
+                    let _ = tell.send(read);
+                    write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"stopReason":"end_turn"}}}}"#, id_of(message)));
+                }
+                _ => {}
+            });
+            let mut assistant = Assistant::default();
+            assistant.settings.active = Some(agents::Kind::Claude.id().into());
+            assistant.agent = Some((agents::Kind::Claude, agent));
+            let (files, _) = attached("Finish.txt", "Body: satin black");
+            assistant.ask("Match this".into(), "", files, &app.around());
+            pump_until(&mut assistant, &mut app, |a| !a.is_working());
+            let read = told.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(read[0].contains("Body: satin black") && read[0].ends_with("Photo, as a picture:"), "{read:?}");
+            assert_eq!(read[1] == "<picture>", takes, "{read:?}");
+            assert_eq!(read.last().unwrap(), "Match this");
+            let noted = assistant.chat.items.iter().any(|item| matches!(item, Item::Note(note) if note.contains("can't see pictures")));
+            assert_eq!(noted, !takes);
+            assert_eq!(assistant.sees(), Some(takes));
+        }
+    }
+
+    /// A message sent before its files have been read goes when they have,
+    /// with what is in the message box by then.
+    #[test]
+    fn a_message_waits_for_its_files() {
+        let mut app = TequilaApp::for_tests();
+        let mut assistant = with_provider(service(Kind::OpenAi, true));
+        let (_, path) = attached("Slow.txt", "Feet: rubber");
+        assistant.attach([path]);
+        assistant.input = "Read this".into();
+        assistant.send(&app.around());
+        assert!(assistant.sending && assistant.chat.is_empty(), "nothing goes half read");
+        pump_until(&mut assistant, &mut app, |a| !a.chat.is_empty());
+        assert!(!assistant.sending && assistant.input.is_empty() && assistant.panel.attached.is_empty());
+        assert!(matches!(&assistant.chat.items[0], Item::You { text, files, .. } if text == "Read this" && &*files[0].text == "Feet: rubber"));
+        assistant.stop();
+
+        // With nothing connected, the message stays where it was.
+        let mut assistant = Assistant::default();
+        let (files, _) = attached("Kept.txt", "kept");
+        assistant.input = "Read this".into();
+        assistant.panel.attached = files;
+        assistant.send(&Around::default());
+        assert_eq!((assistant.input.as_str(), assistant.panel.attached.items.len()), ("Read this", 2));
+        // And files that cannot be read are nothing to send.
+        let (mut files, _) = attached("Empty.txt", "");
+        files.items.truncate(1);
+        assistant = with_provider(service(Kind::OpenAi, true));
+        assistant.panel.attached = files;
+        assistant.send(&Around::default());
+        assert!(assistant.chat.is_empty() && assistant.panel.attached.items.len() == 1);
+    }
+
+    /// A file given to one assistant is told again to that one, when the
+    /// chat is opened later, and never passed on to another.
+    #[test]
+    fn a_file_stays_with_whom_it_was_given_to() {
+        let mut assistant = with_provider(service(Kind::OpenAi, true));
+        let (files, _) = attached("Secret.txt", "Launch in spring");
+        assistant.ask("Read this".into(), "", files, &Around::default());
+        assistant.stop();
+        // Opened again: the same one, which no longer has it.
+        assistant.session = None;
+        assistant.chat.push(Item::You { text: "And now".into(), pictures: Vec::new(), files: Vec::new() });
+        let retold = assistant.retold().unwrap();
+        assert!(retold.contains("Person: Read this (attached: Secret.txt, Photo)") && retold.contains("Launch in spring"), "{retold}");
+        // Another takes over.
+        let mut other = service(Kind::Anthropic, true);
+        (other.id, other.name) = ("two".into(), "Two".into());
+        assistant.settings.providers.push(other.clone());
+        assistant.choose(&Backend::Provider(other));
+        assistant.ask("Carry on".into(), "", Attachments::default(), &Around::default());
+        let sent = format!("{:?}", assistant.session.as_ref().unwrap().messages());
+        assert!(sent.contains("Secret.txt") && !sent.contains("Launch in spring"), "{sent}");
+        assert!(assistant.chat.items.iter().any(|item| matches!(item, Item::Note(note) if note.contains("not to Two") && note.contains("Attach them again"))));
+        assistant.stop();
     }
 }

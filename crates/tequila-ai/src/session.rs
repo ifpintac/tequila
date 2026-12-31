@@ -215,6 +215,12 @@ impl Session {
         out
     }
 
+    /// The conversation as the model is sent it, before it is fitted to
+    /// what the model takes.
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
     /// Ask something new.
     pub fn ask(&mut self, text: &str) -> Result<(), String> {
         self.ask_with(vec![Part::Text(text.to_string())])

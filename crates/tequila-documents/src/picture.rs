@@ -90,13 +90,8 @@ pub(crate) fn ground(rgba: &mut [u8]) -> Option<&'static str> {
         solid += alpha;
         clear += 255 - alpha;
     }
-    if clear * 500 < solid + clear {
-        for p in rgba.chunks_exact_mut(4) {
-            p[3] = 255;
-        }
-        if clear == 0 {
-            return None;
-        }
+    if clear == 0 {
+        return None;
     }
     let pale = solid > 0 && light / solid.max(1) > 200;
     let back = if pale { 56u32 } else { 255 };
@@ -107,7 +102,8 @@ pub(crate) fn ground(rgba: &mut [u8]) -> Option<&'static str> {
         }
         p[3] = 255;
     }
-    Some(if pale { "dark grey" } else { "white" })
+    // A soft edge or a stray corner is no background.
+    (clear * 500 >= solid + clear).then_some(if pale { "dark grey" } else { "white" })
 }
 
 fn finished(mut decoded: (usize, usize, Vec<u8>), what: String, limits: &Limits) -> Result<Contents, Unread> {
@@ -115,12 +111,14 @@ fn finished(mut decoded: (usize, usize, Vec<u8>), what: String, limits: &Limits)
     if width == 0 || height == 0 || decoded.2.len() < width * height * 4 {
         return Err(Unread::Damaged("a picture"));
     }
-    let mut notes = Vec::new();
+    // For the one that is shown it, which would take the ground for part of
+    // the picture; the person knows their own.
+    let mut pieces = Vec::new();
     if let Some(colour) = ground(&mut decoded.2) {
-        notes.push(format!("Its see-through background is shown as {colour}."));
+        pieces.push(Piece::Text(format!("The picture's background is see-through; here it is shown as {colour}.")));
     }
-    let picture = encode(width, height, &decoded.2, limits.side, limits.picture_bytes);
-    Ok(Contents { what, extent: format!("{width} × {height}"), pieces: vec![Piece::Picture(picture)], notes })
+    pieces.push(Piece::Picture(encode(width, height, &decoded.2, limits.side, limits.picture_bytes)));
+    Ok(Contents { what, extent: format!("{width} × {height}"), pieces, notes: Vec::new() })
 }
 
 pub(crate) fn read(path: &Path, extension: &str, limits: &Limits) -> Result<Contents, Unread> {
@@ -338,6 +336,11 @@ mod tests {
         assert_eq!(ground(&mut white), Some("dark grey"));
         assert_eq!(white[4..], [56, 56, 56, 255]);
         assert_eq!(ground(&mut [9, 9, 9, 255]), None);
+        // One stray corner is put on the ground, and not called one.
+        let mut photo = [9, 9, 9, 255].repeat(999);
+        photo.extend([0, 0, 0, 0]);
+        assert_eq!(ground(&mut photo), None);
+        assert_eq!(photo[999 * 4..], [255; 4]);
     }
 
     #[test]

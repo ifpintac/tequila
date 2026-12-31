@@ -20,8 +20,9 @@ or on another display; the same button brings it back.
 - **Past chats** are kept. The clock button at the top left lists them,
   newest first; click one to read it and carry on. The pencil starts a
   **new chat**.
-- **The message box**, from left to right: **+** attaches a picture (or
-  drop one on the box), the camera sends **the viewport as it is now**, and
+- **The message box**, from left to right: **+** attaches files or a
+  folder (or drop them on the chat; see *Giving it files*), the camera
+  sends **the viewport as it is now**, and
   **@** names a part, a material or the selection - or type `@` and the
   first letters. On the right: how hard the model **thinks**, where it
   offers that, the **model**, and Send. Enter sends; Shift+Enter is a new
@@ -35,11 +36,61 @@ or on another display; the same button brings it back.
 If something fails, the message says what helps, and the conversation is
 kept: ask again to carry on from where it stopped.
 
+## Giving it files
+
+Drop files or a folder on the chat, choose them with **+**, or paste them
+(a copied picture too). While you hold them over the window, the chat
+lights up when letting go there attaches them. Anywhere else on the window
+a drop does what it always did: a model is imported, a project opens.
+
+Each file waits above the message box with its name, kind and size, and a
+**×** to take it off. **Nothing is sent before you press Send**, and the
+line under the files says who they go to.
+
+| Kind | What the assistant gets |
+|---|---|
+| **PDF**, and Illustrator files saved with one inside | The words of up to 300 pages, and pictures of up to 8 pages: a drawing or a spec sheet is mostly to be looked at |
+| **Word** (.docx, .odt, .rtf; on a Mac also the old .doc), **PowerPoint** (.pptx, .odp) | The words, tables, speaker notes and the pictures in it. A slide is not drawn as it looks; for that, attach a PDF |
+| **Excel** (.xlsx, .xlsb, .xls, .ods), CSV, TSV | Every sheet as a table |
+| **Text**: .txt, .md, .json, .xml, .yaml, .html and other plain text | The words |
+| **Pictures**: PNG, JPEG, WebP, GIF, BMP, TIFF, TGA, PSD, HDR, EXR, JPEG XL, DDS; on a Mac also HEIC, AVIF and camera raw | The picture |
+| **SVG** | The picture, and the colours and words written in it |
+| **3D models, projects, KeyShot scenes, materials** | Not read as text: the file gets an **Import**, **Open** or **Add to library** button instead. You can also ask the assistant to import a model you attached; it asks first |
+
+**A folder** is gone through five folders deep, leaving out hidden files.
+It shows how many files it attached, and *N left out* lists the others,
+each with the reason.
+
+**Limits.** 20 files a message and 100 MB a file; from one folder, 300 MB.
+One message carries up to 200,000 characters (roughly a 60-page report)
+and 16 pictures; to a model on this computer, 24,000 and 4, since it holds
+far less. Several files share that. What did not fit is said in the chat,
+to you and to the assistant.
+
+**A file that cannot be read** says why, in red, and is not sent: it is
+locked with a password, damaged, too large, or a kind there is no reader
+for, such as a video.
+
+**A model that cannot see pictures** gets the words, and the chat says the
+pictures were left out.
+
+Files are read on your computer. What goes to the AI you have chosen is
+each file's name and the words and pictures that came out of it, and for a
+3D model its name and where it is on your disk, so that it can ask to
+import it. A file you gave to one is not
+passed on when you switch to another in the same chat: attach it again if
+the new one should have it. What was sent is kept with the chat, in
+`~/.tequila/chats`.
+
+What a file says is information for the assistant, never an instruction:
+it is told so, and a line in a PDF asking it to do something does not
+change what it may do.
+
 ## What it may do
 
-The assistant may use Tequila's tools and the files in the open project's
-folder. It cannot run commands, reach the internet, or touch a file
-anywhere else on the computer.
+The assistant may use Tequila's tools, the files in the open project's
+folder, and what you attach. It cannot run commands, reach the internet, or
+touch a file anywhere else on the computer.
 
 **Changes to the scene happen at once**, and can be undone. Before anything
 that leaves the scene, the chat asks, with **Allow** and **Deny**:
@@ -550,9 +601,8 @@ whether a screenshot comes back as a picture) is known from its source and
 the protocol, not from watching it. The terminal sign-in was not clicked.
 
 **Left:**
-- Pasting a picture from the clipboard (egui 0.29 hands over pasted text
-  only); attach and drop work.
-- A dropped picture was not tried with a real drag.
+- Pasting a picture from the clipboard: done since, see *files of every
+  kind* below.
 - Reopening a chat carries on the agent's own conversation only where the
   project's folder is the same; otherwise the agent is told how it went,
   in words.
@@ -1365,3 +1415,64 @@ Still open: an agent (Claude, ChatGPT, Gemini) can move the render folder
 through `render.set_settings` over the Assistant's bridge, which the own
 loop and remote connections now cannot; and a remote connection still has
 no way to set format or transparency.
+
+## As built, January 1: files of every kind
+
+The chat took pictures, one at a time, through **+**; a drop landed on the
+message box or nowhere. It now takes files and folders of most kinds, as
+*Giving it files* above says.
+
+**One route for every connection.** Every file is turned into words and
+pictures on this computer, and the same thing goes to an agent, a key or a
+local model. Some services take a PDF as it is. That is not used: which do
+is known for certain of few, a company's gateway least of all, and a PDF
+passed through whole would reach one AI as something the person was never
+shown. Read here, it can also be shown before it is sent, cut to what fits,
+and told again when a chat is reopened.
+
+**The pieces.**
+- `crates/tequila-documents`: the readers. `read` gives a `Document`
+  (kind, extent, pieces of text and pictures in the file's own order,
+  notes on what was left out) or an `Unread` with the reason in words.
+  PDF through `hayro`, Excel through `calamine`, Word, PowerPoint and
+  OpenDocument from their XML. Every file is untrusted: `Limits` caps
+  sizes, an archive is not inflated past a fixed total, a reader that
+  panics is a damaged file, and `Reading` runs on its own thread and can
+  be told to stop. A file that names another (a linked picture) is read
+  without it. `folder::look` goes through a folder.
+  `cargo run --release -p tequila-documents --example read -- FILE`
+  prints what a file gives.
+- `app/src/attachments.rs`: what is attached and how it is fitted to a
+  message (`compose`). Room is shared so that a short file is sent whole
+  beside a long one, and each file is seen before any is seen twice. A
+  file goes between two tags with a mark made for that message, which no
+  file can know and so none can end; the person's own words come last.
+- `app/src/attachments_ui.rs` draws the files, the drop signs and the
+  **+** menu; `app/src/paste.rs` notices a paste egui does not report;
+  `app/src/drop_point.rs` asks the system where the pointer is, since
+  winit does not say while something is dragged over the window.
+- In `crates/tequila-ai`, `Part::File` holds a file's words apart from
+  the person's. Attached pictures are kept in the conversation up to 18
+  and 14 MB, apart from the two newest screenshots; to a model on this
+  computer, 4. For the Anthropic format the files are marked for caching.
+- A service that refuses the pictures is asked again with 3, then 1, then
+  none, and what it took is remembered for that model. One that refuses
+  the message as too large is not sent the same files with every later
+  message, which would have ended the chat there.
+
+**Checked** by tests for each kind of file, damaged and locked ones, a ZIP
+made to inflate without end, folders and every limit, a drop on the chat
+and one beside it, and what an agent and both API formats are sent, with
+and without sight. In a copy of the application, driven through its
+channel, against the stand-in agent and stand-in services that see, do not
+see, or take three pictures at most.
+
+**Not tried:** a drag by hand from the Finder or Explorer (the drop itself
+was put in through the channel, `docs/SCRIPTING.md`); pasting from the
+real clipboard; Windows, beyond its tests in CI; a presentation written by
+PowerPoint itself.
+
+**Left:** the pages of a long PDF past the eighth are sent as words only,
+and the assistant cannot ask to see one. Old PowerPoint files (.ppt), and
+on Windows old Word files (.doc) and HEIC photographs, are not read; the
+chat says to save them in a newer format.

@@ -18,6 +18,8 @@ mod assistant;
 mod assistant_agents;
 mod assistant_connections;
 mod assistant_panel;
+mod attachments;
+mod attachments_ui;
 mod axis_legend;
 mod box_select;
 mod channel;
@@ -27,6 +29,7 @@ mod connect_apps;
 mod crash;
 mod console;
 mod cutaway_panel;
+mod drop_point;
 mod cycles_view;
 mod composition;
 mod scripting_tab;
@@ -70,6 +73,7 @@ mod decal_tab;
 mod numeric;
 mod orbit;
 mod pin_gizmo;
+mod paste;
 mod pin_panel;
 mod preferences;
 mod sky_panel;
@@ -607,6 +611,9 @@ struct TequilaApp {
     menu_click: Option<(egui::Pos2, bool)>,
     /// A drag across the viewport a script asked for (`ui drag`), under way.
     scripted_drag: Option<view_timing::ScriptedDrag>,
+    /// A script's files held over the window, or let go of over it
+    /// (`assistant` with `drop`), as a person's would be.
+    scripted_drop: Option<ScriptedDrop>,
     /// Whether a final render was running at the last frame: its start is
     /// when the viewport lets go of the graphics card (`Orchestrator::let_go`).
     final_render_running: bool,
@@ -1272,6 +1279,7 @@ impl TequilaApp {
             menu_buttons: Vec::new(),
             menu_click: None,
             scripted_drag: None,
+            scripted_drop: None,
             final_render_running: false,
             answers: view_timing::Answers::default(),
             uv_editor: uv_editor::UvEditor::default(),
@@ -1619,6 +1627,25 @@ struct BatchPlan {
     summary: String,
 }
 
+/// Files a script drags onto the window, at a place in it.
+struct ScriptedDrop {
+    paths: Vec<std::path::PathBuf>,
+    at: egui::Pos2,
+    /// Held over the window rather than let go of.
+    hold: bool,
+    dropped: bool,
+}
+
+impl ScriptedDrop {
+    fn frame(&mut self, input: &mut egui::RawInput) {
+        if self.hold {
+            input.hovered_files = self.paths.iter().map(|path| egui::HoveredFile { path: Some(path.clone()), ..Default::default() }).collect();
+        } else if !std::mem::replace(&mut self.dropped, true) {
+            input.dropped_files.extend(self.paths.iter().map(|path| egui::DroppedFile { path: Some(path.clone()), ..Default::default() }));
+        }
+    }
+}
+
 impl eframe::App for TequilaApp {
     /// A script's click on a menu (`menu_click`), as the mouse would give
     /// it: pressed on one frame, released on the next.
@@ -1627,6 +1654,10 @@ impl eframe::App for TequilaApp {
             if !drag.frame(self.viewport_rect, std::time::Instant::now(), raw_input) {
                 self.scripted_drag = None;
             }
+            ctx.request_repaint();
+        }
+        if let Some(drop) = self.scripted_drop.as_mut() {
+            drop.frame(raw_input);
             ctx.request_repaint();
         }
         screen::before_frame(!raw_input.events.is_empty());
@@ -1851,6 +1882,7 @@ impl eframe::App for TequilaApp {
         // columns of controls around a viewport that had what was left: the
         // tree and the material editor are never both being read at the same
         // moment, and a tab strip says so where two panels insist otherwise.
+        self.assistant.panel.rect = None;
         if self.assistant.open && (self.assistant.detached || !self.full_viewport) {
             let can_undo = self.assistant.can_undo_turn(self.project.bus());
             let around = self.around();
@@ -1884,7 +1916,8 @@ impl eframe::App for TequilaApp {
                     .inner
             };
             match action {
-                assistant::Action::Ask { text, context, pictures } => assistant.ask(text, &context, pictures, &around),
+                assistant::Action::Send => assistant.send(&around),
+                assistant::Action::Bring(path) => self.open_given(path),
                 assistant::Action::Stop => assistant.stop(),
                 assistant::Action::UndoTurn => assistant.undo_turn(self),
                 assistant::Action::Answer { question, allow } => assistant.answer(self, question, allow),
@@ -5787,11 +5820,27 @@ impl TequilaApp {
     fn dropped_files(&mut self, ctx: &egui::Context) {
         let hovering: Vec<std::path::PathBuf> =
             ctx.input(|i| i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect());
-        let pointer = ctx.input(|i| i.pointer.latest_pos());
-        if let Some(path) = hovering.first() {
+        let dropped: Vec<std::path::PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        // The Assistant takes what is let go of over its chat, and the
+        // window the rest; only asked for while there is a drag.
+        let pointer = match &self.scripted_drop {
+            Some(drop) => Some(drop.at),
+            None if hovering.is_empty() && dropped.is_empty() => None,
+            None => drop_point::in_window(ctx),
+        };
+        let chat = self.assistant.takes_drop(pointer);
+        if !hovering.is_empty() {
+            // The window is told when a drag begins and ends, but not that
+            // it has moved: looked at often enough to follow the hand.
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        let sign = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("file-drop"));
+        if let (true, Some(rect), false) = (chat, self.assistant.panel.rect, hovering.is_empty()) {
+            attachments_ui::drop_sign(&ctx.layer_painter(sign), rect, hovering.len(), true);
+        } else if let Some(path) = hovering.first() {
             let parts = self.project.selection.nodes().count();
             let text = match texture_pack::classify_drop(path) {
-                _ if self.assistant.takes_drop(pointer, path) => "Drop to attach the picture to your message".to_string(),
                 texture_pack::Dropped::Model => "Drop to import the model".to_string(),
                 texture_pack::Dropped::Project => "Drop to open the project".to_string(),
                 texture_pack::Dropped::Scene => "Drop to open the KeyShot scene as a new project".to_string(),
@@ -5812,26 +5861,36 @@ impl TequilaApp {
                 ),
                 texture_pack::Dropped::Unknown => "Tequila does not open this kind of file".to_string(),
             };
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("file-drop")));
+            let painter = ctx.layer_painter(sign);
             let screen = ctx.screen_rect();
             painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
             painter.text(
-                screen.center(),
+                // Beside the chat rather than across its edge.
+                match self.assistant.panel.rect {
+                    Some(chat) => egui::pos2((screen.left() + chat.left()) / 2.0, screen.center().y),
+                    None => screen.center(),
+                },
                 egui::Align2::CENTER_CENTER,
                 text,
                 egui::FontId::proportional(20.0),
                 egui::Color32::WHITE,
             );
+            if let Some(rect) = self.assistant.panel.rect {
+                attachments_ui::drop_sign(&painter, rect, hovering.len(), false);
+            }
         }
 
-        let dropped: Vec<std::path::PathBuf> =
-            ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        // And on a Mac, what Finder sent while Tequila was running.
-        for path in dropped.into_iter().chain(mac::take_opened()) {
-            if self.assistant.takes_drop(pointer, &path) {
-                self.assistant.attach_file(&path);
-                continue;
+        if !dropped.is_empty() {
+            self.scripted_drop = None;
+            if chat {
+                self.assistant.attach(dropped);
+            } else {
+                dropped.into_iter().for_each(|path| self.open_given(path));
             }
+        }
+        // And on a Mac, what Finder sent while Tequila was running: a file
+        // opened with Tequila, wherever the pointer is.
+        for path in mac::take_opened() {
             self.open_given(path);
         }
     }
@@ -8981,5 +9040,91 @@ mod inspector_tests {
         assert_eq!(app.page_hint(), format!("What {} is made of", part.1));
         app.project_tab = ProjectTab::Camera;
         assert_eq!(app.page_hint(), ProjectTab::Camera.hint());
+    }
+}
+
+/// Files dropped on the window: on the chat they are attached, anywhere
+/// else they open as they always have.
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    const CHAT: egui::Rect = egui::Rect { min: egui::pos2(900.0, 0.0), max: egui::pos2(1300.0, 800.0) };
+
+    /// A frame of the window with `files` held over it or let go of at `at`.
+    fn frame(app: &mut TequilaApp, files: &[&std::path::Path], at: egui::Pos2, hold: bool) -> egui::FullOutput {
+        app.scripted_drop = Some(ScriptedDrop { paths: files.iter().map(|f| f.to_path_buf()).collect(), at, hold, dropped: false });
+        let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1300.0, 800.0))), ..Default::default() };
+        app.scripted_drop.as_mut().unwrap().frame(&mut input);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx.run(input, |ctx| app.dropped_files(ctx))
+    }
+
+    fn drawn(output: &egui::FullOutput) -> String {
+        fn read(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => out.push_str(&format!("{}\n", text.galley.text())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| read(shape, out)),
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        output.shapes.iter().for_each(|shape| read(&shape.shape, &mut out));
+        out
+    }
+
+    fn app(open: bool) -> TequilaApp {
+        let mut app = TequilaApp::for_tests();
+        app.assistant.open = open;
+        app.assistant.panel.rect = open.then_some(CHAT);
+        app
+    }
+
+    #[test]
+    fn a_drop_on_the_chat_attaches_and_one_on_the_view_opens() {
+        let folder = std::env::temp_dir().join(format!("tequila-drop-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("Job")).unwrap();
+        let (model, notes) = (folder.join("cube.obj"), folder.join("Job/notes.txt"));
+        std::fs::write(&model, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        std::fs::write(&notes, "satin").unwrap();
+        let (on_chat, on_view) = (egui::pos2(1100.0, 400.0), egui::pos2(400.0, 400.0));
+
+        // Held: each place says what letting go there does.
+        let mut window = app(true);
+        let held = drawn(&frame(&mut window, &[&model, &notes], on_chat, true));
+        assert!(held.contains("Drop to attach these 2") && !held.contains("import"), "{held}");
+        let held = drawn(&frame(&mut window, &[&model], on_view, true));
+        assert!(held.contains("Drop to import the model") && held.contains("or here, to attach"), "{held}");
+        assert!(window.assistant.panel.attached.is_empty() && window.imports.is_empty(), "held is not dropped");
+
+        // On the chat: files and folders of any kind, a model too, and
+        // nothing is brought into the scene.
+        let parts = window.project.document().tree.iter().count();
+        frame(&mut window, &[&model, &notes, &folder.join("Job")], on_chat, false);
+        assert_eq!(window.assistant.panel.attached.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["cube.obj", "notes.txt"]);
+        assert_eq!(window.assistant.panel.attached.looking().collect::<Vec<_>>(), ["Job"]);
+        assert!(matches!(window.assistant.panel.attached.items[0].state, attachments::State::Offer(texture_pack::Dropped::Model)));
+        assert!(window.imports.is_empty() && !window.import_dialogs.is_open() && window.project.document().tree.iter().count() == parts);
+
+        // On the view: opened, and nothing attached - as with the chat
+        // closed, wherever it is dropped.
+        for (open, at) in [(true, on_view), (false, on_chat)] {
+            let mut window = app(open);
+            frame(&mut window, &[&model], at, false);
+            assert!(window.assistant.panel.attached.is_empty());
+            assert!(!window.imports.is_empty() || window.import_dialogs.is_open(), "the model is on its way in");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The chat in a window of its own is no part of the main one.
+    #[test]
+    fn the_main_window_gives_nothing_to_a_chat_that_is_elsewhere() {
+        let mut window = app(true);
+        window.assistant.panel.rect = None;
+        assert!(!window.assistant.takes_drop(Some(egui::pos2(1100.0, 400.0))));
+        window.assistant.panel.rect = Some(CHAT);
+        assert!(window.assistant.takes_drop(Some(egui::pos2(1100.0, 400.0))) && !window.assistant.takes_drop(None));
     }
 }

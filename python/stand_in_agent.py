@@ -18,7 +18,8 @@ and choose Claude in the Assistant. What it understands, anywhere in a
 message: `look` (a screenshot), `rename` (the first part), `save a copy`,
 `render`, `import`, `preference`, `write` (a file in the project's folder,
 asking first), `shell` (a command, which Tequila refuses), `slow` (takes its
-time, to try Stop). `STAND_IN_SIGNED_OUT=1` makes it ask to be signed in: by a terminal way
+time, to try Stop). Attached files it names, with what it was given of
+them. `STAND_IN_SIGNED_OUT=1` makes it ask to be signed in: by a terminal way
 that does nothing, or by `ChatGPT`, which it carries out itself after a
 few seconds, as a sign-in in the browser would be.
 """
@@ -26,6 +27,7 @@ few seconds, as a sign-in in the browser would be.
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -161,10 +163,17 @@ class Session:
         return call, allowed
 
     def prompt(self, blocks):
-        text = " ".join(block.get("text", "") for block in blocks if block.get("type") == "text").lower()
+        # The person's own words come last: what an attached file says is
+        # not a request, here as for a real assistant.
+        said = [block.get("text", "") for block in blocks if block.get("type") == "text"]
+        text = said[-1].lower() if said else ""
+        files = re.findall(r'<file mark="\w+" name="([^"]*)"', " ".join(said[:-1]))
         pictures = sum(1 for block in blocks if block.get("type") == "image")
         self.think("The person wrote %d words%s. " % (len(text.split()), " and sent %d picture(s)" % pictures if pictures else ""))
         self.think("I am a stand-in, so I do what the words say.")
+        if files:
+            words = sum(len(part.split()) for part in said[:-1])
+            self.say("I was given %s: %d words, and %d picture%s.\n\n" % (" and ".join("`%s`" % name for name in files), words, pictures, "" if pictures == 1 else "s"))
         if "slow" in text:
             for second in range(30):
                 if cancelled.is_set():

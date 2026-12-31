@@ -117,7 +117,7 @@ pub struct Attached {
     pub says: String,
     /// What was sent of its words, for an assistant that carries the chat
     /// on without having been there.
-    pub text: String,
+    pub text: Arc<str>,
     /// Which backend it was sent to: it is only ever told again to that one.
     pub to: String,
     pub pictures: Vec<Picture>,
@@ -446,7 +446,7 @@ impl Chat {
                         name: word(file, "name"),
                         kind: word(file, "kind"),
                         says: word(file, "says"),
-                        text: Some(word(file, "text")).filter(|n| n.ends_with(".txt")).and_then(|n| kept(&n)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
+                        text: Some(word(file, "text")).filter(|n| n.ends_with(".txt")).and_then(|n| kept(&n)).map(|b| String::from_utf8_lossy(&b).into()).unwrap_or_default(),
                         to: word(file, "to"),
                         pictures: pictures(file),
                     });
