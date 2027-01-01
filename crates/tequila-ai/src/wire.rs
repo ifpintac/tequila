@@ -264,6 +264,8 @@ fn openai_body(provider: &Provider, system: &str, tools: &[Tool], messages: &[Me
                         _ => {}
                     }
                 }
+                // What the person said meanwhile comes after the pictures.
+                let said = std::mem::take(&mut content);
                 for (name, png) in images {
                     content.push(object(vec![("type", string("text")), ("text", string(&format!("Image from {name}:")))]));
                     content.push(object(vec![
@@ -271,6 +273,7 @@ fn openai_body(provider: &Provider, system: &str, tools: &[Tool], messages: &[Me
                         ("image_url", object(vec![("url", string(&data_url(&png)))])),
                     ]));
                 }
+                content.extend(said);
                 if !content.is_empty() {
                     // Plain text as a string, which every compatible server
                     // accepts; the array form only when there is a picture.

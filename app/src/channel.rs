@@ -651,15 +651,27 @@ fn assistant(app: &mut TequilaApp, request: &Value) -> Reply {
         app.assistant.ask(idea.ask, &idea.context, Default::default(), &around);
     }
     if let Some(text) = request.get("ask").and_then(Value::as_str) {
-        if app.assistant.is_working() {
-            return Reply::Failed("the Assistant is still working on the last request; stop it first (stop=true)".into());
-        }
+        // While it works, this lines up as what the person types does.
         app.start_screen.open = false;
         app.assistant.open = true;
         app.assistant.input = text.to_string();
         let around = app.around();
         // With whatever is attached, once that has been read.
         app.assistant.send(&around);
+    }
+    // The messages waiting for their turn: the buttons of their rows.
+    if let Some(queue) = request.get("queue") {
+        let id = |what: &str| queue.get(what).and_then(Value::as_index).map(|id| id as u64);
+        let done = match (id("remove"), id("edit"), id("send"), id("move"), queue.get("to").and_then(Value::as_index)) {
+            (Some(id), None, None, None, None) => app.assistant.later.remove(id).is_some(),
+            (None, Some(id), None, None, None) => app.assistant.take_back(id),
+            (None, None, Some(id), None, None) => app.assistant.send_now(id),
+            (None, None, None, Some(id), Some(to)) if to > 0 => app.assistant.later.move_to(id, to as usize - 1),
+            _ => return Reply::Failed("`queue` is {\"remove\": id}, {\"edit\": id}, {\"send\": id} or {\"move\": id, \"to\": place from 1}; the ids are in the status's `queue`".into()),
+        };
+        if !done {
+            return Reply::Failed("no message with that id is waiting: it has gone, or is on its way".into());
+        }
     }
     Reply::Value(app.assistant.status())
 }

@@ -260,7 +260,17 @@ impl Session {
 
     /// Hand back the results of the calls the last turn asked for.
     pub fn answer(&mut self, results: Vec<Part>) -> Result<(), String> {
-        self.messages.push(Message { role: Role::User, parts: results });
+        self.answer_with(results, Vec::new())
+    }
+
+    /// The same, with what the person has said meanwhile: after the
+    /// results, where a model looks for what it is to do next.
+    pub fn answer_with(&mut self, results: Vec<Part>, said: Vec<Part>) -> Result<(), String> {
+        if !said.is_empty() {
+            // Asked something more, it has as many steps again.
+            self.steps = 0;
+        }
+        self.messages.push(Message { role: Role::User, parts: results.into_iter().chain(said).collect() });
         self.steps += 1;
         if self.steps >= MAX_STEPS {
             return Err(format!(
@@ -826,6 +836,28 @@ mod tests {
         assert_eq!(turn.calls[0].arguments.as_ref().unwrap().get("filter").and_then(|f| f.as_str()), Some("strap"));
         assert_eq!(turn.calls[1].name, "tequila_materials");
         assert!(turn.calls[1].arguments.is_ok());
+    }
+
+    /// What the person said while a step was carried out goes with its
+    /// results, after them and the picture they came with, and gives the
+    /// request as many steps again.
+    #[test]
+    fn what_was_said_meanwhile_follows_the_results() {
+        let (url, seen) = chat(vec![
+            json(r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"tequila_screenshot","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#),
+            json(r#"{"choices":[{"message":{"role":"assistant","content":"Matte it is."},"finish_reason":"stop"}]}"#),
+        ]);
+        let mut session = session(url);
+        session.ask("Make it tan").unwrap();
+        let call = wait(&mut session).unwrap().calls.remove(0);
+        session.steps = MAX_STEPS - 1;
+        let result = Part::Result { id: call.id, name: call.name, text: "captured".into(), image: Some("UE5H".into()), is_error: false };
+        session.answer_with(vec![result], vec![Part::Text("Actually, matte".into())]).unwrap();
+        assert_eq!((wait(&mut session).unwrap().text, session.steps()), (vec!["Matte it is.".to_string()], 1));
+        let sent = seen.lock().unwrap();
+        let second = &sent.iter().filter(|(path, _)| path.ends_with("/completions")).nth(1).unwrap().1;
+        let at = |what: &str| second.find(what).unwrap_or_else(|| panic!("no {what} in {second}"));
+        assert!(at("captured") < at("UE5H") && at("UE5H") < at("Actually, matte"), "{second}");
     }
 
     /// A call the model wrote into its words, which the server passed on
