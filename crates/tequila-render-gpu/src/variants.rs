@@ -473,6 +473,13 @@ impl ProgramOps {
 /// among a kernel's stages as [`KernelCache`] keeps them.
 pub const WITH_PASSES: u32 = 4;
 
+/// The kernel that reads caustic photons (`crate::shader::photons_source`),
+/// the one that reads them and keeps a render's passes, and the one that
+/// traces them.
+pub const WITH_PHOTONS: u32 = 5;
+pub const WITH_PHOTONS_AND_PASSES: u32 = 6;
+pub const TRACING_PHOTONS: u32 = 7;
+
 /// What this machine has built of the transport kernel, kept between runs
 /// (`docs/07` G1.6): one file per variant built, named for the card, its
 /// driver, the kernel's source and the variant, holding the driver's
@@ -566,6 +573,15 @@ impl KernelCache {
                     hash.0
                 });
                 self.dir.join(format!("{}-{}-passes-{passes:016x}.bin", self.prefix, kernel.key()))
+            }
+            WITH_PHOTONS | WITH_PHOTONS_AND_PASSES | TRACING_PHOTONS => {
+                static PHOTONS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                let photons = PHOTONS.get_or_init(|| {
+                    let mut hash = Fnv::default();
+                    hash.write(crate::shader::photons_source("transport", true).as_bytes());
+                    hash.0
+                });
+                self.dir.join(format!("{}-{}-photons{stage}-{photons:016x}.bin", self.prefix, kernel.key()))
             }
             _ => self.dir.join(format!("{}-{}-split{stage}.bin", self.prefix, kernel.key())),
         }

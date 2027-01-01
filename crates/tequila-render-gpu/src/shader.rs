@@ -43,6 +43,9 @@ pub const MODULES: &[(&str, &str)] = &[
     ("tree", include_str!("wgsl/tree.wgsl")),
     ("passes", include_str!("wgsl/passes.wgsl")),
     ("gather", include_str!("wgsl/gather.wgsl")),
+    ("photon_map", include_str!("wgsl/photon_map.wgsl")),
+    ("photons", include_str!("wgsl/photons.wgsl")),
+    ("photon_grid", include_str!("wgsl/photon_grid.wgsl")),
     ("maths", include_str!("wgsl/maths.wgsl")),
 ];
 
@@ -92,6 +95,24 @@ pub fn gathered_source(name: &str) -> String {
     join(name, &mut done, &mut Vec::new(), &mut out);
     let mut out = chosen_lines(&passes_lines(&hoist_enables(&out), false), &["gather"]);
     out.push_str(module("gather").expect("it is above"));
+    out
+}
+
+/// [`source`] for a render that traces caustic photons (`docs/01` §6.5):
+/// with what reads them (`photon_map.wgsl`) and what traces them
+/// (`photons.wgsl`, a second entry point), and the lines of a render's
+/// passes where `passes`. A kernel of its own, as [`passes_source`] is.
+pub fn photons_source(name: &str, passes: bool) -> String {
+    let mut done: Vec<&str> = Vec::new();
+    let mut out = String::new();
+    join(name, &mut done, &mut Vec::new(), &mut out);
+    let mut out = chosen_lines(&passes_lines(&hoist_enables(&out), passes), &["photons"]);
+    for (module_name, wanted) in [("passes", passes), ("photon_map", true), ("photons", true)] {
+        if wanted {
+            out.push_str(module(module_name).expect("it is above"));
+            out.push('\n');
+        }
+    }
     out
 }
 
@@ -308,12 +329,12 @@ pub fn bound_buffers(source: &str) -> usize {
 }
 
 /// The lines between `//#if name` and `//#else` (or `//#endif`) kept where
-/// `chosen` has that name - `split` or `gather` - those between `//#else`
+/// `chosen` has that name - `split`, `gather` or `photons` - those between `//#else`
 /// and `//#endif` where not, and the directives dropped; not split, the
 /// shade's gate on the turn's steps (`SPLIT_STAGE != SPLIT_SHADE && `) taken
 /// out of the lines that carry it.
 fn chosen_lines(text: &str, chosen: &[&str]) -> String {
-    const NAMES: [&str; 2] = ["split", "gather"];
+    const NAMES: [&str; 3] = ["split", "gather", "photons"];
     if !text.contains("//#if ") {
         return text.to_string();
     }

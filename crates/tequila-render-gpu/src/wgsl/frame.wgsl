@@ -153,6 +153,29 @@ struct FrameParams {
     glass_offset: u32,
     // The floor's height (SceneSnapshot::ground_height), NO_GROUND for none.
     ground_height: f32,
+    // A pass's caustic photons (photons.rs, photon_map.wgsl), none at a
+    // total of nought: where what they are traced from starts in
+    // frame_samples, the photons as traced, as sorted, and the cells'
+    // starts; how many there are and how many buckets of cells; how many
+    // sources, targets and directions of the open sky. Which pass's they
+    // are, and which of them a dispatch traces. How near a reading takes
+    // them, the cells' size, and how far out one from the sky starts.
+    photon_base: u32,
+    photon_raw: u32,
+    photon_sorted: u32,
+    photon_starts: u32,
+    photon_total: u32,
+    photon_buckets: u32,
+    photon_sources: u32,
+    photon_targets: u32,
+    photon_sky: u32,
+    photon_pass: u32,
+    photon_from: u32,
+    photon_to: u32,
+    photon_radius: f32,
+    photon_cell: f32,
+    photon_far: f32,
+    photon_pad: u32,
     filter_table: array<vec4<f32>, 256>,
 };
 
@@ -220,6 +243,7 @@ const LAMPS_SKY_PAST_FLOORS: u32 = 256u;
 // wavelength), the denoiser's albedo (and in w the part met), its normal.
 // Added up on the card while pixels settle, the buffer holds instead the
 // pixels still sampling, one a word (settle.wgsl's list_main, frame_list).
+// Past either, a pass's photons (photon_map.wgsl).
 @group(3) @binding(1) var<storage, read_write> frame_samples: array<vec4<f32>>;
 const SAMPLE_VECTORS: u32 = 4u;
 

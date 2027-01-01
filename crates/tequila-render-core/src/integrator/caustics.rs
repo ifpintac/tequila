@@ -224,7 +224,27 @@ impl Floor {
 /// Plan a scene's photons: `None` when there is nothing mirror-smooth to make
 /// a caustic, or no light to make one with.
 pub fn plan(intersector: &dyn Intersector) -> Option<CausticPlan> {
-    plan_with(intersector.scene(), None, false)
+    plan_for(intersector.scene())
+}
+
+/// [`plan`] of `scene`, for what traces its photons by other means: the
+/// graphics card.
+pub fn plan_for(scene: &crate::scene::SceneSnapshot) -> Option<CausticPlan> {
+    plan_with(scene, None, false)
+}
+
+/// One of the sources a [`CausticPlan`] chooses among, in its order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlannedSource {
+    /// The light it is, by its place in the scene's; `None` the environment.
+    pub light: Option<usize>,
+    /// Which of [`CausticPlan::targets`] it sends photons to.
+    pub target: usize,
+    /// The share of all photons that are its own or an earlier one's: a draw
+    /// under it and under no earlier one's chooses it.
+    pub up_to: f32,
+    /// Its own share, as a photon's power is divided by.
+    pub share: f32,
 }
 
 /// [`plan`] for `floor`, which is told of its light: with each photon aimed at
@@ -430,6 +450,29 @@ fn targets(parts: Vec<(Aabb, f32)>) -> Vec<Target> {
 }
 
 impl CausticPlan {
+    /// Where its photons come from. The parts that glow are sources of a
+    /// floor's photons alone, which no [`plan_for`] has.
+    pub fn sources(&self) -> impl Iterator<Item = PlannedSource> + '_ {
+        (0..self.sources.len()).map(|index| {
+            let (source, target) = self.sources[index];
+            let light = match source {
+                Source::Light(light) => Some(light),
+                Source::Environment | Source::Glow => None,
+            };
+            PlannedSource { light, target, up_to: self.cdf[index], share: self.share(index) }
+        })
+    }
+
+    /// The spheres they are aimed at, each its middle and its radius.
+    pub fn targets(&self) -> impl Iterator<Item = (Vec3, f32)> + '_ {
+        self.targets.iter().map(|target| (target.centre, target.radius))
+    }
+
+    /// How far out a photon from the environment starts.
+    pub fn far(&self) -> f32 {
+        self.far
+    }
+
     /// The radius photons are read within on pass `pass` (from 0).
     pub fn radius(&self, pass: u32) -> f32 {
         let first = self.radius * FIRST_RADIUS;
@@ -438,8 +481,12 @@ impl CausticPlan {
 
     fn choose(&self, u: f32) -> ((Source, usize), f32) {
         let index = self.cdf.iter().position(|&c| u < c).unwrap_or(self.cdf.len() - 1);
+        (self.sources[index], self.share(index))
+    }
+
+    fn share(&self, index: usize) -> f32 {
         let previous = if index == 0 { 0.0 } else { self.cdf[index - 1] };
-        (self.sources[index], (self.cdf[index] - previous).max(1e-9))
+        (self.cdf[index] - previous).max(1e-9)
     }
 
     /// Whether a photon on its way along `ray`, aimed at target `target`, is
@@ -933,6 +980,19 @@ fn hash((x, y, z): (i32, i32, i32), buckets: usize) -> usize {
     h as usize & (buckets - 1)
 }
 
+/// A few directions of `scene`'s environment and what each stands for of its
+/// light, for [`CausticMap::open_sky`].
+pub fn open_sky_of(scene: &crate::scene::SceneSnapshot) -> Vec<(Vec3, f32)> {
+    const SKY: u32 = 256;
+    (0..SKY)
+        .filter_map(|i| {
+            let u = tequila_core::math::vec2((i as f32 + 0.5) / SKY as f32, ((i * 97 + 13) % SKY) as f32 / SKY as f32 + 0.5 / SKY as f32);
+            let sample = scene.environment.sample(u)?;
+            (sample.pdf > 0.0).then(|| (sample.direction, sample.radiance.luminance() / (sample.pdf * SKY as f32)))
+        })
+        .collect()
+}
+
 impl CausticMap {
     pub fn build(intersector: &dyn Intersector, photons: Vec<Photon>, radius: f32) -> CausticMap {
         let cell = (radius * 2.0).max(1e-6);
@@ -952,16 +1012,7 @@ impl CausticMap {
             order[fill[h] as usize] = index as u32;
             fill[h] += 1;
         }
-        const SKY: u32 = 256;
-        let environment = &intersector.scene().environment;
-        let sky = (0..SKY)
-            .filter_map(|i| {
-                let u = tequila_core::math::vec2((i as f32 + 0.5) / SKY as f32, ((i * 97 + 13) % SKY) as f32 / SKY as f32 + 0.5 / SKY as f32);
-                let sample = environment.sample(u)?;
-                (sample.pdf > 0.0).then(|| (sample.direction, sample.radiance.luminance() / (sample.pdf * SKY as f32)))
-            })
-            .collect();
-        CausticMap { photons, radius, cell, starts, order, sky }
+        CausticMap { photons, radius, cell, starts, order, sky: open_sky_of(intersector.scene()) }
     }
 
     pub fn len(&self) -> usize {

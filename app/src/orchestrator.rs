@@ -3486,8 +3486,62 @@ mod tests {
         assert!(after.samples > first.samples, "the processor goes on drawing the view");
     }
 
-    /// A view the card would draw otherwise than the processor - photon
-    /// caustics, which the card does not trace - is the processor's, and
+    /// Photon caustics switched on in a view the card draws: the view goes
+    /// on, drawn by the processor if it must be, while the card's kernels
+    /// for them are made; and the card draws it again, the light a glass
+    /// ball throws on the floor in it as in the processor's.
+    #[test]
+    fn a_view_goes_on_as_its_caustics_come_on() {
+        use tequila_core::math::vec3;
+        use tequila_core::spectrum::Spectrum;
+        use tequila_render_core::light::{Light, LightKind, LightSet, PointLight};
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        let on_card = tequila_scene::render::RenderEngine::TequilaGpu;
+        let mut req = card_request();
+        req.camera = Camera::look_at(vec3(2.2, 6.5, 3.5), vec3(0.9, 0.0, 0.2), Vec3::Y);
+        let mut scene = (*req.scene).clone().with_lights(Arc::new(LightSet::new(vec![Light::new(LightKind::Point(PointLight {
+            position: vec3(-5.0, 6.0, -1.0),
+            intensity: Spectrum::splat(60.0),
+            radius: 0.1,
+        }))])));
+        scene.environment = Arc::new(tequila_render_core::environment::Environment::uniform(Spectrum::splat(0.25)));
+        scene.background = tequila_render_core::environment::Background::Color(Spectrum::splat(0.2));
+        scene.instances[1].shadow_catcher = Some(Default::default());
+        scene.materials[0] = tequila_render_core::material::Material { specular_roughness: 0.0, ..tequila_materials::material_type::MaterialType::GlassSolid.defaults() };
+        scene.programs.clear();
+        req.scene = Arc::new(scene);
+        let renderer = Orchestrator::new();
+        renderer.submit(req.clone());
+        let (without, _) = pictures_until(&renderer, 120, |i| i.engine == on_card && i.width == 96 && i.samples >= 64);
+        req.config.caustics = true;
+        let asked = Instant::now();
+        req.submitted = asked;
+        renderer.submit(req.clone());
+        let (card, before) = pictures_until(&renderer, 120, |i| i.engine == on_card && i.width == 96 && i.samples >= 64 && i.asked.is_some_and(|at| at >= asked));
+        let first = before.iter().find(|(_, i)| i.asked.is_some_and(|at| at >= asked)).map_or(asked.elapsed(), |(at, _)| *at - asked);
+        drop(renderer);
+        let processor = Orchestrator::new();
+        req.engine = tequila_scene::render::RenderEngine::Tequila;
+        processor.submit(req);
+        let (on_processor, _) = pictures_until(&processor, 120, |i| i.width == 96 && i.samples >= 64);
+        // The brightest block of six pixels over the floor in the open.
+        let spot = |image: &DisplayImage| {
+            let mean = |bx: usize, by: usize| (0..36).map(|i| (by * 6 + i / 6) * image.width + bx * 6 + i % 6).map(|i| image.pixels[i * 4..i * 4 + 3].iter().map(|&v| f64::from(v)).sum::<f64>()).sum::<f64>() / 108.0;
+            (0..10 * 16).map(|b| mean(b % 16, b / 16) - mean(0, 0)).fold(0.0, f64::max)
+        };
+        println!("the first picture with caustics after {:.2} s; the spot {:.1} on the card, {:.1} on the processor, {:.1} without", first.as_secs_f64(), spot(&card), spot(&on_processor), spot(&without));
+        assert!(first < Duration::from_secs(10), "the view stood still for {:.1} s", first.as_secs_f64());
+        assert!(spot(&card) > 20.0 && spot(&without) < 10.0, "no spot: {:.1}, {:.1} without", spot(&card), spot(&without));
+        assert!((spot(&card) - spot(&on_processor)).abs() < 6.0);
+        let (a, b) = (mean_level(&card), mean_level(&on_processor));
+        assert!((a - b).abs() < 1.5, "the card's view is not the processor's picture: {a:.2} against {b:.2}");
+    }
+
+    /// A view the card would draw otherwise than the processor - manifold
+    /// caustics, which the card does not look for - is the processor's, and
     /// the view says why.
     #[test]
     fn a_view_the_card_draws_otherwise_is_the_processors() {
@@ -3498,6 +3552,7 @@ mod tests {
         let renderer = Orchestrator::new();
         let mut req = card_request();
         req.config.caustics = true;
+        req.config.caustics_method = tequila_render_core::settings::CausticsMethod::Manifold;
         renderer.submit(req);
         let (picture, _) = pictures_until(&renderer, 60, |i| i.width == 96 && i.samples >= 8 && renderer.engine_note().is_some());
         assert_eq!(picture.engine, tequila_scene::render::RenderEngine::Tequila);

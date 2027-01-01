@@ -65,6 +65,7 @@ pub mod lights;
 pub mod material;
 pub mod memory;
 pub mod passes;
+pub mod photons;
 pub mod program;
 pub mod scene;
 pub mod shader;

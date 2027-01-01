@@ -15,7 +15,7 @@ use tequila_render_core::framebuffer::{AovBuffers, Framebuffer};
 use crate::device::{GpuDevice, Rays};
 use crate::passes::Asked;
 use crate::transport::{FrameSettings, GpuRenderer, KeptPixels};
-use crate::variants::{KernelCache, KernelFeatures, WITH_PASSES};
+use crate::variants::{KernelCache, KernelFeatures};
 
 /// The small picture.
 pub const WIDTH: usize = 64;
@@ -61,24 +61,18 @@ pub fn tried(gpu: &GpuDevice) -> bool {
 /// The kernel a frame of `settings` renders with, one that keeps `passes` or
 /// one that does not, where it is one to check: none on a card of a kind
 /// already tried, nor once it was found right.
-fn unchecked(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings, passes: bool) -> Option<KernelFeatures> {
+fn unchecked(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings, passes: bool) -> Option<(KernelFeatures, u32)> {
     if tried(&renderer.gpu) {
         return None;
     }
-    let frame = renderer.frame_features(settings, WIDTH, HEIGHT);
-    let kernel = if passes { renderer.passes_kernel(frame) } else { renderer.kernel_now() | frame };
-    (!renderer.gpu.kept.found_right(kernel, passes)).then_some(kernel).filter(|&kernel| {
-        let right = cache.known_of(kernel, stage(passes)) == Known::Right;
+    let (kernel, stage) = renderer.kernel_of(settings, WIDTH, HEIGHT, passes);
+    (!renderer.gpu.kept.found_right(kernel, stage)).then_some((kernel, stage)).filter(|&(kernel, stage)| {
+        let right = cache.known_of(kernel, stage) == Known::Right;
         if right {
-            renderer.gpu.kept.keep_right(kernel, passes);
+            renderer.gpu.kept.keep_right(kernel, stage);
         }
         !right
     })
-}
-
-/// Which of a kernel's stages keeps passes, or not, to [`KernelCache`].
-fn stage(passes: bool) -> u32 {
-    if passes { WITH_PASSES } else { 0 }
 }
 
 /// Whether [`agrees`] would draw anything: cheap enough for every frame.
@@ -153,8 +147,8 @@ fn passes_of(passes: &AovBuffers) -> Vec<Vec<Spectrum>> {
 /// What came of the kernel a frame of `settings` renders with, as `look`
 /// finds it (how much is apart, how much brighter) where it is not known.
 fn settled(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings, passes: bool, look: &dyn Fn() -> (f64, f64)) -> Result<(), String> {
-    let Some(kernel) = unchecked(renderer, cache, settings, passes) else { return Ok(()) };
-    let (card, stage) = (renderer.gpu.info.name.trim(), stage(passes));
+    let Some((kernel, stage)) = unchecked(renderer, cache, settings, passes) else { return Ok(()) };
+    let card = renderer.gpu.info.name.trim();
     match cache.known_of(kernel, stage) {
         Known::Right => return Ok(()),
         Known::Wrong => return Err(wrong(card)),
@@ -175,7 +169,7 @@ fn settled(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings
         return Err(wrong(card));
     }
     cache.keep_known_of(kernel, stage, Known::Right);
-    renderer.gpu.kept.keep_right(kernel, passes);
+    renderer.gpu.kept.keep_right(kernel, stage);
     Ok(())
 }
 

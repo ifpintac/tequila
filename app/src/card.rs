@@ -124,6 +124,12 @@ fn settings(context: &RenderContext) -> FrameSettings {
     }
 }
 
+/// What of the card's memory a frame from `context` takes beside its
+/// pixels for caustic photons.
+fn photon_bytes(context: &RenderContext, width: usize, height: usize) -> u64 {
+    if context.config.photon_caustics() { tequila_render_gpu::photons::photon_bytes(width * height) } else { 0 }
+}
+
 /// On a kind of card Tequila has not been tried on, whether the kernel a
 /// frame of `scene` from `context` takes draws the processor's picture: a
 /// small one drawn by both, once for each kernel on this machine
@@ -261,7 +267,7 @@ impl CardPass {
         if !differences.is_empty() {
             return Err(said(&differences, name));
         }
-        let beside = asked.as_ref().map_or(0, |asked| asked.bytes(width, height));
+        let beside = asked.as_ref().map_or(0, |asked| asked.bytes(width, height)) + photon_bytes(context, width, height);
         // What was let go of for this render given back before it is asked.
         gpu.wait();
         let there = before.as_ref().map_or(0, GpuRenderer::held);
@@ -276,10 +282,16 @@ impl CardPass {
         })
         .map_err(|why| failure("setting the scene up", why))?;
         let settings = settings(context);
+        // Built now too, where the render has caustic photons.
+        if let Some(kernels) = renderer.photons_to_build(&settings, size.0, size.1, asked.is_some()) {
+            tequila_core::guard::catching(|| kernels.build(&cache)).map_err(|why| failure("setting its caustics up", why))?;
+        }
         match (&asked, passes) {
             // A kernel of its own, built now: the first call is timed.
             (Some(asked), Some(set)) => {
-                tequila_core::guard::catching(|| renderer.build_passes(&settings, size.0, size.1, &cache)).map_err(|why| failure("setting its passes up", why))?;
+                if !context.config.photon_caustics() {
+                    tequila_core::guard::catching(|| renderer.build_passes(&settings, size.0, size.1, &cache)).map_err(|why| failure("setting its passes up", why))?;
+                }
                 checked_with_passes(&renderer, &cache, scene, context, (set, asked))?;
             }
             _ => checked(&renderer, &cache, scene, context)?,
@@ -432,6 +444,9 @@ pub struct CardView {
     ahead: bool,
     /// The most pixels a frame of the ready scene has been found room for.
     room_for: usize,
+    /// The ready scene's kernels for caustic photons being built, since
+    /// when, and the thread building them.
+    building: Option<(Instant, std::thread::JoinHandle<()>)>,
 }
 
 /// Memory a scene waits for on a card that had none for it: other programs
@@ -502,7 +517,7 @@ fn same(kept: &Weak<SceneSnapshot>, scene: &Arc<SceneSnapshot>) -> bool {
 
 impl CardView {
     pub fn new() -> CardView {
-        CardView { ready: None, ready_on: None, preparing: None, refused: None, card: String::new(), pace: 0.0, kept: KeptPixels::new(), ahead: false, room_for: 0 }
+        CardView { ready: None, ready_on: None, preparing: None, refused: None, card: String::new(), pace: 0.0, kept: KeptPixels::new(), ahead: false, room_for: 0, building: None }
     }
 
     /// The card drawing the view, by name, while it does.
@@ -586,7 +601,7 @@ impl CardView {
                 // A frame larger than any there was room for: the view's
                 // sums at 3840 x 2160 are 660 MB.
                 if width * height > self.room_for {
-                    let needs = memory::frame(width, height) + memory::LEFT_FREE;
+                    let needs = memory::frame(width, height) + photon_bytes(context, width, height) + memory::LEFT_FREE;
                     if let Some(free) = view_free(&renderer.gpu).map(|free| free + self.kept.bytes()).filter(|&free| free < needs) {
                         return ViewCard::Refused(memory::said(needs, free));
                     }
@@ -595,6 +610,29 @@ impl CardView {
                 let found = tequila_render_gpu::differences::of_frame(renderer, &context.camera, &context.config, width, height);
                 if !found.is_empty() {
                     return ViewCard::Refused(said(&found, &|_| "a material".to_string()));
+                }
+                // Caustic photons asked for since the card was ready: their
+                // kernels are built beside the processor drawing, a few
+                // seconds the first time on a machine.
+                if let (Some(kernels), Some((_, cache))) = (renderer.photons_to_build(&settings(context), width, height, false), &self.ready_on) {
+                    if let Some((since, _)) = self.building.as_ref().filter(|(_, thread)| !thread.is_finished()) {
+                        return ViewCard::Preparing(since.elapsed());
+                    }
+                    match self.building.take().map_or(Ok(()), |(_, thread)| thread.join()) {
+                        Ok(()) => {
+                            let cache = cache.clone();
+                            let thread = std::thread::Builder::new().name("tequila-card-caustics".into()).spawn(move || kernels.build(&cache)).expect("failed to spawn the thread that builds the card's caustics");
+                            self.building = Some((Instant::now(), thread));
+                            return ViewCard::Preparing(Duration::ZERO);
+                        }
+                        Err(why) => {
+                            let why = failure("setting its caustics up", why);
+                            self.refused = Some((Arc::downgrade(scene), why.clone(), None));
+                            self.ready = None;
+                            self.kept = KeptPixels::new();
+                            return ViewCard::Refused(why);
+                        }
+                    }
                 }
                 // A camera that takes a part of the kernel no frame has yet.
                 let looked = self.ready_on.as_ref().map_or(Ok(()), |(_, cache)| checked(renderer, cache, scene, context));
@@ -697,7 +735,7 @@ impl CardView {
                 // before it holds; else the processor's until there is.
                 let there = before.as_ref().filter(|before| before.gpu.device == gpu.device).map_or(0, |before| before.held()) + kept;
                 gpu.wait();
-                if let Some(short) = view_free(&gpu).and_then(|free| memory::no_room(&gpu, &scene, width, height, 0, free + there)) {
+                if let Some(short) = view_free(&gpu).and_then(|free| memory::no_room(&gpu, &scene, width, height, photon_bytes(&context, width, height), free + there)) {
                     drop(before);
                     return Err(NotReady { why: short.why, room: Some(Room { gpu, needs: short.needs, looked: Instant::now() }) });
                 }
@@ -715,6 +753,9 @@ impl CardView {
                 // dispatch (`DISPATCH_SECONDS`), and its first pass of a
                 // view at 1920 x 1080 was a thousand dispatches, 1.7 s.
                 let settings = settings(&context);
+                if let Some(kernels) = renderer.photons_to_build(&settings, width, height, false) {
+                    tequila_core::guard::catching(|| kernels.build(&cache)).map_err(|why| failure("setting its caustics up", why))?;
+                }
                 checked(&renderer, &cache, &scene, &context)?;
                 tequila_core::guard::catching(|| renderer.render_pass(&mut Framebuffer::new(512, 288), &settings, 2)).map_err(|why| failure("drawing its first pixels", why))?;
                 eprintln!("Tequila: {card} ready for the Rendered view in {:.2} s (the card opened in {opened:.2} s)", begun.elapsed().as_secs_f64());

@@ -1512,7 +1512,7 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
     });
     let card = if let Some(gpu) = opened {
         println!(
-            "  on the graphics card, {}: materials, glass among them, volumes that scatter, subsurface scattering, their patterns, pictures and bumps, rounded edges, glowing parts and cut-outs, the floor and the light the product sends onto it, the lamps, background colours and backplates, depth of field, shifted, orthographic and 360-degree cameras, pixel filters, a dome of a size, parts hidden from some rays and held out, shadow links, parts and lamps that cast no shadow, IES lamps, the floor's shadows from the lamps, direct lighting off, metallic flakes, thin films, dispersion, rendering by wavelength, cutaways; caustics, fibres and Volume Maps are still to come (docs/07 R3)",
+            "  on the graphics card, {}: materials, glass among them, volumes that scatter, subsurface scattering, their patterns, pictures and bumps, rounded edges, glowing parts and cut-outs, the floor and the light the product sends onto it, the lamps, background colours and backplates, depth of field, shifted, orthographic and 360-degree cameras, pixel filters, a dome of a size, parts hidden from some rays and held out, shadow links, parts and lamps that cast no shadow, IES lamps, the floor's shadows from the lamps, direct lighting off, metallic flakes, thin films, dispersion, rendering by wavelength, cutaways, photon caustics; manifold caustics, fibres and Volume Maps are still to come (docs/07 R3)",
             gpu.describe()
         );
         let settings = tequila_render_gpu::transport::FrameSettings {
@@ -1525,6 +1525,10 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
         };
         let kernels = tequila_render_gpu::variants::KernelCache::new(tequila_format::library::cache_directory().join("kernels"), &gpu.info);
         let renderer = tequila_render_gpu::transport::GpuRenderer::new(gpu, tequila_render_core::intersect::Intersector::scene(&intersector));
+        // Caustic photons have kernels of their own.
+        if let Some(photons) = renderer.photons_to_build(&settings, width, height, false) {
+            photons.build(&kernels);
+        }
         // On a kind of card Tequila has not been tried on, a small picture
         // first, drawn by the processor too.
         let agrees = tequila_render_gpu::check::agrees(&renderer, &kernels, &settings, &|small, samples| {

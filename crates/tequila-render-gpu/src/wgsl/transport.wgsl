@@ -2170,7 +2170,13 @@ fn light_past_part(st: ptr<function, PathState>, hit: RayIntersection, place: Su
     let seen = (*st).seen;
     let bounce = (*st).bounce;
     let ceiling = light_ceiling((*st).specular_chain, select(bounce - 1u, 0u, bounce == 0u), (*st).roulette);
+//#if photons
+    // Past the photons, the lamps' light and the sky's are theirs.
+    let theirs = (*st).read_caustics && (*st).smooth_since;
+    let lamps = select(0u, frame.light_count, FEATURE_LAMPS && seen.valid && !theirs);
+//#else
     let lamps = select(0u, frame.light_count, FEATURE_LAMPS && seen.valid);
+//#endif
     // The sky and the glowing parts: past a part that casts no shadow, off
     // a bounce a light sample stands in for, but not past glass a glossy
     // bounce saw, and only where the lights are sampled.
@@ -2276,6 +2282,11 @@ fn light_past_part(st: ptr<function, PathState>, hit: RayIntersection, place: Su
             light4 = emitted * through * weight;
         } else {
             let pdf = select((*st).prev_pdf, min((*st).prev_pdf, (*st).pass_pdf), bent);
+//#if photons
+            if (!stopped && theirs) {
+                continue;
+            }
+//#endif
             if (!stopped) {
                 // Each through cy_exact: the driver otherwise rounds what
                 // follows otherwise where a dome of a size is a part of the
@@ -2439,6 +2450,16 @@ struct PathState {
     aov_set: bool,
     aov_albedo: vec3<f32>,
     aov_normal: vec3<f32>,
+//#if photons
+    // Every surface so far focuses light (ic's focused_chain): the next that
+    // does not is where the photons are read. Whether the path went on from
+    // there by what they were weighed by (read_caustics), and has since met
+    // what focuses light and that alone (smooth_since): what light it finds
+    // then is the photons'.
+    focused_chain: bool,
+    read_caustics: bool,
+    smooth_since: bool,
+//#endif
 };
 
 // A path from `origin` along `direction` (trace's set-up): the camera's, a
@@ -2500,6 +2521,11 @@ fn path_start(origin: vec3<f32>, direction: vec3<f32>, max_bounces: u32, reflect
     st.aov_set = false;
     st.aov_albedo = vec3<f32>(0.0);
     st.aov_normal = vec3<f32>(0.0);
+//#if photons
+    st.focused_chain = true;
+    st.read_caustics = false;
+    st.smooth_since = false;
+//#endif
     return st;
 }
 
@@ -2778,7 +2804,13 @@ fn meet_and_escape(st: ptr<function, PathState>, hit: RayIntersection, start: u3
     let bounce = (*st).bounce;
     let found_at = select(bounce - 1u, 0u, bounce == 0u);
     let ceiling = light_ceiling((*st).specular_chain, found_at, (*st).roulette);
+//#if photons
+    // Past the photons, all it meets is theirs.
+    let theirs = (*st).read_caustics && (*st).smooth_since;
+    let lamps = select(0u, frame.light_count, seen.valid && !theirs);
+//#else
     let lamps = select(0u, frame.light_count, seen.valid);
+//#endif
     var sky = vec3<f32>(0.0);
     for (var i = start; i <= lamps; i++) {
         let is_sky = i == lamps;
@@ -2801,6 +2833,11 @@ fn meet_and_escape(st: ptr<function, PathState>, hit: RayIntersection, start: u3
                 (*st).aov_normal = -(*st).direction;
                 (*st).aov_set = true;
             }
+//#if photons
+            if (theirs) {
+                break;
+            }
+//#endif
             if (all(emitted == vec3<f32>(0.0))) {
                 break;
             }
@@ -4053,6 +4090,10 @@ fn walk_turn(st: ptr<function, PathState>, s: ptr<function, Sampler>, at: vec3<f
     (*st).clear = false;
     (*st).through_glass = GLASS_SOLID;
     (*st).seen.valid = false;
+//#if photons
+    (*st).focused_chain = false;
+    (*st).read_caustics = false;
+//#endif
 }
 
 // Whether a collision in `medium` samples the lights directly: where its
@@ -4258,9 +4299,17 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         }
     }
     let clouded = FEATURE_SCATTERING && cloud != NO_SOLID;
+//#if photons
+    // Past the photons too: roughened, glass would stop focusing light, and
+    // what comes through it would be counted here as well as by them.
+    let floor = select(select(0.0, frame.regularization_roughness, (bounce >= frame.regularization_start && !(*st).specular_chain) || clouded), 0.0, kept || (*st).read_caustics);
+    var blur = 0.0;
+    if ((frame.lamp_flags & LAMPS_IN_MIRRORS) != 0u && frame.regularization_roughness > 0.0 && !kept && !clouded && !(*st).read_caustics) {
+//#else
     let floor = select(select(0.0, frame.regularization_roughness, (bounce >= frame.regularization_start && !(*st).specular_chain) || clouded), 0.0, kept);
     var blur = 0.0;
     if ((frame.lamp_flags & LAMPS_IN_MIRRORS) != 0u && frame.regularization_roughness > 0.0 && !kept && !clouded) {
+//#endif
         blur = filtered_roughness((*st).least_pdf);
     }
     var roughness_floor = floor;
@@ -4290,7 +4339,14 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     // clamped as one. A surface that transmits draws the whole sky.
     let transmissive = openpbr_transmits(bsdf);
     // None where the lights are not sampled directly (direct_lighting off).
+//#if photons
+    // Nor by what focuses light past the photons, whose light is theirs. The
+    // floor's own paths read none (integrator.rs hands them no map).
+    let smooth_here = frame.photon_total > 0u && !(*st).in_floor && focuses_light(lobes, bsdf);
+    let samples_lights = !pure_delta(bsdf) && !passing && !((*st).read_caustics && smooth_here) && (frame.lamp_flags & LAMPS_UNSAMPLED) == 0u;
+//#else
     let samples_lights = !pure_delta(bsdf) && !passing && (frame.lamp_flags & LAMPS_UNSAMPLED) == 0u;
+//#endif
     let doorway_only = (material.glass & GLASS_THIN) == 0u && material.transmission_color.w <= 0.0;
     // Light goes through as through glass, clear or frosted, not scattered
     // on its way: the camera sees on through it (ic's glassy).
@@ -4348,6 +4404,23 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         }
     }
 
+//#if photons
+    // At the first surface the camera sees that does not focus light, what
+    // the photons brought: each one's power, turned towards the camera by
+    // this surface, over the pass's disc (ic:2598-2638).
+    let reading_here = frame.photon_total > 0u && !(*st).in_floor && (*st).focused_chain && !smooth_here;
+    (*st).focused_chain = (*st).focused_chain && smooth_here;
+    if (reading_here) {
+        let caustic = photons_read(surf.position, surf.geometric, bsdf, f, wo, transmissive);
+        if (FEATURE_SPECTRAL && spectral_on) {
+            (*st).rad4 += cy_exact4((*st).tp4 * spectral_of(caustic, true));
+        } else {
+            (*st).radiance += (*st).throughput * caustic;
+        }
+//#aov         pass_caustic((*st).throughput, (*st).tp4, caustic, photons_read_diffuse(surf.position, surf.geometric, bsdf, f, wo, transmissive));
+    }
+
+//#endif
     // The split (ic:2267-2318): at the first plain glass the camera ray
     // meets, the reflection is a path of its own, traced before the camera
     // goes on, on the same sampler; the camera's goes on through by what
@@ -4406,6 +4479,18 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         chosen = openpbr_sample_seen(bsdf, wo, bsdf.into, sampler_bsdf_direction(s), sampler_bsdf_lobe(s), SEEN_UP_TO, PASSED_FROM);
         sample = chosen.sample;
     }
+//#if photons
+    // What the photons cover from here on (ic:2709-2721). A mirror-smooth
+    // lobe of this surface, a clear coat, was not in what was read, so a
+    // path leaving by one is still this path's to count.
+    if (reading_here) {
+        (*st).read_caustics = !sample.is_delta;
+        (*st).smooth_since = false;
+    } else if ((*st).read_caustics) {
+        (*st).read_caustics = smooth_here;
+        (*st).smooth_since = smooth_here;
+    }
+//#endif
     if (!sample.ok || !(sample.pdf > 0.0) || all(sample.f == vec3<f32>(0.0))) {
         return shade_ends(split, splitting);
     }
@@ -5238,6 +5323,10 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
     // path, so that a kernel that traces it later (gather.wgsl) draws the
     // same.
     var floor_s: Sampler;
+//#if photons
+    // What the photons brought to the floor the path ended on.
+    var floor_caustic = vec3<f32>(0.0);
+//#endif
     var escaped = false;
     var depth = 0.0;
     // The mirror ray's first hit, found before its path is set up.
@@ -5928,6 +6017,22 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                         if (!st.specular_chain && (frame.lamp_flags & LAMPS_UNSAMPLED) == 0u && (frame.lamp_flags & LAMPS_SKY_PAST_FLOORS) != 0u && c.bounce.w == 0.0) {
                             part = mis_power(st.prev_pdf, env_pdf_sky(view, st.sky_facing));
                         }
+//#if photons
+                        if (st.read_caustics && st.smooth_since) {
+                            part = 0.0;
+                        }
+                        // A caustic on the floor: the photons' light against
+                        // what it would receive in the open, brightening what
+                        // is behind it as that light would a real floor; not
+                        // on one with its shadows off (ic:1640-1667).
+                        floor_caustic = vec3<f32>(0.0);
+                        if (frame.photon_total > 0u && c.shadows != 0u) {
+                            let in_the_open = photons_open_sky(raw.position, normal);
+                            if (in_the_open > 0.0) {
+                                floor_caustic = floor.behind * photons_landed(raw.position, normal) * (1.0 / in_the_open);
+                            }
+                        }
+//#endif
                         var held = 0.0;
                         if (st.bounce > 0u) {
                             held = light_ceiling(st.specular_chain, st.bounce - 1u, st.roulette);
@@ -5985,7 +6090,13 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                     at_step = 7u;
                                     continue;
                                 }
+//#if photons
+                            // Nor what focuses light: that is the photons'
+                            // (ic:3568-3572).
+                            } else if (met.catcher == NO_CATCHER && ((scene_materials[hit_material(first)].glass & GLASS_PANE) == 0u || found.stopped) && !throws_light(scene_materials[hit_material(first)])) {
+//#else
                             } else if (met.catcher == NO_CATCHER && ((scene_materials[hit_material(first)].glass & GLASS_PANE) == 0u || found.stopped)) {
+//#endif
 //#if gather
                                 // Not traced here but set down for the
                                 // workgroup to trace with the others'
@@ -6595,6 +6706,9 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 wavelength = floor_wavelength;
                 alone = floor_alone;
             }
+//#if photons
+            caught.radiance += floor_caustic;
+//#endif
             if (floor.bounce == 0u) {
                 // catch_shadow's guide (ic:3033-3051, set at ic:1532): what
                 // the floor shows and its shading normal, the reflection's

@@ -12,12 +12,14 @@ fn every_module_compiles_for_vulkan_and_metal() {
     for (name, _) in shader::MODULES {
         // The walk of a tree is only ever part of a scene's kernel, and a
         // render's passes, the kernel's own maths and the floor's light
-        // gathered, of the transport's.
+        // gathered, of the transport's, as what reads and traces caustic
+        // photons is.
         let source = match *name {
             "tree" => shader::walked_by_tree(&shader::source("scene")),
             "passes" => shader::passes_source("transport"),
             "maths" => shader::with_own_maths(&shader::source("transport")),
             "gather" => shader::gathered_source("transport"),
+            "photon_map" | "photons" => shader::photons_source("transport", false),
             name => shader::source(name),
         };
         translate(name, &source, None);
@@ -93,6 +95,25 @@ fn the_passes_kernel_compiles_for_vulkan_and_metal() {
     }
 }
 
+/// The kernels that read caustic photons, with a render's passes and
+/// without, and the one that traces them, with ray queries and by a tree,
+/// with every part and with none, and with their own maths.
+#[test]
+fn the_photon_kernels_compile_for_vulkan_and_metal() {
+    for (passes, entries) in [(false, &["transport_main", "photon_main"][..]), (true, &["transport_main"])] {
+        let source = shader::photons_source("transport", passes);
+        let walked = shader::walked_by_tree(&source);
+        let which = if passes { "-passes" } else { "" };
+        for entry in entries {
+            for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
+                translate(&format!("transport-photons{which}-{entry}-{label}"), &source, Some((kernel, 0, entry)));
+                translate(&format!("transport-photons{which}-{entry}-tree-{label}"), &walked, Some((kernel, 0, entry)));
+                translate(&format!("transport-photons{which}-{entry}-own-maths-{label}"), &shader::made_over(&walked), Some((kernel, 0, entry)));
+            }
+        }
+    }
+}
+
 /// The split's pipelines (`docs/07` D5): the trace, the programs and the
 /// shade, each its entry point with its SPLIT_STAGE, with every part and
 /// with none.
@@ -123,6 +144,8 @@ fn the_transport_kernel_fits_metals_buffer_slots() {
         ("the transport kernel split", shader::split_source("transport")),
         ("the transport kernel with passes", shader::passes_source("transport")),
         ("the transport kernel gathering", shader::gathered_source("transport")),
+        ("the transport kernel with photons", shader::photons_source("transport", false)),
+        ("the transport kernel with photons and passes", shader::photons_source("transport", true)),
     ] {
         let module = naga::front::wgsl::parse_str(&source).expect("transport.wgsl parses");
         let buffers: Vec<String> = module

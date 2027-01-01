@@ -206,6 +206,23 @@ fn pass_direct(throughput: vec3<f32>, tp4: vec4<f32>, hero: bool, share: f32) {
     }
 }
 
+// What the photons brought to a surface (ic:2624-2637): light that came by
+// way of one that focuses it, off this one diffusely or glossily.
+fn pass_caustic(throughput: vec3<f32>, tp4: vec4<f32>, whole: vec3<f32>, diffuse: vec3<f32>) {
+    if (pass_now.off) {
+        return;
+    }
+    for (var part = 0u; part < 2u; part++) {
+        let light = select(whole - diffuse, diffuse, part == 0u);
+        var carried = throughput * light;
+        if (FEATURE_SPECTRAL && spectral_on) {
+            carried = spectral_rgb(tp4 * spectral_of(light, true));
+        }
+        // Reflected here, and passed on, mirror-smooth, before that.
+        pass_ended(pass_after(pass_after(pass_before, select(2u, 0u, part == 0u)), 4u), carried, PASS_SKY);
+    }
+}
+
 // The light a sample would bring with nothing in its way, for the shadow
 // pass (ic:4618, 4774, 4912): by the sample's own weight against the
 // surface's, before any glass on the way shares it out otherwise.

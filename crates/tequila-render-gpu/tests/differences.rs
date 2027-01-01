@@ -38,6 +38,8 @@ fn the_parity_set_has_none() {
 fn what_the_card_leaves_out_is_said() {
     let (snap, camera, mut config) = snapshot_of("grey_product");
     config.caustics = true;
+    assert!(differences(&snap, &camera, &config, &limits(), 64, 48).is_empty(), "the card traces caustic photons");
+    config.caustics_method = tequila_render_core::settings::CausticsMethod::Manifold;
     let found = differences(&snap, &camera, &config, &limits(), 64, 48);
     assert!(found.iter().any(|d| d.material.is_none() && d.what.contains("caustic")), "{found:?}");
     config.caustics = false;

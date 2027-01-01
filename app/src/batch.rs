@@ -10044,6 +10044,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    /// A render with caustic photons stays on the card, and is the
+    /// processor's: the light a glass ball throws on the floor, whole, in a
+    /// region and with its passes; and there is light thrown in it.
+    #[test]
+    fn a_render_with_caustics_on_the_card_is_the_processors_picture() {
+        use tequila_core::spectrum::Spectrum;
+        use tequila_render_core::environment::{Background, Environment};
+        use tequila_render_core::light::{Light, LightKind, LightSet, PointLight};
+        if no_card() {
+            return;
+        }
+        let directory = scratch("tequila-batch-card-caustics");
+        let renderer = BatchRenderer::new();
+        let asked = |id: u64, engine: RenderEngine, caustics: bool, passes: bool| {
+            let settings = RenderSettings { engine, width: 96, height: 72, max_samples: 64, adaptive: false, denoise: false, write_passes: passes, format: if passes { tequila_scene::render::OutputFormat::Exr } else { Default::default() }, filename_template: format!("{}-{id}", engine.key()), ..Default::default() };
+            let mut asked = job(id, &directory, settings);
+            let lamp = Light::new(LightKind::Point(PointLight { position: vec3(-5.0, 6.0, -1.0), intensity: Spectrum::splat(60.0), radius: 0.1 }));
+            let mut scene = (*asked.scene).clone().with_lights(Arc::new(LightSet::new(vec![lamp])));
+            scene.environment = Arc::new(Environment::uniform(Spectrum::splat(0.25)));
+            scene.background = Background::Color(Spectrum::splat(0.2));
+            scene.instances[1].shadow_catcher = Some(Default::default());
+            scene.materials[0] = tequila_render_core::material::Material { specular_roughness: 0.0, ..tequila_materials::material_type::MaterialType::GlassSolid.defaults() };
+            scene.programs.clear();
+            asked.scene = Arc::new(scene);
+            asked.camera = Camera::look_at(vec3(2.2, 6.5, 3.5), vec3(0.9, 0.0, 0.2), Vec3::Y);
+            asked.config = IntegratorConfig { caustics, ..IntegratorConfig::product() };
+            asked
+        };
+        let mut render = |id, engine, caustics, passes| {
+            renderer.submit(asked(id, engine, caustics, passes));
+            finished(&renderer)
+        };
+        for passes in [false, true] {
+            let (card, note, _) = render(1 + u64::from(passes) * 10, RenderEngine::TequilaGpu, true, passes);
+            let note = note.unwrap_or_default();
+            assert!(note.starts_with("on ") && !note.starts_with("on the processor"), "{note}");
+            let (processor, _, _) = render(2 + u64::from(passes) * 10, RenderEngine::Tequila, true, passes);
+            within_parity(apart(&card, &processor), &format!("with caustics{}, the card's render {note}", if passes { " and its passes" } else { "" }));
+            let (without, _, _) = render(3 + u64::from(passes) * 10, RenderEngine::TequilaGpu, false, passes);
+            let (_, most, _) = apart(&card, &without);
+            assert!(most > 0.1, "no light is thrown: {most} at the most");
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     /// A denoised render on the card, its guides the card's own and denoised
     /// there (where the card has a denoiser), against the processor's own
     /// denoised render of the same samples: the demo scene at 64 samples,
@@ -10190,7 +10235,7 @@ mod tests {
     }
 
     /// A render the card would make otherwise than the processor - here
-    /// with photon caustics, which it leaves out - the processor renders
+    /// with manifold caustics, which it leaves out - the processor renders
     /// instead, and the job says why.
     #[test]
     fn a_render_the_card_would_make_otherwise_is_the_processors() {
@@ -10201,6 +10246,7 @@ mod tests {
         let renderer = BatchRenderer::new();
         let mut asked = job(3, &directory, RenderSettings { engine: RenderEngine::TequilaGpu, width: 32, height: 24, max_samples: 4, denoise: false, ..Default::default() });
         asked.config.caustics = true;
+        asked.config.caustics_method = tequila_render_core::settings::CausticsMethod::Manifold;
         renderer.submit(asked);
         let (_, note, samples) = finished(&renderer);
         let note = note.expect("the job says why the processor rendered it");

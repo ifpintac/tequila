@@ -496,7 +496,7 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - **The live view** traces it beside the picture, on threads that give way, and lays it over the floor when it is there (`app/src/thrown_light.rs`); an orbit traces none. Edits in place keep to it, by a random walk too, on the processor and on OptiX (`hidden_parts.rs`); picked where the light falls, the floor is the floor.
    - **Three faults found on the way, in Tequila's own renderer, processor and card alike.** Light straight overhead was counted several times under a small or plain sky, a false bright spot under glass: directions within a dot of the sky were drawn evenly by angle and weighed by area (`Environment::direction_in`). Glass standing on the floor had its underside in the floor's own place, and showed stripes, or lost its colour: the document's floor is a hair lower (`SceneSnapshot::floor_to_lower`). And glass a little rougher than clear, as amber bottle glass is, showed the floor without its shadow or this light: it shows them, fading out by a roughness of 0.15 (at every roughness since item 32).
    - **What it costs.** Seconds at 960 × 600 and 128 samples on the RTX 4070 Laptop, the old build and the new in turns, medians. With caustics off, nothing in Cycles: Headphones 6.50 and 6.53, Palma P8 7.09 and 7.05, Perfume bottle 6.07 and 6.06, and four shapes of clear glass, frosted glass and chrome are the same picture to one step in 255. With them on, from the command line, which traces the light before it starts Cycles: clear glass in the sun 4.02 to 6.83, chrome 3.86 to 7.75, frosted glass under a lamp 4.60 to 12.36, the Perfume bottle 6.06 to 10.67, for a floor so dark that hardly any of it shows. The application traces it while Cycles starts, which was not timed. In Tequila's renderer on the card, caustics off: Headphones 4.86 and 4.85, Perfume bottle 1.45 and 1.48, but Palma P8 5.25 and 5.51 and amber glass under a lamp 1.69 and 1.86, 5 and 10% slower; amber glass has the floor's shadow to work out behind it now, and the P8 was not looked into.
-   - Left: Cycles shows this light on the floor and not on a table or another part, and not what a matte part sends through the glass; a tilted floor, an occlusion floor and one without shadows have none; with light groups it is in the environment's. The caustics setting is off in every preset but Jewelry, as it was. Tequila's renderer on the card leaves this light to the processor, which draws such a picture whole.
+   - Left: Cycles shows this light on the floor and not on a table or another part, and not what a matte part sends through the glass; a tilted floor, an occlusion floor and one without shadows have none; with light groups it is in the environment's. The caustics setting is off in every preset but Jewelry, as it was. Tequila's renderer on the card left this light to the processor, which drew such a picture whole; it traces it itself since item 37.
 
 31. **Glass that splits light, and a sample to test a renderer with** (`own-renderer`, 2026-12-31, on the Windows laptop). The owner's word: better looking renders, by caustics and dispersion and glass, with a still life of cut glass as the mark, and a new product "best for testing everything".
 
@@ -619,6 +619,30 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - Tests: `touching.rs`; `solids.rs`, the geometry Cycles' step has too; `parts_that_touch_look_as_they_do_a_hair_apart` on the processor; `clear_parts_that_touch_are_the_processors_picture` on the card. Both pictures fail without it.
    - Run, all on the Legion laptop (RTX 4070 Laptop, Windows), none failing: the processor's 50 programs, 257 tests; the card's 41, 293 tests, the whole parity set among them; Cycles' 21, 106; the application, 862; the core, scene, format, import and command line, 1 578. The stopwatch on the card's programs (`compile_time`) went over its 60 s with other suites running beside it, and passed on a quiet machine. Not run: a Mac, a card of another maker.
 
+37. **Light patterns on the card** (`own-renderer`, 2027-01-02, on the Windows laptop). The bright lines and spots glass and metal throw, by photons (`docs/01` §6.5), were the processor's alone: a picture asked for with them was drawn there whole, on the card or not. The card draws them now, and the processor's picture of them.
+   - **How.** The processor's own photons, one for one: its plan of what sends how many where (`caustics::plan_for`), its random numbers, its way through glass and liquids, its rule of what focuses light and what the photon lands on (`photons.wgsl`). A pass's photons are then put in order by the cell of space they landed in (`photon_grid.wgsl`: counted, given a place, moved), and the camera's paths read them as the processor's do, as narrow as holds eight (`photon_map.wgsl`). A fresh set is traced for every sample, as there.
+   - **A program of its own.** A scene drawn without light patterns runs the program it always did. With them the program is built when first asked for, and the live view goes on with the processor's picture meanwhile. It is neither split (D5) nor gathered (item 33).
+   - **No new buffer.** A Mac gives a program 29 and the card's had 28: the photons lie past the samples, in the buffer the program writes its samples to.
+   - Which photon comes first in a cell is as the card gets to them, and a sum of the same numbers in another order rounds differently: two renders of one picture agree to rounding, no longer to the bit. Only with light patterns on.
+   - **Measured.** Six scenes - an even sky, a softbox over a floor, amber glass and gold under a bulb, frosted glass in the sun, a narrow beam, glass that splits light - of 100 000 photons each: at most 2 land otherwise on the card, and the light they carry is within 0.004% of the processor's. The pictures at 64 samples are at most 0.000033 apart on average, and at most 0.04% of pixels more than 0.02 (the bar: 0.002 and 0.1%); through the application's own render, 0.000015 and none.
+     - A drink on a table and a glass lamp at 800 × 560 and 128 samples: 0 and 1 pixels more than 12 of 255 apart.
+     - Three shapes of cut glass that split light, 600 × 830 at 256: the floor is at most 2 of 255 apart, where the light thrown on it is up to 54; 0.9% of pixels are more than 12 apart, all inside the glass. That is grain and not the photons': as many with light patterns off (4 745 for 4 677), and 2 077 at four times the samples, where either renderer's own picture moves by 23 000.
+     - With light patterns off the card's pictures are the ones it drew before, every pixel of the file (Headphones, Perfume bottle, the lamp).
+   - **What it costs.** On a quiet machine, in turns, seconds of rendering:
+
+     | | processor | card | card, light patterns off |
+     |---|---|---|---|
+     | a drink on a table | 14.4-14.9 | 1.4-1.7 | 0.7 |
+     | a glass lamp | 21.7-21.8 | 2.9 | 1.7 |
+     | cut glass, 256 samples | 31.0-31.4 | 5.3-6.4 | |
+
+     - Nothing with them off: Headphones 4.71 s and 4.70, Perfume bottle 1.35 and 1.35, the lamp 2.44 and 2.44, before and now, medians of three at 200 samples.
+     - The first time ever on a machine, its program takes about 8 s for the drink and 22 s for the Scent lantern, which uses everything; after that, no time to speak of.
+     - Memory: 60 MB of the card's for 800 × 560, 210 MB at the most (1.5 million photons), asked about before a render starts.
+   - Left: light patterns set to Manifold are still the processor's. Every sample traces its photons anew, a moving camera's too, where the first set would do for every picture of an orbit. The program is not built before it is asked for, so the first light pattern on a machine waits for it.
+   - Tests: `tequila-render-gpu/tests/caustics.rs` - the card's photons against the processor's one by one, six scenes as pictures, a frame cut in parts, a picture that settles, the passes, a window; `the_photon_kernels_compile_for_vulkan_and_metal`; in the application `a_render_with_caustics_on_the_card_is_the_processors_picture` and `a_view_goes_on_as_its_caustics_come_on`.
+   - Run, all on the Legion laptop (RTX 4070 Laptop, Windows), none failing: the card's 42 programs, 301 tests, the whole parity set among them; the processor's 50, 257; Cycles' 21, 106; the application, 864; the core, scene, format, import and command line, 1 578. The card's main program takes as long to compile as before, 22 s, in turns. Not run: a Mac, for which the new programs are only known to translate (`wgsl_modules.rs`), and a card of another maker.
+
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
 - Nothing is released until the owner asks.
@@ -676,7 +700,7 @@ The sampler (`tequila-core` `sampler.rs`, `sobol.rs`) is integer arithmetic. Its
 The card returns each pass's samples; `tequila-render-core` `Framebuffer` accumulates them with its existing adaptive sampling and firefly rejection. One film implementation, exact parity, and several cards can feed it. Moving accumulation onto the card is an optimisation with its own differential test (R4.6), taken only if readback is measured to be the bottleneck.
 
 **D9 — Photon caustics stay on the processor until last.**
-They are an additive layer, and the integrator already draws the line: photons own the paths "light, one or more focusing events, a surface", read at the first surface the camera sees that does not focus light, and the path tracer leaves exactly those out (`integrator/caustics.rs`, `trace_path_with_caustics`). With photons on, the card applies the same leaving-out and the processor traces the photons and the short camera paths that read them. A card-side photon pass is §8.
+They are an additive layer, and the integrator already draws the line: photons own the paths "light, one or more focusing events, a surface", read at the first surface the camera sees that does not focus light, and the path tracer leaves exactly those out (`integrator/caustics.rs`, `trace_path_with_caustics`). With photons on, the card applies the same leaving-out and the processor traces the photons and the short camera paths that read them. A card-side photon pass is §8. *As built, January 2, 2027:* the card traces them itself, and reads them in its own paths (§2.6, item 37); the halfway step was never needed.
 
 **D10 — It ships early, as a choice, and Cycles is not touched until G1.**
 From the end of R4 the engine list offers "Tequila (graphics card), experimental". Reports from real cards arrive through the self-test (`docs/05` §3.11) while Cycles remains the default.
@@ -897,7 +921,7 @@ Each item is: port to WGSL, differential tests for its functions (R2.4), its sce
 - Passes: the light-path matcher as a table in path state (`lpe.rs`, `aov.rs`), the data passes, Cryptomatte, light groups. The denoiser's guides and the part each pixel meets first are done (R4's record, `r4-card-rendered-view`).
 - Regions and render layers.
 
-**Tier D — stays on the processor (D9):** photon caustics, composited.
+**Tier D — stays on the processor (D9):** photon caustics, composited. Done on the card instead, 2027-01-02: §2.6, item 37.
 
 *Exit:* the whole parity set within tolerance on both machines; `every_material_renders` on the card; all library presets, card against processor, correlate at 0.99 or better; G1.1 holds on both machines. If G1.1 does not hold, now is when to add compaction and path regeneration (D5) and to profile the kernels.
 
@@ -1260,4 +1284,4 @@ R2.0 to R3 tier B are design-heavy: a subtle mistake there costs days, and they 
 
 ## 8. After Cycles (not part of the goal)
 
-Blue-noise sampling for a better picture at few samples; photon caustics on the card; accumulation and denoising on the card without a round trip; portals (`interior_mode` is read by nothing in the integrator today); motion blur; textured area lights; next-event estimation in media that are not index-matched; path guiding. Each is a way to be better than Cycles was; none is needed to stop needing it.
+Blue-noise sampling for a better picture at few samples; photon caustics on the card (done: §2.6, item 37); accumulation and denoising on the card without a round trip; portals (`interior_mode` is read by nothing in the integrator today); motion blur; textured area lights; next-event estimation in media that are not index-matched; path guiding. Each is a way to be better than Cycles was; none is needed to stop needing it.

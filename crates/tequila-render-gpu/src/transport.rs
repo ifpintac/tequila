@@ -29,10 +29,11 @@ use crate::device::GpuDevice;
 use crate::environment::GpuEnvironment;
 use crate::lights::{GpuLights, LampScene, LightRecords};
 use crate::passes::Asked;
+use crate::photons::{GridTools, PhotonPlan, Photons, PHOTON_GROUP};
 use crate::scene::{GpuMesh, GpuScene, Placed, Shapes, Unbuilt};
 use crate::tables::Tables;
 use crate::textures::{CardPictures, MadeOf, Pictures};
-use crate::variants::{KernelCache, KernelFeatures, SceneRecords};
+use crate::variants::{KernelCache, KernelFeatures, SceneRecords, TRACING_PHOTONS, WITH_PASSES, WITH_PHOTONS, WITH_PHOTONS_AND_PASSES};
 
 /// Every material's program lowered for the card (`crate::program::lower`),
 /// by material: `Ok(None)` for a material that is its constants, `Err` with
@@ -190,6 +191,26 @@ pub struct FrameParams {
     /// The floor's height (`SceneSnapshot::ground_height`), or
     /// [`NO_GROUND`].
     pub ground_height: f32,
+    /// A pass's caustic photons (`crate::photons`), none at a
+    /// `photon_total` of nought: where they lie past the samples, how many
+    /// there are and of what, which pass's, which of them a dispatch
+    /// traces, and how near a reading takes them.
+    pub photon_base: u32,
+    pub photon_raw: u32,
+    pub photon_sorted: u32,
+    pub photon_starts: u32,
+    pub photon_total: u32,
+    pub photon_buckets: u32,
+    pub photon_sources: u32,
+    pub photon_targets: u32,
+    pub photon_sky: u32,
+    pub photon_pass: u32,
+    pub photon_from: u32,
+    pub photon_to: u32,
+    pub photon_radius: f32,
+    pub photon_cell: f32,
+    pub photon_far: f32,
+    pub photon_pad: u32,
     pub filter_table: [[f32; 4]; 256],
 }
 
@@ -526,15 +547,11 @@ impl GlassScene {
     }
 
     fn limits(&self, config: &IntegratorConfig) -> Vec<&'static str> {
-        use tequila_render_core::settings::CausticsMethod;
         // Rendered by wavelength or not as the processor renders it
         // (`GpuRenderer::spectral`): no sentence for either.
         let mut limits = Vec::new();
-        if config.caustics {
-            limits.push(match config.caustics_method {
-                CausticsMethod::Photons => "no caustic photons: the light glass and mirrors focus is left out",
-                CausticsMethod::Manifold => "no manifold caustics: a lamp's light through glass that bends it is left out",
-            });
+        if config.manifold_caustics() {
+            limits.push("no manifold caustics: a lamp's light through glass that bends it is left out");
         }
         if self.volume_maps {
             limits.push("a Volume Map is left out: its part is empty inside");
@@ -814,6 +831,11 @@ pub struct GpuRenderer {
     bevels: bool,
     /// What [`part_limits`] says of the scene.
     part_limits: Vec<&'static str>,
+    /// The scene, whose meshes and pictures it shares, for the plan of its
+    /// caustic photons, worked out at the first frame that asks for them:
+    /// none where nothing focuses light.
+    photon_scene: SceneSnapshot,
+    photon_plan: std::sync::OnceLock<Option<PhotonPlan>>,
     /// What the camera sees past the parts: [`SCENE_BACKGROUND_COLOUR`] or
     /// [`SCENE_BACKPLATE`] (none for the environment), with
     /// [`SCENE_FINITE_DOME`] for a dome of a size; and the colour.
@@ -1237,6 +1259,51 @@ impl Layouts {
 /// scene's own, a few scenes' or a frame's widened ones.
 const KERNELS_KEPT: usize = 6;
 
+/// And the most of those for photons: two scenes' readers and tracers.
+const PHOTON_KERNELS_KEPT: usize = 4;
+
+/// Kernels for caustic photons (`crate::shader::photons_source`) still to be
+/// built for a frame ([`GpuRenderer::photons_to_build`]): apart from the
+/// renderer, so that a view goes on while they are.
+pub struct PhotonKernels {
+    gpu: GpuDevice,
+    layout: wgpu::PipelineLayout,
+    split_layout: wgpu::PipelineLayout,
+    kernel: KernelFeatures,
+    stages: Vec<u32>,
+}
+
+impl PhotonKernels {
+    /// Builds them at once, through what `cache` keeps of them.
+    pub fn build(&self, cache: &KernelCache) {
+        std::thread::scope(|scope| {
+            for &stage in &self.stages {
+                scope.spawn(move || self.get(stage, Some(cache)));
+            }
+        });
+    }
+
+    /// One of them, built where this device has not: [`WITH_PHOTONS`],
+    /// [`WITH_PHOTONS_AND_PASSES`] or [`TRACING_PHOTONS`].
+    fn get(&self, stage: u32, cache: Option<&KernelCache>) -> wgpu::ComputePipeline {
+        if let Some(pipeline) = self.gpu.kept.photon_kernel(self.kernel, stage) {
+            return pipeline;
+        }
+        let device = &self.gpu.device;
+        let passes = stage == WITH_PHOTONS_AND_PASSES;
+        let stored = cache.and_then(|cache| cache.pipeline_cache_of(device, self.kernel, stage));
+        let salt = cache.and_then(|_| crate::variants::cold_salt());
+        let layout = if passes { &self.split_layout } else { &self.layout };
+        let entry = if stage == TRACING_PHOTONS { TRACING_PHOTONS } else { 0 };
+        let pipeline = build_stage(device, layout, salt, crate::shader::photons_source("transport", passes), self.kernel, entry, stored.as_ref());
+        if let Some(cache) = cache {
+            cache.keep_of(self.kernel, stage, stored.as_ref());
+        }
+        self.gpu.kept.keep_photon_kernel(self.kernel, stage, pipeline.clone());
+        pipeline
+    }
+}
+
 /// What the renderers on one device share (`GpuDevice`'s): the layouts and
 /// tables they are built on, made once, and the transport kernels built on
 /// it so far, the last [`KERNELS_KEPT`]. A renderer whose kernel another
@@ -1250,18 +1317,38 @@ pub struct CardKept {
     /// The last kernel built that keeps a render's passes
     /// (`crate::shader::passes_source`).
     with_passes: std::sync::Mutex<Option<(KernelFeatures, wgpu::ComputePipeline)>>,
+    /// The last few built for caustic photons
+    /// (`crate::shader::photons_source`), each with which of them it is:
+    /// [`WITH_PHOTONS`], [`WITH_PHOTONS_AND_PASSES`] or [`TRACING_PHOTONS`].
+    with_photons: std::sync::Mutex<Vec<(KernelFeatures, u32, wgpu::ComputePipeline)>>,
+    /// What puts a pass's photons in order.
+    photon_grid: std::sync::OnceLock<GridTools>,
     /// The kernels whose small picture was the processor's
-    /// ([`crate::check`]), each with whether it keeps passes.
-    right: std::sync::Mutex<Vec<(KernelFeatures, bool)>>,
+    /// ([`crate::check`]), each with which of its stages it is to
+    /// [`KernelCache`].
+    right: std::sync::Mutex<Vec<(KernelFeatures, u32)>>,
 }
 
 impl CardKept {
-    pub(crate) fn found_right(&self, kernel: KernelFeatures, passes: bool) -> bool {
-        self.right.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&(kernel, passes))
+    pub(crate) fn found_right(&self, kernel: KernelFeatures, stage: u32) -> bool {
+        self.right.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&(kernel, stage))
     }
 
-    pub(crate) fn keep_right(&self, kernel: KernelFeatures, passes: bool) {
-        self.right.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((kernel, passes));
+    pub(crate) fn keep_right(&self, kernel: KernelFeatures, stage: u32) {
+        self.right.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((kernel, stage));
+    }
+
+    fn photon_kernel(&self, kernel: KernelFeatures, stage: u32) -> Option<wgpu::ComputePipeline> {
+        let kept = self.with_photons.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        kept.iter().find(|(k, s, _)| (*k, *s) == (kernel, stage)).map(|(_, _, pipeline)| pipeline.clone())
+    }
+
+    fn keep_photon_kernel(&self, kernel: KernelFeatures, stage: u32, pipeline: wgpu::ComputePipeline) {
+        let mut kept = self.with_photons.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        kept.retain(|(k, s, _)| (*k, *s) != (kernel, stage));
+        kept.push((kernel, stage, pipeline));
+        let over = kept.len().saturating_sub(PHOTON_KERNELS_KEPT);
+        kept.drain(..over);
     }
 
     fn layouts(&self, device: &wgpu::Device) -> &Layouts {
@@ -1398,7 +1485,7 @@ impl FloorScene {
             return limits;
         }
         let shadows = config.shadows && self.catcher_shadows;
-        if config.caustics && shadows {
+        if config.manifold_caustics() && shadows {
             limits.push("no caustics on the floor");
         }
         limits
@@ -1453,6 +1540,7 @@ pub const SPLIT_SHADE: u32 = 3;
 /// the driver's cache answered.
 const SALT_SITE: &str = "if (id.x >= frame.width || y >= frame.height) {";
 const SPLIT_SALT_SITE: &str = "if (lane == SPLIT_STAYS || frame.width == 0u) {";
+const PHOTON_SALT_SITE: &str = "if (index >= frame.photon_to) {";
 
 /// A module of the transport's code, built without two of the checks wgpu
 /// writes into a shader it cannot trust, which a third of the card's time
@@ -1508,15 +1596,21 @@ fn build_stage(
     let entry = match stage {
         0 if source.contains("fn gather_main(") => "gather_main",
         0 => "transport_main",
+        TRACING_PHOTONS => "photon_main",
         SPLIT_PROGRAMS => "program_main",
         _ => "stage_main",
     };
     if let Some(salt) = salt {
-        let site = if stage == 0 { SALT_SITE } else { SPLIT_SALT_SITE };
+        let site = match stage {
+            0 => SALT_SITE,
+            TRACING_PHOTONS => PHOTON_SALT_SITE,
+            _ => SPLIT_SALT_SITE,
+        };
         assert!(source.contains(site), "the transport's entry point no longer starts with {site:?}: the salt has nowhere to go");
         let salt = salt | 0x8000_0000;
         source = source
             .replace(SALT_SITE, &format!("if (id.x >= frame.width || y >= frame.height || frame.width == {salt}u) {{"))
+            .replace(PHOTON_SALT_SITE, &format!("if (index >= frame.photon_to || frame.width == {salt}u) {{"))
             .replace(SPLIT_SALT_SITE, &format!("if (lane == SPLIT_STAYS || frame.width == 0u || frame.width == {salt}u) {{"));
     }
     // The constants the source declares: one edited to measure what a part
@@ -1544,9 +1638,14 @@ mod salt {
     /// the split's must both hold one.
     #[test]
     fn the_kernel_has_somewhere_for_the_salt() {
-        for (entry, source) in [("transport_main", crate::shader::source("transport")), ("gather_main", crate::shader::gathered_source("transport"))] {
+        for (entry, source, site) in [
+            ("transport_main", crate::shader::source("transport"), super::SALT_SITE),
+            ("gather_main", crate::shader::gathered_source("transport"), super::SALT_SITE),
+            ("transport_main", crate::shader::photons_source("transport", true), super::SALT_SITE),
+            ("photon_main", crate::shader::photons_source("transport", false), super::PHOTON_SALT_SITE),
+        ] {
             let main = &source[source.find(&format!("fn {entry}(")).expect("the entry point is there")..];
-            assert!(main.contains(super::SALT_SITE), "{entry} no longer starts with {:?}", super::SALT_SITE);
+            assert!(main.contains(site), "{entry} no longer starts with {site:?}");
         }
         assert!(crate::shader::split_source("transport").contains(super::SPLIT_SALT_SITE), "the split's stages no longer start with {:?}", super::SPLIT_SALT_SITE);
     }
@@ -1989,6 +2088,8 @@ impl GpuRenderer {
             cut_programs: records.cut_programs,
             bevels: records.materials.iter().any(|r| r.edge_radius > 0.0),
             part_limits: part_limits(scene, &IntegratorConfig::default()),
+            photon_scene: scene.clone(),
+            photon_plan: std::sync::OnceLock::new(),
             features: records.features,
             kernel,
             kernel_seconds,
@@ -2176,6 +2277,112 @@ impl GpuRenderer {
         }
         *kept = Some((kernel, pipeline.clone()));
         pipeline
+    }
+
+    /// What the scene's caustic photons start from, where anything focuses
+    /// light and `config` asks for them.
+    fn photon_plan(&self, config: &IntegratorConfig) -> Option<&PhotonPlan> {
+        config.photon_caustics().then(|| self.photon_plan.get_or_init(|| PhotonPlan::of(&self.photon_scene)).as_ref()).flatten()
+    }
+
+    /// Whether a frame under `config` is drawn by the kernel that reads
+    /// photons: where there are any, and where the light the product sends
+    /// onto the floor leaves out what focuses it, as that kernel does
+    /// (`photon_map.wgsl`'s `throws_light`).
+    fn reads_photons(&self, config: &IntegratorConfig) -> bool {
+        let throws = |m: &tequila_materials::openpbr::Material| m.specular_roughness <= 0.3 && (m.transmission_weight > 0.5 || m.base_metalness > 0.5);
+        config.photon_caustics()
+            && (self.photon_plan(config).is_some() || (self.features.contains(KernelFeatures::PRODUCT_LIGHT) && self.photon_scene.materials.iter().any(throws)))
+    }
+
+    /// The parts of the kernel a frame of `settings` at `width` by `height`
+    /// is drawn with, and which of its stages that is to [`KernelCache`]: as
+    /// one pipeline, or the one for a render's passes, for photons, for both.
+    pub fn kernel_of(&self, settings: &FrameSettings, width: usize, height: usize, passes: bool) -> (KernelFeatures, u32) {
+        let frame = self.frame_features(settings, width, height);
+        match (self.reads_photons(&settings.config), passes) {
+            (true, true) => (self.features | frame, WITH_PHOTONS_AND_PASSES),
+            (true, false) => (self.features | frame, WITH_PHOTONS),
+            (false, true) => (self.passes_kernel(frame), WITH_PASSES),
+            (false, false) => (self.kernel_now() | frame, 0),
+        }
+    }
+
+    /// The kernels a frame of `settings` that reads caustic photons needs,
+    /// with a render's passes or without, where this device has not built
+    /// them yet; none where it reads none or has them. A pass builds them
+    /// where it must; built before, no pass waits.
+    pub fn photons_to_build(&self, settings: &FrameSettings, width: usize, height: usize, passes: bool) -> Option<PhotonKernels> {
+        if !self.reads_photons(&settings.config) {
+            return None;
+        }
+        let (kernel, stage) = self.kernel_of(settings, width, height, passes);
+        let mut kernels = self.photon_kernels(kernel);
+        kernels.stages.push(stage);
+        if self.photon_plan(&settings.config).is_some() {
+            kernels.stages.push(TRACING_PHOTONS);
+        }
+        kernels.stages.retain(|&stage| kernels.gpu.kept.photon_kernel(kernel, stage).is_none());
+        (!kernels.stages.is_empty()).then_some(kernels)
+    }
+
+    /// For differential tests (`tests/caustics.rs`): the photons a frame of
+    /// `settings` at `width` by `height` has in its pass `pass`, as the card
+    /// traced them - the place, the normal, the way back and the power of
+    /// each, none for one that landed nowhere - before they are put in
+    /// order. None where the scene throws none.
+    pub fn photons_traced(&self, settings: &FrameSettings, (width, height): (usize, usize), pass: u32) -> Option<Vec<Option<[tequila_core::math::Vec3; 4]>>> {
+        use tequila_core::math::vec3;
+        let plan = self.photon_plan(&settings.config)?;
+        let device = &self.gpu.device;
+        let room = Photons::room(plan, 16, width * height);
+        let buffer = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        let samples = buffer("photons", room.bytes(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+        let pixel = buffer("a pixel", std::mem::size_of::<PixelSums>() as u64, wgpu::BufferUsages::STORAGE);
+        let uniform = buffer("frame", std::mem::size_of::<FrameParams>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let tools = self.gpu.kept.photon_grid.get_or_init(|| GridTools::new(device));
+        let photons = Photons::new(device, &self.gpu.queue, tools, plan, room, &samples);
+        let mut params = self.params(settings, width, height, 0, 1);
+        photons.tell(&mut params, pass);
+        params.photon_to = photons.total();
+        self.gpu.queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame, photons"),
+            layout: &self.frame_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: samples.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: pixel.as_entire_binding() },
+            ],
+        });
+        let (first, bytes) = photons.raw();
+        let back = buffer("photons back", bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let pipeline = self.photon_kernels(self.features | self.frame_features(settings, width, height)).get(TRACING_PHOTONS, None);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("photons") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("photons"), timestamp_writes: None });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, self.scene_group_for(&settings.config), &[]);
+            pass.set_bind_group(1, &self.tables.bind_group, &[]);
+            pass.set_bind_group(2, &self.environment_group, &[]);
+            pass.set_bind_group(3, &group, &[]);
+            pass.dispatch_workgroups(photons.total().div_ceil(PHOTON_GROUP), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&samples, first, &back, 0, bytes);
+        self.gpu.queue.submit(Some(encoder.finish()));
+        back.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("the photons map"));
+        self.gpu.wait();
+        let view = back.slice(..).get_mapped_range().expect("the photons are mapped");
+        Some(
+            bytemuck::cast_slice::<u8, [f32; 12]>(&view[..])
+                .iter()
+                .map(|p| (p[8] >= 0.0).then(|| [vec3(p[0], p[1], p[2]), vec3(p[3], p[4], p[5]), vec3(p[6], p[7], p[11]), vec3(p[8], p[9], p[10])]))
+                .collect(),
+        )
+    }
+
+    fn photon_kernels(&self, kernel: KernelFeatures) -> PhotonKernels {
+        PhotonKernels { gpu: self.gpu.clone(), layout: self.layout.clone(), split_layout: self.split_layout.clone(), kernel, stages: Vec::new() }
     }
 
     /// The passes `kept` holds beside `framebuffer`'s sums, brought back
@@ -2555,6 +2762,22 @@ impl GpuRenderer {
             film_height: height as u32,
             glass_offset: e.glass_offset,
             ground_height: self.ground_height,
+            photon_base: 0,
+            photon_raw: 0,
+            photon_sorted: 0,
+            photon_starts: 0,
+            photon_total: 0,
+            photon_buckets: 0,
+            photon_sources: 0,
+            photon_targets: 0,
+            photon_sky: 0,
+            photon_pass: 0,
+            photon_from: 0,
+            photon_to: 0,
+            photon_radius: 0.0,
+            photon_cell: 0.0,
+            photon_far: 0.0,
+            photon_pad: 0,
         }
     }
 
@@ -2632,7 +2855,10 @@ impl GpuRenderer {
             Some(held) => held.samples,
             None => framebuffer.max_samples(),
         };
-        let batch = SAMPLES_PER_DISPATCH.min(samples.max(1));
+        // Caustic photons: a fresh set for every sample, each read nearer
+        // than the last, as the processor traces one for every pass.
+        let plan = self.photon_plan(&settings.config);
+        let batch = if plan.is_some() { 1 } else { SAMPLES_PER_DISPATCH.min(samples.max(1)) };
         let on_card = self.accumulate_on_card;
         assert!(!settle || on_card, "the card settles pixels only where it adds their samples up");
         let settling = settle && settings.config.adaptive_sampling_threshold > 0.0;
@@ -2645,11 +2871,16 @@ impl GpuRenderer {
         } else {
             16
         };
+        let room = plan.map(|plan| Photons::room(plan, sample_bytes, pixels));
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("samples"),
-            size: sample_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            size: room.map_or(sample_bytes, |room| room.bytes()),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
+        });
+        let photons = plan.zip(room).map(|(plan, room)| {
+            let tools = self.gpu.kept.photon_grid.get_or_init(|| GridTools::new(device));
+            Photons::new(device, &self.gpu.queue, tools, plan, room, &output)
         });
         // The pixels' sums so far, when the card adds them up and does not
         // hold them already; else a pixel.
@@ -2738,7 +2969,8 @@ impl GpuRenderer {
         // that keeps passes has a kernel of its own, never split, with them
         // where the split has its lanes.
         let frame_parts = self.frame_features(settings, film.width, film.height);
-        let split = (passes.is_none() && self.renders_split()).then(|| self.split_for(frame_parts));
+        let reads_photons = self.reads_photons(&settings.config);
+        let split = (passes.is_none() && !reads_photons && self.renders_split()).then(|| self.split_for(frame_parts));
         let lane_buffers = split.as_ref().map(|_| self.lane_buffers(pixels));
         let lanes = lane_buffers.as_ref().map(|b| b.lanes.clone());
         let mut frame_entries = vec![
@@ -2755,11 +2987,20 @@ impl GpuRenderer {
             layout: if beside.is_some() { &self.split_frame_layout } else { &self.frame_layout },
             entries: &frame_entries,
         });
+        // What traces a pass's photons, and its own frame's group: it keeps
+        // no passes.
+        let tracer = photons.as_ref().map(|_| {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("frame, photons"), layout: &self.frame_layout, entries: &frame_entries[..3] });
+            (self.photon_kernels(self.features | frame_parts).get(TRACING_PHOTONS, None), group)
+        });
         let pipeline = &match split {
             Some(_) => None,
+            None if reads_photons => Some(self.photon_kernels(self.features | frame_parts).get(if passes.is_some() { WITH_PHOTONS_AND_PASSES } else { WITH_PHOTONS }, None)),
             None if passes.is_some() => Some(self.passes_pipeline(frame_parts, None)),
             None => Some(self.pipeline_for(frame_parts)),
         };
+        // The pass whose photons are on the card.
+        let traced = std::cell::Cell::new(None);
         // The most a dispatch may do: every pixel, `batch` samples each.
         let most = pixels as u64 * batch as u64;
         // A round of dispatches, each pixel's samples as `sample_base` and
@@ -2775,6 +3016,9 @@ impl GpuRenderer {
                 let mut params = self.params(settings, film.width, film.height, sample_base, count);
                 (params.width, params.height) = (width as u32, height as u32);
                 (params.window_x, params.window_y) = (film.x as u32, film.y as u32);
+                if let Some(photons) = &photons {
+                    photons.tell(&mut params, traced.get().expect("a pass's photons are traced before it is drawn"));
+                }
                 let (drawn, blocks) = match items {
                     Items::Rows { stride } => {
                         let rows = (height - slice).div_ceil(stride);
@@ -2826,6 +3070,40 @@ impl GpuRenderer {
         // How many pixel samples a dispatch should draw, as the card's pace
         // so far says.
         let work = || self.dispatch_work.load(std::sync::atomic::Ordering::Relaxed).clamp(width as u64, most);
+        // The photons of pass `number`, traced and put in order, where they
+        // are not there already: cut, where the card is slow, as a frame is.
+        let trace = |number: u32| {
+            let (Some(photons), Some((pipeline, group))) = (&photons, &tracer) else { return };
+            if traced.replace(Some(number)) == Some(number) {
+                return;
+            }
+            let total = photons.total();
+            let per = (work().min(total as u64) as u32).next_multiple_of(PHOTON_GROUP);
+            let mut params = self.params(settings, film.width, film.height, 0, 1);
+            photons.tell(&mut params, number);
+            for from in (0..total).step_by(per as usize) {
+                (params.photon_from, params.photon_to) = (from, (from + per).min(total));
+                self.gpu.queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("photons") });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("photons"), timestamp_writes: None });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, self.scene_group_for(&settings.config), &[]);
+                    pass.set_bind_group(1, &self.tables.bind_group, &[]);
+                    pass.set_bind_group(2, &self.environment_group, &[]);
+                    pass.set_bind_group(3, group, &[]);
+                    pass.dispatch_workgroups((params.photon_to - from).div_ceil(PHOTON_GROUP), 1, 1);
+                }
+                if params.photon_to == total {
+                    photons.sort(&self.gpu.queue, &mut encoder, number);
+                }
+                self.gpu.queue.submit(Some(encoder.finish()));
+                if per < total {
+                    self.gpu.wait();
+                    self.check_device();
+                }
+            }
+        };
         // Settling, the pixels still sampling that hold fewer than `level`
         // - woken by a noisy neighbour, or left behind by the processor -
         // brought to it from their list (`settle.wgsl`), CATCH_UP samples a
@@ -2853,6 +3131,7 @@ impl GpuRenderer {
         if settling {
             let found = self.settle(pixel_buffer, &output, width, height, &settings.config, start, Settle::List);
             live = found.live as usize;
+            trace(start);
             catch_up(start, found.lagging);
         }
         let end = start + samples;
@@ -2896,6 +3175,7 @@ impl GpuRenderer {
             } else {
                 NO_SAMPLE
             };
+            trace(done);
             draw(sample_base, count, items, Some(work < most));
             done += count;
             if settling && done == settles {
