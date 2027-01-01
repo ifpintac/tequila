@@ -552,7 +552,7 @@ mod tests {
     /// A picture from the repository's own samples, which every machine
     /// that runs the tests has.
     fn picture() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/samples/palma P8.textures/palma-p8 screen.png")
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/samples/palma P10.textures/palma-p10 screen.png")
     }
 
     /// A shape beside the demo's ball, with a plastic of its own named for

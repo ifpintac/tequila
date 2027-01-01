@@ -385,7 +385,15 @@ pub fn shade_ray_checked(
         colour = colour.lerp(behind + cloud, transmission * 0.8);
     }
 
-    colour += material.emission();
+    // A picture that glows - what is on a screen - is shown no brighter than
+    // it is, so that a bright one can be read, and not under the checker, as
+    // the graphics card's Solid shows it.
+    let pictured = program.is_some_and(|p| p.driven.iter().any(|(param, _)| *param == tequila_materials::material_type::Param::EmissionColor));
+    colour += match (pictured, checked) {
+        (false, _) => material.emission(),
+        (true, None) => material.emission_color * material.emission_luminance.clamp(0.0, 1.0),
+        (true, Some(_)) => Spectrum::ZERO,
+    };
 
     PreviewSample {
         radiance: colour,
@@ -592,6 +600,49 @@ mod tests {
             "milk previews at {milk:?}, no brighter than water at {water:?}"
         );
         assert!(milk.x > 0.5 && milk.z > 0.35, "milk should preview near white; it is {milk:?}");
+    }
+
+    /// A bright screen previews as its picture, not as white: what a picture
+    /// that glows adds is the picture, however bright the material makes it.
+    /// A plain glow is as bright as it was.
+    #[test]
+    fn a_bright_screen_previews_as_its_picture() {
+        use tequila_materials::graph::{MaterialGraph, Node, NodeKind, Socket, TextureId, Value};
+        use tequila_materials::material_type::Param;
+        use tequila_texture::image::{ColorSpace, Image};
+        use tequila_texture::texture::{MapRole, Texture};
+        let centre = |luminance: f32, picture: bool| {
+            let material = Material { base_weight: 0.0, specular_weight: 0.0, emission_color: Spectrum::splat(0.5), emission_luminance: luminance, ..Material::default() };
+            let mut graph = MaterialGraph::from_material(material.clone());
+            let mut table = shade::TextureTable::new();
+            let image = Image { width: 2, height: 2, channels: 3, data: vec![0.25; 12], color_space: ColorSpace::Raw };
+            table.insert(TextureId(0), Arc::new(Texture::from_linear(image, MapRole::Color, Default::default())));
+            if picture {
+                let map = graph.add_node(Node::new(NodeKind::ImageTexture { texture: TextureId(0), fallback: Value::Color(Spectrum::ONE) }));
+                let output = graph.output();
+                graph.connect(map, output, Socket::Param(Param::EmissionColor));
+            }
+            // A part for the sphere to be: what a picture is laid on.
+            let part = crate::scene::Mesh::new(vec![Vec3::ZERO, Vec3::X, Vec3::Y], vec![0, 1, 2]);
+            let (instance, mesh) = (tequila_core::ids::InstanceId(0), tequila_core::ids::MeshId(0));
+            let instance = crate::scene::Instance::new(instance, mesh, tequila_core::ids::MaterialId(0));
+            let scene = SceneSnapshot::new(vec![Arc::new(part)], vec![instance], vec![material], Arc::new(Environment::uniform(Spectrum::ZERO)))
+                .with_programs(vec![Some(Arc::new(graph.compile().unwrap()))], Arc::new(table));
+            let intersector = AnalyticIntersector::new(scene).with_sphere(Sphere::new(Vec3::ZERO, 1.0, tequila_core::ids::MaterialId(0)));
+            let sample = shade_ray(
+                &intersector,
+                Ray::new(vec3(0.0, 0.0, 4.0), vec3(0.0, 0.0, -1.0)),
+                Vec2 { x: 0.5, y: 0.5 },
+                &rig(),
+                &mut shade::Registers::new(),
+                &mut Material::default(),
+            );
+            sample.radiance.luminance()
+        };
+        for (luminance, picture, want) in [(12.0, true, 0.25), (0.5, true, 0.125), (0.0, true, 0.0), (12.0, false, 6.0)] {
+            let got = centre(luminance, picture);
+            assert!((got - want).abs() < 0.01, "at {luminance}, picture {picture}: {got}, not {want}");
+        }
     }
 
     #[test]

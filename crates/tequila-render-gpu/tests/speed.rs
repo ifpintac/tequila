@@ -2,7 +2,7 @@
 //! run by hand, outside the render path, each against the scene's own
 //! variant at the bench's size (960 x 540), its settings as the bench reads
 //! them. `cargo test --test speed -- --ignored --nocapture NAME`, with
-//! `TEQUILA_SCENE` a bench scene's name or a shipped sample's ("palma P8";
+//! `TEQUILA_SCENE` a bench scene's name or a shipped sample's ("palma P10";
 //! the Headphones by default) and `TEQUILA_REFLECTION=0` for the Headphones with the floor's reflection
 //! turned off, the bench's like-for-like row. `TEQUILA_ZOOM` narrows the
 //! camera's view that many times (1), to measure the product without the

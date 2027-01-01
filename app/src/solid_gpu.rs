@@ -204,6 +204,12 @@ pub struct SolidMaterial {
     pub volume_extinction: f32,
     pub volume_albedo: Spectrum,
     pub emission: Spectrum,
+    /// The picture that glows, where one drives the emission colour: what
+    /// is on a screen. Its scale is the tint beside it, and the luminance
+    /// is `emission_luminance`. A constant where the material gives no
+    /// light.
+    pub emission_source: Source,
+    pub emission_luminance: f32,
     pub base_color_source: Source,
     pub metalness_source: Source,
     pub roughness_source: Source,
@@ -226,6 +232,9 @@ pub struct SolidMaterial {
 /// background and the shadow they take all sixteen texture units OpenGL
 /// 3.3 promises (and a Mac's 4.1 gives).
 pub const MAX_LABELS: usize = 8;
+/// The texture unit of the picture that glows. The ground shadow is read
+/// from it too, by a program of its own, and is drawn before the parts.
+const EMISSION_UNIT: u32 = 7;
 /// The texture units the labels' artwork is bound to, from this one up.
 const LABEL_UNIT: u32 = 8;
 const LABEL_SAMPLERS: [&str; MAX_LABELS] =
@@ -367,6 +376,13 @@ impl SolidMaterial {
             volume_extinction: volume_extinction(constants),
             volume_albedo: volume_albedo(constants),
             emission: constants.emission(),
+            // One channel of a picture is a number, not the picture, and no
+            // light is given off at no luminance: both are the constant's.
+            emission_source: match sources(Param::EmissionColor, false) {
+                source @ Source::Texture { channel: None, .. } if constants.emission_luminance > 0.0 => source,
+                _ => Source::Constant,
+            },
+            emission_luminance: constants.emission_luminance,
             base_color_source: sources(Param::BaseColor, false),
             metalness_source: sources(Param::BaseMetalness, true),
             roughness_source: sources(Param::SpecularRoughness, true),
@@ -383,6 +399,21 @@ impl SolidMaterial {
             placement: program.and_then(|p| p.placement),
             labels: program.map(|p| labels_of(p, scene)).unwrap_or_default(),
         }
+    }
+
+    /// What the picture that glows is multiplied by: its tint and its
+    /// luminance, as they are in Material Preview, which the display's
+    /// exposure brings down as it does the render's. Solid has no exposure,
+    /// and a screen is often lit to several times white to hold its own
+    /// against a studio's lights, so there it is no brighter than the
+    /// picture itself, or all but its darkest parts would be white.
+    fn glow(&self, mode: GpuMode) -> [f32; 3] {
+        let Source::Texture { scale: tint, .. } = self.emission_source else { return [0.0; 3] };
+        if mode == GpuMode::MaterialPreview {
+            return tint.map(|c| c * self.emission_luminance);
+        }
+        let brightest = tint.into_iter().fold(1.0, f32::max);
+        tint.map(|c| c / brightest * self.emission_luminance.clamp(0.0, 1.0))
     }
 }
 
@@ -875,6 +906,17 @@ uniform vec3 u_base_scale;
 uniform float u_metal_scale;
 uniform float u_rough_scale;
 
+// The picture that glows, where one drives the emission colour, and what
+// it is multiplied by: its tint and luminance, as the view shows them
+// (`SolidMaterial::glow`), and worked out before it is sent: with both
+// views' sent and one picked here by u_mode, Apple's shader compiler
+// crashed (macOS 27, M3 Max), and macOS, saying nothing, drew Solid on the
+// processor: seconds a frame, with parts showing through one another.
+uniform int u_emission_texture;
+uniform sampler2D t_emission;
+uniform vec4 u_emission_uv[2];
+uniform vec3 u_emission_scale;
+
 uniform int u_outline_pass;
 uniform vec3 u_outline_colour;
 
@@ -1216,6 +1258,14 @@ void main() {
         roughness_in = u_rough_scale * channel_of(texture(t_rough, transform_uv(v_uv, u_rough_uv[0], u_rough_uv[1])), u_rough_channel);
     }
 
+    vec3 emission = u_emission;
+    if (u_emission_texture == 1) {
+        vec3 texel = texture(t_emission, transform_uv(v_uv, u_emission_uv[0], u_emission_uv[1])).rgb;
+        emission = u_emission_scale * (u_srgb_to_ap1 * texel);
+        // The UV editor's checker is drawn in place of this picture too.
+        if (u_checker == 1) emission = vec3(0.0);
+    }
+
 #ifdef FS_BASE
     base_colour = fs_base;
 #endif
@@ -1278,7 +1328,7 @@ void main() {
             float coat_f = 0.04 * cab.x + cab.y;
             colour = colour * (1.0 - coat * coat_f) + environment(reflected, coat_rough) * (coat * coat_f);
         }
-        colour += u_emission;
+        colour += emission;
         out_colour = vec4(display(colour), 1.0);
         return;
     }
@@ -1314,7 +1364,7 @@ void main() {
         vec3 behind = backdrop(film_y) * u_transmission_colour;
         colour = mix(colour, behind + u_cloud * lighting, transmission * 0.8);
     }
-    colour += u_emission;
+    colour += emission;
 
     out_colour = vec4(encode_srgb(u_ap1_to_srgb * colour), 1.0);
 }
@@ -1800,6 +1850,7 @@ impl Gpu {
             gl.uniform_1_i32(location("t_rough").as_ref(), 2);
             gl.uniform_1_i32(location("t_normal").as_ref(), 3);
             gl.uniform_1_i32(location("t_volume").as_ref(), 4);
+            gl.uniform_1_i32(location("t_emission").as_ref(), EMISSION_UNIT as i32);
             for (i, name) in LABEL_SAMPLERS.iter().enumerate() {
                 gl.uniform_1_i32(location(name).as_ref(), LABEL_UNIT as i32 + i as i32);
             }
@@ -1861,7 +1912,7 @@ impl Gpu {
             if !checked.is_empty() {
                 gl.uniform_1_i32(location("u_mode").as_ref(), 0);
                 for instance in scene.instances.iter().filter(drawable).filter(|i| checked.contains(&i.id.0)) {
-                    self.set_material(gl, program, instance.material.index());
+                    self.set_material(gl, program, instance.material.index(), GpuMode::Solid);
                     draw_checked(program, instance);
                 }
                 gl.uniform_1_i32(location("u_mode").as_ref(), mode_code);
@@ -1938,7 +1989,7 @@ impl Gpu {
                 }
                 current = wanted;
             }
-            self.set_material(gl, current, index);
+            self.set_material(gl, current, index, frame.mode);
             self.set_volume(gl, current, instance, &scene);
             if current != program {
                 self.set_object(gl, current, instance, &scene);
@@ -1969,7 +2020,7 @@ impl Gpu {
                     current = wanted;
                 }
                 gl.uniform_1_i32(gl.get_uniform_location(current, "u_see_through").as_ref(), 1);
-                self.set_material(gl, current, index);
+                self.set_material(gl, current, index, frame.mode);
                 self.set_volume(gl, current, instance, &scene);
                 if current != program {
                     self.set_object(gl, current, instance, &scene);
@@ -2413,7 +2464,7 @@ impl Gpu {
         Ok(())
     }
 
-    unsafe fn set_material(&self, gl: &glow::Context, program: glow::Program, index: usize) {
+    unsafe fn set_material(&self, gl: &glow::Context, program: glow::Program, index: usize, mode: GpuMode) {
         let Some(material) = self.materials.get(index) else { return };
         let location = |name: &'static str| self.uniform(gl, program, name);
         let set3 = |name: &'static str, s: Spectrum| {
@@ -2465,6 +2516,7 @@ impl Gpu {
         bind(1, &material.metalness_source, "u_metal_channel", "u_metal_uv", true);
         bind(2, &material.roughness_source, "u_rough_channel", "u_rough_uv", true);
         bind(3, &material.normal_source, "u_normal_texture", "u_normal_uv", false);
+        bind(EMISSION_UNIT, &material.emission_source, "u_emission_texture", "u_emission_uv", false);
         // What each map is multiplied by. Ones where a parameter is not read
         // from a map, so the last part's factor never reaches the next.
         let scale_of = |source: &Source| match source {
@@ -2475,6 +2527,8 @@ impl Gpu {
         gl.uniform_3_f32(location("u_base_scale").as_ref(), base[0], base[1], base[2]);
         gl.uniform_1_f32(location("u_metal_scale").as_ref(), scale_of(&material.metalness_source)[0]);
         gl.uniform_1_f32(location("u_rough_scale").as_ref(), scale_of(&material.roughness_source)[0]);
+        let glow = material.glow(mode);
+        gl.uniform_3_f32(location("u_emission_scale").as_ref(), glow[0], glow[1], glow[2]);
 
         // The labels, their artwork on units of their own.
         let mut modes = [0i32; 4 * MAX_LABELS];
@@ -2537,6 +2591,7 @@ impl Gpu {
                 &material.metalness_source,
                 &material.roughness_source,
                 &material.normal_source,
+                &material.emission_source,
             ] {
                 if let Source::Texture { texture, .. } = source {
                     let key = Arc::as_ptr(texture) as usize;
@@ -3471,6 +3526,117 @@ mod tests {
         assert!(matches!(normal.normal_source, Source::Texture { channel: None, .. }));
         let height = SolidMaterial::of(&scene_with(MapRole::Height, true), 0);
         assert_eq!(height.normal_source, Source::Constant);
+    }
+
+    /// A screen's picture, wired into the emission colour, reaches the Solid
+    /// view with its own mapping, its tint and its luminance, rather than as
+    /// the flat colour under it; and is lit there no brighter than it is, so
+    /// a bright screen can be read. A plain glow is the constant it was, and
+    /// so are a picture at no luminance and one channel of a picture.
+    #[test]
+    fn a_picture_that_glows_reaches_the_solid_view() {
+        use tequila_materials::graph::{MaterialGraph, Node, NodeKind as Kind, Socket, TextureId};
+        use tequila_materials::material_type::MaterialType;
+        use tequila_texture::image::{ColorSpace, Image};
+
+        let under = Spectrum::from_linear_srgb(tequila_core::math::vec3(0.0, 0.02, 0.03));
+        let tint = Spectrum::from_linear_srgb(tequila_core::math::vec3(0.8, 0.6, 0.4));
+        let image = Image { width: 2, height: 2, channels: 3, data: [0.1, 0.5, 0.9].repeat(4), color_space: ColorSpace::Raw };
+        let mapping = Mapping { scale: tequila_core::math::vec3(2.0, 3.0, 1.0), flip_v: true, wrap_u: Wrap::Clamp, ..Default::default() };
+        let picture = Arc::new(Texture::from_linear(image, MapRole::Color, Mapping::default()));
+        enum Wired {
+            Nothing,
+            Picture,
+            Tinted,
+            OneChannel,
+        }
+        let solid = |luminance: f32, wired: Wired| {
+            let material = tequila_render_core::material::Material {
+                emission_color: under,
+                emission_luminance: luminance,
+                ..MaterialType::Plastic.defaults()
+            };
+            let mut table = tequila_render_core::shade::TextureTable::new();
+            table.insert(TextureId(0), picture.clone());
+            let mut graph = MaterialGraph::from_material(material.clone());
+            let output = graph.output();
+            let map = graph.add_node(Node::new(Kind::ImageTexture { texture: TextureId(0), fallback: Value::Color(Spectrum::ONE) }));
+            let placed = graph.add_node(Node::new(Kind::Mapping2d { mapping }));
+            graph.connect(placed, map, Socket::Input(0));
+            let driver = match wired {
+                Wired::Nothing => None,
+                Wired::Picture => Some(map),
+                Wired::Tinted => {
+                    let factor = graph.add_node(Node::new(Kind::Constant(Value::Color(tint))));
+                    let tinted = graph.add_node(Node::new(Kind::Multiply));
+                    graph.connect(map, tinted, Socket::Input(0));
+                    graph.connect(factor, tinted, Socket::Input(1));
+                    Some(tinted)
+                }
+                Wired::OneChannel => {
+                    let green = graph.add_node(Node::new(Kind::Channel { channel: Channel::Green }));
+                    graph.connect(map, green, Socket::Input(0));
+                    Some(green)
+                }
+            };
+            if let Some(driver) = driver {
+                graph.connect(driver, output, Socket::Param(Param::EmissionColor));
+            }
+            let scene = SceneSnapshot::new(
+                Vec::new(),
+                Vec::new(),
+                vec![material],
+                Arc::new(tequila_render_core::environment::Environment::uniform(Spectrum::ONE)),
+            )
+            .with_programs(vec![Some(Arc::new(graph.compile().unwrap()))], Arc::new(table));
+            SolidMaterial::of(&scene, 0)
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+
+        for (wired, factor) in [(Wired::Picture, [1.0; 3]), (Wired::Tinted, rgb(tint))] {
+            let screen = solid(12.0, wired);
+            match &screen.emission_source {
+                Source::Texture { texture, channel: None, uv, scale } => {
+                    assert!(Arc::ptr_eq(texture, &picture), "another picture");
+                    assert_eq!(Some(*uv), UvTransform::of(&mapping), "mapped as the material maps it");
+                    assert!(near(*scale, factor), "tinted {scale:?}, not {factor:?}");
+                }
+                other => panic!("the screen's picture is drawn as {other:?}"),
+            }
+            assert_eq!(screen.emission_luminance, 12.0);
+        }
+
+        for (luminance, wired) in [(12.0, Wired::Nothing), (0.0, Wired::Picture), (12.0, Wired::OneChannel)] {
+            let plain = solid(luminance, wired);
+            assert_eq!(plain.emission_source, Source::Constant);
+            assert!(near(rgb(plain.emission), rgb(under * luminance)), "the flat glow is {:?}", plain.emission);
+        }
+
+        // In Solid a bright screen is as bright as its picture, a dim one as
+        // dim as it is, and a strength written as the tint is held to the
+        // same with its hue kept. Material Preview has them all as they are.
+        let screen = solid(12.0, Wired::Picture);
+        let lit = |tint: [f32; 3], luminance: f32, mode: GpuMode| {
+            let mut screen = screen.clone();
+            let Source::Texture { scale, .. } = &mut screen.emission_source else { panic!("no picture") };
+            *scale = tint;
+            screen.emission_luminance = luminance;
+            screen.glow(mode)
+        };
+        assert!(near(lit([1.0; 3], 12.0, GpuMode::Solid), [1.0; 3]));
+        assert!(near(lit([0.8, 0.6, 0.4], 1.8, GpuMode::Solid), [0.8, 0.6, 0.4]));
+        assert!(near(lit([1.0; 3], 0.25, GpuMode::Solid), [0.25; 3]));
+        assert!(near(lit([4.0, 2.0, 1.0], 1.0, GpuMode::Solid), [1.0, 0.5, 0.25]));
+        assert!(near(lit([0.5, 1.0, 0.25], 12.0, GpuMode::MaterialPreview), [6.0, 12.0, 3.0]));
+    }
+
+    /// The surface shader reads no more textures at once than OpenGL 3.3
+    /// promises a fragment shader, and a Mac gives no more: with another it
+    /// would not link there, and Solid would be traced.
+    #[test]
+    fn the_surface_shader_keeps_to_sixteen_textures() {
+        let samplers = SURFACE_FRAGMENT.lines().filter(|l| l.starts_with("uniform sampler")).count();
+        assert!((MAX_LABELS + 1..=16).contains(&samplers), "{samplers} textures");
     }
 
     /// A map times a constant - glTF's factor beside its map, as the

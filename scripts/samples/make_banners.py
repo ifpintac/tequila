@@ -40,7 +40,7 @@ SHOTS = [
     # picture.
     shot('Scent lantern', 'cycles', [0.0, 0.098, 0.0], 24, 15, 40, 0.33, 0.66),
     shot('Perfume bottle', 'tequila', [0.0, 0.054, 0.0], 18, 4, 58, 0.155, 0.70),
-    shot('palma P8', 'cycles', [0.0, 0.0707, -0.0111], -24, 8, 80, 0.2, 0.68, crop=True),
+    shot('palma P10', 'cycles', [0.0, 0.0725, 0.0], 24, 8, 80, 0.2, 0.68, crop=True),
 ]
 
 
