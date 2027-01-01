@@ -1,6 +1,7 @@
 //! A tree the kernel walks itself, for cards that cannot trace rays in
 //! hardware (`docs/07` R5.1): NVIDIA's GTX 10 and 16 series, AMD's cards
-//! before the RX 6000, Macs before macOS 15, Intel's chips.
+//! before the RX 6000, Intel's chips. Not a Mac's without ray queries
+//! (`crate::device::NO_WALK_ON_A_MAC`).
 //!
 //! Each mesh has a tree of its triangles and the scene one of its instances,
 //! as the hardware's structures are split, so a moved part is a new tree of

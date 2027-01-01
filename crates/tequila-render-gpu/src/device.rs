@@ -151,7 +151,7 @@ impl GpuDevice {
                     continue;
                 }
             }
-            if let Some(reason) = refusal(&adapter, needs) {
+            if let Some(reason) = refusal(&adapter, needs, rays == Some(Rays::Tree) || tree_asked_for()) {
                 let _ = writeln!(refused, "  {} ({:?}): {reason}", info.name, info.backend);
                 continue;
             }
@@ -300,7 +300,7 @@ pub fn adapters(needs: Needs) -> Vec<Adapter> {
                 wgpu::Backend::Metal => "Metal".to_string(),
                 other => format!("{other:?}"),
             };
-            Adapter { name: info.name.trim().to_string(), backend, refused: refusal(&adapter, needs), slower: slower(&adapter) }
+            Adapter { name: info.name.trim().to_string(), backend, refused: refusal(&adapter, needs, tree_asked_for()), slower: slower(&adapter) }
         })
         .collect()
 }
@@ -310,8 +310,24 @@ pub fn adapters(needs: Needs) -> Vec<Adapter> {
 /// split where a card has no room for it.
 const KERNEL_BUFFERS: u32 = 28;
 
-/// Why `adapter` cannot do what `needs` asks, if it cannot.
-fn refusal(adapter: &wgpu::Adapter, needs: Needs) -> Option<String> {
+/// Why a Mac's graphics without ray queries are not rendered on.
+pub const NO_WALK_ON_A_MAC: &str = "on a Mac, Tequila's renderer needs graphics that can trace rays, and macOS 15 or later";
+
+/// Whether a card of `backend`, with ray queries or without, is one the
+/// kernel's own walk of a tree ([`Rays::Tree`]) is not offered on: a Mac's
+/// without them. Apple's compiler gave up on most of the kernels that walk,
+/// after some four seconds and with no reason given, on the one such card
+/// they were tried on, the virtual one of GitHub's Macs; the 33 scenes of
+/// the parity set it did build were the processor's (`docs/07` §2.6 item
+/// 22). `asked` is for trying it all the same: `TEQUILA_CARD_RAYS=tree`, or
+/// a test that names its [`Rays`].
+fn walk_not_offered(backend: wgpu::Backend, queries: bool, asked: bool) -> bool {
+    backend == wgpu::Backend::Metal && !queries && !asked
+}
+
+/// Why `adapter` cannot do what `needs` asks, if it cannot; `walk` where the
+/// walk of a tree was asked for by name.
+fn refusal(adapter: &wgpu::Adapter, needs: Needs, walk: bool) -> Option<String> {
     let downlevel = adapter.get_downlevel_capabilities();
     if !downlevel.flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
         return Some("no compute shaders".to_string());
@@ -322,6 +338,9 @@ fn refusal(adapter: &wgpu::Adapter, needs: Needs) -> Option<String> {
     // tests, compute alone, still run on it in CI.
     if needs == Needs::RayQueries && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
         return Some("a software driver, not a graphics card".to_string());
+    }
+    if needs == Needs::RayQueries && walk_not_offered(adapter.get_info().backend, adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY), walk) {
+        return Some(NO_WALK_ON_A_MAC.to_string());
     }
     // The kernel binds more buffers than the least a driver must offer.
     let limits = adapter.limits();
@@ -364,6 +383,22 @@ mod tests {
     #[test]
     fn the_kernels_buffers_are_counted() {
         assert_eq!(crate::shader::bound_buffers(&crate::shader::source("transport")), KERNEL_BUFFERS as usize);
+    }
+
+    /// The walk of a tree is for the cards of Windows and Linux without ray
+    /// queries; a Mac's without them are left to the processor, unless it is
+    /// asked for by name.
+    #[test]
+    fn a_mac_without_ray_queries_is_left_to_the_processor() {
+        use wgpu::Backend::{Metal, Vulkan};
+        assert!(walk_not_offered(Metal, false, false));
+        assert!(!walk_not_offered(Metal, false, true) && !walk_not_offered(Metal, true, false));
+        assert!(!walk_not_offered(Vulkan, false, false) && !walk_not_offered(Vulkan, true, false));
+        for card in adapters(Needs::RayQueries).iter().filter(|a| a.refused.as_deref() == Some(NO_WALK_ON_A_MAC)) {
+            assert_eq!(card.backend, "Metal");
+            let why = GpuDevice::on(Needs::RayQueries, Some((&card.name, 0))).err().expect("refused by name too");
+            assert!(why.contains(NO_WALK_ON_A_MAC), "{why}");
+        }
     }
 
     /// Graphics slower than their processor are listed last, never opened
