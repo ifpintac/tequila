@@ -264,7 +264,7 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - Not on a Mac (`AHEAD`): OIDN and Tequila share Metal in another way, and it has not been measured there. To try: `AHEAD` true, then a drag with `TEQUILA_VIEW_TRACE`.
    - What is left: a card call takes 12.7 ms beside the denoiser and the window, 7.5 alone. The window is drawn at the screen's 166 Hz, though only every second or third time with a new picture.
 
-21. **Tequila's renderer on the card against Cycles, and what an edit and a full card cost** (`own-renderer`, 2026-12-26, on the Windows laptop: an RTX 4070 Laptop, 8 GB). Kept on that machine: the owner asked for local commits alone until told otherwise.
+21. **Tequila's renderer on the card against Cycles, and what an edit and a full card cost** (`own-renderer`, 2026-12-26, on the Windows laptop: an RTX 4070 Laptop, 8 GB). Items 21 to 37 were kept on that machine until 2027-01-02, as the owner asked, and went to GitHub together.
    - Finals in the application, 1920 × 1080, 256 samples, denoised, kernels already built, builds taking turns; the old and the new picture 0.00 of 255 apart in all four:
 
      | | Headphones | Perfume | A see-through coloured plastic product | 2,000 parts |
