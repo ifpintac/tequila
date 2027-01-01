@@ -30,6 +30,15 @@ or on another display; the same button brings it back.
   with the last few steps under it, and Send becomes **Stop**, which ends
   the request at once. **Carry on** picks it up again. Scroll back up
   while it works, and a button at the bottom takes you to the latest.
+- **Draw on the view.** The marker beside the camera holds the view still
+  and gives you a pen, a circle, an arrow and text, in four colours: go
+  round a part, point at it, write *more shine here*. The line under the
+  tools names the parts you have marked. **Add to message** puts a picture
+  of the view with your marks in the message box, and the Assistant is told
+  which parts they are on, by name. What you write on the picture can be
+  the whole message. Ctrl+Z takes the last mark back, Enter adds, Esc
+  cancels. Nothing goes until you send it, and your marks never become
+  part of the scene.
 - **Keep typing while it works.** What you send lines up over the message
   box and goes at the first chance: *"Actually, make it matte"* reaches it
   at its next step, and it carries on with the rest. An AI that can't take
@@ -767,6 +776,37 @@ not and one that is too late, and against a stand-in service
 (`python/stand_in_agent.py` takes more in as well; the word `steps` in a
 message makes it work long enough to try it). Not tried yet with a real
 agent or model.
+
+## As built, January 1: drawing on the view
+
+`app/src/sketch.rs`. While `Sketch::on`, the viewport hands the pointer and
+the keys to the drawing: nothing turns the view, picks a part or moves one,
+and its tools, gizmos and overlays are off the picture. Undo and redo are
+the marks'; other shortcuts wait, but for Save.
+
+- **What a mark means** is found by looking through the view in a grid
+  over it (`parts_under`): a ring, or a line that comes back to where it
+  began, means the parts inside it, those taken in whole first; a line
+  what it runs over; an arrow what is at its tip, or just ahead of it; a
+  note what it is written over, which counts only where nothing else is
+  marked.
+- **What is sent**: the viewport's picture with the marks on it, as the
+  camera button takes one, and after it `Sketch::told`: each mark in
+  words, its colour, the parts with their ids, and where on the picture it
+  is. A model that sees pictures poorly, or none, still has the parts. The
+  marks are the person's own words, so they stand outside the tags a
+  file's contents are held between (`Attached::drawn`).
+- **Kept on what it was drawn on**: a mark's place is measured from the
+  middle of the picture in what the camera keeps when the picture changes
+  shape. When the view turns - the Assistant may turn it while the person
+  draws - the marks are put by, and *Go back* returns to their view.
+- **The person's until they send it**: a picture of the window taken by
+  anything else, the Assistant's own look at the view among them, leaves
+  the drawing out.
+
+Tested with the pointer and the keys on the demo scene, and looked at in a
+copy of the app with a stand-in agent. Not tried yet with a real agent or
+model, nor on Windows by hand.
 
 ## As built, November 13: the Connections page
 
