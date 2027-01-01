@@ -9,8 +9,9 @@
 //! that crashed (`--resume`) - up to a few times - and the report says what
 //! crashed and how. The application adds what only it can check: its
 //! viewport, which the graphics card draws through OpenGL - which card and
-//! driver the window's context is on, and whether the Solid view's shaders
-//! build there (`solid_gpu::probe`).
+//! driver the window's context is on, whether the Solid view's shaders
+//! build there, and whether a Mac then draws with them on the card or,
+//! saying nothing, on the processor (`solid_gpu::probe`).
 //!
 //! Nothing is sent anywhere. The report goes in a folder in the person's
 //! home with the pictures, and on the clipboard when they ask.

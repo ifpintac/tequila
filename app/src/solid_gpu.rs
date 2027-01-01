@@ -601,12 +601,16 @@ struct Gpu {
     shadow_failed: bool,
     /// The surface shader with a material's program in it, by a hash of
     /// that program's source; `None` where the driver would not compile it,
-    /// so the material draws with the plain shader rather than retrying.
+    /// or macOS drew it on the processor, so the material draws with the
+    /// plain shader rather than retrying.
     variants: HashMap<u64, Option<glow::Program>>,
     /// Each material's program, worked out once per scene: finding it
     /// generates and hashes the material's whole shader source, which per
     /// material per frame was work for nothing. `None` until worked out.
     material_programs: Option<Vec<Option<glow::Program>>>,
+    /// Whether the graphics card drew with each of the surface shader's
+    /// programs, in each pass it was drawn in. See [`Gpu::on_card`].
+    on_card: std::cell::RefCell<HashMap<(glow::Program, Pass), bool>>,
     /// Uniform locations, by program and name. See [`Gpu::uniform`].
     uniforms: std::cell::RefCell<HashMap<(glow::Program, &'static str), Option<glow::UniformLocation>>>,
     /// The UV editor's checker as sent, and what it was sent for.
@@ -705,9 +709,104 @@ impl SolidView {
     }
 }
 
+/// How the surface shader is drawn with. macOS builds a shader for the
+/// graphics card again for each of these, and one it cannot build for one
+/// of them it may build for the next: a shader that fell back for the solid
+/// parts was seen to run on the card for the see-through ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Pass {
+    /// Over what is there: the parts, and the selection's outline.
+    Parts,
+    /// Blended with what is there: the parts light passes through.
+    SeeThrough,
+    /// Into the depth buffer alone, under Wireframe's lines.
+    Depth,
+}
+
+/// Whether the graphics card is what draws, as OpenGL is set in this thread
+/// now: the program in use, the blending, the framebuffer. Asked after a
+/// draw, which is when macOS has made up its mind, it costs nothing to
+/// speak of. `None` where the system does not say, which is everywhere but
+/// on a Mac.
+///
+/// A Mac's OpenGL is drawn by Metal, whose compiler can crash on a shader
+/// that OpenGL has reported compiled and linked. macOS then draws with that
+/// shader on the processor and says nothing: seconds a frame, with parts
+/// showing through one another (macOS 27 on an M3 Max, 2027-01-02).
+#[cfg(target_os = "macos")]
+fn card_draws() -> Option<bool> {
+    use std::ffi::c_void;
+    #[link(name = "OpenGL", kind = "framework")]
+    extern "C" {
+        fn CGLGetCurrentContext() -> *mut c_void;
+        fn CGLGetParameter(context: *mut c_void, parameter: i32, value: *mut i32) -> i32;
+    }
+    const GPU_VERTEX_PROCESSING: i32 = 310;
+    const GPU_FRAGMENT_PROCESSING: i32 = 311;
+    // SAFETY: the context is this thread's own and is checked for null, and
+    // each answer is one number, written where it is asked for.
+    unsafe {
+        let context = CGLGetCurrentContext();
+        if context.is_null() {
+            return None;
+        }
+        let ask = |parameter: i32| {
+            let mut answer = 0;
+            (CGLGetParameter(context, parameter, &mut answer) == 0).then_some(answer != 0)
+        };
+        Some(ask(GPU_VERTEX_PROCESSING)? && ask(GPU_FRAGMENT_PROCESSING)?)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn card_draws() -> Option<bool> {
+    None
+}
+
+/// Whether the graphics card draws with one of the surface shader's
+/// programs in the pass OpenGL is set for: a triangle drawn with it, and
+/// the system asked. Nothing shows: the triangle is read from no mesh, so
+/// its corners are all in one place. Leaves the program in use and no
+/// mesh bound.
+unsafe fn card_draws_with(gl: &glow::Context, program: glow::Program) -> Result<Option<bool>, String> {
+    gl.use_program(Some(program));
+    set_samplers(gl, program);
+    // OpenGL draws nothing at all without a vertex array bound.
+    let nothing = gl.create_vertex_array()?;
+    gl.bind_vertex_array(Some(nothing));
+    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+    let answer = card_draws();
+    gl.bind_vertex_array(None);
+    gl.delete_vertex_array(nothing);
+    Ok(answer)
+}
+
+/// Blending as the parts light passes through are drawn with: what the
+/// shader gives, over what is there times how much of it comes through.
+unsafe fn blend_see_through(gl: &glow::Context) {
+    gl.enable(glow::BLEND);
+    gl.blend_equation(glow::FUNC_ADD);
+    gl.blend_func(glow::ONE, glow::SRC1_COLOR);
+}
+
+/// Each of the surface shader's samplers on its own unit. A program's all
+/// start on the first, and OpenGL refuses to draw with a flat picture and a
+/// volume read from the same one.
+unsafe fn set_samplers(gl: &glow::Context, program: glow::Program) {
+    let set = |name: &str, unit: u32| gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), unit as i32);
+    for (unit, name) in ["t_base", "t_metal", "t_rough", "t_normal", "t_volume", "t_environment", "t_checker"].iter().enumerate() {
+        set(name, unit as u32);
+    }
+    set("t_emission", EMISSION_UNIT);
+    for (i, name) in LABEL_SAMPLERS.iter().enumerate() {
+        set(name, LABEL_UNIT + i as u32);
+    }
+}
+
 /// Whether the Solid view can be drawn by the graphics card here, for Help >
 /// Test this computer: which card and driver this window's OpenGL is on,
-/// and whether every one of the view's shaders compiles and links there.
+/// whether every one of the view's shaders compiles and links there, and,
+/// on a Mac, whether the card is then what draws with the surface's.
 /// "ok: ..." or "failed: ...", as `tequila-cli --self-test --viewport`
 /// takes it. Built and thrown away: the view keeps its own.
 pub fn probe(gl: &glow::Context) -> String {
@@ -736,12 +835,37 @@ pub fn probe(gl: &glow::Context) -> String {
                 }
             }
         }
+        let built = started.elapsed().as_millis();
+        let drawn = if failure.is_none() { surface_drawn_by_card(gl) } else { Ok(None) };
         restore(gl);
-        match failure {
-            None => format!("ok: {context} · Solid view shaders built in {} ms", started.elapsed().as_millis()),
-            Some(error) => format!("failed: {context} · {}", error.replace(['\n', '\r'], " ")),
+        match (failure, drawn) {
+            (Some(error), _) | (None, Err(error)) => format!("failed: {context} · {}", error.replace(['\n', '\r'], " ")),
+            (None, Ok(Some(false))) => format!("failed: {context} · {ON_PROCESSOR}"),
+            (None, Ok(Some(true))) => format!("ok: {context} · Solid view shaders built in {built} ms and drawn by the graphics card"),
+            (None, Ok(None)) => format!("ok: {context} · Solid view shaders built in {built} ms"),
         }
     }
+}
+
+/// What is wrong when macOS draws with the surface shader on the processor,
+/// for the self-test's report, which cuts a long line short, and the log.
+const ON_PROCESSOR: &str = "macOS draws the Solid view on the processor, not the graphics card: slow, and parts may show through one another";
+
+/// Whether the graphics card draws with the surface shader, both the solid
+/// parts and the see-through ones, in the framebuffer that is bound.
+unsafe fn surface_drawn_by_card(gl: &glow::Context) -> Result<Option<bool>, String> {
+    let program = compile(gl, SURFACE_VERTEX, SURFACE_FRAGMENT)?;
+    gl.disable(glow::BLEND);
+    let parts = card_draws_with(gl, program);
+    blend_see_through(gl);
+    let see_through = card_draws_with(gl, program);
+    gl.disable(glow::BLEND);
+    gl.use_program(None);
+    gl.delete_program(program);
+    Ok(match (parts?, see_through?) {
+        (Some(parts), Some(see_through)) => Some(parts && see_through),
+        _ => None,
+    })
 }
 
 /// The view's pixels as just drawn, top row first. The window's
@@ -1658,6 +1782,44 @@ impl Gpu {
         self.uniforms.borrow_mut().entry((program, name)).or_insert_with(|| gl.get_uniform_location(program, name)).clone()
     }
 
+    /// Whether the graphics card drew with one of the surface shader's
+    /// programs in `pass`, which it has just been drawn in. The system is
+    /// asked once for each, and where it does not say, it did. The plain
+    /// shader falling back to the processor goes in the log, once.
+    fn on_card(&self, program: glow::Program, pass: Pass) -> bool {
+        let mut known = self.on_card.borrow_mut();
+        if let Some(on_card) = known.get(&(program, pass)) {
+            return *on_card;
+        }
+        let on_card = card_draws().unwrap_or(true);
+        let plain = self.programs.as_ref().is_some_and(|p| p.surface == program);
+        if !on_card && plain && !known.iter().any(|((p, _), on_card)| *p == program && !on_card) {
+            eprintln!("{ON_PROCESSOR}");
+        }
+        known.insert((program, pass), on_card);
+        on_card
+    }
+
+    /// Whether a material's own program, just drawn with in `pass`, is to be
+    /// left out from here on: macOS drew it on the processor, and the plain
+    /// shader it would draw with instead is drawn by the card. Where that
+    /// one falls back as well, leaving the pattern out would gain nothing.
+    unsafe fn leave_out(&self, gl: &glow::Context, program: glow::Program, pass: Pass) -> Result<bool, String> {
+        let Some(plain) = self.programs.as_ref().map(|p| p.surface) else { return Ok(false) };
+        if self.on_card(program, pass) || program == plain {
+            return Ok(false);
+        }
+        if !self.on_card.borrow().contains_key(&(plain, pass)) {
+            card_draws_with(gl, plain)?;
+        }
+        let gained = self.on_card(plain, pass);
+        gl.use_program(Some(program));
+        if gained {
+            eprintln!("a material's pattern was left out of the Solid view: macOS drew it on the processor, not the graphics card");
+        }
+        Ok(gained)
+    }
+
     unsafe fn draw(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo) -> Result<(), String> {
         let Some(frame) = self.frame.take() else { return Ok(()) };
         if self.programs.is_none() {
@@ -1698,7 +1860,7 @@ impl Gpu {
 
         // The shader variants this frame's materials need, compiled the
         // first time they are seen.
-        let material_programs = match self.material_programs.clone() {
+        let mut material_programs = match self.material_programs.clone() {
             Some(programs) => programs,
             None => {
                 let mut material_programs: Vec<Option<glow::Program>> = Vec::with_capacity(self.materials.len());
@@ -1845,21 +2007,12 @@ impl Gpu {
             set3(program, "u_backdrop_bottom", rgb(preview::BACKDROP_BOTTOM));
             gl.uniform_matrix_3_f32_slice(location("u_ap1_to_srgb").as_ref(), false, &ap1_to_srgb);
             gl.uniform_matrix_3_f32_slice(location("u_srgb_to_ap1").as_ref(), false, &srgb_to_ap1);
-            gl.uniform_1_i32(location("t_base").as_ref(), 0);
-            gl.uniform_1_i32(location("t_metal").as_ref(), 1);
-            gl.uniform_1_i32(location("t_rough").as_ref(), 2);
-            gl.uniform_1_i32(location("t_normal").as_ref(), 3);
-            gl.uniform_1_i32(location("t_volume").as_ref(), 4);
-            gl.uniform_1_i32(location("t_emission").as_ref(), EMISSION_UNIT as i32);
-            for (i, name) in LABEL_SAMPLERS.iter().enumerate() {
-                gl.uniform_1_i32(location(name).as_ref(), LABEL_UNIT as i32 + i as i32);
-            }
+            set_samplers(gl, program);
             // The ring colour: the interface's accent, as display code.
             let accent = crate::theme::p().accent;
             gl.uniform_3_f32(location("u_outline_colour").as_ref(), accent.r() as f32 / 255.0, accent.g() as f32 / 255.0, accent.b() as f32 / 255.0);
             gl.uniform_1_i32(location("u_mode").as_ref(), mode_code);
             gl.uniform_1_f32(location("u_exposure").as_ref(), frame.exposure);
-            gl.uniform_1_i32(location("t_environment").as_ref(), 5);
             if let (GpuMode::MaterialPreview, Some(environment)) = (frame.mode, &self.environment) {
                 gl.uniform_1_f32(location("u_environment_levels").as_ref(), environment.levels);
                 gl.uniform_3_f32_slice(location("u_irradiance").as_ref(), &environment.irradiance);
@@ -1872,7 +2025,6 @@ impl Gpu {
             gl.uniform_1_f32(gl.get_uniform_location(program, "u_outline").as_ref(), 0.0);
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_checker").as_ref(), 0);
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_checker_uv").as_ref(), 0);
-            gl.uniform_1_i32(gl.get_uniform_location(program, "t_checker").as_ref(), 6);
         };
         let program = programs.surface;
         configure(program);
@@ -1923,6 +2075,7 @@ impl Gpu {
             for instance in scene.instances.iter().filter(drawable) {
                 self.draw_instance(gl, program, instance, &scene);
             }
+            self.on_card(program, Pass::Depth);
             gl.color_mask(true, true, true, true);
             let lines = programs.lines;
             gl.use_program(Some(lines));
@@ -1960,12 +2113,17 @@ impl Gpu {
             for instance in scene.instances.iter().filter(drawable).filter(|i| selected.contains(&i.id.0)) {
                 self.draw_instance(gl, program, instance, &scene);
             }
+            self.on_card(program, Pass::Parts);
             gl.disable(glow::CULL_FACE);
         }
         gl.uniform_1_i32(location("u_outline_pass").as_ref(), 0);
         gl.uniform_1_f32(location("u_outline").as_ref(), 0.0);
         let mut current = program;
         let mut configured = vec![program];
+        // The programs macOS would draw on the processor (`leave_out`),
+        // found by asking after the first draw with each, in each pass.
+        let mut left_out: Vec<glow::Program> = Vec::new();
+        let mut asked: Vec<glow::Program> = Vec::new();
         // Parts light passes through are drawn after everything else, over
         // what is behind them: a clear housing showed only the environment
         // where the parts inside it are. A checked part is not see-through.
@@ -1999,14 +2157,20 @@ impl Gpu {
             } else {
                 self.draw_instance(gl, current, instance, &scene);
             }
+            if !asked.contains(&current) {
+                asked.push(current);
+                if self.leave_out(gl, current, Pass::Parts)? {
+                    material_programs.iter_mut().filter(|p| **p == Some(current)).for_each(|p| *p = None);
+                    left_out.push(current);
+                }
+            }
         }
         if !through.is_empty() {
             // Farthest first, each blended over what is drawn by then.
             through.sort_by(|a, b| b.0.total_cmp(&a.0));
-            gl.enable(glow::BLEND);
-            gl.blend_equation(glow::FUNC_ADD);
-            gl.blend_func(glow::ONE, glow::SRC1_COLOR);
+            blend_see_through(gl);
             gl.depth_mask(false);
+            asked.clear();
             for (_, instance) in through {
                 let index = instance.material.index();
                 let wanted = material_programs.get(index).copied().flatten().unwrap_or(program);
@@ -2026,6 +2190,13 @@ impl Gpu {
                     self.set_object(gl, current, instance, &scene);
                 }
                 self.draw_instance(gl, current, instance, &scene);
+                if !asked.contains(&current) {
+                    asked.push(current);
+                    if self.leave_out(gl, current, Pass::SeeThrough)? {
+                        material_programs.iter_mut().filter(|p| **p == Some(current)).for_each(|p| *p = None);
+                        left_out.push(current);
+                    }
+                }
             }
             gl.depth_mask(true);
             gl.disable(glow::BLEND);
@@ -2034,6 +2205,16 @@ impl Gpu {
             gl.use_program(Some(program));
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_volume").as_ref(), 0);
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_see_through").as_ref(), 0);
+        }
+        // The frame again, with the plain shader where a program is left
+        // out: what the processor drew does not hide what is behind it.
+        if !left_out.is_empty() {
+            for program in self.variants.values_mut().filter(|p| p.is_some_and(|p| left_out.contains(&p))) {
+                *program = None;
+            }
+            self.material_programs = Some(material_programs);
+            self.frame = Some(frame);
+            return self.draw(gl, info);
         }
 
         // Model edges over the shading, where they are in front of it: the
@@ -3700,5 +3881,205 @@ mod tests {
         if let Some(generated) = crate::procedural_gpu::generate(&program) {
             assert!(!generated.base && !generated.rough, "the procedural path took a map over");
         }
+    }
+}
+
+/// Whether a Mac's graphics card is what draws, asked of a real OpenGL with
+/// no window. They are run by hand, on the Mac that is to draw it, after any
+/// change to the surface shader:
+/// `cargo test -p tequila-app mac_card_tests -- --ignored --nocapture`.
+#[cfg(all(test, target_os = "macos"))]
+mod mac_card_tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[link(name = "OpenGL", kind = "framework")]
+    extern "C" {
+        fn CGLChoosePixelFormat(attributes: *const i32, format: *mut *mut c_void, count: *mut i32) -> i32;
+        fn CGLDestroyPixelFormat(format: *mut c_void) -> i32;
+        fn CGLCreateContext(format: *mut c_void, share: *mut c_void, context: *mut *mut c_void) -> i32;
+        fn CGLDestroyContext(context: *mut c_void) -> i32;
+        fn CGLSetCurrentContext(context: *mut c_void) -> i32;
+    }
+
+    /// This thread's OpenGL, drawing into a picture of its own.
+    struct Offscreen {
+        gl: glow::Context,
+        context: *mut c_void,
+    }
+
+    const SIDE: u32 = 64;
+
+    impl Offscreen {
+        /// On the graphics card, or on the renderer macOS falls back to.
+        fn new(on_card: bool) -> Offscreen {
+            const PROFILE: [i32; 2] = [99, 0x3200];
+            const COLOUR_AND_DEPTH: [i32; 4] = [8, 24, 12, 24];
+            const ACCELERATED: i32 = 73;
+            const RENDERER: i32 = 70;
+            const SOFTWARE: i32 = 0x0002_0400;
+            let mut attributes = [PROFILE.as_slice(), &COLOUR_AND_DEPTH].concat();
+            attributes.extend_from_slice(if on_card { &[ACCELERATED] } else { &[RENDERER, SOFTWARE] });
+            attributes.push(0);
+            unsafe {
+                let (mut format, mut count, mut context) = (std::ptr::null_mut(), 0, std::ptr::null_mut());
+                assert_eq!(CGLChoosePixelFormat(attributes.as_ptr(), &mut format, &mut count), 0);
+                assert!(!format.is_null(), "this Mac has no such OpenGL");
+                assert_eq!(CGLCreateContext(format, std::ptr::null_mut(), &mut context), 0);
+                CGLDestroyPixelFormat(format);
+                assert_eq!(CGLSetCurrentContext(context), 0);
+                let library = libloading::Library::new("/System/Library/Frameworks/OpenGL.framework/OpenGL").unwrap();
+                let gl = glow::Context::from_loader_function(|name| library.get::<*const c_void>(name.as_bytes()).map_or(std::ptr::null(), |f| *f));
+                let side = SIDE as i32;
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(gl.create_framebuffer().unwrap()));
+                for (format, attachment) in [(glow::RGBA8, glow::COLOR_ATTACHMENT0), (glow::DEPTH_COMPONENT24, glow::DEPTH_ATTACHMENT)] {
+                    let buffer = gl.create_renderbuffer().unwrap();
+                    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(buffer));
+                    gl.renderbuffer_storage(glow::RENDERBUFFER, format, side, side);
+                    gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(buffer));
+                }
+                assert_eq!(gl.check_framebuffer_status(glow::FRAMEBUFFER), glow::FRAMEBUFFER_COMPLETE);
+                gl.viewport(0, 0, side, side);
+                Offscreen { gl, context }
+            }
+        }
+    }
+
+    impl Drop for Offscreen {
+        fn drop(&mut self) {
+            unsafe {
+                CGLSetCurrentContext(std::ptr::null_mut());
+                CGLDestroyContext(self.context);
+            }
+        }
+    }
+
+    /// The Solid view's surface shader runs on the graphics card, and the
+    /// self-test says so.
+    #[test]
+    #[ignore = "needs a graphics card OpenGL can use, which a Mac that builds Tequila on GitHub may not have"]
+    fn the_card_draws_the_solid_view() {
+        let screen = Offscreen::new(true);
+        assert_eq!(unsafe { surface_drawn_by_card(&screen.gl) }, Ok(Some(true)));
+        let said = probe(&screen.gl);
+        println!("{said}");
+        assert!(said.starts_with("ok: ") && said.ends_with("drawn by the graphics card"), "{said}");
+    }
+
+    /// So does the shader each of the library's patterns gets. There are
+    /// several hundred, and macOS builds one at a time for each program
+    /// running: `TEQUILA_PATTERNS=2/8` draws the second eighth of them, to
+    /// run the eighths side by side.
+    #[test]
+    #[ignore = "needs a graphics card OpenGL can use, and takes minutes in one go"]
+    fn the_card_draws_every_library_pattern() {
+        let share = std::env::var("TEQUILA_PATTERNS").unwrap_or("1/1".into());
+        let (part, parts) = share.split_once('/').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))).expect("a share, as 2/8");
+        assert!((1..=parts).contains(&part), "no share {share}");
+        let (entries, _) = tequila_format::library::read_directory(&crate::library_tab::standard_library_path());
+        // In the order of their code, which every share finds the same.
+        let mut patterns = std::collections::BTreeMap::new();
+        for entry in &entries {
+            if let Some(generated) = crate::procedural_gpu::generate(&entry.graph.compile().expect("compiles")) {
+                patterns.entry(generated.source()).or_insert(&entry.name);
+            }
+        }
+        assert!(patterns.len() > 100, "only {} patterns to draw", patterns.len());
+        let screen = Offscreen::new(true);
+        let gl = &screen.gl;
+        let (mut drawn, mut on_processor) = (0, Vec::new());
+        for (source, name) in patterns.iter().skip(part - 1).step_by(parts) {
+            unsafe {
+                let program = compile(gl, SURFACE_VERTEX, &SURFACE_FRAGMENT.replace("//@MATERIAL@", source)).unwrap();
+                if card_draws_with(gl, program) != Ok(Some(true)) {
+                    on_processor.push(name);
+                }
+                gl.use_program(None);
+                gl.delete_program(program);
+            }
+            drawn += 1;
+        }
+        println!("{drawn} of {} patterns, {} of them drawn on the processor", patterns.len(), on_processor.len());
+        assert!(on_processor.is_empty(), "drawn on the processor: {on_processor:?}");
+    }
+
+    /// On the renderer macOS falls back to, the answer is the processor, and
+    /// the self-test fails the viewport and says why.
+    #[test]
+    #[ignore = "starts OpenGL, which the tests of the renderers beside it may be doing too"]
+    fn drawing_on_the_processor_is_noticed() {
+        let screen = Offscreen::new(false);
+        assert_eq!(unsafe { surface_drawn_by_card(&screen.gl) }, Ok(Some(false)));
+        let said = probe(&screen.gl);
+        println!("{said}");
+        assert!(said.starts_with("failed: ") && said.contains(ON_PROCESSOR), "{said}");
+    }
+
+    /// A material whose pattern macOS draws on the processor is drawn with
+    /// the plain shader, in the same frame and from then on. Made to happen
+    /// with what crashed Apple's compiler (macOS 27, M3 Max): a brightness
+    /// chosen from two by `u_mode`.
+    #[test]
+    #[ignore = "needs a Mac whose shader compiler crashes on the shader it is given"]
+    fn a_pattern_drawn_on_the_processor_is_left_out() {
+        let screen = Offscreen::new(true);
+        let gl = &screen.gl;
+        let (scale, used) = ("uniform vec3 u_emission_scale;", "emission = u_emission_scale * ");
+        assert!(SURFACE_FRAGMENT.contains(scale) && SURFACE_FRAGMENT.contains(used), "the shader this one is made from has changed");
+        let crashing = SURFACE_FRAGMENT
+            .replace(scale, "uniform vec3 u_emission_scale; uniform vec3 u_emission_preview;")
+            .replace(used, "emission = (u_mode == 2 ? u_emission_preview : u_emission_scale) * ");
+        let crashing = unsafe { compile(gl, SURFACE_VERTEX, &crashing) }.expect("OpenGL finds nothing wrong with it");
+        if unsafe { card_draws_with(gl, crashing) } != Ok(Some(false)) {
+            println!("skipped: the card draws with that shader on this Mac");
+            return;
+        }
+
+        // A ball on the floor, in the library's first material with a
+        // pattern for its colour.
+        let (entries, _) = tequila_format::library::read_directory(&crate::library_tab::standard_library_path());
+        let patterned = entries
+            .iter()
+            .map(|entry| entry.graph.compile().expect("compiles"))
+            .find(|program| crate::procedural_gpu::generate(program).is_some_and(|g| g.base))
+            .expect("the library has patterns");
+        let demo = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.5);
+        let programs = vec![Some(Arc::new(patterned)), None];
+        let scene = Arc::new(
+            SceneSnapshot::new(demo.meshes.clone(), demo.instances.clone(), demo.materials.clone(), demo.environment.clone())
+                .with_programs(programs, Arc::new(tequila_render_core::shade::TextureTable::new())),
+        );
+        let mut gpu = Gpu::default();
+        let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(SIDE as f32));
+        let info = egui::PaintCallbackInfo { viewport: whole, clip_rect: whole, pixels_per_point: 1.0, screen_size_px: [SIDE; 2] };
+        let picture = |gpu: &mut Gpu| {
+            gpu.frame = Some(Frame {
+                scene: scene.clone(),
+                camera: Camera::look_at(tequila_core::math::vec3(0.0, 2.0, 5.0), Vec3::Y, Vec3::Y),
+                selected: Vec::new(),
+                pixels_per_point: 1.0,
+                mode: GpuMode::Solid,
+                exposure: 1.0,
+                model_edges: false,
+                checker: None,
+                capture: false,
+            });
+            unsafe {
+                gpu.draw(gl, &info).unwrap();
+                read_back(gl, &info)
+            }
+        };
+        let with_pattern = picture(&mut gpu);
+        assert!(gpu.variants.len() == 1 && gpu.variants.values().all(|p| p.is_some()), "the pattern has a shader of its own");
+        assert!(gpu.on_card.borrow().values().all(|on_card| *on_card), "{:?}", gpu.on_card);
+
+        gpu.variants.values_mut().for_each(|p| *p = Some(crashing));
+        gpu.material_programs = None;
+        let fell_back = picture(&mut gpu);
+        assert_eq!(gpu.on_card.borrow().get(&(crashing, Pass::Parts)), Some(&false));
+        assert!(gpu.variants.values().all(|p| p.is_none()), "the pattern is left out");
+        let after = picture(&mut gpu);
+        assert!(fell_back == after, "the frame it fell back in is the plain shader's already");
+        assert!(after != with_pattern, "the pattern is no longer drawn");
     }
 }

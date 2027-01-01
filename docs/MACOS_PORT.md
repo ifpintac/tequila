@@ -152,6 +152,12 @@ a Mac.
   `~/Library/Caches`; `~/.tequila` keeps the journal and `channel.json`.
 - **Graphics:** eframe's OpenGL backend and the Solid view's GLSL 330 run on
   macOS's deprecated GL 4.1. Moving to wgpu/Metal is a separate project.
+  Apple's shader compiler can crash on a shader OpenGL reports as fine, and
+  macOS then draws with it on the processor, saying nothing. The view asks
+  after its first draw with each surface shader: a material's own is then
+  left for the plain one, and the plain one falling back goes in the log.
+  Help > Test this computer says which draws. After a change to the surface
+  shader, on a Mac: `cargo test -p tequila-app mac_card_tests -- --ignored`.
 - *Done 2026-10-17.* **Retina:** a Rendered viewport on Cycles renders the
   screen's own pixels (`render_scale` in `app/src/main.rs`); a screen of one
   pixel per point is as before, whatever the text size. Tequila's own
