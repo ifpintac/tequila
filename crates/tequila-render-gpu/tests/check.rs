@@ -170,3 +170,32 @@ fn a_kernel_with_wrong_passes_is_found_out() {
     assert!(check::wanted(&renderer, &right, &settings), "without passes it is another kernel");
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// A render kept for relighting asks for its light groups and nothing else:
+/// those are held to the processor's, and not what the processor adds up
+/// whoever asks (the direct light, the occlusion), which the card leaves
+/// out. It was turned away for that, every pixel apart.
+#[test]
+fn a_render_kept_for_relighting_is_held_to_its_light_groups_alone() {
+    let Some(gpu) = walking() else { return };
+    let (scene, settings) = shot("lamp_lit");
+    let set = AovSet::light_groups_for(&scene);
+    assert!(!set.light_paths.is_empty());
+    let asked = Asked::of(&set, &scene, RenderContext::default().ambient_occlusion_radius).expect("the card keeps them");
+    let folder = std::env::temp_dir().join(format!("tequila-check-relight-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let cache = |name: &str| KernelCache::for_card(folder.join(name), "a card");
+    let empty = |width: usize, height: usize| AovBuffers::new(width, height, &set);
+    let draw = |framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| by_processor_with(&scene, &settings, framebuffer, Some((passes, &set)), samples);
+    let renderer = GpuRenderer::new(gpu, &scene);
+    // A light group that is wrong is found out.
+    let twice = |framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| {
+        draw(framebuffer, passes, samples);
+        let once = passes.passes.clone();
+        passes.passes.merge(&once);
+    };
+    let said = check::agrees_with_passes(&renderer, &cache("wrong"), &settings, &asked, &empty, &twice).expect_err("wrong light groups are found out");
+    assert!(said.contains("draws this scene wrongly"), "{said}");
+    assert_eq!(check::agrees_with_passes(&renderer, &cache("right"), &settings, &asked, &empty, &draw), Ok(()));
+    let _ = std::fs::remove_dir_all(&folder);
+}
