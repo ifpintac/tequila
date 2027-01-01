@@ -3,6 +3,7 @@ its own, lights as environment pins, and a seamless backdrop."""
 import math
 import os
 import struct
+import sys
 import tempfile
 import zlib
 from pathlib import Path
@@ -18,7 +19,8 @@ def session(cli, engine='tequila'):
         (box / sub).mkdir()
     os.environ.update(HOME=str(box / 'home'), USERPROFILE=str(box / 'home'),
                       APPDATA=str(box / 'Roaming'), LOCALAPPDATA=str(box / 'Local'))
-    args = ['--engine', engine] + (['--device', 'OPTIX'] if engine == 'cycles' else [])
+    card = 'METAL' if sys.platform == 'darwin' else 'OPTIX'
+    args = ['--engine', engine] + (['--device', card] if engine == 'cycles' else [])
     return tequila.open(cli=cli, timeout=120, args=args)
 
 
@@ -66,9 +68,9 @@ class Studio:
         self.c.apply('environment.set_parameter', parameter='ground_reflections', value=reflections)
         self.c.apply('environment.set_parameter', parameter='ground_size', value=ground_size)
 
-    def grade(self, exposure=0.0, transform='PBR Neutral'):
+    def grade(self, exposure=0.0, display_transform='PBR Neutral', **more):
         style = self.c.context()['document']['image_style']
-        style.update({'exposure': exposure, 'display_transform': transform})
+        style.update({'exposure': exposure, 'display_transform': display_transform, **more})
         self.c.apply('image.set_style', style=style)
 
     def opaque(self):
@@ -127,23 +129,6 @@ def write_png(path, width, height, channels, rows):
     header = struct.pack('>IIBBBBB', width, height, 8, 2 if channels == 3 else 6, 0, 0, 0)
     pixels = zlib.compress(b''.join(b'\x00' + row for row in rows), 9)
     Path(path).write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', pixels) + chunk(b'IEND', b''))
-
-
-def lcd(source, dest, scale=16, gap=2, shade=0.73):
-    """Pixel art as an LCD shows it up close: each pixel a hard square
-    `scale` across, with the dark gaps between them."""
-    width, height, channels, rows = read_png(source)
-    out = []
-    for y in range(height * scale):
-        row, across = rows[y // scale], y % scale < gap
-        line = bytearray()
-        for x in range(width * scale):
-            pixel = row[(x // scale) * channels:(x // scale + 1) * channels]
-            if across or x % scale < gap:
-                pixel = bytes(int(v * shade) for v in pixel[:3]) + pixel[3:]
-            line += pixel
-        out.append(bytes(line))
-    write_png(dest, width * scale, height * scale, channels, out)
 
 
 def crop_png(path, left, width):
