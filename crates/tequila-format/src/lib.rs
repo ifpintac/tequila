@@ -4024,18 +4024,20 @@ mod display_default_tests {
     }
 
     /// A project saved before 2026-12-28 has no glare in it and says PBR
-    /// Neutral, and opens so: two of the samples, and the headphones they
-    /// first shipped with. The headphones made since say Camera and a little
-    /// glare. A project with no look at all has none, and a new project's
-    /// comes back as it was saved.
+    /// Neutral, and opens so: the perfume bottle, and the headphones first
+    /// shipped. The palma's look is its own, with no glare either. The
+    /// headphones made since say Camera and a little glare. A project with no
+    /// look at all has none, and a new project's comes back as it was saved.
     #[test]
     fn a_saved_project_keeps_its_look() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         let look = |file: &str| load(&here.join(file)).expect("the project opens").document.image_style;
-        for name in ["tests/data/first_headphones", "../../assets/samples/Perfume bottle", "../../assets/samples/palma P8"] {
+        for name in ["tests/data/first_headphones", "../../assets/samples/Perfume bottle"] {
             let look = look(&format!("{name}.tequila"));
             assert_eq!(look, ImageStyle { exposure: look.exposure, ..ImageStyle::default() }, "{name}");
         }
+        let palma = ImageStyle { display: DisplayTransform::AgX, contrast: 1.35, saturation: 1.15, bloom: 0.05, ..ImageStyle::default() };
+        assert_eq!(look("../../assets/samples/palma P10.tequila"), palma);
         assert_eq!(look("../../assets/samples/Headphones.tequila"), ImageStyle::starting());
         assert_eq!(look("../../assets/samples/Scent lantern.tequila"), ImageStyle::starting());
         assert_eq!(read_image_style(&json::parse(b"{}").unwrap()), ImageStyle::default());
