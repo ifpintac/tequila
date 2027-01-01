@@ -838,7 +838,7 @@ fn difference_picture(a: &[u8], b: &[u8]) -> Vec<u8> {
 
 /// This build, as a line: its version and source, from the `BUILD.txt` a
 /// package carries beside the program (in a Mac bundle, in its Resources).
-fn build_line() -> String {
+pub(crate) fn build_line() -> String {
     let note = std::env::current_exe().ok().and_then(|exe| {
         let folder = exe.parent()?.to_path_buf();
         let candidates = [folder.join("BUILD.txt"), folder.parent()?.join("Resources").join("BUILD.txt")];

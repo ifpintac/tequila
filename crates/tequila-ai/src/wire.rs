@@ -5,7 +5,7 @@
 //! library for each service: two formats, a few hundred lines, and no
 //! dependency that moves under us when a vendor ships a new SDK.
 
-use crate::conversation::{with_recent_images, Call, Message, Part, Role, IMAGES_KEPT};
+use crate::conversation::{with_recent_images, Call, Message, Part, Pictures, Role, ATTACHED_KEPT, IMAGES_KEPT};
 use crate::provider::{Kind, Provider};
 use crate::tools::Tool;
 use tequila_format::json::{self, Value};
@@ -27,14 +27,15 @@ pub struct Reply {
 pub struct Options {
     /// Ask for the reply as a stream of events, as it is written.
     pub stream: bool,
-    /// How many of the conversation's images go with it: the newest.
-    pub images: usize,
+    /// How many of the conversation's pictures go with it.
+    pub pictures: Pictures,
 }
 
 impl Options {
     /// The whole reply at once, with as many pictures as the model can use.
     pub fn plain(provider: &Provider) -> Options {
-        Options { stream: false, images: if provider.vision { IMAGES_KEPT } else { 0 } }
+        let all = Pictures { shots: IMAGES_KEPT, attached: ATTACHED_KEPT, together: usize::MAX };
+        Options { stream: false, pictures: if provider.vision { all } else { Pictures::NONE } }
     }
 }
 
@@ -43,7 +44,7 @@ pub fn request_body(provider: &Provider, system: &str, tools: &[Tool], messages:
 }
 
 pub fn request_body_with(provider: &Provider, system: &str, tools: &[Tool], messages: &[Message], options: Options) -> String {
-    let messages = with_recent_images(messages, options.images);
+    let messages = with_recent_images(messages, options.pictures);
     let mut body = match provider.kind {
         Kind::Anthropic => anthropic_body(provider, system, tools, &messages),
         Kind::OpenAi => openai_body(provider, system, tools, &messages),
@@ -105,11 +106,20 @@ fn anthropic_body(provider: &Provider, system: &str, tools: &[Tool], messages: &
         .iter()
         .map(|t| object(vec![("name", string(&t.name)), ("description", string(&t.description)), ("input_schema", t.schema.clone())]))
         .collect();
+    // Everything up to the newest message with a file in it is kept by the
+    // service between one step and the next, and read back at a fraction of
+    // the price: a request is resent at every step, and a file is the
+    // largest part of it.
+    let keep_to = messages.iter().rposition(|m| m.role == Role::User && m.parts.iter().any(|p| matches!(p, Part::File(_) | Part::Image(_))));
     let messages = messages
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(index, m)| {
             let role = match m.role { Role::User => "user", Role::Assistant => "assistant" };
-            let content = m.parts.iter().filter_map(anthropic_block).collect();
+            let mut content: Vec<Value> = m.parts.iter().filter_map(anthropic_block).collect();
+            if let (true, Some(Value::Object(last))) = (keep_to == Some(index), content.last_mut()) {
+                last.insert("cache_control".into(), object(vec![("type", string("ephemeral"))]));
+            }
             object(vec![("role", string(role)), ("content", Value::Array(content))])
         })
         .collect();
@@ -131,8 +141,8 @@ fn anthropic_image(png: &str) -> Value {
 
 fn anthropic_block(part: &Part) -> Option<Value> {
     Some(match part {
-        Part::Text(text) if text.is_empty() => return None,
-        Part::Text(text) => object(vec![("type", string("text")), ("text", string(text))]),
+        Part::Text(text) | Part::File(text) if text.is_empty() => return None,
+        Part::Text(text) | Part::File(text) => object(vec![("type", string("text")), ("text", string(text))]),
         Part::Image(png) => anthropic_image(png),
         Part::Call(call) => object(vec![
             ("type", string("tool_use")),
@@ -246,7 +256,7 @@ fn openai_body(provider: &Provider, system: &str, tools: &[Tool], messages: &[Me
                                 images.push((name.clone(), png.clone()));
                             }
                         }
-                        Part::Text(text) if !text.is_empty() => content.push(object(vec![("type", string("text")), ("text", string(text))])),
+                        Part::Text(text) | Part::File(text) if !text.is_empty() => content.push(object(vec![("type", string("text")), ("text", string(text))])),
                         Part::Image(png) => content.push(object(vec![
                             ("type", string("image_url")),
                             ("image_url", object(vec![("url", string(&data_url(png)))])),
@@ -254,6 +264,8 @@ fn openai_body(provider: &Provider, system: &str, tools: &[Tool], messages: &[Me
                         _ => {}
                     }
                 }
+                // What the person said meanwhile comes after the pictures.
+                let said = std::mem::take(&mut content);
                 for (name, png) in images {
                     content.push(object(vec![("type", string("text")), ("text", string(&format!("Image from {name}:")))]));
                     content.push(object(vec![
@@ -261,6 +273,7 @@ fn openai_body(provider: &Provider, system: &str, tools: &[Tool], messages: &[Me
                         ("image_url", object(vec![("url", string(&data_url(&png)))])),
                     ]));
                 }
+                content.extend(said);
                 if !content.is_empty() {
                     // Plain text as a string, which every compatible server
                     // accepts; the array form only when there is a picture.
@@ -930,7 +943,7 @@ mod tests {
     #[test]
     fn a_streamed_request_says_so_in_both_formats() {
         for kind in Kind::ALL {
-            let options = Options { stream: true, images: 1 };
+            let options = Options { stream: true, ..Options::plain(&provider(kind)) };
             let text = request_body_with(&provider(kind), "s", &tools::all(), &conversation(), options);
             let body = json::parse(text.as_bytes()).unwrap();
             assert_eq!(body.get("stream").and_then(|s| s.as_bool()), Some(true), "{kind:?}");
@@ -1109,5 +1122,40 @@ mod tests {
         let mut anthropic = Assembler::new(Kind::Anthropic);
         anthropic.event(&event(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hal"}}"#)).unwrap();
         assert!(anthropic.finish().is_err());
+    }
+
+    /// What is attached reaches both formats in the order it was put
+    /// together - each picture under its name - and a service that keeps
+    /// what it has read is told where to keep it to.
+    #[test]
+    fn files_are_written_in_their_order_in_both_formats() {
+        let mut messages = vec![Message {
+            role: Role::User,
+            parts: vec![Part::File("the words".into()), Part::File("page 1:".into()), Part::Image("ONE".into()), Part::File("page 2:".into()), Part::Image("TWO".into()), Part::Text("the question".into())],
+        }];
+        for kind in Kind::ALL {
+            let body = json::parse(request_body(&provider(kind), "s", &[], &messages).as_bytes()).unwrap();
+            let sent = body.get("messages").unwrap().as_array();
+            let content = sent.last().unwrap().get("content").unwrap().as_array();
+            let read: Vec<String> = content
+                .iter()
+                .map(|c| match c.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => c.get("text").and_then(|t| t.as_str()).unwrap().to_string(),
+                    Some("image") => c.get("source").and_then(|s| s.get("data")).and_then(|d| d.as_str()).unwrap().to_string(),
+                    _ => c.get("image_url").and_then(|i| i.get("url")).and_then(|u| u.as_str()).unwrap().rsplit(',').next().unwrap().to_string(),
+                })
+                .collect();
+            assert_eq!(read, ["the words", "page 1:", "ONE", "page 2:", "TWO", "the question"], "{kind:?}");
+        }
+        messages.push(Message { role: Role::Assistant, parts: vec![Part::Text("Looking.".into())] });
+        messages.push(Message::user("And the feet?"));
+        let sent = request_body(&provider(Kind::Anthropic), "s", &[], &messages);
+        assert_eq!(sent.matches("cache_control").count(), 1);
+        let body = json::parse(sent.as_bytes()).unwrap();
+        let first = body.get("messages").unwrap().as_array()[0].get("content").unwrap().as_array();
+        assert!(first.last().unwrap().get("cache_control").is_some());
+        // Nothing attached, nothing asked for; and only where it is known.
+        assert!(!request_body(&provider(Kind::Anthropic), "s", &[], &[Message::user("Hello")]).contains("cache_control"));
+        assert!(!request_body(&provider(Kind::OpenAi), "s", &[], &messages).contains("cache_control"));
     }
 }

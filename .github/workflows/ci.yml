@@ -84,6 +84,36 @@ jobs:
         shell: bash
         run: cargo run --release -p tequila-cli -- --self-test --cpu-only -o self-test
 
+      # The installer, whose script is otherwise first compiled on the day
+      # of a release: built round the command-line renderer alone, installed
+      # in a folder with a space in its name, the short command `tequila`
+      # it sets up used, and all of it uninstalled again.
+      - name: Windows installer and the tequila command
+        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = 'dist/Tequila-Windows-20270101-000000'
+          New-Item -ItemType Directory -Force $package | Out-Null
+          Copy-Item target/release/tequila.exe "$package/tequila-cli.exe"
+          Copy-Item target/release/tequila.exe "$package/Tequila.exe"
+          Copy-Item target/release/*.dll $package
+          $found = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path -LiteralPath $_ }
+          if (-not $found) { choco install innosetup --no-progress -y | Out-Null }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-installer.ps1 -Package $package
+          if ($LASTEXITCODE -ne 0) { throw 'The installer was not built.' }
+          $app = Join-Path $env:RUNNER_TEMP 'a folder\Tequila'
+          $command = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\tequila.cmd'
+          Start-Process -Wait -FilePath 'dist\Tequila-Setup-2027.01.01.0000.exe' -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$app`""
+          if (-not (Test-Path -LiteralPath $command)) { throw 'The installer made no tequila command.' }
+          Get-Content -LiteralPath $command
+          & $command tests/fixtures/bracket.obj -w 160 -h 100 -s 4 -o 'from the command.png'
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path 'from the command.png')) { throw 'tequila did not render.' }
+          Start-Process -Wait -FilePath (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          # The uninstaller carries on in a copy of itself once it returns.
+          for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $command); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path -LiteralPath $command) { throw 'Uninstalling left the tequila command behind.' }
+
       # The MCP bridge in Python, and the copy of its tool list that
       # `tequila --mcp` carries (crates/tequila-cli/src/mcp_tools.json).
       - name: Python bridge tests

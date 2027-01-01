@@ -216,6 +216,60 @@ impl Image {
         }
     }
 
+    /// A picture as it is seen on a screen, as 8-bit RGBA: what a person
+    /// looks at rather than what a renderer computes with. Display-encoded
+    /// values are kept, linear ones (HDR, EXR, a float TIFF) are encoded and
+    /// clipped at white, and a photograph is turned upright by its EXIF
+    /// orientation, which a texture never is. Never goes through floats for
+    /// an 8-bit file, so a 48-megapixel photograph costs a quarter of what
+    /// [`Image::load`] would take.
+    pub fn load_shown(path: impl AsRef<Path>) -> Result<(usize, usize, Vec<u8>), ImageError> {
+        /// Past this many pixels a file is refused rather than held: a few
+        /// kilobytes can claim to be any size at all.
+        const MOST_PIXELS: usize = 400_000_000;
+        let path = path.as_ref();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let holds = |width: usize, height: usize| {
+            if width.saturating_mul(height) > MOST_PIXELS {
+                return Err(ImageError::Decode(format!("the picture is {width} by {height} pixels, too large to open")));
+            }
+            Ok(())
+        };
+        let decoded = match ext.as_str() {
+            "png" => {
+                let reader = png::Decoder::new(std::fs::File::open(path)?).read_info().map_err(|e| ImageError::Decode(e.to_string()))?;
+                holds(reader.info().width as usize, reader.info().height as usize)?;
+                Decoded::eight(Self::png_rgba8(path)?)
+            }
+            "jpg" | "jpeg" => {
+                let mut decoder = jpeg_decoder::Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
+                decoder.read_info().map_err(|e| ImageError::Decode(e.to_string()))?;
+                if let Some(info) = decoder.info() {
+                    holds(info.width as usize, info.height as usize)?;
+                }
+                let (width, height, rgba) = Self::jpeg_rgba8(path)?;
+                return Ok(upright(rgba, width, height, decoder.exif_data().map_or(1, exif_orientation)));
+            }
+            "psd" | "psb" | "hdr" | "exr" => {
+                let image = Self::load(path)?;
+                let rgba = image.data.chunks_exact(image.channels).flat_map(|p| [p[0], p[1], p[2], p.get(3).copied().unwrap_or(1.0)]).collect();
+                Decoded { width: image.width, height: image.height, pixels: Pixels::Linear(rgba) }
+            }
+            other => Self::decode(path, other)?,
+        };
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let rgba = match decoded.pixels {
+            Pixels::Eight(rgba) => rgba,
+            Pixels::Display(values) => values.into_iter().map(byte).collect(),
+            Pixels::Linear(values) => values
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| byte(if i % 4 == 3 { v } else { srgb_encoded(v.clamp(0.0, 1.0)) }))
+                .collect(),
+        };
+        Ok((decoded.width, decoded.height, rgba))
+    }
+
     /// The formats past the first few, by extension, each read to pixels
     /// that [`Decoded::into_image`] then decodes — or not, for a raw map —
     /// in one place for all of them.
@@ -709,12 +763,12 @@ fn unpremultiply(rgba: &mut [f32]) {
 /// RGBA stored in TIFF (and EXIF) orientation `orientation`, turned
 /// upright: 1 is as stored, 2 to 4 mirror and turn it half round, and 5 to
 /// 8 lie on their side, so their width and height trade places.
-fn upright(rgba: Vec<f32>, width: usize, height: usize, orientation: u32) -> (usize, usize, Vec<f32>) {
+fn upright<T: Copy + Default>(rgba: Vec<T>, width: usize, height: usize, orientation: u32) -> (usize, usize, Vec<T>) {
     if !(2..=8).contains(&orientation) {
         return (width, height, rgba);
     }
     let (w, h) = if orientation >= 5 { (height, width) } else { (width, height) };
-    let mut out = vec![0.0; rgba.len()];
+    let mut out = vec![T::default(); rgba.len()];
     for y in 0..h {
         for x in 0..w {
             let (sx, sy) = match orientation {
@@ -730,6 +784,38 @@ fn upright(rgba: Vec<f32>, width: usize, height: usize, orientation: u32) -> (us
         }
     }
     (w, h, out)
+}
+
+/// A linear value from 0 to 1 with the sRGB curve put on it: the other way
+/// round from [`srgb_eotf`].
+fn srgb_encoded(v: f32) -> f32 {
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// The orientation an EXIF block (from its TIFF header on) gives a
+/// photograph, 1 when it says nothing readable.
+fn exif_orientation(exif: &[u8]) -> u32 {
+    let little = match exif.get(..4) {
+        Some(b"II*\0") => true,
+        Some(b"MM\0*") => false,
+        _ => return 1,
+    };
+    let two = |at: usize| exif.get(at..at + 2).map(|b| if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
+    let four = |at: usize| {
+        exif.get(at..at + 4)
+            .map(|b| if little { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) })
+    };
+    let Some(directory) = four(4).map(|at| at as usize).filter(|&at| at < exif.len()) else { return 1 };
+    let entries = two(directory).unwrap_or(0) as usize;
+    (0..entries)
+        .map(|i| directory + 2 + i * 12)
+        .find(|&entry| two(entry) == Some(0x0112))
+        .and_then(|entry| two(entry + 8))
+        .map_or(1, u32::from)
 }
 
 #[cfg(test)]
@@ -986,6 +1072,47 @@ mod tests {
             assert_eq!(rgba_at(&image, 0, 0), [12.0, 0.5, 0.25, 1.0]);
             assert_eq!(rgba_at(&image, 1, 0)[3], 0.0);
         }
+    }
+
+    /// A photograph taken with the camera on its side is stored that way
+    /// with a note saying so: shown, it stands upright; loaded as a
+    /// texture, it stays as stored. An HDR's linear values are encoded.
+    #[test]
+    fn a_picture_is_shown_upright_and_encoded() {
+        let mut jpeg = Vec::new();
+        let left_red: Vec<u8> = (0..16 * 8).flat_map(|i| if i % 16 < 8 { [250, 0, 0] } else { [0, 0, 250] }).collect();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 95);
+        // Orientation 6, in a big-endian block: turn a quarter clockwise.
+        let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01".to_vec();
+        exif.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]);
+        encoder.add_app_segment(1, &exif).unwrap();
+        encoder.encode(&left_red, 16, 8, jpeg_encoder::ColorType::Rgb).unwrap();
+        let file = Scratch::new("sideways.jpg", &jpeg);
+        let (width, height, rgba) = Image::load_shown(&file.0).unwrap();
+        assert_eq!((width, height), (8, 16));
+        assert!(rgba[0] > 200 && rgba[2] < 60, "red, stored on the left, is at the top");
+        let last = &rgba[rgba.len() - 4..];
+        assert!(last[2] > 200 && last[0] < 60 && last[3] == 255);
+        assert_eq!(Image::load(&file.0).unwrap().width, 16, "a texture stays as stored");
+
+        let light = Image { width: 2, height: 1, channels: 3, data: vec![0.2140, 0.2140, 0.2140, 4.0, 4.0, 4.0], color_space: ColorSpace::LinearSrgb };
+        let file = Scratch::new("light.hdr", &crate::radiance::encode(&light));
+        let shown = Image::load_shown(&file.0).unwrap().2;
+        assert!((126..=130).contains(&shown[0]) && shown[3] == 255, "mid grey is half way up a screen's scale: {shown:?}");
+        assert_eq!(shown[4..], [255; 4], "brighter than white is white");
+    }
+
+    /// A few bytes can claim any size; such a file is refused before
+    /// anything is set aside for it.
+    #[test]
+    fn a_picture_claiming_to_be_enormous_is_refused() {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 200_000, 200_000);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_chunk(png::chunk::IDAT, &[]).unwrap();
+        let file = Scratch::new("enormous.png", &png);
+        let refused = Image::load_shown(&file.0).unwrap_err().to_string();
+        assert!(refused.contains("too large"), "{refused}");
     }
 
     /// The tags the `tiff` crate leaves to its callers: an orientation, a

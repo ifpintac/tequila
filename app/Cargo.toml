@@ -17,6 +17,8 @@ tequila-core.workspace = true
 tequila-materials.workspace = true
 tequila-texture.workspace = true
 tequila-ai.workspace = true
+# What a file dropped on the Assistant says (`attachments`).
+tequila-documents.workspace = true
 tequila-scene.workspace = true
 tequila-format.workspace = true
 tequila-import.workspace = true
@@ -43,6 +45,9 @@ ring = "0.17"
 # than read (`fallback_fonts`): the version usvg's font database already
 # brings.
 memmap2 = "0.9"
+# Files and pictures pasted into the Assistant's message (`paste`): the
+# version egui's own clipboard already brings, and its picture half.
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # A 3D mouse's HID reports (`spacemouse`): through Windows' own HID calls
@@ -57,6 +62,9 @@ raw-window-handle = "0.6"
 # 3Dconnexion's driver framework, loaded at run time where the driver
 # installed it (`spacemouse/connexion.rs`): the version Cycles' loader uses.
 libloading = "0.8"
+# Reads the outlines of the Mac's interface face at a bolder weight
+# (`bold_font`): the version the PDF reader already brings.
+skrifa = "0.50"
 
 [dev-dependencies]
 # The batch tests read back the EXR they wrote.

@@ -14,14 +14,14 @@
 //! arbitrary minute. A server that will not stream is asked again for the
 //! whole reply.
 
-use crate::conversation::{Call, Message, Part, Role};
+use crate::conversation::{has_files, leave_files_out, pictures_in, with_recent_images, Call, Message, Part, Pictures, Role};
 use crate::http::{self, Hangup, Limits, Piece};
 use crate::ollama;
 use crate::provider::{self, Provider};
 use crate::sse;
 use crate::tools;
 use crate::wire::{self, Activity};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +36,10 @@ pub const MAX_STEPS: usize = 40;
 /// newest only. Each is read again every round, and on a modest graphics
 /// card a picture is seconds of reading; the newest is the one that counts.
 pub const LOCAL_IMAGES_KEPT: usize = 1;
+
+/// And how many of the pictures the person attached: a page or a few
+/// photographs, each read once as the conversation's start stays the same.
+pub const LOCAL_ATTACHED_KEPT: usize = 4;
 
 /// What one reply asked for.
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +106,8 @@ struct Job {
     notes: Arc<Mutex<Vec<String>>>,
     /// False once the provider has refused to stream.
     streams: Arc<AtomicBool>,
+    /// How many pictures the model has been found to take at once.
+    most_pictures: Arc<AtomicUsize>,
     limits: Limits,
 }
 
@@ -147,6 +153,12 @@ pub struct Session {
     pending: Option<Pending>,
     steps: usize,
     streams: Arc<AtomicBool>,
+    /// How many pictures the model has been found to take at once, and
+    /// which model that is.
+    most_pictures: Arc<AtomicUsize>,
+    pictures_of: String,
+    /// The last request failed for being more than the service takes.
+    too_much: bool,
     /// How long to wait for a reply; by default, what suits the provider's
     /// address ([`Limits::for_url`]).
     pub limits: Option<Limits>,
@@ -163,6 +175,9 @@ impl Session {
             pending: None,
             steps: 0,
             streams: Arc::new(AtomicBool::new(true)),
+            most_pictures: Arc::new(AtomicUsize::new(usize::MAX)),
+            pictures_of: String::new(),
+            too_much: false,
             limits: None,
             noted: Vec::new(),
             unread: Vec::new(),
@@ -200,14 +215,20 @@ impl Session {
         out
     }
 
-    /// Ask something new.
-    pub fn ask(&mut self, text: &str) -> Result<(), String> {
-        self.ask_with(text, &[])
+    /// The conversation as the model is sent it, before it is fitted to
+    /// what the model takes.
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
     }
 
-    /// Ask something new, with pictures the person attached: PNGs,
-    /// base64-encoded.
-    pub fn ask_with(&mut self, text: &str, pictures: &[String]) -> Result<(), String> {
+    /// Ask something new.
+    pub fn ask(&mut self, text: &str) -> Result<(), String> {
+        self.ask_with(vec![Part::Text(text.to_string())])
+    }
+
+    /// Ask something new, with what the person attached: the message's
+    /// parts in the order the model is to read them.
+    pub fn ask_with(&mut self, parts: Vec<Part>) -> Result<(), String> {
         if self.busy() {
             return Err("the assistant is still working on the last request".into());
         }
@@ -215,15 +236,23 @@ impl Session {
             return Err(format!("{} is not set up: {problem}", self.provider.name));
         }
         self.steps = 0;
+        // What one model would not take, another may.
+        let model = format!("{} {}", self.provider.base_url, self.provider.model);
+        if self.pictures_of != model {
+            self.pictures_of = model;
+            self.most_pictures = Arc::new(AtomicUsize::new(usize::MAX));
+        }
+        // Files that were more than the service would take are not sent to
+        // it again with every message after: the chat could never go on.
+        if std::mem::take(&mut self.too_much) && leave_files_out(&mut self.messages) {
+            self.unread.push("The files attached before were more than one request could take, so they are no longer sent with this chat. Attach the part that matters to have it read.".into());
+        }
         // After a failed request the conversation already ends with the
         // person's words; add to them, since both formats expect the two
         // sides to take turns.
         match self.messages.last_mut() {
-            Some(last) if last.role == Role::User => last.parts.push(Part::Text(text.to_string())),
-            _ => self.messages.push(Message::user(text)),
-        }
-        if let Some(last) = self.messages.last_mut() {
-            last.parts.extend(pictures.iter().cloned().map(Part::Image));
+            Some(last) if last.role == Role::User => last.parts.extend(parts),
+            _ => self.messages.push(Message { role: Role::User, parts }),
         }
         self.send();
         Ok(())
@@ -231,7 +260,17 @@ impl Session {
 
     /// Hand back the results of the calls the last turn asked for.
     pub fn answer(&mut self, results: Vec<Part>) -> Result<(), String> {
-        self.messages.push(Message { role: Role::User, parts: results });
+        self.answer_with(results, Vec::new())
+    }
+
+    /// The same, with what the person has said meanwhile: after the
+    /// results, where a model looks for what it is to do next.
+    pub fn answer_with(&mut self, results: Vec<Part>, said: Vec<Part>) -> Result<(), String> {
+        if !said.is_empty() {
+            // Asked something more, it has as many steps again.
+            self.steps = 0;
+        }
+        self.messages.push(Message { role: Role::User, parts: results.into_iter().chain(said).collect() });
         self.steps += 1;
         if self.steps >= MAX_STEPS {
             return Err(format!(
@@ -252,6 +291,9 @@ impl Session {
         };
         let pending = self.pending.take().expect("checked above");
         self.unread.extend(std::mem::take(&mut *pending.job.notes.lock().unwrap_or_else(|e| e.into_inner())));
+        // A model on this computer is given more room by the person, and
+        // then takes them; a service's limit is what it is.
+        self.too_much = !provider::is_local(&self.provider.base_url) && result.as_ref().err().is_some_and(|error| too_much(error));
         Some(result.map(|reply| {
             let mut parts: Vec<Part> = reply.text.iter().cloned().map(Part::Text).collect();
             parts.extend(reply.calls.iter().cloned().map(Part::Call));
@@ -300,6 +342,7 @@ impl Session {
             progress: Arc::new(Mutex::new(Progress::new())),
             notes: Arc::new(Mutex::new(Vec::new())),
             streams: self.streams.clone(),
+            most_pictures: self.most_pictures.clone(),
             limits: self.limits.unwrap_or_else(|| Limits::for_url(&self.provider.base_url)),
         };
         let provider = self.provider.clone();
@@ -335,26 +378,85 @@ fn send_turn(provider: &Provider, messages: &[Message], job: &Job, headers: &[(S
     let mut options = wire::Options::plain(provider);
     // Lighter for a model on this computer; a service reads fast enough.
     if provider::is_local(&provider.base_url) {
-        options.images = options.images.min(LOCAL_IMAGES_KEPT);
+        options.pictures.shots = options.pictures.shots.min(LOCAL_IMAGES_KEPT);
+        options.pictures.attached = options.pictures.attached.min(LOCAL_ATTACHED_KEPT);
     }
     if let Some(info) = ollama {
         if info.can("tools") == Some(false) {
             return Err(ollama::no_tools(info));
         }
-        if info.can("vision") == Some(false) && options.images > 0 {
-            options.images = 0;
+        if info.can("vision") == Some(false) && options.pictures.any() {
+            options.pictures = Pictures::NONE;
             job.note(format!("{} can't see images in Ollama, so it works without screenshots.", info.model));
         }
         if let Some(note) = ollama::speed_note(info) {
             job.note(note);
         }
     }
+    let attached = messages.iter().flat_map(|m| &m.parts).any(|p| matches!(p, Part::Image(_)));
+    loop {
+        options.pictures.together = options.pictures.together.min(job.most_pictures.load(Ordering::SeqCst));
+        if attached && !options.pictures.any() {
+            job.note(format!("{} can't see pictures. The ones attached were left out; what your files say in words was sent.", provider.model));
+        }
+        let error = match send_once(provider, messages, job, headers, ollama, options) {
+            Err(error) if error != http::STOPPED => error,
+            done => return done,
+        };
+        // Told that it cannot see, or not so many: asked again with what it
+        // can take, and not told more than that from here on.
+        let carried = pictures_in(&with_recent_images(messages, options.pictures));
+        let fewer = match (sees_nothing(&error), takes_fewer(&error)) {
+            (true, _) if carried > 0 => 0,
+            (_, true) if carried > 3 => 3,
+            (_, true) if carried > 1 => 1,
+            _ => return Err(error),
+        };
+        job.most_pictures.store(fewer, Ordering::SeqCst);
+        if fewer > 0 {
+            job.note(format!("{} takes only a few pictures at a time: it is shown {fewer} of the {carried}.", provider.model));
+        } else if !attached {
+            job.note(format!("{} can't see pictures, so it works without screenshots.", provider.model));
+        }
+    }
+}
+
+/// Whether an error says the model cannot be given a picture at all.
+/// Services word it each their own way, and those that read the request
+/// strictly name the part they did not expect.
+fn sees_nothing(error: &str) -> bool {
+    let error = error.to_lowercase();
+    if error.contains("content") && error.contains("must be a string") {
+        return true;
+    }
+    ["image", "vision", "multimodal", "multi-modal"].iter().any(|w| error.contains(w))
+        && ["not support", "n't support", "unsupported", "does not accept", "no endpoints found", "text-only", "text only", "unknown variant", "not a multimodal", "not multimodal", "without vision"].iter().any(|w| error.contains(w))
+        && !takes_fewer(&error)
+}
+
+/// Whether an error says there were more pictures than the model takes.
+fn takes_fewer(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("image")
+        && ["too many", "at most", "maximum", "only support", "only one", "one image", "more than one", "up to", "exceed", "limit"].iter().any(|w| error.contains(w))
+        && !["dimension", "pixel", " mb", "bytes"].iter().any(|w| error.contains(w))
+}
+
+/// Whether an error says the request was more than the service takes.
+fn too_much(error: &str) -> bool {
+    let error = error.to_lowercase();
+    ["too large", "too long", "too many images", "context length", "context window", "maximum context", "too many tokens", "maximum request size", "exceeds the maximum", "payload"].iter().any(|w| error.contains(w))
+}
+
+fn send_once(provider: &Provider, messages: &[Message], job: &Job, headers: &[(String, String)], ollama: Option<&ollama::Info>, options: wire::Options) -> Result<wire::Reply, String> {
     job.phase(Phase::Reading);
     let tools = tools::all();
     let body = |stream| wire::request_body_with(provider, tools::system(), &tools, messages, wire::Options { stream, ..options });
     if let Some(info) = ollama {
         let tokens = ollama::estimate_tokens(&body(false));
-        ollama::check_fit(info, tokens, provider.max_tokens)?;
+        ollama::check_fit(info, tokens, provider.max_tokens).map_err(|error| {
+            if has_files(messages) { format!("{error} The files attached to this chat take part of that room: a shorter one, or one page of it, may fit as it is.") } else { error }
+        })?;
         // It fits; say early if the next long tool answer will not.
         if let Some(note) = ollama::room_to_grow(info, tokens, provider.max_tokens) {
             job.note(note);
@@ -736,6 +838,28 @@ mod tests {
         assert!(turn.calls[1].arguments.is_ok());
     }
 
+    /// What the person said while a step was carried out goes with its
+    /// results, after them and the picture they came with, and gives the
+    /// request as many steps again.
+    #[test]
+    fn what_was_said_meanwhile_follows_the_results() {
+        let (url, seen) = chat(vec![
+            json(r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"tequila_screenshot","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#),
+            json(r#"{"choices":[{"message":{"role":"assistant","content":"Matte it is."},"finish_reason":"stop"}]}"#),
+        ]);
+        let mut session = session(url);
+        session.ask("Make it tan").unwrap();
+        let call = wait(&mut session).unwrap().calls.remove(0);
+        session.steps = MAX_STEPS - 1;
+        let result = Part::Result { id: call.id, name: call.name, text: "captured".into(), image: Some("UE5H".into()), is_error: false };
+        session.answer_with(vec![result], vec![Part::Text("Actually, matte".into())]).unwrap();
+        assert_eq!((wait(&mut session).unwrap().text, session.steps()), (vec!["Matte it is.".to_string()], 1));
+        let sent = seen.lock().unwrap();
+        let second = &sent.iter().filter(|(path, _)| path.ends_with("/completions")).nth(1).unwrap().1;
+        let at = |what: &str| second.find(what).unwrap_or_else(|| panic!("no {what} in {second}"));
+        assert!(at("captured") < at("UE5H") && at("UE5H") < at("Actually, matte"), "{second}");
+    }
+
     /// A call the model wrote into its words, which the server passed on
     /// as words (`wire::with_written_calls`), goes round the loop like any
     /// other: carried out, answered, and sent back as the call it was.
@@ -1068,5 +1192,112 @@ mod tests {
         let body = wire::request_body(&local("http://localhost:11434/v1".into()), tools::system(), &tools::all(), &[Message::user("Make the strap velvet")]);
         let tokens = ollama::estimate_tokens(&body);
         assert!((4096..14_000).contains(&tokens), "{tokens}");
+    }
+
+    const DONE: &str = r#"{"choices":[{"message":{"content":"Done."}}]}"#;
+
+    /// A message with a specification of `pages` pages attached.
+    fn specification(pages: usize) -> Vec<Part> {
+        let mut parts = vec![Part::File("[Page 1]\nBody: anodised, satin".into())];
+        for page in 1..=pages {
+            parts.push(Part::File(format!("page {page} as a picture:")));
+            parts.push(Part::Image(format!("UEFHRQ{page}")));
+        }
+        parts.push(Part::Text("Make it as the drawing says".into()));
+        parts
+    }
+
+    fn bodies(seen: &Seen) -> Vec<String> {
+        seen.lock().unwrap().iter().filter(|(path, _)| path == "/v1/chat/completions").map(|(_, body)| body.clone()).collect()
+    }
+
+    /// A service that takes three pictures at a time refuses eight pages:
+    /// it is asked again with what it takes, the person is told, and it is
+    /// not offered more than that again.
+    #[test]
+    fn a_model_that_takes_fewer_pictures_is_given_fewer() {
+        let (url, seen) = chat(vec![
+            failing(400, r#"{"error":{"message":"Too many images provided. This model supports up to 3 images"}}"#),
+            json(DONE),
+            json(DONE),
+        ]);
+        let mut session = session(url);
+        session.ask_with(specification(4)).unwrap();
+        assert_eq!(wait(&mut session).unwrap().text, ["Done."]);
+        let sent: Vec<usize> = bodies(&seen).iter().map(|b| b.matches("data:image/png").count()).collect();
+        assert_eq!(sent, [4, 3]);
+        assert!(bodies(&seen)[1].contains("left out to save space"));
+        assert!(session.take_notes().iter().any(|n| n.contains("3 of the 4")));
+        session.ask_with(specification(4)).unwrap();
+        wait(&mut session).unwrap();
+        assert_eq!(bodies(&seen).len(), 3, "asked once");
+        assert_eq!(bodies(&seen)[2].matches("data:image/png").count(), 3);
+    }
+
+    /// Set down as able to see when it is not: the words of the file go,
+    /// and where its pictures were is said.
+    #[test]
+    fn a_model_found_blind_is_given_the_words() {
+        for refusal in [
+            "Failed to deserialize the JSON body: messages[1]: unknown variant `image_url`, expected `text`",
+            "This model does not support image input",
+            "'messages.1' : for 'role:user' the following must be satisfied[('messages.1.content' : value must be a string)]",
+        ] {
+            let (url, seen) = chat(vec![failing(400, &format!(r#"{{"error":{{"message":"{refusal}"}}}}"#)), json(DONE)]);
+            let mut session = session(url);
+            session.ask_with(specification(2)).unwrap();
+            assert_eq!(wait(&mut session).unwrap().text, ["Done."], "{refusal}");
+            let sent = bodies(&seen);
+            assert!(!sent[1].contains("data:image") && sent[1].contains("anodised, satin") && sent[1].contains("you cannot see pictures"));
+            assert!(session.take_notes().iter().any(|n| n.contains("can't see pictures")));
+        }
+        // An error about something else is the person's to read.
+        let (url, seen) = chat(vec![failing(401, r#"{"error":{"message":"no such key"}}"#)]);
+        let mut session = session(url);
+        session.ask_with(specification(2)).unwrap();
+        assert!(wait(&mut session).unwrap_err().contains("no such key"));
+        assert_eq!(bodies(&seen).len(), 1);
+    }
+
+    #[test]
+    fn what_an_error_says_about_pictures_is_understood() {
+        for fewer in ["At most 1 image(s) may be provided in one request.", "this model only supports one image while more than one image requested", "Maximum number of images exceeded"] {
+            assert!(takes_fewer(fewer) && !sees_nothing(fewer), "{fewer}");
+        }
+        for other in ["Image exceeds 5 MB maximum", "image dimensions exceed 8000 pixels", "the model is overloaded"] {
+            assert!(!takes_fewer(other) && !sees_nothing(other), "{other}");
+        }
+        for much in ["prompt is too long: 210000 tokens > 200000 maximum", "Request exceeds the maximum size", "This model's maximum context length is 8192 tokens"] {
+            assert!(too_much(much), "{much}");
+        }
+        assert!(!too_much("rate limited, try again"));
+    }
+
+    /// Files a service would not take are not sent with every message after.
+    #[test]
+    fn files_that_were_too_much_are_not_sent_again() {
+        let (url, seen) = chat(vec![failing(400, r#"{"error":{"message":"prompt is too long"}}"#), json(DONE)]);
+        let mut session = session(url);
+        session.ask_with(specification(2)).unwrap();
+        assert!(wait(&mut session).is_err());
+        assert!(!session.too_much, "a model here can be given more room, and then takes them");
+        session.too_much = true;
+        session.ask("Carry on without").unwrap();
+        wait(&mut session).unwrap();
+        let sent = &bodies(&seen)[1];
+        assert!(!sent.contains("anodised") && !sent.contains("data:image") && sent.contains("Make it as the drawing says") && sent.contains("Carry on without"), "{sent}");
+        assert!(session.take_notes().iter().any(|n| n.contains("no longer sent")));
+    }
+
+    /// A model on this computer is given a few of them.
+    #[test]
+    fn a_local_model_is_given_a_few_pages() {
+        let (url, seen) = chat(vec![json(DONE)]);
+        let mut session = session(url);
+        session.ask_with(specification(9)).unwrap();
+        wait(&mut session).unwrap();
+        let sent = &bodies(&seen)[0];
+        assert_eq!(sent.matches("data:image/png").count(), LOCAL_ATTACHED_KEPT);
+        assert!(sent.contains("UEFHRQ1") && !sent.contains("UEFHRQ9"), "the first pages");
     }
 }

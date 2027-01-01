@@ -16,17 +16,27 @@
 
 mod assistant;
 mod assistant_agents;
+mod assistant_chat;
 mod assistant_connections;
+mod assistant_ideas;
+mod assistant_later;
 mod assistant_panel;
+mod assistant_words;
+mod attachments;
+mod attachments_ui;
 mod axis_legend;
+#[cfg(target_os = "macos")]
+mod bold_font;
 mod box_select;
 mod channel;
 use tequila_core::clock;
 mod color_picker;
+mod command_line;
 mod connect_apps;
 mod crash;
 mod console;
 mod cutaway_panel;
+mod drop_point;
 mod cycles_view;
 mod composition;
 mod scripting_tab;
@@ -70,6 +80,7 @@ mod decal_tab;
 mod numeric;
 mod orbit;
 mod pin_gizmo;
+mod paste;
 mod pin_panel;
 mod preferences;
 mod sky_panel;
@@ -91,6 +102,7 @@ mod sections;
 mod self_test;
 mod shape_panel;
 mod shortcuts;
+mod sketch;
 mod spacemouse;
 mod procedural_gpu;
 mod solid_gpu;
@@ -574,6 +586,8 @@ struct TequilaApp {
     measure: measure_tool::MeasureTool,
     /// The Camera tab's Pick focus, armed: a click on the model focuses there.
     focus_pick: focus_pick::FocusPick,
+    /// What the person is drawing on the view for the Assistant.
+    pub(crate) sketch: sketch::Sketch,
     studio_tab: studio_tab::StudioTab,
     templates_panel: templates_panel::TemplatesPanel,
     /// A 3D mouse, and its preferences (`spacemouse`).
@@ -608,6 +622,9 @@ struct TequilaApp {
     menu_click: Option<(egui::Pos2, bool)>,
     /// A drag across the viewport a script asked for (`ui drag`), under way.
     scripted_drag: Option<view_timing::ScriptedDrag>,
+    /// A script's files held over the window, or let go of over it
+    /// (`assistant` with `drop`), as a person's would be.
+    scripted_drop: Option<ScriptedDrop>,
     /// Whether a final render was running at the last frame: its start is
     /// when the viewport lets go of the graphics card (`Orchestrator::let_go`).
     final_render_running: bool,
@@ -1255,6 +1272,7 @@ impl TequilaApp {
             pin_gizmo: pin_gizmo::PinGizmo::default(),
             measure: measure_tool::MeasureTool::default(),
             focus_pick: focus_pick::FocusPick::default(),
+            sketch: sketch::Sketch::default(),
             studio_tab: studio_tab::StudioTab::default(),
             templates_panel: templates_panel::TemplatesPanel::default(),
             spacemouse: spacemouse::SpaceMouse::default(),
@@ -1273,6 +1291,7 @@ impl TequilaApp {
             menu_buttons: Vec::new(),
             menu_click: None,
             scripted_drag: None,
+            scripted_drop: None,
             final_render_running: false,
             answers: view_timing::Answers::default(),
             uv_editor: uv_editor::UvEditor::default(),
@@ -1620,6 +1639,25 @@ struct BatchPlan {
     summary: String,
 }
 
+/// Files a script drags onto the window, at a place in it.
+struct ScriptedDrop {
+    paths: Vec<std::path::PathBuf>,
+    at: egui::Pos2,
+    /// Held over the window rather than let go of.
+    hold: bool,
+    dropped: bool,
+}
+
+impl ScriptedDrop {
+    fn frame(&mut self, input: &mut egui::RawInput) {
+        if self.hold {
+            input.hovered_files = self.paths.iter().map(|path| egui::HoveredFile { path: Some(path.clone()), ..Default::default() }).collect();
+        } else if !std::mem::replace(&mut self.dropped, true) {
+            input.dropped_files.extend(self.paths.iter().map(|path| egui::DroppedFile { path: Some(path.clone()), ..Default::default() }));
+        }
+    }
+}
+
 impl eframe::App for TequilaApp {
     /// A script's click on a menu (`menu_click`), as the mouse would give
     /// it: pressed on one frame, released on the next.
@@ -1628,6 +1666,10 @@ impl eframe::App for TequilaApp {
             if !drag.frame(self.viewport_rect, std::time::Instant::now(), raw_input) {
                 self.scripted_drag = None;
             }
+            ctx.request_repaint();
+        }
+        if let Some(drop) = self.scripted_drop.as_mut() {
+            drop.frame(raw_input);
             ctx.request_repaint();
         }
         screen::before_frame(!raw_input.events.is_empty());
@@ -1852,11 +1894,15 @@ impl eframe::App for TequilaApp {
         // columns of controls around a viewport that had what was left: the
         // tree and the material editor are never both being read at the same
         // moment, and a tab strip says so where two panels insist otherwise.
+        self.assistant.panel.rect = None;
+        self.sketch_ends();
+        self.assistant.panel.drawing = self.sketch.on();
         if self.assistant.open && (self.assistant.detached || !self.full_viewport) {
             let can_undo = self.assistant.can_undo_turn(self.project.bus());
             let around = self.around();
             let mut assistant = std::mem::take(&mut self.assistant);
             let things = || self.assistant_things();
+            let scene = || self.assistant_facts();
             let action = if assistant.detached {
                 // A window of its own, to put beside Tequila or on another
                 // display; closing it closes the Assistant.
@@ -1869,7 +1915,7 @@ impl eframe::App for TequilaApp {
                     resizable: true,
                     margin: 0.0,
                 };
-                let shown = windows::show(ctx, spec, &mut open, |window| window.default_width(420.0).default_height(560.0).resizable(true), |ui| assistant.show(ui, can_undo, &around, &things));
+                let shown = windows::show(ctx, spec, &mut open, |window| window.default_width(420.0).default_height(560.0).resizable(true), |ui| assistant.show(ui, can_undo, &around, &things, &scene));
                 match (shown.inner, open) {
                     (_, false) => assistant::Action::Close,
                     (Some(action), true) => action,
@@ -1881,11 +1927,13 @@ impl eframe::App for TequilaApp {
                     .default_width(400.0)
                     .width_range(320.0..=680.0)
                     .frame(egui::Frame::none().fill(theme::p().panel))
-                    .show(ctx, |ui| assistant.show(ui, can_undo, &around, &things))
+                    .show(ctx, |ui| assistant.show(ui, can_undo, &around, &things, &scene))
                     .inner
             };
             match action {
-                assistant::Action::Ask { text, context, pictures } => assistant.ask(text, &context, pictures, &around),
+                assistant::Action::Send => assistant.send(&around),
+                assistant::Action::Ask { text, context } => assistant.ask(text, &context, Default::default(), &around),
+                assistant::Action::Bring(path) => self.open_given(path),
                 assistant::Action::Stop => assistant.stop(),
                 assistant::Action::UndoTurn => assistant.undo_turn(self),
                 assistant::Action::Answer { question, allow } => assistant.answer(self, question, allow),
@@ -1893,6 +1941,14 @@ impl eframe::App for TequilaApp {
                 assistant::Action::OpenChat(id) => assistant.open_chat(&id),
                 assistant::Action::DeleteChat(id) => assistant.delete_chat(&id),
                 assistant::Action::SendViewport => assistant.send_viewport(self),
+                assistant::Action::Draw if self.sketch.on() => self.sketch.put_away(),
+                assistant::Action::Draw => {
+                    self.sketch.start();
+                    // The keys are the drawing's now, not the message box's.
+                    ctx.memory_mut(|m| if let Some(field) = m.focused() { m.surrender_focus(field) });
+                    // From a window of its own, the view may be behind it.
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                }
                 assistant::Action::Detach(detached) => assistant.detached = detached,
                 assistant::Action::Close => assistant.open = false,
                 assistant::Action::None => {}
@@ -2180,6 +2236,9 @@ impl TequilaApp {
 
         // ---- Navigation (`TEQUILA_SPEC.md` §1.7) -----------------------
         let mut moved = resized;
+        // Being drawn on, the view holds still, and its own tools and
+        // handles wait: the pointer is the pen's (`sketch`).
+        let drawn_on = self.sketch.on();
         let height = rect.height().max(1.0);
         let aspect = rect.width().max(1.0) / height;
         let modifiers = ui.input(|i| i.modifiers);
@@ -2191,7 +2250,7 @@ impl TequilaApp {
         // is armed the primary button belongs to it, and two things claiming
         // the same drag is how a gizmo becomes unusable.
         let mut pin_gizmo = std::mem::take(&mut self.pin_gizmo);
-        let aiming_pin = pin_gizmo.interact(
+        let aiming_pin = !drawn_on && pin_gizmo.interact(
             ui,
             rect,
             &self.camera.camera,
@@ -2204,7 +2263,7 @@ impl TequilaApp {
         // Measuring takes clicks only, so the view can still be turned
         // between placing one end and the other.
         let mut measure = std::mem::take(&mut self.measure);
-        let measuring = measure.interact(
+        let measuring = !drawn_on && measure.interact(
             ui,
             rect,
             &self.camera.camera,
@@ -2219,10 +2278,10 @@ impl TequilaApp {
         // on a handle turns the view rather than moving the part.
         let picking_focus = self.focus_pick.armed();
         let blur_shown = self.view_mode == view_mode::ViewMode::Rendered;
-        let focused = self.focus_pick.interact(ui, rect, &mut self.camera, &mut self.project, &self.orchestrator, &response, &mut self.toasts, blur_shown);
+        let focused = !drawn_on && self.focus_pick.interact(ui, rect, &mut self.camera, &mut self.project, &self.orchestrator, &response, &mut self.toasts, blur_shown);
 
         let mut label_gizmo = std::mem::take(&mut self.label_gizmo);
-        let placing_label = label_gizmo.interact(
+        let placing_label = !drawn_on && label_gizmo.interact(
             ui,
             rect,
             &self.camera.camera,
@@ -2232,10 +2291,10 @@ impl TequilaApp {
         );
         self.label_gizmo = label_gizmo;
         let mut mapping_gizmo = std::mem::take(&mut self.mapping_gizmo);
-        let placing_mapping = mapping_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
+        let placing_mapping = !drawn_on && mapping_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
         self.mapping_gizmo = mapping_gizmo;
         let mut material_gizmo = std::mem::take(&mut self.material_gizmo);
-        let placing_material = material_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
+        let placing_material = !drawn_on && material_gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &self.orchestrator, &response);
         self.material_gizmo = material_gizmo;
 
         let mut gizmo = std::mem::take(&mut self.gizmo);
@@ -2246,7 +2305,7 @@ impl TequilaApp {
         let gizmo_shown = self.show_gizmo || gizmo.is_dragging();
         let over_gizmo = taken
             || picking_focus
-            || (gizmo_shown && gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &response));
+            || (gizmo_shown && !drawn_on && gizmo.interact(ui, rect, &self.camera.camera, &mut self.project, &response));
         let gizmo_dragging = taken || gizmo.is_dragging();
         self.gizmo = gizmo;
 
@@ -2261,6 +2320,8 @@ impl TequilaApp {
         if dropping {
             self.material_drag(ui, rect, &response);
         }
+        // From here on, whatever holds the view holds it the same way.
+        let dropping = dropping || drawn_on;
 
         // ---- The axis legend (§2.2) --------------------------------------
         //
@@ -2268,6 +2329,7 @@ impl TequilaApp {
         // the gizmo is: it sits on top of the image, so a click on it is a
         // click on it and not on whatever is behind.
         let over_legend = self.show_axis_legend
+            && !drawn_on
             && response
                 .hover_pos()
                 .is_some_and(|at| axis_legend::contains(area, at));
@@ -2449,7 +2511,7 @@ impl TequilaApp {
         // included — could be opened, hovered and clicked, and did nothing.
         // Nesting and dismissal are precisely the parts of a menu that have to
         // be right, and egui already has them.
-        if !presenting {
+        if !presenting && !drawn_on {
             response.context_menu(|ui| {
                 ui.set_min_width(190.0);
                 if self.context_target.is_some() {
@@ -2474,7 +2536,7 @@ impl TequilaApp {
 
         // A box being drawn moves nothing: the picture goes on settling
         // under it.
-        let dragging = (response.dragged() && self.box_drawing.is_none()) || gestures.moves() || ui.input(|i| i.raw_scroll_delta.y != 0.0);
+        let dragging = (response.dragged() && self.box_drawing.is_none() && !drawn_on) || gestures.moves() || ui.input(|i| i.raw_scroll_delta.y != 0.0 && !drawn_on);
         if dragging != self.interacting {
             self.interacting = dragging;
             moved = true;
@@ -2554,7 +2616,7 @@ impl TequilaApp {
         // layer, and the image covers the whole viewport.
         // A presentation shows the product and nothing of the tools.
         let presenting = self.presenting.is_some();
-        if !presenting {
+        if !presenting && !drawn_on {
             cutaway_panel::draw_outlines(ui, rect, &self.camera.camera, &self.project);
             self.draw_light_outlines(ui, rect);
             self.measure.draw(ui, rect, &self.camera.camera, &self.project);
@@ -2596,14 +2658,16 @@ impl TequilaApp {
             render_frame::draw(ui.painter(), area, rect);
         }
 
-        if self.show_axis_legend {
+        if self.show_axis_legend && !drawn_on {
             if let Some(view) = axis_legend::show(ui, area, &self.camera.camera, Vec3::Y) {
                 self.camera.set_standard_view(view);
                 self.submit();
             }
         }
 
-        if !presenting {
+        if drawn_on {
+            self.sketch_frame(ui, area, rect, &response);
+        } else if !presenting {
             self.viewport_overlays(ui, area);
             self.size_chip(ui, area);
             if self.show_hud {
@@ -5104,7 +5168,8 @@ impl TequilaApp {
         // or a label, not a part: only undo, redo and save reach through,
         // which mean the same everywhere. Undo stopped working altogether
         // over the graph editor before this.
-        let elsewhere = self.graph_editor.hovered || self.uv_editor.hovered;
+        // The same while the view is drawn on, where a key is the drawing's.
+        let elsewhere = self.graph_editor.hovered || self.uv_editor.hovered || self.sketch.on();
         // The actions this frame's keys give, as Preferences › Keyboard has
         // them (`shortcuts`).
         let mut actions = self.shortcuts.pressed(ctx);
@@ -5117,8 +5182,11 @@ impl TequilaApp {
             actions.retain(|action| *action != loser);
         }
         for action in actions {
-            if !elsewhere || action.info().everywhere {
-                self.perform(ctx, action);
+            match action {
+                shortcuts::Action::Undo if self.sketch.on() => self.sketch.undo(),
+                shortcuts::Action::Redo if self.sketch.on() => self.sketch.redo(),
+                _ if !elsewhere || action.info().everywhere => self.perform(ctx, action),
+                _ => {}
             }
         }
     }
@@ -5788,11 +5856,27 @@ impl TequilaApp {
     fn dropped_files(&mut self, ctx: &egui::Context) {
         let hovering: Vec<std::path::PathBuf> =
             ctx.input(|i| i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect());
-        let pointer = ctx.input(|i| i.pointer.latest_pos());
-        if let Some(path) = hovering.first() {
+        let dropped: Vec<std::path::PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        // The Assistant takes what is let go of over its chat, and the
+        // window the rest; only asked for while there is a drag.
+        let pointer = match &self.scripted_drop {
+            Some(drop) => Some(drop.at),
+            None if hovering.is_empty() && dropped.is_empty() => None,
+            None => drop_point::in_window(ctx),
+        };
+        let chat = self.assistant.takes_drop(pointer);
+        if !hovering.is_empty() {
+            // The window is told when a drag begins and ends, but not that
+            // it has moved: looked at often enough to follow the hand.
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        let sign = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("file-drop"));
+        if let (true, Some(rect), false) = (chat, self.assistant.panel.rect, hovering.is_empty()) {
+            attachments_ui::drop_sign(&ctx.layer_painter(sign), rect, hovering.len(), true);
+        } else if let Some(path) = hovering.first() {
             let parts = self.project.selection.nodes().count();
             let text = match texture_pack::classify_drop(path) {
-                _ if self.assistant.takes_drop(pointer, path) => "Drop to attach the picture to your message".to_string(),
                 texture_pack::Dropped::Model => "Drop to import the model".to_string(),
                 texture_pack::Dropped::Project => "Drop to open the project".to_string(),
                 texture_pack::Dropped::Scene => "Drop to open the KeyShot scene as a new project".to_string(),
@@ -5813,26 +5897,36 @@ impl TequilaApp {
                 ),
                 texture_pack::Dropped::Unknown => "Tequila does not open this kind of file".to_string(),
             };
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("file-drop")));
+            let painter = ctx.layer_painter(sign);
             let screen = ctx.screen_rect();
             painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
             painter.text(
-                screen.center(),
+                // Beside the chat rather than across its edge.
+                match self.assistant.panel.rect {
+                    Some(chat) => egui::pos2((screen.left() + chat.left()) / 2.0, screen.center().y),
+                    None => screen.center(),
+                },
                 egui::Align2::CENTER_CENTER,
                 text,
                 egui::FontId::proportional(20.0),
                 egui::Color32::WHITE,
             );
+            if let Some(rect) = self.assistant.panel.rect {
+                attachments_ui::drop_sign(&painter, rect, hovering.len(), false);
+            }
         }
 
-        let dropped: Vec<std::path::PathBuf> =
-            ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        // And on a Mac, what Finder sent while Tequila was running.
-        for path in dropped.into_iter().chain(mac::take_opened()) {
-            if self.assistant.takes_drop(pointer, &path) {
-                self.assistant.attach_file(&path);
-                continue;
+        if !dropped.is_empty() {
+            self.scripted_drop = None;
+            if chat {
+                self.assistant.attach(dropped);
+            } else {
+                dropped.into_iter().for_each(|path| self.open_given(path));
             }
+        }
+        // And on a Mac, what Finder sent while Tequila was running: a file
+        // opened with Tequila, wherever the pointer is.
+        for path in mac::take_opened() {
             self.open_given(path);
         }
     }
@@ -7675,6 +7769,14 @@ impl TequilaApp {
         }
     }
 
+    /// What the Assistant's ideas for an empty chat go by.
+    fn assistant_facts(&self) -> assistant_ideas::Facts {
+        let document = self.project.document();
+        let named = self.project.path.is_some().then(|| render_window::project_name(&document.meta.name, self.project.path.as_deref()));
+        let facts = assistant_ideas::Facts::of(document, self.project.selection.nodes());
+        assistant_ideas::Facts { name: facts.name.clone().or(named), ..facts }
+    }
+
     /// What a message to the Assistant can name with `@`: the selection,
     /// each part, each material.
     fn assistant_things(&self) -> Vec<assistant_panel::Thing> {
@@ -8982,5 +9084,91 @@ mod inspector_tests {
         assert_eq!(app.page_hint(), format!("What {} is made of", part.1));
         app.project_tab = ProjectTab::Camera;
         assert_eq!(app.page_hint(), ProjectTab::Camera.hint());
+    }
+}
+
+/// Files dropped on the window: on the chat they are attached, anywhere
+/// else they open as they always have.
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    const CHAT: egui::Rect = egui::Rect { min: egui::pos2(900.0, 0.0), max: egui::pos2(1300.0, 800.0) };
+
+    /// A frame of the window with `files` held over it or let go of at `at`.
+    fn frame(app: &mut TequilaApp, files: &[&std::path::Path], at: egui::Pos2, hold: bool) -> egui::FullOutput {
+        app.scripted_drop = Some(ScriptedDrop { paths: files.iter().map(|f| f.to_path_buf()).collect(), at, hold, dropped: false });
+        let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1300.0, 800.0))), ..Default::default() };
+        app.scripted_drop.as_mut().unwrap().frame(&mut input);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx.run(input, |ctx| app.dropped_files(ctx))
+    }
+
+    fn drawn(output: &egui::FullOutput) -> String {
+        fn read(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => out.push_str(&format!("{}\n", text.galley.text())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| read(shape, out)),
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        output.shapes.iter().for_each(|shape| read(&shape.shape, &mut out));
+        out
+    }
+
+    fn app(open: bool) -> TequilaApp {
+        let mut app = TequilaApp::for_tests();
+        app.assistant.open = open;
+        app.assistant.panel.rect = open.then_some(CHAT);
+        app
+    }
+
+    #[test]
+    fn a_drop_on_the_chat_attaches_and_one_on_the_view_opens() {
+        let folder = std::env::temp_dir().join(format!("tequila-drop-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("Job")).unwrap();
+        let (model, notes) = (folder.join("cube.obj"), folder.join("Job/notes.txt"));
+        std::fs::write(&model, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        std::fs::write(&notes, "satin").unwrap();
+        let (on_chat, on_view) = (egui::pos2(1100.0, 400.0), egui::pos2(400.0, 400.0));
+
+        // Held: each place says what letting go there does.
+        let mut window = app(true);
+        let held = drawn(&frame(&mut window, &[&model, &notes], on_chat, true));
+        assert!(held.contains("Drop to attach these 2") && !held.contains("import"), "{held}");
+        let held = drawn(&frame(&mut window, &[&model], on_view, true));
+        assert!(held.contains("Drop to import the model") && held.contains("or here, to attach"), "{held}");
+        assert!(window.assistant.panel.attached.is_empty() && window.imports.is_empty(), "held is not dropped");
+
+        // On the chat: files and folders of any kind, a model too, and
+        // nothing is brought into the scene.
+        let parts = window.project.document().tree.iter().count();
+        frame(&mut window, &[&model, &notes, &folder.join("Job")], on_chat, false);
+        assert_eq!(window.assistant.panel.attached.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["cube.obj", "notes.txt"]);
+        assert_eq!(window.assistant.panel.attached.looking().collect::<Vec<_>>(), ["Job"]);
+        assert!(matches!(window.assistant.panel.attached.items[0].state, attachments::State::Offer(texture_pack::Dropped::Model)));
+        assert!(window.imports.is_empty() && !window.import_dialogs.is_open() && window.project.document().tree.iter().count() == parts);
+
+        // On the view: opened, and nothing attached - as with the chat
+        // closed, wherever it is dropped.
+        for (open, at) in [(true, on_view), (false, on_chat)] {
+            let mut window = app(open);
+            frame(&mut window, &[&model], at, false);
+            assert!(window.assistant.panel.attached.is_empty());
+            assert!(!window.imports.is_empty() || window.import_dialogs.is_open(), "the model is on its way in");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The chat in a window of its own is no part of the main one.
+    #[test]
+    fn the_main_window_gives_nothing_to_a_chat_that_is_elsewhere() {
+        let mut window = app(true);
+        window.assistant.panel.rect = None;
+        assert!(!window.assistant.takes_drop(Some(egui::pos2(1100.0, 400.0))));
+        window.assistant.panel.rect = Some(CHAT);
+        assert!(window.assistant.takes_drop(Some(egui::pos2(1100.0, 400.0))) && !window.assistant.takes_drop(None));
     }
 }

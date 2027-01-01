@@ -47,7 +47,7 @@ activity log, and **Copy instructions for an AI assistant**. That button gives
 an agent the connection and workflow instructions without copying the session
 token to the clipboard.
 
-Use a local Python 3.10+ installation and the distribution's `python` folder:
+Use a local Python 3.9 or newer and the distribution's `python` folder:
 
 ```powershell
 cd python
@@ -115,6 +115,37 @@ are those commands.
 The renderer is found beside the `python` folder in a distribution
 (`tequila-cli`), in a development build's `target`, or where `TEQUILA_CLI`
 points.
+
+## Rendering from a terminal
+
+A saved project renders without the window, and without Python, from one
+line. Set the shot up in the application, then open the Render window and,
+under **Command line** in its sidebar, press **Copy command**:
+
+```
+tequila shoe.tequila -o shoe.png
+```
+
+The project carries its own camera, lighting, look, size and samples, so the
+line needs nothing else. The same section writes the line for every Snapshot
+(`--all-studios`), every configuration (`--all-configurations`) or a
+turntable's frames (`--frames 0-35`). It renders the project **as last
+saved**, to PNG or JPEG; TIFF, EXR, PSD, regions, render layers and passes
+need the application, and the section says so when the project asks for them.
+
+**The short name.** The renderer is `tequila-cli`, inside the application:
+`/Applications/Tequila.app/Contents/MacOS/tequila-cli` on a Mac, and
+`%LOCALAPPDATA%\Programs\Tequila\tequila-cli.exe` on Windows. Windows'
+installer also makes `tequila` start it, unless that is unticked. On a Mac,
+or with a portable copy, press **Shorten it to "tequila"** in the same section,
+or run the renderer once with `--install-command`. That adds one small file
+(`/usr/local/bin/tequila` on a Mac, where macOS may ask for a password;
+`%LOCALAPPDATA%\Microsoft\WindowsApps\tequila.cmd`; `~/.local/bin/tequila` on
+Linux), never replaces another program's `tequila`, and `--remove-command`
+takes it away again.
+
+`tequila --help` lists every option, and `tequila --version` says which
+Tequila this is.
 
 ## What an agent can understand
 
@@ -284,7 +315,16 @@ opens it), and the `transcript` as the panel shows it. Each
 entry of the transcript has a `kind` (`you`, `said`, `thought`, `step`,
 `running step`, `failed step`, `picture`, `asked`, `problem`, `note`) and
 its `text`; an `asked` one has its `id`, `detail` and, once answered, its
-`answer`.
+`answer`. A `file` entry is one sent with the message before it.
+`attached` lists what waits to be sent, each with a `kind` (`folder`,
+`reading`, `ready`, `failed` or `to open`), its name as `text` and what it
+is, or why it could not be read, as `detail`; `reading` is `true` until
+all of it has been read. `suggestions` lists the ideas an empty chat
+offers for the scene as it is, each with its `title`, `detail` and the
+`ask` it sends. An `ask` sent while it works lines up, as what a person
+types does: `queue` lists those waiting, each with its `id`, `text`, number
+of `files`, and `on_its_way` once it is too late to change; `queue_goes`
+says when they go, in words.
 
 More for a script to set the panel up with, all optional and in one
 request if wanted:
@@ -294,9 +334,15 @@ request if wanted:
 | `use` | who answers: `"claude"`, `"chatgpt"`, `"gemini"`, or a connected provider's name or id |
 | `new_chat` | `true` starts a new chat |
 | `chat` | opens a past chat by its id |
+| `suggestion` | sends one of the ideas an empty chat offers, by its number from 1 |
+| `draw` | `true` and `false` start and stop drawing on the view; `{"marks": [...], "add": true}` puts marks on it and adds the picture to the message. A mark is `{"circle": [x, y, x, y]}`, `{"arrow": [x, y, x, y]}`, `{"line": [[x, y], ...]}` or `{"text": "more shine", "at": [x, y]}`, from 0 to 1 across and down the picture, with a `colour` of red, yellow, green or blue. While it is on, the answer's `drawing` has the number of `marks` and the parts `marked` |
+| `queue` | what the row of a waiting message does, by its id: `{"remove": N}`, `{"edit": N}` (back in the message box), `{"send": N}` (now, stopping what it is doing) or `{"move": N, "to": 1}` |
 | `answer` | `{"id": N, "allow": true}`: the person's answer to a question |
 | `draft` | puts words in the message box, without sending them |
 | `viewport` | `true` attaches the viewport's picture to the message |
+| `attach` | a list of files and folders by their full paths, attached as though dropped on the chat; the next `ask` sends them |
+| `clear` | `true` takes off what is attached |
+| `drop` | `{"paths": [...], "at": [x, y], "hold": true}` holds files over the window at a point, as a drag does; without `hold` they are let go of there, on the chat or beside it; `{}` takes the drag away |
 | `history` | shows or hides the list of past chats |
 | `window` | `true` moves the panel into a window of its own (`screenshot` takes it as `"window": "assistant"`) |
 | `install`, `retry` | the buttons of the card that says what an agent still needs |

@@ -26,6 +26,9 @@
 //! found and started in [`crate::assistant_agents`].
 
 use crate::assistant_agents::{self as agents, Found, Missing};
+use crate::assistant_later::Waits;
+use crate::attachments::{self, Attachments, Reader, Sent as Carried};
+use crate::sketch::Told;
 use crate::TequilaApp;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -202,9 +205,14 @@ enum Waiting {
 
 pub enum Action {
     None,
-    /// Send a message: what the person wrote, what the panel adds for the
-    /// model about the things they mentioned, and the pictures attached.
-    Ask { text: String, context: String, pictures: Vec<Picture> },
+    /// Send what is in the message box, with what is attached to it.
+    Send,
+    /// Send words of Tequila's own - an idea that was clicked, "Carry on" -
+    /// beside whatever is in the message box.
+    Ask { text: String, context: String },
+    /// Bring an attached file into Tequila rather than have it read: a
+    /// model imported, a project opened.
+    Bring(PathBuf),
     Stop,
     UndoTurn,
     /// The person's answer to a question in the chat.
@@ -214,6 +222,8 @@ pub enum Action {
     DeleteChat(String),
     /// Attach a picture of the viewport as it is now.
     SendViewport,
+    /// Draw on the view, or stop.
+    Draw,
     /// Into a window of its own, or back beside the viewport.
     Detach(bool),
     Close,
@@ -294,8 +304,15 @@ pub struct Assistant {
     pub(crate) live: Option<Progress>,
     /// When the chat was last written down.
     saved: Option<std::time::Instant>,
+    /// Send was pressed while a file was still being read: the message goes
+    /// when it has been.
+    pub(crate) sending: bool,
+    /// What was written while it worked, waiting to go.
+    pub(crate) later: crate::assistant_later::Lineup,
     /// A picture of the viewport the person asked to attach, on its way.
     viewport: Option<(PathBuf, std::time::Instant)>,
+    /// What they drew on it (`sketch`).
+    marked: Option<Told>,
     /// What the panel keeps between frames.
     pub(crate) panel: crate::assistant_panel::State,
     /// The agents as the Connections page finds them, while it is open.
@@ -312,6 +329,13 @@ impl Assistant {
         self.settings_path = Some(path);
         for complaint in complaints {
             self.chat.push(Item::Problem(complaint));
+        }
+    }
+
+    /// The request being worked on is over: how long it took is kept with it.
+    pub(crate) fn finished(&mut self) {
+        if let Some(asked) = self.asked.take() {
+            self.chat.finished(asked.elapsed().as_secs_f32());
         }
     }
 
@@ -344,11 +368,19 @@ impl Assistant {
         if self.working() || self.backend().as_ref() == Some(backend) {
             return;
         }
-        self.settings.active = Some(backend.id());
+        self.hand_over(Some(backend.id()));
+    }
+
+    /// Someone else answers from here, or nobody does: whoever did is let
+    /// go, with all the panel says of them - what they need, and what pays
+    /// for them.
+    fn hand_over(&mut self, to: Option<String>) {
+        self.settings.active = to;
         self.save_settings();
         self.session = None;
         self.end_agent();
         self.setup = None;
+        self.account = None;
     }
 
     /// Choose who answers by name, for a script: `claude`, or a connected
@@ -385,12 +417,17 @@ impl Assistant {
 
     /// The conversation so far, in words, for a backend that was not there
     /// for it: one chosen part-way, or an agent that no longer has it.
-    fn retold(&self) -> Option<String> {
+    fn retold(&mut self) -> Option<String> {
         let mut lines = Vec::new();
-        // All but the message being sent now.
-        for item in self.chat.items.iter().take(self.chat.items.len().saturating_sub(1)) {
+        // All but the message being sent now, and what was said of it.
+        let now = self.chat.items.iter().rposition(|item| matches!(item, Item::You { .. })).unwrap_or(0);
+        for item in &self.chat.items[..now] {
             match item {
-                Item::You { text, .. } => lines.push(format!("Person: {text}")),
+                Item::You { text, files, .. } if files.is_empty() => lines.push(format!("Person: {text}")),
+                Item::You { text, files, .. } => {
+                    let names: Vec<String> = files.iter().map(|file| file.name.clone()).collect();
+                    lines.push(format!("Person: {text} (attached: {})", names.join(", ")));
+                }
                 Item::Said(text) => lines.push(format!("Assistant: {text}")),
                 Item::Step(step) if step.status == Status::Done => lines.push(format!("(Assistant did: {})", step.title)),
                 _ => {}
@@ -407,38 +444,143 @@ impl Assistant {
             }
             told = format!("\u{2026}{}", &told[from..]);
         }
+        // The files given to it before are told to it again. Those given to
+        // another are that one's: the person chose whom to give them to.
+        let local = matches!(self.backend(), Some(Backend::Provider(provider)) if tequila_ai::provider::is_local(&provider.base_url));
+        let earlier = || self.chat.items[..now].iter().flat_map(|item| if let Item::You { files, .. } = item { files.as_slice() } else { &[] });
+        if let Some(files) = attachments::retell(earlier().filter(|file| file.to == self.chat.backend), local) {
+            told.push_str(&format!("\n\n{files}"));
+        }
+        let others: Vec<String> = earlier().filter(|file| file.to != self.chat.backend && file.kind != "other").map(|file| file.name.clone()).collect();
+        if !others.is_empty() {
+            let (them, are) = if others.len() == 1 { ("it", "was") } else { ("them", "were") };
+            let name = self.backend().map(|b| b.name()).unwrap_or_default();
+            self.chat.push(Item::Note(format!("{} {are} given to another assistant, not to {name}. Attach {them} again if {name} should read {them}.", attachments::listed(&others))));
+        }
         Some(format!("This conversation so far, which you were not part of. The scene may have changed since, so look before you rely on it.\n\n{told}\n\nThe person's new message follows."))
+    }
+
+    /// Who a message goes to, for what is attached to it.
+    pub(crate) fn reader(&self) -> Option<Reader> {
+        let backend = self.backend()?;
+        let local = matches!(&backend, Backend::Provider(provider) if tequila_ai::provider::is_local(&provider.base_url));
+        Some(Reader { id: backend.id(), name: backend.name(), local, blind: self.sees() == Some(false) })
+    }
+
+    /// Whether the one answering sees pictures, where that is known before
+    /// asking.
+    pub(crate) fn sees(&self) -> Option<bool> {
+        match self.backend()? {
+            Backend::Provider(provider) => (!provider.vision).then_some(false),
+            Backend::Agent(kind) => self.agent.as_ref().filter(|(running, agent)| *running == kind && agent.phase() != acp::Phase::Starting).map(|(_, agent)| agent.takes_pictures()),
+        }
+    }
+
+    /// Send what is in the message box: now, or when the files attached to
+    /// it have been read. While it works, the message lines up to go at the
+    /// first chance ([`crate::assistant_later`]).
+    pub fn send(&mut self, around: &Around) {
+        if self.input.trim().is_empty() && !self.panel.attached.sendable() {
+            self.sending = false;
+            return;
+        }
+        if self.working() {
+            self.sending = false;
+            self.line_up();
+            return;
+        }
+        self.sending = self.panel.attached.reading();
+        if self.sending {
+            return;
+        }
+        let text = std::mem::take(&mut self.input).trim().to_string();
+        let attached = std::mem::take(&mut self.panel.attached);
+        let context = self.meant(&text, &attached);
+        self.ask(text, &context, attached, around);
     }
 
     /// Start a request: called by the application, which knows what is
     /// around ([`Around`]).
-    pub fn ask(&mut self, text: String, context: &str, pictures: Vec<Picture>, around: &Around) {
+    pub fn ask(&mut self, text: String, context: &str, attached: Attachments, around: &Around) {
         if self.working() {
             return;
         }
-        let Some(backend) = self.backend() else {
+        let (Some(backend), Some(reader)) = (self.backend(), self.reader()) else {
             self.chat.push(Item::Problem("Connect an AI first: Connections\u{2026}".into()));
             self.providers_open = true;
+            // The message is still theirs to send once one is connected.
+            self.input = text;
+            self.panel.attached = attached;
             return;
         };
-        self.chat.push(Item::You { text: text.clone(), pictures: pictures.clone() });
+        // Those lined up follow, whatever was holding them.
+        self.later.held = None;
+        self.later.joined = 0;
+        let (carried, files, notes) = Assistant::composed(&attached, &reader);
+        let sent = Assistant::worded(&text, context);
+        self.chat.push(Item::You { text, pictures: Vec::new(), files });
+        for note in notes {
+            self.chat.push(Item::Note(note));
+        }
         self.chat.backend = backend.id();
-        let sent = if context.is_empty() { text } else { format!("{text}\n\n{context}") };
         self.turn_start = Some(around.depth);
         self.turn_end = None;
         self.asked = Some(std::time::Instant::now());
         match backend {
-            Backend::Provider(provider) => self.ask_provider(provider, sent, &pictures),
-            Backend::Agent(kind) => {
-                let mut blocks = vec![Block::Text(sent)];
-                blocks.extend(pictures.iter().map(|picture| Block::Picture(picture.png.to_vec())));
-                self.ask_agent(kind, blocks, around);
-            }
+            Backend::Provider(provider) => self.ask_provider(provider, carried, sent),
+            Backend::Agent(kind) => self.ask_agent(kind, Assistant::as_blocks(carried, sent), around),
         }
         self.keep_chat();
     }
 
-    fn ask_provider(&mut self, provider: Provider, sent: String, pictures: &[Picture]) {
+    /// What is attached, as `reader` can read it: what it is sent, the same
+    /// as the chat keeps it, and what the person should know.
+    pub(crate) fn composed(attached: &Attachments, reader: &Reader) -> (Vec<Carried>, Vec<chat::Attached>, Vec<String>) {
+        let attachments::Composed { sent, files, notes } = attachments::compose(attached, reader);
+        (sent, files, notes)
+    }
+
+    /// What goes with the person's words: what the names in them stand for,
+    /// or, sent without any, that the words are on the picture.
+    pub(crate) fn meant(&mut self, text: &str, attached: &Attachments) -> String {
+        if text.is_empty() && attached.speaks() {
+            return "(The person sent this without a message beside it: what they wrote on the picture of the view is what they ask.)".into();
+        }
+        self.panel.named(text)
+    }
+
+    /// The person's words as the model gets them, with what the names in
+    /// them stand for.
+    pub(crate) fn worded(text: &str, context: &str) -> String {
+        match (text.is_empty(), context.is_empty()) {
+            // What they wrote on a picture is the message.
+            (true, false) => context.into(),
+            (true, true) => "(The person sent the files above without a message. Say in a sentence or two what they are, and ask what to do with them. Change nothing yet.)".into(),
+            (false, true) => text.into(),
+            (false, false) => format!("{text}\n\n{context}"),
+        }
+    }
+
+    /// A message to an agent: the files first and the person's words last,
+    /// which is where a model looks for what it is to do.
+    pub(crate) fn as_blocks(carried: Vec<Carried>, sent: String) -> Vec<Block> {
+        let block = |part| match part {
+            Carried::Words(words) => Block::Text(words),
+            Carried::Picture(picture) => Block::Picture(picture.png.to_vec()),
+        };
+        carried.into_iter().map(block).chain([Block::Text(sent)]).collect()
+    }
+
+    /// The same for Tequila's own loop.
+    pub(crate) fn as_parts(carried: Vec<Carried>, sent: String) -> Vec<Part> {
+        let part = |part| match part {
+            Carried::Words(words) => Part::File(words),
+            Carried::Picture(picture) => Part::Image(tequila_ai::base64::encode(&picture.png)),
+        };
+        carried.into_iter().map(part).chain([Part::Text(sent)]).collect()
+    }
+
+    fn ask_provider(&mut self, provider: Provider, carried: Vec<Carried>, sent: String) {
         self.chat.model = provider.model.clone();
         // Until it has opened a page of the guide in this chat, or been
         // told to, its first change is held back with where to read.
@@ -448,14 +590,12 @@ impl Assistant {
         // The conversation is kept in a neutral form, so switching provider
         // mid-conversation just sends it to the other one.
         session.provider = provider;
-        let sent = match retold {
-            Some(retold) => format!("{retold}\n\n{sent}"),
-            None => sent,
-        };
-        let pictures: Vec<String> = pictures.iter().filter_map(|picture| prepare_image(&picture.png)).map(|png| tequila_ai::base64::encode(&png)).collect();
-        if let Err(error) = session.ask_with(&sent, &pictures) {
+        let mut parts: Vec<Part> = retold.into_iter().map(Part::Text).collect();
+        parts.extend(Assistant::as_parts(carried, sent));
+        if let Err(error) = session.ask_with(parts) {
             self.chat.push(Item::Problem(error));
             self.asked = None;
+            self.later.held = Some(Waits::Failed);
         }
     }
 
@@ -482,11 +622,12 @@ impl Assistant {
     fn prompt(&mut self, blocks: Vec<Block>) {
         let Some((_, agent)) = &mut self.agent else { return };
         if blocks.iter().any(|b| matches!(b, Block::Picture(_))) && !agent.takes_pictures() {
-            self.chat.push(Item::Note("This assistant does not take pictures: the ones attached were left out.".into()));
+            self.chat.push(Item::Note("This assistant can't see pictures. The ones attached were left out; what your files say in words was sent.".into()));
         }
         if let Err(error) = agent.prompt(&blocks) {
             self.chat.push(Item::Problem(format!("The message was not sent: {error}.")));
             self.asked = None;
+            self.later.held = Some(Waits::Failed);
         }
     }
 
@@ -584,6 +725,7 @@ impl Assistant {
     /// person's answer is refused.
     fn end_agent(&mut self) {
         self.agent = None;
+        self.said_more(false);
         self.refuse_held("The assistant was closed before the person answered.");
         self.waiting.clear();
     }
@@ -637,7 +779,16 @@ impl Assistant {
         }
     }
 
+    /// Stop, at the person's word: what they had lined up waits for them.
     pub fn stop(&mut self) {
+        self.halt();
+        self.later.held = Some(Waits::Stopped);
+        self.chat.push(Item::Note("Stopped.".into()));
+        self.keep_chat();
+    }
+
+    /// End the request being worked on where it is.
+    pub(crate) fn halt(&mut self) {
         if let Some(session) = &mut self.session {
             session.cancel();
         }
@@ -653,10 +804,8 @@ impl Assistant {
         self.shot = None;
         self.plugin_wait = None;
         self.live = None;
-        self.asked = None;
+        self.finished();
         self.chat.settle();
-        self.chat.push(Item::Note("Stopped.".into()));
-        self.keep_chat();
     }
 
     /// Whether a request is being worked on: waiting for the model, or
@@ -671,7 +820,7 @@ impl Assistant {
     }
 
     /// What it is doing, in a few words, and the same as a word for a script.
-    fn doing(&self) -> (String, &'static str) {
+    pub(crate) fn doing(&self) -> (String, &'static str) {
         if self.is_asking() {
             return ("Waiting for your answer".into(), "asking");
         }
@@ -709,23 +858,6 @@ impl Assistant {
             (None, true) => ("Sending".into(), "reading"),
             (_, false) => ("Carrying out its steps".into(), "tools"),
         }
-    }
-
-    /// The line under the conversation while it works: what it is doing,
-    /// how much it has written, which step.
-    pub(crate) fn status_line(&self) -> String {
-        let (doing, phase) = self.doing();
-        let mut line = doing;
-        if let Some(live) = &self.live {
-            if matches!(phase, "thinking" | "writing" | "calling") && live.tokens > 0 {
-                line.push_str(&format!(" · {} tokens", tequila_ai::ollama::thousands(live.tokens as u32)));
-            }
-        }
-        let step = self.session.as_ref().map(Session::steps).unwrap_or(0);
-        if step > 0 {
-            line.push_str(&format!(" · step {}", step + 1));
-        }
-        line
     }
 
     /// What the Assistant is doing, for a script: whether it is working and
@@ -786,9 +918,14 @@ impl Assistant {
         };
         for item in &self.chat.items {
             match item {
-                Item::You { text, pictures } => {
+                Item::You { text, pictures, files } => {
                     entries.push(entry("you", text).build());
                     entries.extend(pictures.iter().map(|_| entry("picture", "").build()));
+                    for file in files {
+                        let mut item = entry("file", &file.name);
+                        item.set("detail", file.says.clone()).set("pictures", file.pictures.len() as f64).set("words", file.text.split_whitespace().count() as f64);
+                        entries.push(item.build());
+                    }
                 }
                 Item::Said(text) => entries.push(entry("said", text).build()),
                 Item::Thought { text, .. } => entries.push(entry("thought", text).build()),
@@ -812,6 +949,39 @@ impl Assistant {
             }
         }
         out.set("transcript", Value::Array(entries));
+        if !self.later.items.is_empty() {
+            out.set("queue", Value::Array(self.later.items.iter().map(crate::assistant_later::Later::status).collect())).set("queue_goes", self.when());
+        }
+        let offered = self.offered();
+        if !offered.is_empty() {
+            let ideas = offered.iter().map(|idea| {
+                let mut row = tequila_format::json_write::Object::new();
+                row.set("title", idea.title.clone()).set("detail", idea.detail.clone()).set("ask", idea.ask.clone());
+                row.build()
+            });
+            out.set("suggestions", Value::Array(ideas.collect()));
+        }
+        let attached = &self.panel.attached;
+        if !attached.is_empty() {
+            let mut rows = Vec::new();
+            for folder in &attached.folders {
+                let mut row = entry("folder", &folder.name);
+                row.set("left_out", Value::Array(folder.left_out.iter().map(|l| Value::String(format!("{}: {}", l.name, l.why))).collect()));
+                rows.push(row.build());
+            }
+            for item in &attached.items {
+                let kind = match item.state {
+                    attachments::State::Waiting | attachments::State::Reading(_) => "reading",
+                    attachments::State::Ready(_) => "ready",
+                    attachments::State::Failed(_) => "failed",
+                    attachments::State::Offer(_) => "to open",
+                };
+                let mut row = entry(kind, &item.name);
+                row.set("detail", item.says());
+                rows.push(row.build());
+            }
+            out.set("attached", Value::Array(rows)).set("reading", attached.reading());
+        }
         out.build()
     }
 
@@ -862,16 +1032,47 @@ impl Assistant {
         self.viewport = Some((path, std::time::Instant::now()));
     }
 
+    /// The same with the person's marks on it. Whether it is on its way: one
+    /// picture of the window is taken at a time.
+    pub fn send_marked(&mut self, app: &mut TequilaApp, told: Told) -> bool {
+        if app.pending_screenshot.is_some() || self.viewport.is_some() {
+            return false;
+        }
+        self.send_viewport(app);
+        self.marked = Some(told);
+        true
+    }
+
     /// Attach the viewport's picture once the window has written it.
-    fn collect_viewport(&mut self) {
+    fn collect_viewport(&mut self, app: &mut TequilaApp) {
         let Some((path, asked)) = &self.viewport else { return };
         match std::fs::read(path).ok().filter(|bytes| bytes.ends_with(b"IEND\xaeB`\x82")) {
             Some(bytes) => {
                 let _ = std::fs::remove_file(path);
                 self.viewport = None;
-                self.attach(&bytes);
+                match (read_png(&bytes), self.marked.take()) {
+                    (Some((width, height, rgba)), Some(told)) => {
+                        self.panel.attached.add_marked(width, height, &rgba, told);
+                        app.sketch.put_away();
+                        // To say what about it.
+                        self.focus_input = true;
+                    }
+                    (Some((width, height, rgba)), None) => {
+                        self.panel.attached.add_picture("The view", width, height, &rgba);
+                    }
+                    (None, _) => {
+                        app.sketch.give_back();
+                        self.panel.attached.notice = Some("The picture of the view could not be read.".into());
+                    }
+                }
             }
-            None if asked.elapsed() > std::time::Duration::from_secs(10) => self.viewport = None,
+            None if asked.elapsed() > std::time::Duration::from_secs(10) => {
+                self.viewport = None;
+                if self.marked.take().is_some() {
+                    app.sketch.give_back();
+                    app.toasts.warn("The picture of the view could not be taken. Try again in a moment.");
+                }
+            }
             None => {}
         }
     }
@@ -899,6 +1100,8 @@ impl Assistant {
         if self.working() {
             self.stop();
         }
+        self.take_all_back();
+        self.sending = false;
         self.keep_chat();
         self.session = None;
         self.end_agent();
@@ -933,12 +1136,11 @@ impl Assistant {
                 let was = chat.backend.clone();
                 let known = agents::Kind::from_id(&was).is_some() || self.settings.providers.iter().any(|p| p.id == was);
                 if known && self.settings.active.as_deref() != Some(was.as_str()) {
-                    self.settings.active = Some(was);
-                    self.save_settings();
-                    self.setup = None;
+                    self.hand_over(Some(was));
                 }
                 self.chat = chat;
                 self.focus_input = true;
+                self.panel.to_end = true;
             }
             Err(error) => self.chat.push(Item::Problem(error)),
         }
@@ -1040,7 +1242,7 @@ impl Assistant {
     }
 
     /// One of the Assistant's requests has been carried out: what it
-    /// changed is the request's, for "Undo request" to take back.
+    /// changed is the request's, for "Undo this request" to take back.
     pub fn touched(&mut self, bus: &tequila_scene::CommandBus) {
         if self.turn_start.is_some_and(|start| bus.depth() > start) {
             self.turn_end = Some((bus.depth(), bus.changes()));
@@ -1054,6 +1256,8 @@ impl Assistant {
         let Some((kind, agent)) = &mut self.agent else { return };
         let kind = *kind;
         let events = agent.poll();
+        // Between two steps is when something more is best said.
+        let stepped = events.iter().any(|event| matches!(event, acp::Event::Tool(tool) if tool.status.is_some_and(|status| status != Status::Running)));
         for event in events {
             match event {
                 acp::Event::Ready { resumed } => {
@@ -1114,6 +1318,7 @@ impl Assistant {
                     let subscription = self.agent.as_ref().is_some_and(|(_, agent)| agent.signed_out_because == "claude_subscription_not_supported");
                     self.setup = Some(Setup::SignIn { ways, subscription });
                     self.asked = None;
+                    self.said_more(false);
                 }
                 acp::Event::Account { kind, label } => {
                     // Signed out while it was running: said at once. While
@@ -1156,6 +1361,7 @@ impl Assistant {
                         }
                     }
                 }
+                acp::Event::More(taken) => self.said_more(taken),
                 acp::Event::Plan(_) | acp::Event::Settings => {}
                 acp::Event::Title(title) => {
                     self.chat.title = title;
@@ -1174,7 +1380,7 @@ impl Assistant {
                         acp::Stop::Other(why) => self.chat.push(Item::Note(format!("It stopped: {why}."))),
                     }
                     self.finish_turn(app);
-                    self.asked = None;
+                    self.finished();
                     self.keep_chat();
                 }
                 acp::Event::Failed(error) => {
@@ -1190,8 +1396,9 @@ impl Assistant {
                         self.chat.push(Item::Problem(error));
                         self.chat.push(Item::Note("The conversation is kept: ask again to carry on.".into()));
                     }
+                    self.later.held = Some(Waits::Failed);
                     self.queued = None;
-                    self.asked = None;
+                    self.finished();
                     self.keep_chat();
                 }
                 acp::Event::Exited(said) => {
@@ -1212,6 +1419,7 @@ impl Assistant {
                             format!("{}'s program stopped as it started: {said}", kind.name())
                         }));
                     } else if was_working {
+                        self.later.held = Some(Waits::Failed);
                         let said = said.trim();
                         self.chat.push(Item::Problem(if said.is_empty() {
                             format!("{}'s program stopped.", kind.name())
@@ -1221,15 +1429,19 @@ impl Assistant {
                         self.chat.push(Item::Note("The conversation is kept: ask again to carry on.".into()));
                     }
                     self.agent = None;
+                    self.said_more(false);
                     self.rested = opened;
                     // A message that never reached it waits for Try again.
                     if opened {
                         self.queued = None;
                     }
-                    self.asked = None;
+                    self.finished();
                     self.keep_chat();
                 }
             }
+        }
+        if stepped && self.agent_working() {
+            self.say_more();
         }
     }
 
@@ -1248,6 +1460,15 @@ impl Assistant {
     /// send results. Called every frame.
     pub fn pump(&mut self, app: &mut TequilaApp, ctx: &egui::Context) {
         self.window = Some(ctx.clone());
+        let window = ctx.clone();
+        let wake = move || window.request_repaint();
+        for later in &mut self.later.items {
+            later.attached.poll(wake.clone());
+        }
+        self.panel.attached.poll(wake);
+        if self.sending && !self.panel.attached.reading() {
+            self.send(&app.around());
+        }
         self.agent_events(app);
         if matches!(self.setup, Some(Setup::Installing(_))) {
             self.installing(&app.around());
@@ -1291,6 +1512,7 @@ impl Assistant {
             Some(Err(error)) => {
                 self.live = None;
                 if error != tequila_ai::http::STOPPED {
+                    self.later.held = Some(Waits::Failed);
                     let again = error.to_lowercase().contains("ask again");
                     self.chat.push(Item::Problem(error));
                     if !again {
@@ -1305,7 +1527,7 @@ impl Assistant {
         }
 
         self.collect_screenshot();
-        self.collect_viewport();
+        self.collect_viewport(app);
         if self.viewport.is_some() {
             ctx.request_repaint();
         }
@@ -1321,9 +1543,11 @@ impl Assistant {
         let answered = self.calls.is_empty() && self.shot.is_none() && self.plugin_wait.is_none() && self.call_waiting.is_none() && !self.results.is_empty();
         if answered {
             let results = std::mem::take(&mut self.results);
+            let said = self.meanwhile();
             if let Some(session) = &mut self.session {
-                if let Err(error) = session.answer(results) {
+                if let Err(error) = session.answer_with(results, said) {
                     self.chat.push(Item::Problem(error));
+                    self.later.held = Some(Waits::Failed);
                 }
             }
         }
@@ -1337,9 +1561,10 @@ impl Assistant {
                 self.keep_chat();
             }
         } else {
-            self.asked = None;
+            self.finished();
             self.live = None;
             self.keep_chat();
+            self.next_in_line(&app.around());
         }
     }
 
@@ -1684,6 +1909,38 @@ impl Assistant {
         }
     }
 
+    /// Keep a provider as the form has it: in place of the one it was opened
+    /// on, or new. It answers only where nobody has been chosen to, agent or
+    /// provider; otherwise it waits in the list for the person to choose it.
+    fn keep_provider(&mut self, original: Option<String>, provider: Provider) {
+        let kept = Backend::Provider(provider.clone());
+        match original.and_then(|o| self.settings.providers.iter().position(|p| p.id == o)) {
+            Some(index) => self.settings.providers[index] = provider,
+            None => self.settings.providers.push(provider),
+        }
+        if self.backend().is_none() {
+            self.choose(&kept);
+        } else {
+            self.save_settings();
+        }
+    }
+
+    /// Take a provider out of the list. Where it was the one answering,
+    /// what it was doing is stopped - its key is gone - and the next in the
+    /// list answers.
+    fn remove_provider(&mut self, id: &str) {
+        self.settings.providers.retain(|p| p.id != id);
+        if self.settings.active.as_deref() != Some(id) {
+            self.save_settings();
+            return;
+        }
+        if self.working() {
+            self.stop();
+        }
+        let next = self.settings.providers.first().map(|p| p.id.clone());
+        self.hand_over(next);
+    }
+
     /// Open or close the Connect an AI window.
     pub fn set_providers_open(&mut self, open: bool) {
         self.providers_open = open;
@@ -1753,11 +2010,7 @@ impl Assistant {
                     });
                 }
                 if let Some(id) = remove {
-                    self.settings.providers.retain(|p| p.id != id);
-                    if self.settings.active.as_deref() == Some(id.as_str()) {
-                        self.settings.active = self.settings.providers.first().map(|p| p.id.clone());
-                    }
-                    self.save_settings();
+                    self.remove_provider(&id);
                 }
                 if let Some(provider) = edit {
                     self.draft = Some(Draft::of(Some(provider.id.clone()), provider));
@@ -2107,14 +2360,8 @@ impl Assistant {
                 Ok(provider) => match provider.problem() {
                     Some(problem) => draft.status = Some(Err(format!("Not saved: {problem}"))),
                     None => {
-                        let id = provider.id.clone();
-                        match draft.original.clone().and_then(|o| self.settings.providers.iter().position(|p| p.id == o)) {
-                            Some(index) => self.settings.providers[index] = provider,
-                            None => self.settings.providers.push(provider),
-                        }
-                        if self.settings.active().is_none() {
-                            self.settings.active = Some(id);
-                        }
+                        let original = draft.original.clone();
+                        self.keep_provider(original, provider);
                         done = true;
                     }
                 },
@@ -2123,9 +2370,6 @@ impl Assistant {
         }
         if done {
             self.draft = None;
-            if save {
-                self.save_settings();
-            }
         }
     }
 }
@@ -2316,17 +2560,26 @@ fn step_label(call: &Call) -> String {
     }
 }
 
-/// A PNG shrunk for sending to a model, as a PNG again.
-pub(crate) fn prepare_image(png_bytes: &[u8]) -> Option<Vec<u8>> {
+/// A PNG of any kind, as 8-bit RGBA.
+pub(crate) fn read_png(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
     let mut buffer = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buffer).ok()?;
-    if info.color_type != png::ColorType::Rgba {
-        return None;
-    }
-    let (width, height, rgba) = crate::render_window::shrink(info.width as usize, info.height as usize, &buffer[..info.buffer_size()], SENT_SIZE);
+    buffer.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buffer,
+        png::ColorType::GrayscaleAlpha => buffer.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        _ => return None,
+    };
+    Some((info.width as usize, info.height as usize, rgba))
+}
+
+/// A PNG shrunk for sending to a model, as a PNG again.
+pub(crate) fn prepare_image(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    let (width, height, rgba) = read_png(png_bytes)?;
+    let (width, height, rgba) = crate::render_window::shrink(width, height, &rgba, SENT_SIZE);
     let mut encoded = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut encoded, width as u32, height as u32);
@@ -2886,12 +3139,6 @@ mod tests {
         assert!(shrunk.starts_with(b"\x89PNG"));
         let size = png::Decoder::new(std::io::Cursor::new(&shrunk)).read_info().unwrap().info().size();
         assert!(size.0 as usize <= SENT_SIZE && size.1 as usize <= SENT_SIZE, "{size:?}");
-        // Attached to a message, it is what the message box holds.
-        let mut assistant = Assistant::default();
-        assistant.attach(&png_bytes);
-        assert_eq!(assistant.panel.attached.len(), 1);
-        assistant.attach(b"not a picture");
-        assert_eq!(assistant.panel.attached.len(), 1, "what cannot be read is not attached");
     }
 
     /// The panel while a reply streams in, drawn for real: its reasoning
@@ -2912,7 +3159,7 @@ mod tests {
         assistant.open = true;
         let provider = Provider { model: "test".into(), base_url: url, ..Provider::preset("ollama").unwrap() };
         assistant.settings = Settings { providers: vec![provider.clone()], active: Some(provider.id.clone()), ..Settings::default() };
-        assistant.ask("Make the strap velvet".into(), "", Vec::new(), &Around::default());
+        assistant.ask("Make the strap velvet".into(), "", Attachments::default(), &Around::default());
         assistant.chat.push(Item::Thought { text: "Earlier.".into(), seconds: 3.0 });
         assistant.live = Some(Progress {
             phase: Phase::Thinking,
@@ -2923,11 +3170,11 @@ mod tests {
             thinking_from: Some(std::time::Instant::now()),
             thought_for: std::time::Duration::from_secs(12),
         });
-        assert_eq!(assistant.status_line(), "Thinking · 1,312 tokens");
+        assert_eq!(assistant.doing().0, "Thinking");
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                assistant.show(ui, false, &Around::default(), &Vec::new);
+                assistant.show(ui, false, &Around::default(), &Vec::new, &Default::default);
             });
         });
         let status = assistant.status();
@@ -2935,8 +3182,27 @@ mod tests {
         assert_eq!(status.get("tokens").and_then(|v| v.as_f64()), Some(1312.0));
         let kinds: Vec<&str> = status.get("transcript").unwrap().as_array().iter().filter_map(|e| e.get("kind").and_then(|k| k.as_str())).collect();
         assert_eq!(kinds, ["you", "thought"]);
+        // Lined up behind it: what goes next, one with no words, and more
+        // than show at once; then held by Stop.
+        for words in ["Then make the logo gold", "", "Three\nlines\nof words", "Four", "Five", "Six"] {
+            assistant.input = words.into();
+            assistant.panel.attached.add_picture("reference.png", 1, 1, &[0; 4]);
+            assistant.line_up();
+        }
+        let ctx = egui::Context::default();
+        let shown = |assistant: &mut Assistant| {
+            drawn(&ctx, Vec::new(), |ui| {
+                assistant.show(ui, true, &Around::default(), &Vec::new, &Default::default);
+            })
+        };
+        shown(&mut assistant);
+        let words = shown(&mut assistant);
+        let said = |words: &[(String, egui::Pos2)], what: &str| words.iter().any(|(word, _)| word.contains(what));
+        assert!(said(&words, "Then make the logo gold") && said(&words, "at its next step") && said(&words, "1 file") && said(&words, "Add something else"), "{words:?}");
         assistant.stop();
         assert!(!assistant.is_working(), "Stop frees the panel at once");
+        shown(&mut assistant);
+        assert!(said(&shown(&mut assistant), "since you stopped"));
     }
 
     #[test]
@@ -3051,7 +3317,7 @@ mod tests {
         assistant.agent_folder = folder.clone();
         assert_eq!(assistant.backend(), Some(Backend::Agent(agents::Kind::Claude)));
 
-        assistant.ask("Find the grille".into(), "(In this scene: @Grille is the part with id 12.)", Vec::new(), &app.around());
+        assistant.ask("Find the grille".into(), "(In this scene: @Grille is the part with id 12.)", Attachments::default(), &app.around());
         assert!(assistant.is_working(), "asked, and waiting for the agent to be ready");
         pump_until(&mut assistant, &mut app, |a| a.is_asking());
         // Its own tool went ahead and the command was refused, both without
@@ -3111,7 +3377,7 @@ mod tests {
         assistant.agent = Some((agents::Kind::Claude, opens(&["none"])));
         pump_until(&mut assistant, &mut app, |a| a.setup.is_some());
         assert!(matches!(&assistant.setup, Some(Setup::SignIn { ways, .. }) if ways.len() == 1));
-        assistant.ask("Hello".into(), "", Vec::new(), &app.around());
+        assistant.ask("Hello".into(), "", Attachments::default(), &app.around());
         assert!(assistant.queued.is_some() && !assistant.is_working(), "kept for after signing in, not sent to fail");
 
         let mut assistant = Assistant::default();
@@ -3185,6 +3451,376 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// An agent that asks once, in the middle of a step, before it answers
+    /// its first message; and what it was sent, the way it came first.
+    /// `outcome` is what it says of a message added to a request, where it
+    /// takes any.
+    fn asking_once(outcome: Option<&'static str>) -> (Agent, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = sent.clone();
+        let mut prompt = String::new();
+        let mut first = true;
+        let agent = stand_in(move |message, write| {
+            let update = |body: &str| format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{body}}}}}"#);
+            let done = |id: &str| format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#);
+            let words = || message.get("params").and_then(|p| p.get("prompt")).map(|p| p.as_array().iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("|")).unwrap_or_default();
+            match message.get("method").and_then(|m| m.as_str()) {
+                Some("initialize") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1,"_meta":{{"steering":{{"supported":{}}}}}}}}}"#, id_of(message), outcome.is_some())),
+                Some("session/new") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"sessionId":"s"}}}}"#, id_of(message))),
+                Some("session/prompt") => {
+                    heard.lock().unwrap().push(("asked".into(), words()));
+                    prompt = id_of(message);
+                    if std::mem::take(&mut first) {
+                        write(r#"{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"t1","title":"Write a.txt","name":"Write","kind":"edit","locations":[{"path":"a.txt"}]},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}"#);
+                    } else {
+                        write(&update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}"#));
+                        write(&done(&prompt));
+                    }
+                }
+                Some("_session/steering") => {
+                    heard.lock().unwrap().push(("added".into(), words()));
+                    if outcome == Some("promptRequired") {
+                        write(&done(&prompt));
+                    }
+                    write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"outcome":"{}"}}}}"#, id_of(message), outcome.unwrap_or_default()));
+                    if outcome != Some("promptRequired") {
+                        write(&update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Both done."}}"#));
+                        write(&done(&prompt));
+                    }
+                }
+                Some("session/cancel") => write(&format!(r#"{{"jsonrpc":"2.0","id":{prompt},"result":{{"stopReason":"cancelled"}}}}"#)),
+                None => {
+                    write(&update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}"#));
+                    if outcome.is_none() {
+                        write(&done(&prompt));
+                    }
+                }
+                _ => {}
+            }
+        });
+        (agent, sent)
+    }
+
+    /// An Assistant with that agent, asked something and waiting for the
+    /// person's answer in the middle of it, with `more` written meanwhile.
+    fn busy_with(app: &mut TequilaApp, agent: Agent, more: &[&str]) -> Assistant {
+        let mut assistant = Assistant::default();
+        assistant.settings.active = Some(agents::Kind::Claude.id().into());
+        assistant.agent = Some((agents::Kind::Claude, agent));
+        assistant.agent_folder = std::env::temp_dir();
+        assistant.input = "Make it tan".into();
+        assistant.send(&app.around());
+        pump_until(&mut assistant, app, |a| a.is_asking());
+        for words in more {
+            assistant.input = words.to_string();
+            assistant.send(&app.around());
+            assert!(assistant.input.is_empty() && assistant.is_working());
+        }
+        assistant
+    }
+
+    fn lined_up(assistant: &Assistant) -> Vec<String> {
+        assistant.later.items.iter().map(|later| later.text.clone()).collect()
+    }
+
+    fn allow(assistant: &mut Assistant, app: &mut TequilaApp) {
+        let question = *assistant.waiting.keys().next().unwrap();
+        assistant.answer(app, question, true);
+    }
+
+    /// What is written while an agent works waits for the step it is in,
+    /// then reaches the same request, and the chat shows it from there.
+    #[test]
+    fn what_is_written_meanwhile_reaches_an_agent_between_two_steps() {
+        let mut app = TequilaApp::for_tests();
+        let (agent, sent) = asking_once(Some("injected"));
+        let mut assistant = busy_with(&mut app, agent, &["Actually, make it matte", "And the logo gold"]);
+        for _ in 0..5 {
+            assistant.pump(&mut app, &egui::Context::default());
+        }
+        assert_eq!(lined_up(&assistant), ["Actually, make it matte", "And the logo gold"], "not in the middle of a step");
+        assert_eq!(assistant.when(), "Reaches Claude at its next step");
+        allow(&mut assistant, &mut app);
+        pump_until(&mut assistant, &mut app, |a| !a.is_working());
+        assert_eq!(kinds(&assistant), ["you", "step", "asked", "you", "you", "said"]);
+        assert!(assistant.later.items.is_empty() && assistant.later.joined == 2);
+        assert_eq!(assistant.chat.took.len(), 3, "each message has its time");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent[0], ("asked".into(), "Make it tan".into()));
+        assert_eq!((sent.len(), sent[1].0.as_str()), (2, "added"));
+        assert!(sent[1].1.starts_with("(Said while you were working.") && sent[1].1.contains("matte") && sent[1].1.contains("gold"), "{}", sent[1].1);
+    }
+
+    /// An agent that takes nothing in gets each as a request of its own, in
+    /// the order the person put them.
+    #[test]
+    fn with_any_other_agent_they_go_one_after_another() {
+        let mut app = TequilaApp::for_tests();
+        let (agent, sent) = asking_once(None);
+        let mut assistant = busy_with(&mut app, agent, &["One", "Two", "Three"]);
+        assert_eq!(assistant.when(), "Goes when Claude is done");
+        let ids: Vec<u64> = assistant.later.items.iter().map(|later| later.id).collect();
+        assert!(assistant.later.move_to(ids[2], 0) && assistant.later.remove(ids[1]).is_some());
+        assert_eq!(lined_up(&assistant), ["Three", "One"]);
+        allow(&mut assistant, &mut app);
+        pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+        assert_eq!(kinds(&assistant), ["you", "step", "asked", "you", "said", "you", "said"]);
+        assert_eq!(sent.lock().unwrap().iter().map(|(_, words)| words.as_str()).collect::<Vec<_>>(), ["Make it tan", "Three", "One"]);
+        assert_eq!(assistant.later.joined, 0);
+    }
+
+    /// One that came too late to be added is not lost: it is asked next.
+    #[test]
+    fn a_message_the_request_ended_before_is_asked_next() {
+        let mut app = TequilaApp::for_tests();
+        let (agent, sent) = asking_once(Some("promptRequired"));
+        let mut assistant = busy_with(&mut app, agent, &["Now matte"]);
+        allow(&mut assistant, &mut app);
+        pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+        assert_eq!(kinds(&assistant), ["you", "step", "asked", "you", "said"]);
+        assert_eq!(sent.lock().unwrap().last().unwrap(), &("asked".into(), "Now matte".into()));
+    }
+
+    /// Stop holds what is lined up until the person sends one of them, or
+    /// something else; "Send now" stops the request and goes at once.
+    #[test]
+    fn stop_holds_what_is_lined_up_and_send_now_does_not_wait() {
+        let mut app = TequilaApp::for_tests();
+        let (agent, sent) = asking_once(Some("injected"));
+        let mut assistant = busy_with(&mut app, agent, &["One", "Two"]);
+        assistant.stop();
+        pump_until(&mut assistant, &mut app, |a| !a.is_working());
+        for _ in 0..5 {
+            assistant.pump(&mut app, &egui::Context::default());
+        }
+        assert_eq!((lined_up(&assistant), sent.lock().unwrap().len()), (vec!["One".to_string(), "Two".into()], 1));
+        assert_eq!(assistant.when(), "Waiting for you, since you stopped");
+        let last = assistant.later.items[1].id;
+        assert!(assistant.send_now(last) && !assistant.send_now(99));
+        pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+        assert_eq!(sent.lock().unwrap().iter().map(|(_, words)| words.as_str()).collect::<Vec<_>>(), ["Make it tan", "Two", "One"]);
+
+        // Written after Stop, before the agent has come to a halt: next.
+        let (agent, sent) = asking_once(Some("injected"));
+        let mut assistant = busy_with(&mut app, agent, &["One"]);
+        assistant.stop();
+        assert!(assistant.is_working());
+        assistant.input = "Something else".into();
+        assistant.send(&app.around());
+        pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+        assert_eq!(sent.lock().unwrap().iter().map(|(_, words)| words.as_str()).collect::<Vec<_>>(), ["Make it tan", "Something else", "One"]);
+
+        let (agent, sent) = asking_once(Some("injected"));
+        let mut assistant = busy_with(&mut app, agent, &["At once"]);
+        let id = assistant.later.items[0].id;
+        assert!(assistant.send_now(id) && !assistant.is_asking());
+        pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+        assert_eq!(sent.lock().unwrap().last().unwrap(), &("asked".into(), "At once".into()));
+        assert!(!kinds(&assistant).contains(&"note".to_string()), "nobody pressed Stop");
+    }
+
+    /// Leaving the chat puts what was lined up back in the message box,
+    /// with its files, in order and before what was being written.
+    #[test]
+    fn nothing_lined_up_is_lost_with_the_chat() {
+        let mut app = TequilaApp::for_tests();
+        let (agent, _) = asking_once(Some("injected"));
+        let mut assistant = busy_with(&mut app, agent, &["One"]);
+        assistant.panel.attached.add_picture("a", 1, 1, &[0; 4]);
+        assistant.input = "Two".into();
+        assistant.send(&app.around());
+        assistant.panel.attached.add_picture("b", 1, 1, &[0; 4]);
+        assistant.input = "Three".into();
+        assistant.new_chat();
+        assert_eq!(assistant.input, "One\nTwo\nThree");
+        let names: Vec<&str> = assistant.panel.attached.items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_ne!(assistant.panel.attached.items[0].id, assistant.panel.attached.items[1].id);
+        assert!(assistant.later.items.is_empty() && assistant.later.held.is_none());
+    }
+
+    /// Tequila's own loop hands them over with a step's results; one written
+    /// to somebody else waits for the person, files and all.
+    #[test]
+    fn what_is_written_meanwhile_goes_with_a_steps_results() {
+        let mut assistant = with_provider(nowhere(Kind::Anthropic, true));
+        assistant.input = "Actually, matte".into();
+        assistant.panel.attached.add_picture("reference", 1, 1, &[0; 4]);
+        assistant.line_up();
+        let parts = assistant.meanwhile();
+        assert!(matches!(&parts[..], [Part::File(_), Part::Image(_), .., Part::Text(words)] if words.starts_with("(Said while") && words.ends_with("Actually, matte")), "{parts:?}");
+        assert!(matches!(assistant.chat.items.last(), Some(Item::You { text, files, .. }) if text == "Actually, matte" && files.len() == 1));
+
+        assistant.input = "Then gold".into();
+        assistant.line_up();
+        assistant.settings.providers.push(Provider { id: "two".into(), name: "Two".into(), ..nowhere(Kind::OpenAi, true) });
+        assistant.settings.active = Some("two".into());
+        assert!(assistant.meanwhile().is_empty());
+        assistant.next_in_line(&Around::default());
+        assert_eq!((lined_up(&assistant).len(), assistant.when()), (1, "Written to someone else. Send it to give it to Two".to_string()));
+        let id = assistant.later.items[0].id;
+        assert!(assistant.send_now(id));
+        assistant.next_in_line(&Around::default());
+        assert!(assistant.later.items.is_empty() && assistant.chat.items.iter().any(|item| matches!(item, Item::You { text, .. } if text == "Then gold")), "{:?}", kinds(&assistant));
+    }
+
+    /// What an agent signed in with a subscription, with a conversation
+    /// open, says of itself: who pays, and how hard it can think.
+    fn subscribed() -> Agent {
+        stand_in(|message, write| match message.get("method").and_then(|m| m.as_str()) {
+            Some("initialize") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1}}}}"#, id_of(message))),
+            Some("session/new") => {
+                write(r#"{"jsonrpc":"2.0","method":"_auth/status_update","params":{"authStatus":{"kind":"account","label":"Claude Max"}}}"#);
+                write(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":{{"sessionId":"s","configOptions":[{{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"medium","options":[{{"value":"low","name":"Low"}},{{"value":"medium","name":"Medium effort"}}]}}]}}}}"#,
+                    id_of(message)
+                ));
+            }
+            _ => {}
+        })
+    }
+
+    /// An Assistant that Claude answers in, on a subscription.
+    fn with_claude(app: &mut TequilaApp) -> Assistant {
+        let mut assistant = Assistant::default();
+        assistant.settings.active = Some(agents::Kind::Claude.id().into());
+        assistant.agent = Some((agents::Kind::Claude, subscribed()));
+        pump_until(&mut assistant, app, |a| a.chat.session.is_some() && a.account.is_some());
+        assistant
+    }
+
+    /// A service of the person's own, that needs no key.
+    fn service(id: &str) -> Provider {
+        Provider { id: id.into(), name: id.into(), base_url: "http://localhost:1/v1".into(), model: format!("{id}-model"), key: Key::None, ..Provider::preset("custom").unwrap() }
+    }
+
+    /// The words drawn in a frame of `draw`, and where each stands.
+    fn drawn(ctx: &egui::Context, events: Vec<egui::Event>, mut draw: impl FnMut(&mut egui::Ui)) -> Vec<(String, egui::Pos2)> {
+        fn read(shape: &egui::Shape, words: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => words.push((text.galley.text().to_string(), text.pos + text.galley.size() / 2.0)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| read(shape, words)),
+                _ => {}
+            }
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
+        let out = ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..egui::RawInput::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| draw(ui));
+        });
+        let mut words = Vec::new();
+        out.shapes.iter().for_each(|clipped| read(&clipped.shape, &mut words));
+        words
+    }
+
+    /// Fill the connection form with `provider` and click its Save.
+    fn save_in_the_form(assistant: &mut Assistant, provider: Provider) {
+        let ctx = egui::Context::default();
+        assistant.draft = Some(Draft::of(None, provider));
+        drawn(&ctx, Vec::new(), |ui| assistant.edit_draft(ui));
+        let words = drawn(&ctx, Vec::new(), |ui| assistant.edit_draft(ui));
+        let at = words.iter().find(|(word, _)| word == "Save").expect("the form has a Save button").1;
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            drawn(&ctx, events, |ui| assistant.edit_draft(ui));
+        }
+        assert!(assistant.draft.is_none(), "saved: {:?}", assistant.draft.as_ref().and_then(|d| d.status.clone()));
+    }
+
+    /// Whether the panel says what pays for the one answering, and offers
+    /// how hard it thinks.
+    fn labels(assistant: &mut Assistant) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            words = drawn(&ctx, Vec::new(), |ui| {
+                assistant.show(ui, false, &Around::default(), &Vec::new, &Default::default);
+            });
+        }
+        let said = |what: &str| words.iter().any(|(word, _)| word.contains(what));
+        (said("Paid for by a subscription (Claude Max)."), said("Medium effort"))
+    }
+
+    /// A connection saved while an agent answers waits in the list: the
+    /// person chose the agent, and it stays, running, with its labels.
+    #[test]
+    fn a_connection_saved_while_an_agent_answers_waits_in_the_list() {
+        let mut app = TequilaApp::for_tests();
+        let mut assistant = with_claude(&mut app);
+        assert_eq!(labels(&mut assistant), (true, true));
+
+        save_in_the_form(&mut assistant, service("mine"));
+        assert_eq!(assistant.settings.providers.len(), 1);
+        assert_eq!(assistant.backend(), Some(Backend::Agent(agents::Kind::Claude)));
+        assert!(assistant.agent.is_some(), "Claude's program was not let go");
+        assert_eq!(labels(&mut assistant), (true, true));
+    }
+
+    /// The first connection saved where nobody has been chosen answers, the
+    /// next waits; and one chosen that is no longer there is nobody.
+    #[test]
+    fn a_connection_saved_where_nobody_answers_is_chosen() {
+        let mut assistant = Assistant::default();
+        save_in_the_form(&mut assistant, service("first"));
+        assert_eq!(assistant.backend(), Some(Backend::Provider(service("first"))));
+        save_in_the_form(&mut assistant, service("second"));
+        assert_eq!(assistant.settings.providers.len(), 2);
+        assert_eq!(assistant.backend(), Some(Backend::Provider(service("first"))), "the person's choice stays");
+
+        let mut assistant = Assistant::default();
+        assistant.settings.active = Some("gone".into());
+        save_in_the_form(&mut assistant, service("mine"));
+        assert_eq!(assistant.backend(), Some(Backend::Provider(service("mine"))));
+    }
+
+    /// Choosing a provider lets the agent go, and the panel says neither
+    /// what paid for it nor how hard it thought - not even with the agent
+    /// still there.
+    #[test]
+    fn a_provider_answering_has_none_of_the_agents_labels() {
+        let mut app = TequilaApp::for_tests();
+        let mut assistant = with_claude(&mut app);
+        assistant.settings.providers.push(service("mine"));
+        assistant.settings.active = Some("mine".into());
+        assert!(assistant.agent.is_some() && assistant.account.is_some());
+        assert_eq!(labels(&mut assistant), (false, false));
+
+        assistant.settings.active = Some(agents::Kind::Claude.id().into());
+        assert_eq!(labels(&mut assistant), (true, true));
+        assistant.choose(&Backend::Provider(service("mine")));
+        assert!(assistant.agent.is_none() && assistant.account.is_none());
+        assert_eq!(labels(&mut assistant), (false, false));
+        assert!(assistant.status().get("account").is_none(), "nor is a script told of it");
+    }
+
+    /// Removing the provider that answers stops what it was doing and hands
+    /// over to the next in the list; removing another changes nobody.
+    #[test]
+    fn removing_the_provider_that_answers_hands_over_to_the_next() {
+        let mut assistant = Assistant::default();
+        assistant.settings.providers = vec![service("first"), service("second"), service("third")];
+        assistant.settings.active = Some("second".into());
+        assistant.remove_provider("third");
+        assert_eq!(assistant.backend(), Some(Backend::Provider(service("second"))));
+
+        assistant.session = Some(Session::new(service("second")));
+        assistant.call_waiting = Some((1, Call { id: "c".into(), name: "tequila_scene".into(), arguments: Err("not read".into()) }));
+        assert!(assistant.is_working());
+        assistant.remove_provider("second");
+        assert_eq!(assistant.backend(), Some(Backend::Provider(service("first"))));
+        assert!(!assistant.is_working() && assistant.session.is_none());
+
+        assistant.remove_provider("first");
+        assert_eq!((assistant.backend(), assistant.settings.active.as_deref()), (None, None));
+
+        // And an agent answering is not touched by any of it.
+        let mut app = TequilaApp::for_tests();
+        let mut assistant = with_claude(&mut app);
+        assistant.settings.providers.push(service("mine"));
+        assistant.remove_provider("mine");
+        assert!(assistant.settings.providers.is_empty() && assistant.agent.is_some());
+        assert_eq!(labels(&mut assistant), (true, true));
+    }
+
     /// Claude told not to use a subscription names the account it found and
     /// refuses to open a conversation: the card says a subscription is
     /// signed in and stays, however often the account is named again.
@@ -3231,7 +3867,7 @@ mod tests {
         let mut assistant = Assistant::default();
         assistant.settings.active = Some(agents::Kind::Claude.id().into());
         assistant.agent = Some((agents::Kind::Claude, agent));
-        assistant.ask("Hello".into(), "", Vec::new(), &app.around());
+        assistant.ask("Hello".into(), "", Attachments::default(), &app.around());
         pump_until(&mut assistant, &mut app, |a| a.setup.is_some());
         assert!(matches!(&assistant.setup, Some(Setup::Failed(text)) if text.contains("stopped as it started")));
         assert!(assistant.agent.is_none() && !assistant.is_working());
@@ -3239,7 +3875,7 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                assistant.show(ui, false, &Around::default(), &Vec::new);
+                assistant.show(ui, false, &Around::default(), &Vec::new, &Default::default);
             });
         });
         assert!(assistant.agent.is_none() && matches!(assistant.setup, Some(Setup::Failed(_))));
@@ -3446,13 +4082,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let mut assistant = Assistant::default();
         assistant.load(home.join("assistant.json"));
-        assistant.chat.push(Item::You { text: "Make the strap velvet".into(), pictures: Vec::new() });
+        assistant.chat.push(Item::You { text: "Make the strap velvet".into(), pictures: Vec::new(), files: Vec::new() });
         assistant.chat.push(Item::Said("Done.".into()));
         assistant.chat.backend = agents::Kind::Claude.id().into();
         let first = assistant.chat.id.clone();
         assistant.new_chat();
         assert!(assistant.chat.is_empty() && assistant.chat.id != first);
-        assistant.chat.push(Item::You { text: "Light it like a studio".into(), pictures: Vec::new() });
+        assistant.chat.push(Item::You { text: "Light it like a studio".into(), pictures: Vec::new(), files: Vec::new() });
         assistant.new_chat();
 
         let store = assistant.store.clone().unwrap();
@@ -3465,7 +4101,7 @@ mod tests {
         // It goes on with whoever answered it.
         assert_eq!(assistant.backend(), Some(Backend::Agent(agents::Kind::Claude)));
         // And whoever picks it up later is told how it went.
-        assistant.chat.push(Item::You { text: "Now the lenses".into(), pictures: Vec::new() });
+        assistant.chat.push(Item::You { text: "Now the lenses".into(), pictures: Vec::new(), files: Vec::new() });
         let retold = assistant.retold().unwrap();
         assert!(retold.contains("Person: Make the strap velvet") && retold.contains("Assistant: Done.") && !retold.contains("Now the lenses"), "{retold}");
 
@@ -3481,7 +4117,7 @@ mod tests {
     fn the_panel_draws_every_kind_of_thing() {
         let mut assistant = Assistant::default();
         assistant.open = true;
-        assistant.chat.push(Item::You { text: "Make @Grille brushed aluminium".into(), pictures: Vec::new() });
+        assistant.chat.push(Item::You { text: "Make @Grille brushed aluminium".into(), pictures: Vec::new(), files: Vec::new() });
         assistant.chat.push(Item::Thought { text: "The grille is part 12.".into(), seconds: 6.0 });
         assistant.chat.push(Item::Said("The **grille** is `part 12`.\n\n- one\n- two\n\n```\ncode\n```\n# Done".into()));
         assistant.chat.step(StepNews { id: "a".into(), title: Some("nodes \"grille\"".into()), status: Some(Status::Done), ..StepNews::default() });
@@ -3493,20 +4129,196 @@ mod tests {
         assistant.chat.push(Item::Note("Ask again.".into()));
         assistant.setup = Some(Setup::SignIn { ways: vec![acp::SignIn { id: "console".into(), name: "Anthropic Console".into(), description: String::new(), terminal: Some((Vec::new(), Vec::new())) }], subscription: true });
         assistant.settings.active = Some(agents::Kind::Claude.id().into());
+        // Files in each state, a folder, and a message that carried some.
+        let folder = std::env::temp_dir().join(format!("tequila-panel-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("Job")).unwrap();
+        for (name, words) in [("Job/spec.txt", "satin"), ("Job/film.mp4", "film"), ("broken.pdf", "%PDF-"), ("cube.obj", "v 0 0 0"), ("notes.md", "# Notes")] {
+            std::fs::write(folder.join(name), words).unwrap();
+        }
+        let (files, _) = attached("Sent.txt", "sent");
+        let reader = Reader { id: "claude".into(), name: "Claude".into(), local: false, blind: false };
+        assistant.chat.push(Item::You { text: String::new(), pictures: Vec::new(), files: attachments::compose(&files, &reader).files });
+        assistant.panel.attached = files;
+        assistant.attach(["Job", "broken.pdf", "cube.obj"].map(|name| folder.join(name)));
+        while assistant.panel.attached.reading() {
+            assistant.panel.attached.poll(|| {});
+        }
+        assistant.panel.attached.folders[0].open = true;
+        assistant.attach([folder.join("notes.md")]);
         let ctx = egui::Context::default();
         let things = || vec![crate::assistant_panel::Thing { label: "Grille".into(), kind: "part".into(), context: "@Grille is the part with id 12".into() }];
-        for history in [false, true] {
+        let scene = || crate::assistant_ideas::Facts { name: Some("Headphones".into()), parts: 8, ..Default::default() };
+        let mut draw = |assistant: &mut Assistant| {
             assistant.input = "Now @gr".into();
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    assistant.show(ui, true, &Around::default(), &things);
+                    assistant.show(ui, true, &Around::default(), &things, &scene);
                 });
             });
-            assistant.panel.toggle_history();
-            let _ = history;
-        }
+        };
+        let items = assistant.chat.items.len();
+        draw(&mut assistant);
+        // Working, with a reply on its way.
+        assistant.asked = Some(std::time::Instant::now());
+        assistant.live = Some(Progress { phase: Phase::Writing, since: std::time::Instant::now(), reasoning: "Part 12.".into(), text: "The grille is".into(), tokens: 6, thinking_from: None, thought_for: std::time::Duration::ZERO });
+        draw(&mut assistant);
+        assert_eq!(assistant.chat.items.len(), items, "drawing the chat leaves it as it is");
+        assistant.asked = None;
+        assistant.panel.toggle_history();
+        draw(&mut assistant);
+        assistant.panel.toggle_history();
+        // And an empty chat, with someone to answer and with nobody.
+        assistant.chat = Chat::default();
+        assistant.setup = None;
+        draw(&mut assistant);
+        assistant.settings.active = Some("nobody".into());
+        draw(&mut assistant);
         // Nothing is beside a test's application for an agent to reach the
         // scene through, and the panel says so rather than starting one.
         assert!(assistant.agent.is_none());
+    }
+
+    /// A file of this test's own, and an assistant that has read it.
+    fn attached(name: &str, text: &str) -> (Attachments, PathBuf) {
+        let folder = std::env::temp_dir().join(format!("tequila-assistant-files-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(name);
+        std::fs::write(&path, text).unwrap();
+        let mut attached = Attachments::default();
+        attached.add(&path);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while attached.reading() && std::time::Instant::now() < until {
+            attached.poll(|| {});
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        attached.add_picture("Photo", 2, 2, &[200; 16]);
+        (attached, path)
+    }
+
+    /// A service that is not there: what would have been sent to it is what
+    /// is looked at.
+    fn nowhere(kind: Kind, vision: bool) -> Provider {
+        Provider { id: "one".into(), name: "One".into(), kind, base_url: "https://service.invalid".into(), model: "m".into(), key: Key::None, vision, ..Provider::presets()[0].clone() }
+    }
+
+    fn with_provider(provider: Provider) -> Assistant {
+        let mut assistant = Assistant::default();
+        assistant.settings.active = Some(provider.id.clone());
+        assistant.settings.providers = vec![provider];
+        assistant
+    }
+
+    /// Through a key of either kind: the file's words, then its pictures,
+    /// then the person's words last - in the very request that is sent. A
+    /// model that cannot see gets the words, and is told of the rest.
+    #[test]
+    fn attached_files_reach_a_service_of_either_kind() {
+        for kind in Kind::ALL {
+            for vision in [true, false] {
+                let provider = nowhere(kind, vision);
+                let mut assistant = with_provider(provider.clone());
+                assert_eq!(assistant.sees(), if vision { None } else { Some(false) });
+                let (files, _) = attached("Finish.txt", "Body: satin black");
+                assistant.ask("Match this".into(), "", files, &Around::default());
+                let body = tequila_ai::wire::request_body(&provider, "s", &[], assistant.session.as_ref().unwrap().messages());
+                let at = |words: &str| body.find(words).unwrap_or_else(|| panic!("{words:?} is not in {body}"));
+                assert!(at("Finish.txt") < at("Body: satin black") && at("Body: satin black") < at("Photo, as a picture:") && at("Photo, as a picture:") < at("Match this"), "{body}");
+                assert_eq!(body.contains("image/png"), vision, "{kind:?}");
+                assert_eq!(body.contains("you cannot see pictures"), !vision);
+                assert!(matches!(&assistant.chat.items[0], Item::You { text, files, .. } if text == "Match this" && files.len() == 2 && files[0].to == "one"));
+                assistant.stop();
+            }
+        }
+    }
+
+    /// An agent on a subscription is given the same, whether or not it
+    /// takes pictures; where it does not, the person is told.
+    #[test]
+    fn attached_files_reach_an_agent() {
+        for takes in [true, false] {
+            let mut app = TequilaApp::for_tests();
+            let (tell, told) = std::sync::mpsc::channel();
+            let agent = stand_in(move |message, write| match message.get("method").and_then(|m| m.as_str()) {
+                Some("initialize") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1,"agentCapabilities":{{"promptCapabilities":{{"image":{takes}}}}}}}}}"#, id_of(message))),
+                Some("session/new") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"sessionId":"s"}}}}"#, id_of(message))),
+                Some("session/prompt") => {
+                    let blocks = message.get("params").and_then(|p| p.get("prompt")).unwrap().as_array().to_vec();
+                    let read: Vec<String> = blocks.iter().map(|b| b.get("text").and_then(|t| t.as_str()).unwrap_or("<picture>").to_string()).collect();
+                    let _ = tell.send(read);
+                    write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"stopReason":"end_turn"}}}}"#, id_of(message)));
+                }
+                _ => {}
+            });
+            let mut assistant = Assistant::default();
+            assistant.settings.active = Some(agents::Kind::Claude.id().into());
+            assistant.agent = Some((agents::Kind::Claude, agent));
+            let (files, _) = attached("Finish.txt", "Body: satin black");
+            assistant.ask("Match this".into(), "", files, &app.around());
+            pump_until(&mut assistant, &mut app, |a| !a.is_working());
+            let read = told.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(read[0].contains("Body: satin black") && read[0].ends_with("Photo, as a picture:"), "{read:?}");
+            assert_eq!(read[1] == "<picture>", takes, "{read:?}");
+            assert_eq!(read.last().unwrap(), "Match this");
+            let noted = assistant.chat.items.iter().any(|item| matches!(item, Item::Note(note) if note.contains("can't see pictures")));
+            assert_eq!(noted, !takes);
+            assert_eq!(assistant.sees(), Some(takes));
+        }
+    }
+
+    /// A message sent before its files have been read goes when they have,
+    /// with what is in the message box by then.
+    #[test]
+    fn a_message_waits_for_its_files() {
+        let mut app = TequilaApp::for_tests();
+        let mut assistant = with_provider(nowhere(Kind::OpenAi, true));
+        let (_, path) = attached("Slow.txt", "Feet: rubber");
+        assistant.attach([path]);
+        assistant.input = "Read this".into();
+        assistant.send(&app.around());
+        assert!(assistant.sending && assistant.chat.is_empty(), "nothing goes half read");
+        pump_until(&mut assistant, &mut app, |a| !a.chat.is_empty());
+        assert!(!assistant.sending && assistant.input.is_empty() && assistant.panel.attached.is_empty());
+        assert!(matches!(&assistant.chat.items[0], Item::You { text, files, .. } if text == "Read this" && &*files[0].text == "Feet: rubber"));
+        assistant.stop();
+
+        // With nothing connected, the message stays where it was.
+        let mut assistant = Assistant::default();
+        let (files, _) = attached("Kept.txt", "kept");
+        assistant.input = "Read this".into();
+        assistant.panel.attached = files;
+        assistant.send(&Around::default());
+        assert_eq!((assistant.input.as_str(), assistant.panel.attached.items.len()), ("Read this", 2));
+        // And files that cannot be read are nothing to send.
+        let (mut files, _) = attached("Empty.txt", "");
+        files.items.truncate(1);
+        assistant = with_provider(nowhere(Kind::OpenAi, true));
+        assistant.panel.attached = files;
+        assistant.send(&Around::default());
+        assert!(assistant.chat.is_empty() && assistant.panel.attached.items.len() == 1);
+    }
+
+    /// A file given to one assistant is told again to that one, when the
+    /// chat is opened later, and never passed on to another.
+    #[test]
+    fn a_file_stays_with_whom_it_was_given_to() {
+        let mut assistant = with_provider(nowhere(Kind::OpenAi, true));
+        let (files, _) = attached("Secret.txt", "Launch in spring");
+        assistant.ask("Read this".into(), "", files, &Around::default());
+        assistant.stop();
+        // Opened again: the same one, which no longer has it.
+        assistant.session = None;
+        assistant.chat.push(Item::You { text: "And now".into(), pictures: Vec::new(), files: Vec::new() });
+        let retold = assistant.retold().unwrap();
+        assert!(retold.contains("Person: Read this (attached: Secret.txt, Photo)") && retold.contains("Launch in spring"), "{retold}");
+        // Another takes over.
+        let mut other = nowhere(Kind::Anthropic, true);
+        (other.id, other.name) = ("two".into(), "Two".into());
+        assistant.settings.providers.push(other.clone());
+        assistant.choose(&Backend::Provider(other));
+        assistant.ask("Carry on".into(), "", Attachments::default(), &Around::default());
+        let sent = format!("{:?}", assistant.session.as_ref().unwrap().messages());
+        assert!(sent.contains("Secret.txt") && !sent.contains("Launch in spring"), "{sent}");
+        assert!(assistant.chat.items.iter().any(|item| matches!(item, Item::Note(note) if note.contains("not to Two") && note.contains("Attach them again"))));
+        assistant.stop();
     }
 }

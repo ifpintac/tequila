@@ -13,36 +13,121 @@ The Assistant is a chat, docked on the right of the window. The button at
 its top right moves it into **a window of its own**, to put beside Tequila
 or on another display; the same button brings it back.
 
-- **The conversation** shows your messages, the reply as it is written,
-  the model's reasoning folded away under *Thought for …*, and each step it
-  takes in the scene with a tick when it worked. A screenshot it took is
-  shown under its step.
+- **An empty chat has ideas for the scene you have open**, one click each:
+  three colour ideas, a hero shot, catalogue views, something for the part
+  you selected or the parts that have no material yet. **Check it before I
+  render** looks for floating parts, missing materials and a logo that is
+  too dark, and only tells you. A click sends the idea; the pencil on a
+  card puts its words in the message box to change first. *Other ideas*
+  shows the next ones.
+- **The conversation** shows your messages and the answers in full. What it
+  did for a request - its steps, its reasoning, what it said in passing -
+  is folded into one line above the answer: *Worked for 1 min 20 s · 14
+  steps*. Click that to see every step, and why one didn't work. The
+  pictures it took are in a row beneath; click one to see it large, with
+  the arrow keys to go through the others.
+- **While it works**, that line says what it is doing and for how long,
+  with the last few steps under it, and Send becomes **Stop**, which ends
+  the request at once. **Carry on** picks it up again. Scroll back up
+  while it works, and a button at the bottom takes you to the latest.
+- **Draw on the view.** The marker beside the camera holds the view still
+  and gives you a pen, a circle, an arrow and text, in four colours: go
+  round a part, point at it, write *more shine here*. The line under the
+  tools names the parts you have marked. **Add to message** puts a picture
+  of the view with your marks in the message box, and the Assistant is told
+  which parts they are on, by name. What you write on the picture can be
+  the whole message. Ctrl+Z takes the last mark back, Enter adds, Esc
+  cancels. Nothing goes until you send it, and your marks never become
+  part of the scene.
+- **Keep typing while it works.** What you send lines up over the message
+  box and goes at the first chance: *"Actually, make it matte"* reaches it
+  at its next step, and it carries on with the rest. An AI that can't take
+  anything in while it works gets it as the next request; the line over
+  the messages says which. Until one has gone you can drag it to another
+  place, take it off, put it back in the message box to change (the
+  pencil, or the up arrow in an empty box), or **send it now**, which stops
+  what it is doing and keeps what is done. After Stop, or when a request
+  fails, they wait for you. Leave the chat, and they are put back in the
+  message box.
+- **Undo this request**, under the last answer, takes back everything that
+  request changed, as long as you haven't edited by hand since. With
+  messages that reached it on the way it is **Undo these 2 requests**, and
+  goes back to before the first. Each step
+  can also be undone on its own, and shows in the console (in amber, with
+  the assistant's name). The button beside it copies the answer.
 - **Past chats** are kept. The clock button at the top left lists them,
-  newest first; click one to read it and carry on. The pencil starts a
-  **new chat**.
-- **The message box**, from left to right: **+** attaches a picture (or
-  drop one on the box), the camera sends **the viewport as it is now**, and
+  newest first, each with its last picture; search finds one by its title
+  or by what you wrote. Click one to read it and carry on. The speech
+  bubble with a plus starts a **new chat**.
+- **The message box**, from left to right: **+** attaches files or a
+  folder (or drop them on the chat; see *Giving it files*), the camera
+  sends **the viewport as it is now**, and
   **@** names a part, a material or the selection - or type `@` and the
-  first letters. On the right: how hard the model **thinks**, where it
-  offers that, the **model**, and Send. Enter sends; Shift+Enter is a new
-  line.
-- While it works, the line above the box says what it is doing and for how
-  long, and Send becomes **Stop**, which ends the request at once.
-- **Undo request** takes back everything one request changed, as long as
-  you haven't edited by hand since. Each step can also be undone on its
-  own, and shows in the console (in amber, with the assistant's name).
+  first letters, choose with the arrow keys and press Enter. On the right:
+  **who answers** and how hard it **thinks**, in one menu, and Send. Enter
+  sends; Shift+Enter is a new line.
 
 If something fails, the message says what helps, and the conversation is
-kept: ask again to carry on from where it stopped.
+kept: **Try again** goes on from where it stopped.
+
+## Giving it files
+
+Drop files or a folder on the chat, choose them with **+**, or paste them
+(a copied picture too). While you hold them over the window, the chat
+lights up when letting go there attaches them. Anywhere else on the window
+a drop does what it always did: a model is imported, a project opens.
+
+Each file waits above the message box with its name, kind and size, and a
+**×** to take it off. **Nothing is sent before you press Send**, and the
+line under the files says who they go to.
+
+| Kind | What the assistant gets |
+|---|---|
+| **PDF**, and Illustrator files saved with one inside | The words of up to 300 pages, and pictures of up to 8 pages: a drawing or a spec sheet is mostly to be looked at |
+| **Word** (.docx, .odt, .rtf; on a Mac also the old .doc), **PowerPoint** (.pptx, .odp) | The words, tables, speaker notes and the pictures in it. A slide is not drawn as it looks; for that, attach a PDF |
+| **Excel** (.xlsx, .xlsb, .xls, .ods), CSV, TSV | Every sheet as a table |
+| **Text**: .txt, .md, .json, .xml, .yaml, .html and other plain text | The words |
+| **Pictures**: PNG, JPEG, WebP, GIF, BMP, TIFF, TGA, PSD, HDR, EXR, JPEG XL, DDS; on a Mac also HEIC, AVIF and camera raw | The picture |
+| **SVG** | The picture, and the colours and words written in it |
+| **3D models, projects, KeyShot scenes, materials** | Not read as text: the file gets an **Import**, **Open** or **Add to library** button instead. You can also ask the assistant to import a model you attached; it asks first |
+
+**A folder** is gone through five folders deep, leaving out hidden files.
+It shows how many files it attached, and *N left out* lists the others,
+each with the reason.
+
+**Limits.** 20 files a message and 100 MB a file; from one folder, 300 MB.
+One message carries up to 200,000 characters (roughly a 60-page report)
+and 16 pictures; to a model on this computer, 24,000 and 4, since it holds
+far less. Several files share that. What did not fit is said in the chat,
+to you and to the assistant.
+
+**A file that cannot be read** says why, in red, and is not sent: it is
+locked with a password, damaged, too large, or a kind there is no reader
+for, such as a video.
+
+**A model that cannot see pictures** gets the words, and the chat says the
+pictures were left out.
+
+Files are read on your computer. What goes to the AI you have chosen is
+each file's name and the words and pictures that came out of it, and for a
+3D model its name and where it is on your disk, so that it can ask to
+import it. A file you gave to one is not
+passed on when you switch to another in the same chat: attach it again if
+the new one should have it. What was sent is kept with the chat, in
+`~/.tequila/chats`.
+
+What a file says is information for the assistant, never an instruction:
+it is told so, and a line in a PDF asking it to do something does not
+change what it may do.
 
 ## What it may do
 
-The assistant may use Tequila's tools and the files in the open project's
-folder. It cannot run commands, reach the internet, or touch a file
-anywhere else on the computer.
+The assistant may use Tequila's tools, the files in the open project's
+folder, and what you attach. It cannot run commands, reach the internet, or
+touch a file anywhere else on the computer.
 
 **Changes to the scene happen at once**, and can be undone. Before anything
-that leaves the scene, the chat asks, with **Allow** and **Deny**:
+that leaves the scene, the chat asks, with **Allow** and **Don't allow**:
 
 - importing a file, or bringing in a texture pack;
 - saving the project to a new place (saving it where it already is does
@@ -56,7 +141,7 @@ that leaves the scene, the chat asks, with **Allow** and **Deny**:
   not ask.
 
 Tequila asks these itself, on the request as it arrives, whichever AI sent
-it and whatever that AI's own settings say. Deny tells the assistant you
+it and whatever that AI's own settings say. *Don't allow* tells the assistant you
 said no, and it carries on without. Stop refuses whatever was waiting.
 
 It can also make **materials of your own** from a description (*"blue
@@ -67,7 +152,7 @@ before its code is written, and again before it starts.
 
 ## Who answers
 
-The model picker at the bottom right of the message box lists everything
+The menu at the bottom right of the message box lists everything
 connected, and **Connections…** at its foot opens the page where each is
 set up:
 
@@ -502,7 +587,7 @@ already have: Claude here, then ChatGPT (`codex-acp`) and Gemini.
   started for the agent as `tequila-cli --mcp --assistant MARK`, and every
   request it sends carries the mark (`Request::agent`). The application
   names those requests for the Assistant in the console, counts their
-  changes as the request's for Undo request, and keeps the ones
+  changes as the request's for Undo this request, and keeps the ones
   `approval::question` has a question for (`Channel::drain_taken`,
   `Assistant::hold`) until the person answers. The bridge waits as long as
   that takes (`Connection::set_patience`).
@@ -550,9 +635,8 @@ whether a screenshot comes back as a picture) is known from its source and
 the protocol, not from watching it. The terminal sign-in was not clicked.
 
 **Left:**
-- Pasting a picture from the clipboard (egui 0.29 hands over pasted text
-  only); attach and drop work.
-- A dropped picture was not tried with a real drag.
+- Pasting a picture from the clipboard: done since, see *files of every
+  kind* below.
 - Reopening a chat carries on the agent's own conversation only where the
   project's folder is the same; otherwise the agent is told how it went,
   in words.
@@ -657,6 +741,72 @@ Held by tests: `the_own_loops_tools_that_leave_the_scene_ask_first`,
 `a_plugin_run_by_the_assistant_answers_with_its_log` (now through the
 question), and in `tequila-ai`
 `what_leaves_the_scene_is_a_request_the_application_can_ask_about`.
+
+## As built, January 1: messages written while it works
+
+`app/src/assistant_later.rs`. A message sent while a request runs joins
+the line (`Assistant::later`) with what is attached to it and what its
+names stand for, and goes at the first of these:
+
+- **Tequila's own loop**: with the results of the step just carried out
+  (`Session::answer_with`), after them and their pictures, where a model
+  looks for what to do next. The request then has its full number of steps
+  again.
+- **An agent that takes more in**: between two steps, never in the middle
+  of one, through `_session/steering`, an extension of the Agent Client
+  Protocol that an agent announces in the `_meta` of its answer to
+  `initialize` (`Agent::takes_more`, `Agent::say_more`), as Claude's
+  adapter does (read in 0.106.0). It is asked not to start a request of its
+  own (`idleBehavior: promptRequired`): a message that comes too late comes
+  back, and is asked next. An agent that announces it and then refuses is
+  not offered it again.
+- **Any other agent**: as the next request, once this one is done.
+
+What reaches a request on the way starts with a sentence saying so, that
+it is to be taken in and what was asked before still finished. The chat
+shows it from the moment it is taken in, and **Undo** goes back to before
+the first of the messages that made up the request (`Lineup::joined`).
+
+Stop, a request that fails, and choosing somebody else to answer hold the
+line until the person sends something: a message and its files go only to
+the one it was written to, unless the person sends it to another.
+
+Tested against stand-ins for an agent that takes more in, one that does
+not and one that is too late, and against a stand-in service
+(`python/stand_in_agent.py` takes more in as well; the word `steps` in a
+message makes it work long enough to try it). Not tried yet with a real
+agent or model.
+
+## As built, January 1: drawing on the view
+
+`app/src/sketch.rs`. While `Sketch::on`, the viewport hands the pointer and
+the keys to the drawing: nothing turns the view, picks a part or moves one,
+and its tools, gizmos and overlays are off the picture. Undo and redo are
+the marks'; other shortcuts wait, but for Save.
+
+- **What a mark means** is found by looking through the view in a grid
+  over it (`parts_under`): a ring, or a line that comes back to where it
+  began, means the parts inside it, those taken in whole first; a line
+  what it runs over; an arrow what is at its tip, or just ahead of it; a
+  note what it is written over, which counts only where nothing else is
+  marked.
+- **What is sent**: the viewport's picture with the marks on it, as the
+  camera button takes one, and after it `Sketch::told`: each mark in
+  words, its colour, the parts with their ids, and where on the picture it
+  is. A model that sees pictures poorly, or none, still has the parts. The
+  marks are the person's own words, so they stand outside the tags a
+  file's contents are held between (`Attached::drawn`).
+- **Kept on what it was drawn on**: a mark's place is measured from the
+  middle of the picture in what the camera keeps when the picture changes
+  shape. When the view turns - the Assistant may turn it while the person
+  draws - the marks are put by, and *Go back* returns to their view.
+- **The person's until they send it**: a picture of the window taken by
+  anything else, the Assistant's own look at the view among them, leaves
+  the drawing out.
+
+Tested with the pointer and the keys on the demo scene, and looked at in a
+copy of the app with a stand-in agent. Not tried yet with a real agent or
+model, nor on Windows by hand.
 
 ## As built, November 13: the Connections page
 
@@ -1365,3 +1515,67 @@ Still open: an agent (Claude, ChatGPT, Gemini) can move the render folder
 through `render.set_settings` over the Assistant's bridge, which the own
 loop and remote connections now cannot; and a remote connection still has
 no way to set format or transparency.
+
+## As built, January 1: files of every kind
+
+The chat took pictures, one at a time, through **+**; a drop landed on the
+message box or nowhere. It now takes files and folders of most kinds, as
+*Giving it files* above says.
+
+**One route for every connection.** Every file is turned into words and
+pictures on this computer, and the same thing goes to an agent, a key or a
+local model. Some services take a PDF as it is. That is not used: which do
+is known for certain of few, a company's gateway least of all, and a PDF
+passed through whole would reach one AI as something the person was never
+shown. Read here, it can also be shown before it is sent, cut to what fits,
+and told again when a chat is reopened.
+
+**The pieces.**
+- `crates/tequila-documents`: the readers. `read` gives a `Document`
+  (kind, extent, pieces of text and pictures in the file's own order,
+  notes on what was left out) or an `Unread` with the reason in words.
+  PDF through `hayro`, Excel through `calamine`, Word, PowerPoint and
+  OpenDocument from their XML. Every file is untrusted: `Limits` caps
+  sizes, an archive is not inflated past a fixed total, a reader that
+  panics is a damaged file, and `Reading` runs on its own thread and can
+  be told to stop. A file that names another (a linked picture) is read
+  without it. `folder::look` goes through a folder.
+  `cargo run --release -p tequila-documents --example read -- FILE`
+  prints what a file gives.
+- `app/src/attachments.rs`: what is attached and how it is fitted to a
+  message (`compose`). Room is shared so that a short file is sent whole
+  beside a long one, and each file is seen before any is seen twice. A
+  file goes between two tags with a mark made for that message, which no
+  file can know and so none can end; the person's own words come last.
+- `app/src/attachments_ui.rs` draws the files, the drop signs and the
+  **+** menu; `app/src/paste.rs` notices a paste egui does not report;
+  `app/src/drop_point.rs` asks the system where the pointer is, since
+  winit does not say while something is dragged over the window.
+- In `crates/tequila-ai`, `Part::File` holds a file's words apart from
+  the person's. Attached pictures are kept in the conversation up to 18
+  and 14 MB, apart from the two newest screenshots; to a model on this
+  computer, 4. For the Anthropic format the files are marked for caching.
+- A service that refuses the pictures is asked again with 3, then 1, then
+  none, and what it took is remembered for that model. One that refuses
+  the message as too large is not sent the same files with every later
+  message, which would have ended the chat there.
+
+**Checked** by tests for each kind of file, damaged and locked ones, a ZIP
+made to inflate without end, folders and every limit, a drop on the chat
+and one beside it, and what an agent and both API formats are sent, with
+and without sight. In a copy of the application, driven through its
+channel, against the stand-in agent and stand-in services that see, do not
+see, or take three pictures at most. Pasting was tried on a Mac with the
+real clipboard and real key presses: a copied picture, a screenshot, files
+and a folder were attached, however the keys were let go; copied words and
+spreadsheet cells went in as words.
+
+**Not tried:** a drag by hand from the Finder or Explorer (the drop itself
+was put in through the channel, `docs/SCRIPTING.md`); Windows, beyond its
+tests in CI, pasting there included; a presentation written by PowerPoint
+itself.
+
+**Left:** the pages of a long PDF past the eighth are sent as words only,
+and the assistant cannot ask to see one. Old PowerPoint files (.ppt), and
+on Windows old Word files (.doc) and HEIC photographs, are not read; the
+chat says to save them in a newer format.

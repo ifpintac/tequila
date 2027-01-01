@@ -18,7 +18,10 @@ and choose Claude in the Assistant. What it understands, anywhere in a
 message: `look` (a screenshot), `rename` (the first part), `save a copy`,
 `render`, `import`, `preference`, `write` (a file in the project's folder,
 asking first), `shell` (a command, which Tequila refuses), `slow` (takes its
-time, to try Stop). `STAND_IN_SIGNED_OUT=1` makes it ask to be signed in: by a terminal way
+time, to try Stop), `steps` (looks at the parts, slowly, one step after
+another). Attached files it names, with what it was given of them. What is
+said while it works it takes in when that is done, as part of the same
+request; `STAND_IN_TAKES_NO_MORE=1` makes it an agent that cannot. `STAND_IN_SIGNED_OUT=1` makes it ask to be signed in: by a terminal way
 that does nothing, or by `ChatGPT`, which it carries out itself after a
 few seconds, as a sign-in in the browser would be.
 """
@@ -26,6 +29,7 @@ few seconds, as a sign-in in the browser would be.
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -35,6 +39,9 @@ incoming = queue.Queue()
 answers = {}
 answered = threading.Condition()
 cancelled = threading.Event()
+working = threading.Event()
+meanwhile = queue.Queue()
+TAKES_MORE = not os.environ.get("STAND_IN_TAKES_NO_MORE")
 write_lock = threading.Lock()
 
 
@@ -55,6 +62,11 @@ def reader():
                 cancelled.set()
                 with answered:
                     answered.notify_all()
+            elif message["method"] == "_session/steering" and TAKES_MORE:
+                taken = working.is_set() and not cancelled.is_set()
+                if taken:
+                    meanwhile.put(message["params"]["prompt"])
+                send({"jsonrpc": "2.0", "id": message["id"], "result": {"outcome": "injected" if taken else "promptRequired"}})
             else:
                 incoming.put(message)
         else:
@@ -141,6 +153,7 @@ class Session:
         failed = bool(result.get("isError"))
         self.update({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "failed" if failed else "completed", "content": content})
         text = " ".join(block.get("text", "") for block in result.get("content", []) if block.get("type") == "text")
+        time.sleep(0.3)  # As a model does, before it goes on.
         return text, failed
 
     def permission(self, title, kind, raw, locations=()):
@@ -161,16 +174,29 @@ class Session:
         return call, allowed
 
     def prompt(self, blocks):
-        text = " ".join(block.get("text", "") for block in blocks if block.get("type") == "text").lower()
+        # The person's own words come last: what an attached file says is
+        # not a request, here as for a real assistant.
+        said = [block.get("text", "") for block in blocks if block.get("type") == "text"]
+        text = said[-1].lower() if said else ""
+        files = re.findall(r'<file mark="\w+" name="([^"]*)"', " ".join(said[:-1]))
         pictures = sum(1 for block in blocks if block.get("type") == "image")
         self.think("The person wrote %d words%s. " % (len(text.split()), " and sent %d picture(s)" % pictures if pictures else ""))
         self.think("I am a stand-in, so I do what the words say.")
+        if files:
+            words = sum(len(part.split()) for part in said[:-1])
+            self.say("I was given %s: %d words, and %d picture%s.\n\n" % (" and ".join("`%s`" % name for name in files), words, pictures, "" if pictures == 1 else "s"))
         if "slow" in text:
             for second in range(30):
                 if cancelled.is_set():
                     return
                 self.think(" Still here after %d s." % second)
                 time.sleep(1)
+        if "steps" in text:
+            for filter in ("shell", "logo", "headband", "cushion", "knuckle", "arm"):
+                time.sleep(1.5)
+                if cancelled.is_set():
+                    return
+                self.tool("tequila_nodes", {"filter": filter})
         scene, _ = self.tool("tequila_scene", {})
         self.say("I am a **stand-in** for a real assistant. The scene is open and I can reach it.")
         if "look" in text:
@@ -180,7 +206,7 @@ class Session:
             nodes, _ = self.tool("tequila_nodes", {"parts_only": True})
             first = json.loads(nodes)["nodes"][0]
             self.tool("tequila_apply", {"command": {"command": "scene.rename", "node": first["id"], "name": "Renamed by the stand-in"}})
-            self.say("\n\nI renamed `%s`. Undo request takes it back." % first["name"])
+            self.say("\n\nI renamed `%s`. Undo this request takes it back." % first["name"])
         if "save a copy" in text:
             answer, failed = self.tool("tequila_save", {"path": os.path.join(self.folder, "copy.tequila")})
             self.say("\n\n" + ("The copy was not saved: " + answer if failed else "Saved a copy beside the project."))
@@ -222,6 +248,7 @@ def main():
                     "protocolVersion": 1,
                     "agentCapabilities": {"promptCapabilities": {"image": True}, "sessionCapabilities": {"systemPrompt": {}}},
                     "agentInfo": {"name": "stand-in", "title": "Stand-in agent", "version": "1"},
+                    "_meta": {"steering": {"supported": TAKES_MORE}},
                     "authMethods": [
                         {"id": "console-login", "name": "Anthropic Console", "type": "terminal", "args": ["--version"]},
                         {"id": "chat-gpt", "name": "ChatGPT", "description": "Use ChatGPT to authenticate"},
@@ -246,9 +273,14 @@ def main():
             reply({"configOptions": SETTINGS})
         elif method == "session/prompt":
             cancelled.clear()
+            working.set()
             try:
                 session.prompt(params.get("prompt", []))
+                while not meanwhile.empty():
+                    session.prompt(meanwhile.get())
+                working.clear()
             except Exception as error:  # Said in the chat rather than lost.
+                working.clear()
                 send({"jsonrpc": "2.0", "id": request, "error": {"code": -32603, "message": "The stand-in tripped: %s" % error}})
                 continue
             reply({"stopReason": "cancelled" if cancelled.is_set() else "end_turn"})

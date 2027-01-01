@@ -10,10 +10,13 @@
 //! and the pictures along the way.
 //!
 //! A chat is one JSON file in Tequila's `chats` folder, with its pictures as
-//! PNG files in a folder beside it: the text stays small enough to list every
-//! chat quickly, and a picture is written once however often the chat is
-//! saved.
+//! PNG files in a folder beside it, and the words of the files attached to it
+//! as text files there: the chat itself stays small enough to list every one
+//! quickly, and a picture or a file is written once however often the chat
+//! is saved.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -104,9 +107,27 @@ pub struct Asked {
     pub answer: Option<bool>,
 }
 
+/// A file the person attached to a message, as it was sent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Attached {
+    pub name: String,
+    /// What it is, in a word the panel knows it by: `pdf`, `word`, `sheet`,
+    /// `slides`, `text`, `picture`, `drawing`, or `other` for one that was
+    /// only named.
+    pub kind: String,
+    /// "PDF \u{b7} 12 pages \u{b7} 2.4 MB".
+    pub says: String,
+    /// What was sent of its words, for an assistant that carries the chat
+    /// on without having been there.
+    pub text: Arc<str>,
+    /// Which backend it was sent to: it is only ever told again to that one.
+    pub to: String,
+    pub pictures: Vec<Picture>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
-    You { text: String, pictures: Vec<Picture> },
+    You { text: String, pictures: Vec<Picture>, files: Vec<Attached> },
     Said(String),
     /// What the model reasoned before a reply, and for how long.
     Thought { text: String, seconds: f32 },
@@ -135,6 +156,9 @@ pub struct Chat {
     pub created: u64,
     pub updated: u64,
     pub items: Vec<Item>,
+    /// How many seconds each finished request took, by its message's place
+    /// among the items. A chat kept before this was has none.
+    pub took: BTreeMap<usize, f32>,
     /// When the reasoning now streaming began. Not kept.
     thinking_since: Option<Instant>,
     /// Whether anything has changed since it was last saved. Not kept.
@@ -149,6 +173,12 @@ pub struct Summary {
     pub backend: String,
     pub model: String,
     pub updated: u64,
+    /// How many messages the person sent in it, and their words, to find a
+    /// chat again by.
+    pub messages: usize,
+    pub words: String,
+    /// Its last picture's file.
+    pub picture: Option<PathBuf>,
 }
 
 pub fn now() -> u64 {
@@ -184,6 +214,7 @@ impl Chat {
             created: now(),
             updated: now(),
             items: Vec::new(),
+            took: BTreeMap::new(),
             thinking_since: None,
             unsaved: false,
         }
@@ -208,8 +239,11 @@ impl Chat {
 
     pub fn push(&mut self, item: Item) {
         self.settle_thought();
-        if let (Item::You { text, .. }, true) = (&item, self.title.is_empty()) {
-            self.title = title_from(text);
+        if let (Item::You { text, files, .. }, true) = (&item, self.title.is_empty()) {
+            self.title = title_from(match files.first() {
+                Some(file) if text.trim().is_empty() => &file.name,
+                _ => text,
+            });
         }
         self.items.push(item);
         self.touch();
@@ -244,6 +278,14 @@ impl Chat {
             }
         }
         self.touch();
+    }
+
+    /// The last request is over, `seconds` after it was asked.
+    pub fn finished(&mut self, seconds: f32) {
+        if let Some(asked) = self.items.iter().rposition(|item| matches!(item, Item::You { .. })) {
+            self.took.insert(asked, seconds);
+            self.touch();
+        }
     }
 
     /// Whether the last thing in the chat is reasoning still streaming.
@@ -340,12 +382,27 @@ impl Chat {
                     .collect(),
             )
         };
+        let mut texts = 0usize;
         let mut items = Vec::new();
-        for item in &self.items {
+        for (index, item) in self.items.iter().enumerate() {
             let mut out = Object::new();
             match item {
-                Item::You { text, pictures } => {
+                Item::You { text, pictures, files } => {
                     out.set("kind", "you").set("text", text.clone()).set("pictures", names(pictures));
+                    out.set_some("took", self.took.get(&index).copied());
+                    let files: Vec<Value> = files
+                        .iter()
+                        .map(|file| {
+                            texts += 1;
+                            let mut out = Object::new();
+                            out.set("name", file.name.clone()).set("kind", file.kind.clone()).set("says", file.says.clone()).set("to", file.to.clone());
+                            out.set("text", format!("{texts}.txt")).set("pictures", names(&file.pictures));
+                            out.build()
+                        })
+                        .collect();
+                    if !files.is_empty() {
+                        out.set("files", Value::Array(files));
+                    }
                 }
                 Item::Said(text) => {
                     out.set("kind", "said").set("text", text.clone());
@@ -387,9 +444,9 @@ impl Chat {
         json_write::to_string(&out.build())
     }
 
-    /// A chat read back. `picture` fetches one of its pictures by name; one
-    /// that is gone is left out.
-    fn from_json(text: &str, picture: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Chat, String> {
+    /// A chat read back. `kept` fetches one of its pictures, or the words of
+    /// one of its files, by name; one that is gone is left out.
+    fn from_json(text: &str, kept: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Chat, String> {
         let value = json::parse(text.as_bytes()).map_err(|e| format!("the chat could not be read: {e}"))?;
         let word = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
         let pictures = |value: &Value| -> Vec<Picture> {
@@ -398,14 +455,28 @@ impl Chat {
                 .map(Value::as_array)
                 .unwrap_or(&[])
                 .iter()
-                .filter_map(|name| name.as_str().and_then(&picture).map(Picture::new))
+                .filter_map(|name| name.as_str().filter(|n| n.ends_with(".png")).and_then(&kept).map(Picture::new))
                 .collect()
         };
         let mut items = Vec::new();
+        let mut took = BTreeMap::new();
         for (index, item) in value.get("items").map(Value::as_array).unwrap_or(&[]).iter().enumerate() {
             let text = word(item, "text");
             items.push(match item.get("kind").and_then(Value::as_str).unwrap_or_default() {
-                "you" => Item::You { text, pictures: pictures(item) },
+                "you" => {
+                    if let Some(seconds) = item.get("took").and_then(Value::as_f32).filter(|s| s.is_finite() && *s >= 0.0) {
+                        took.insert(items.len(), seconds);
+                    }
+                    let files = item.get("files").map(Value::as_array).unwrap_or(&[]).iter().map(|file| Attached {
+                        name: word(file, "name"),
+                        kind: word(file, "kind"),
+                        says: word(file, "says"),
+                        text: Some(word(file, "text")).filter(|n| n.ends_with(".txt")).and_then(|n| kept(&n)).map(|b| String::from_utf8_lossy(&b).into()).unwrap_or_default(),
+                        to: word(file, "to"),
+                        pictures: pictures(file),
+                    });
+                    Item::You { text, pictures: pictures(item), files: files.collect() }
+                }
                 "said" => Item::Said(text),
                 "thought" => Item::Thought { text, seconds: item.get("seconds").and_then(Value::as_f32).unwrap_or(0.0) },
                 "step" => Item::Step(Step {
@@ -443,15 +514,28 @@ impl Chat {
             created: number("created"),
             updated: number("updated"),
             items,
+            took,
             thinking_since: None,
             unsaved: false,
         })
     }
 
-    fn pictures(&self) -> impl Iterator<Item = &Picture> {
+    /// Every picture of the chat, in the order it is written down.
+    pub fn pictures(&self) -> impl Iterator<Item = &Picture> {
+        self.items.iter().flat_map(|item| {
+            let (own, files): (&[Picture], &[Attached]) = match item {
+                Item::You { pictures, files, .. } => (pictures, files),
+                Item::Step(step) => (&step.pictures, &[]),
+                _ => (&[], &[]),
+            };
+            own.iter().chain(files.iter().flat_map(|file| &file.pictures))
+        })
+    }
+
+    /// Every file attached to the chat.
+    pub fn files(&self) -> impl Iterator<Item = &Attached> {
         self.items.iter().flat_map(|item| match item {
-            Item::You { pictures, .. } => pictures.as_slice(),
-            Item::Step(step) => step.pictures.as_slice(),
+            Item::You { files, .. } => files.as_slice(),
             _ => &[],
         })
     }
@@ -477,6 +561,16 @@ fn safe(id: &str) -> Result<&str, String> {
     fine.then_some(id).ok_or_else(|| format!("{id:?} is not a chat"))
 }
 
+/// Whether `name` is a number and `kind`, and nothing else: what a chat's
+/// pictures and files are called in its folder.
+fn numbered(name: &str, kind: &str) -> bool {
+    name.strip_suffix(kind).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn picture_name(name: &str) -> bool {
+    numbered(name, ".png")
+}
+
 impl Store {
     pub fn new(folder: impl Into<PathBuf>) -> Store {
         Store { folder: folder.into() }
@@ -499,14 +593,27 @@ impl Store {
                 if path.extension()? != "json" {
                     return None;
                 }
-                let chat = Chat::from_json(&std::fs::read_to_string(&path).ok()?, |_| None).ok()?;
+                // Its pictures are only named here, the last one last.
+                let last = RefCell::new(None);
+                let chat = Chat::from_json(&std::fs::read_to_string(&path).ok()?, |name| {
+                    if picture_name(name) {
+                        *last.borrow_mut() = Some(name.to_string());
+                    }
+                    None
+                })
+                .ok()?;
                 safe(&chat.id).ok()?;
+                let asked = || chat.items.iter().filter_map(|item| if let Item::You { text, .. } = item { Some(text.as_str()) } else { None });
+                let (messages, words) = (asked().count(), asked().collect::<Vec<_>>().join("\n"));
                 (path.file_stem()?.to_str()? == chat.id).then_some(Summary {
                     id: chat.id,
                     title: chat.title,
                     backend: chat.backend,
                     model: chat.model,
                     updated: chat.updated,
+                    messages,
+                    words,
+                    picture: last.into_inner().map(|name| self.folder.join(path.file_stem().unwrap_or_default()).join(name)),
                 })
             })
             .collect();
@@ -519,8 +626,7 @@ impl Store {
         let text = std::fs::read_to_string(self.file(id)).map_err(|e| format!("the chat could not be opened: {e}"))?;
         let pictures = self.folder.join(id);
         let chat = Chat::from_json(&text, |name| {
-            // A picture's name is a number and `.png`, and nothing else.
-            let fine = name.strip_suffix(".png").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            let fine = picture_name(name) || numbered(name, ".txt");
             fine.then(|| std::fs::read(pictures.join(name)).ok()).flatten()
         })?;
         if chat.id != id {
@@ -539,13 +645,15 @@ impl Store {
         let problem = |e: std::io::Error| format!("the chat could not be saved: {e}");
         std::fs::create_dir_all(&self.folder).map_err(problem)?;
         let pictures = self.folder.join(&id);
-        for (index, picture) in chat.pictures().enumerate() {
-            let path = pictures.join(format!("{}.png", index + 1));
-            // Pictures are only ever added at the end of a chat, so one
-            // already written is the same one.
+        let shown = chat.pictures().enumerate().map(|(index, picture)| (format!("{}.png", index + 1), picture.png.as_slice()));
+        let said = chat.files().enumerate().map(|(index, file)| (format!("{}.txt", index + 1), file.text.as_bytes()));
+        for (name, bytes) in shown.chain(said) {
+            let path = pictures.join(name);
+            // They are only ever added at the end of a chat, so one already
+            // written is the same one.
             if !path.exists() {
                 std::fs::create_dir_all(&pictures).map_err(problem)?;
-                std::fs::write(&path, picture.png.as_slice()).map_err(problem)?;
+                std::fs::write(&path, bytes).map_err(problem)?;
             }
         }
         // Written beside and moved into place, so a chat is never half a file.
@@ -574,7 +682,7 @@ mod tests {
     #[test]
     fn a_reply_streams_into_one_item_and_reasoning_into_another() {
         let mut chat = Chat::new();
-        chat.push(Item::You { text: "Make the strap velvet".into(), pictures: Vec::new() });
+        chat.push(Item::You { text: "Make the strap velvet".into(), pictures: Vec::new(), files: Vec::new() });
         chat.think("The strap ");
         chat.think("is part 4.");
         assert!(chat.is_thinking());
@@ -625,9 +733,9 @@ mod tests {
     #[test]
     fn a_step_of_an_earlier_request_is_not_taken_for_a_new_one() {
         let mut chat = Chat::new();
-        chat.push(Item::You { text: "Look".into(), pictures: Vec::new() });
+        chat.push(Item::You { text: "Look".into(), pictures: Vec::new(), files: Vec::new() });
         chat.step(StepNews { id: "call-1".into(), title: Some("Looked at the viewport".into()), status: Some(Status::Done), pictures: vec![Picture::new(vec![1])], ..Default::default() });
-        chat.push(Item::You { text: "Look again".into(), pictures: Vec::new() });
+        chat.push(Item::You { text: "Look again".into(), pictures: Vec::new(), files: Vec::new() });
         chat.step(StepNews { id: "call-1".into(), title: Some("Read the scene".into()), ..Default::default() });
         chat.step(StepNews { id: "call-1".into(), status: Some(Status::Done), ..Default::default() });
         let steps: Vec<(&str, usize)> = chat.items.iter().filter_map(|item| if let Item::Step(step) = item { Some((step.title.as_str(), step.pictures.len())) } else { None }).collect();
@@ -654,7 +762,7 @@ mod tests {
         chat.model = "sonnet".into();
         chat.session = Some("abc-123".into());
         chat.folder = Some(PathBuf::from("/projects/speaker"));
-        chat.push(Item::You { text: "Match this \"fabric\"\non the grille".into(), pictures: vec![Picture::new(vec![1, 2, 3])] });
+        chat.push(Item::You { text: "Match this \"fabric\"\non the grille".into(), pictures: vec![Picture::new(vec![1, 2, 3])], files: Vec::new() });
         chat.think("Looking.");
         chat.say("Here it is.");
         chat.step(StepNews {
@@ -682,7 +790,7 @@ mod tests {
         // Saved again with one more picture: the first two are not rewritten.
         let first = store.folder().join(&chat.id).join("1.png");
         let written = std::fs::metadata(&first).unwrap().modified().unwrap();
-        chat.push(Item::You { text: "And this".into(), pictures: vec![Picture::new(vec![6])] });
+        chat.push(Item::You { text: "And this".into(), pictures: vec![Picture::new(vec![6])], files: Vec::new() });
         store.save(&mut chat).unwrap();
         assert_eq!(std::fs::metadata(&first).unwrap().modified().unwrap(), written);
         assert_eq!(std::fs::read(store.folder().join(&chat.id).join("3.png")).unwrap(), [6]);
@@ -693,10 +801,10 @@ mod tests {
     fn past_chats_are_listed_newest_first_and_an_empty_one_is_not_kept() {
         let store = Store::new(folder("list"));
         let mut older = Chat::new();
-        older.push(Item::You { text: "Older".into(), pictures: Vec::new() });
+        older.push(Item::You { text: "Older".into(), pictures: Vec::new(), files: Vec::new() });
         older.updated = 100;
         let mut newer = Chat::new();
-        newer.push(Item::You { text: "Newer".into(), pictures: Vec::new() });
+        newer.push(Item::You { text: "Newer".into(), pictures: Vec::new(), files: Vec::new() });
         newer.updated = 200;
         let mut empty = Chat::new();
         for chat in [&mut older, &mut newer, &mut empty] {
@@ -719,5 +827,61 @@ mod tests {
         let title = title_from("Make the strap black velvet, the lenses dark glass, and light it like a studio product shot");
         assert_eq!(title, "Make the strap black velvet, the lenses dark\u{2026}");
         assert_eq!(title_from("\n\nSecond line first"), "Second line first");
+    }
+
+    /// A file's words are kept beside the chat, its pages among the chat's
+    /// pictures, and who it was given to with it.
+    #[test]
+    fn attached_files_come_back_with_the_chat() {
+        let store = Store::new(folder("files"));
+        let mut chat = Chat::new();
+        let file = |name: &str, text: &str, pages: &[u8]| Attached {
+            name: name.into(),
+            kind: "pdf".into(),
+            says: "PDF \u{b7} 2 pages".into(),
+            text: text.into(),
+            to: "claude".into(),
+            pictures: pages.iter().map(|n| Picture::new(vec![*n])).collect(),
+        };
+        let first = Item::You { text: String::new(), pictures: vec![Picture::new(vec![1])], files: vec![file("Finish spec.pdf", "Body: satin \u{2014} black", &[2, 3]), file("Notes.pdf", "", &[])] };
+        chat.push(first.clone());
+        assert_eq!(chat.title, "Finish spec.pdf", "a message of files alone is named for the first");
+        chat.say("Read it.");
+        store.save(&mut chat).unwrap();
+        let second = Item::You { text: "And this".into(), pictures: vec![Picture::new(vec![4])], files: vec![file("More.pdf", "Feet: rubber", &[5])] };
+        chat.push(second.clone());
+        store.save(&mut chat).unwrap();
+
+        let back = store.load(&chat.id).unwrap();
+        assert_eq!((&back.items[0], &back.items[2]), (&first, &second));
+        assert_eq!(back.files().count(), 3);
+        let json = std::fs::read_to_string(store.folder().join(format!("{}.json", chat.id))).unwrap();
+        assert!(!json.contains("rubber"), "the words are beside the chat, not in it");
+        assert_eq!(store.list().len(), 1);
+        store.delete(&chat.id).unwrap();
+        assert!(!store.folder().join(&chat.id).exists(), "and go with it");
+        let _ = std::fs::remove_dir_all(store.folder());
+    }
+
+    #[test]
+    fn a_chat_keeps_how_long_each_request_took_and_the_list_says_what_is_in_it() {
+        let store = Store::new(folder("took"));
+        let mut chat = Chat::new();
+        chat.finished(1.0);
+        assert!(chat.took.is_empty(), "nothing was asked yet");
+        let you = |text: &str| Item::You { text: text.into(), pictures: Vec::new(), files: Vec::new() };
+        chat.push(you("Make it tan"));
+        chat.step(StepNews { id: "a".into(), title: Some("Looked at the viewport".into()), pictures: vec![Picture::new(vec![1, 2, 3])], ..Default::default() });
+        chat.finished(80.5);
+        chat.push(you("And the logo gold"));
+        chat.step(StepNews { id: "b".into(), title: Some("Looked at the viewport".into()), pictures: vec![Picture::new(vec![4, 5, 6])], ..Default::default() });
+        chat.finished(4.0);
+        store.save(&mut chat).unwrap();
+
+        let read = store.load(&chat.id).unwrap();
+        assert_eq!(read.took.iter().map(|(at, seconds)| (*at, *seconds)).collect::<Vec<_>>(), [(0, 80.5), (2, 4.0)]);
+        let listed = store.list().remove(0);
+        assert_eq!((listed.messages, listed.words.as_str()), (2, "Make it tan\nAnd the logo gold"));
+        assert_eq!(std::fs::read(listed.picture.unwrap()).unwrap(), [4, 5, 6], "the last picture is the one shown");
     }
 }

@@ -59,6 +59,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "association"; Description: "Open .tequila project files with Tequila"; GroupDescription: "Files:"
+Name: "shortcommand"; Description: "Let me type tequila in a terminal, to render without the window"; GroupDescription: "Command line:"
 
 [Dirs]
 ; Where renders go until a project is saved somewhere (the shortcuts start
@@ -96,8 +97,15 @@ Root: HKA; Subkey: "Software\Classes\Tequila.Project\DefaultIcon"; ValueType: st
 Root: HKA; Subkey: "Software\Classes\Tequila.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Tequila.exe"" ""%1"""; Tasks: association
 
 [Run]
+; One small file in a folder every user's terminals already look in
+; (crates/tequila-format/src/short_command.rs): the PATH is not edited.
+Filename: "{app}\tequila-cli.exe"; Parameters: "--install-command"; Flags: runhidden; Tasks: shortcommand
 Filename: "{app}\Tequila.exe"; WorkingDir: "{code:PicturesDir}\Tequila"; Description: "{cm:LaunchProgram,Tequila}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\Tequila.exe"; WorkingDir: "{code:PicturesDir}\Tequila"; Flags: nowait; Check: Relaunch
+
+[UninstallRun]
+; Only when the command starts this copy, not a portable one's.
+Filename: "{app}\tequila-cli.exe"; Parameters: "--remove-command"; Flags: runhidden; RunOnceId: "ShortCommand"
 
 [Code]
 // Started by Tequila's own updater (/relaunch=yes), which closed itself so

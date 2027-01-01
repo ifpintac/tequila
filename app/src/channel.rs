@@ -550,6 +550,8 @@ fn stop(app: &mut TequilaApp, job: Option<u64>, all: bool) -> Reply {
     Reply::Value(out.build())
 }
 
+const DROP: &str = "`drop` is {\"paths\": [files or folders], \"at\": [x, y] in the window, \"hold\": true to keep them held over it}; {} lets go of them elsewhere";
+
 /// The built-in Assistant, from a script: `open` its panel, `stop` it, `ask`
 /// it something as though typed and sent. Answers with what it is doing
 /// and the conversation as the panel shows it, so a script can follow a
@@ -590,6 +592,32 @@ fn assistant(app: &mut TequilaApp, request: &Value) -> Reply {
     if let Some(history) = request.get("history").and_then(Value::as_bool) {
         app.assistant.panel.show_history(history);
     }
+    // Files and folders for the message: taken off, attached as though
+    // picked, or dragged onto the window as though by hand - `hold` leaves
+    // them held over it, for a picture of the sign that shows.
+    if request.get("clear").and_then(Value::as_bool) == Some(true) {
+        app.assistant.panel.attached = Default::default();
+    }
+    let paths = |list: &Value| -> Vec<std::path::PathBuf> { list.as_array().iter().filter_map(Value::as_str).map(std::path::PathBuf::from).collect() };
+    if let Some(list) = request.get("attach") {
+        let paths = paths(list);
+        if let Some(missing) = paths.iter().find(|path| !path.exists()) {
+            return Reply::Failed(format!("there is no file at {}", missing.display()));
+        }
+        app.assistant.attach(paths);
+    }
+    if let Some(drop) = request.get("drop") {
+        let at = drop.get("at").map(Value::as_array).unwrap_or(&[]);
+        app.scripted_drop = match (drop.get("paths").map(paths), at) {
+            (Some(paths), [x, y]) if !paths.is_empty() => {
+                let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) else { return Reply::Failed(DROP.into()) };
+                let hold = drop.get("hold").and_then(Value::as_bool).unwrap_or(false);
+                Some(crate::ScriptedDrop { paths, at: egui::pos2(x as f32, y as f32), hold, dropped: false })
+            }
+            (None, []) => None,
+            _ => return Reply::Failed(DROP.into()),
+        };
+    }
     // The buttons of the card that says what an agent still needs: install
     // its program, or try it again after signing in.
     if request.get("install").and_then(Value::as_bool) == Some(true) {
@@ -610,18 +638,78 @@ fn assistant(app: &mut TequilaApp, request: &Value) -> Reply {
         assistant.answer(app, question as u64, allow);
         app.assistant = assistant;
     }
-    if let Some(text) = request.get("ask").and_then(Value::as_str) {
-        if app.assistant.is_working() {
-            return Reply::Failed("the Assistant is still working on the last request; stop it first (stop=true)".into());
-        }
-        app.start_screen.open = false;
+    let facts = app.assistant_facts();
+    app.assistant.look(facts);
+    // One of the ideas an empty chat offers, as its card clicked.
+    if let Some(number) = request.get("suggestion") {
+        let offered = app.assistant.offered();
+        let Some(idea) = number.as_index().and_then(|n| offered.get((n as usize).wrapping_sub(1))).cloned() else {
+            return Reply::Failed(if offered.is_empty() { "the ideas are those of an empty chat, with someone chosen to answer: start one with new_chat=true".into() } else { format!("`suggestion` is 1 to {}", offered.len()) });
+        };
         app.assistant.open = true;
         let around = app.around();
-        let mut assistant = std::mem::take(&mut app.assistant);
-        assistant.ask(text.trim().to_string(), "", Vec::new(), &around);
-        app.assistant = assistant;
+        app.assistant.ask(idea.ask, &idea.context, Default::default(), &around);
     }
-    Reply::Value(app.assistant.status())
+    if let Some(text) = request.get("ask").and_then(Value::as_str) {
+        // While it works, this lines up as what the person types does.
+        app.start_screen.open = false;
+        app.assistant.open = true;
+        app.assistant.input = text.to_string();
+        let around = app.around();
+        // With whatever is attached, once that has been read.
+        app.assistant.send(&around);
+    }
+    // The messages waiting for their turn: the buttons of their rows.
+    if let Some(queue) = request.get("queue") {
+        let id = |what: &str| queue.get(what).and_then(Value::as_index).map(|id| id as u64);
+        let done = match (id("remove"), id("edit"), id("send"), id("move"), queue.get("to").and_then(Value::as_index)) {
+            (Some(id), None, None, None, None) => app.assistant.later.remove(id).is_some(),
+            (None, Some(id), None, None, None) => app.assistant.take_back(id),
+            (None, None, Some(id), None, None) => app.assistant.send_now(id),
+            (None, None, None, Some(id), Some(to)) if to > 0 => app.assistant.later.move_to(id, to as usize - 1),
+            _ => return Reply::Failed("`queue` is {\"remove\": id}, {\"edit\": id}, {\"send\": id} or {\"move\": id, \"to\": place from 1}; the ids are in the status's `queue`".into()),
+        };
+        if !done {
+            return Reply::Failed("no message with that id is waiting: it has gone, or is on its way".into());
+        }
+    }
+    // Drawing on the view: `true` and `false` are the button beside the
+    // camera; marks are put on as though drawn; `add` is Add to message.
+    if let Some(draw) = request.get("draw") {
+        if let Some(on) = draw.as_bool() {
+            if on {
+                app.assistant.open = true;
+                app.sketch.start();
+            } else {
+                app.sketch.put_away();
+            }
+        } else {
+            let marks = draw.get("marks").map(Value::as_array).unwrap_or(&[]);
+            let add = draw.get("add").and_then(Value::as_bool) == Some(true);
+            if marks.is_empty() && !add {
+                return Reply::Failed("`draw` is true, false, or {\"marks\": [{\"circle\": [x, y, x, y]}, {\"arrow\": [x, y, x, y]}, {\"line\": [[x, y], \u{2026}]}, {\"text\": \"\u{2026}\", \"at\": [x, y]}], \"add\": true}, with x and y from 0 to 1 across and down the picture".into());
+            }
+            app.assistant.open = true;
+            if !app.sketch.on() {
+                app.sketch.start();
+            }
+            for mark in marks {
+                if let Err(error) = app.mark_from(mark) {
+                    return Reply::Failed(error);
+                }
+            }
+            if add && !app.add_sketch() {
+                return Reply::Failed("there are no marks to add, or the view has moved since they were drawn".into());
+            }
+        }
+    }
+    let mut status = app.assistant.status();
+    if let (true, Value::Object(fields)) = (app.sketch.on(), &mut status) {
+        let mut drawing = Object::new();
+        drawing.set("marks", app.sketch.marks().len() as f64).set("marked", app.marked().into_iter().map(Value::String).collect::<Vec<_>>());
+        fields.insert("drawing".into(), drawing.build());
+    }
+    Reply::Value(status)
 }
 
 /// Several operations as one undo step. See [`Operation::Batch`].
@@ -3617,6 +3705,23 @@ mod handler_tests {
         assert_eq!(kinds, ["problem"], "{status:?}");
         assert!(parse_request(r#"{"op":"assistant","ask":"  "}"#).unwrap_err().to_string().contains("ask"));
         assert!(failure(&mut app, r#"{"op":"batch","ops":[{"op":"assistant","ask":"hello"}]}"#).contains("batch"));
+    }
+
+    #[test]
+    fn a_script_draws_on_the_view() {
+        let mut app = TequilaApp::for_tests();
+        app.viewport_rect = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(600.0, 400.0));
+        let status = value(&mut app, r#"{"op":"assistant","draw":true}"#);
+        assert_eq!(status.get("drawing").and_then(|d| d.get("marks")).and_then(|n| n.as_f64()), Some(0.0));
+        let marks = r#"{"op":"assistant","draw":{"marks":[{"circle":[0.4,0.4,0.6,0.6]},{"arrow":[0.9,0.1,0.7,0.3],"colour":"blue"},{"line":[[0.1,0.1],[0.2,0.2]]},{"text":"more shine","at":[0.6,0.5]}]}}"#;
+        let status = value(&mut app, marks);
+        assert_eq!(status.get("drawing").and_then(|d| d.get("marks")).and_then(|n| n.as_f64()), Some(4.0));
+        for wrong in [r#"{"circle":[0.4,0.4,0.6]}"#, r#"{"arrow":[0,0,2,1]}"#, r#"{"text":"here"}"#, r#"{"line":[]}"#, r#"{"circle":[0,0,1,1],"colour":"mauve"}"#, "{}"] {
+            failure(&mut app, &format!(r#"{{"op":"assistant","draw":{{"marks":[{wrong}]}}}}"#));
+        }
+        assert_eq!(app.sketch.marks().len(), 4);
+        assert!(value(&mut app, r#"{"op":"assistant","draw":false}"#).get("drawing").is_none());
+        assert!(failure(&mut app, r#"{"op":"assistant","draw":{"add":true}}"#).contains("no marks"));
     }
 
     /// A script never closes the window on someone's work by default.
