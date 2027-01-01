@@ -114,6 +114,7 @@ const KEPT: &[(Scope, &str, &str, u32)] = &[
     (Scope::Path, "floor_reflected", "bool", 1),
     (Scope::Path, "floor_alone_at", "bool", 1),
     (Scope::Path, "floor_wavelength_at", "f32", 1),
+    (Scope::Path, "floor_s", "Sampler", 1),
     (Scope::Path, "escaped", "bool", 1),
     (Scope::Path, "depth", "f32", 1),
     (Scope::Path, "floor_wavelength", "f32", 1),

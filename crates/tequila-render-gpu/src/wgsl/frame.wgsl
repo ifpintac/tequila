@@ -260,15 +260,16 @@ const NO_SAMPLE: u32 = 0xffffffffu;
 // or holds the count the pass brings the rest to (sample_base). A pixel's
 // count rises as each sample is added up, so the next index is read again
 // for each; a lane that left a sample for another pipeline reads the same
-// one on its return, as nothing was added meanwhile.
-fn next_sample(pixel: u32, i: u32) -> u32 {
+// one on its return, as nothing was added meanwhile. `kept_back` are the
+// samples drawn and not added up yet (gather.wgsl).
+fn next_sample(pixel: u32, i: u32, kept_back: u32) -> u32 {
     if (i >= frame.samples) {
         return NO_SAMPLE;
     }
     if ((frame.mode & 1u) == 0u) {
         return frame.sample_base + i;
     }
-    let held = frame_pixels[pixel].samples;
+    let held = frame_pixels[pixel].samples + kept_back;
     if (frame.sample_base != NO_SAMPLE && (held >= frame.sample_base || frame_pixels[pixel].albedo.w != 0.0)) {
         return NO_SAMPLE;
     }

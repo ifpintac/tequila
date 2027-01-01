@@ -525,17 +525,19 @@ impl KernelCache {
         hash.write(card.as_bytes());
         let card = hash.0;
         let mut hash = Fnv::default();
-        // The source, and as it is made over for a card that walks a tree
-        // and one whose maths or compiler cannot be left to it: a change to
-        // any of the three is another kernel, whose verdict the one before
-        // does not give.
+        // The source; as it is made over for a card that walks a tree and
+        // one whose maths or compiler cannot be left to it; and as it
+        // gathers the floor's light: a change to any of them is another
+        // kernel, whose verdict the one before does not give.
         static SOURCES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let sources = SOURCES.get_or_init(|| {
             let source = crate::shader::split_source("transport");
             let made_over = crate::shader::made_over(&crate::shader::walked_by_tree(&source));
+            let gathered = crate::shader::gathered_source("transport");
             let mut hash = Fnv::default();
             hash.write(source.as_bytes());
             hash.write(made_over.as_bytes());
+            hash.write(gathered.as_bytes());
             hash.0
         });
         hash.write(&sources.to_le_bytes());

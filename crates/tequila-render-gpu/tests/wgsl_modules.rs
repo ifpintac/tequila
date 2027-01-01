@@ -11,11 +11,13 @@ use tequila_render_gpu::variants::KernelFeatures;
 fn every_module_compiles_for_vulkan_and_metal() {
     for (name, _) in shader::MODULES {
         // The walk of a tree is only ever part of a scene's kernel, and a
-        // render's passes, and the kernel's own maths, of the transport's.
+        // render's passes, the kernel's own maths and the floor's light
+        // gathered, of the transport's.
         let source = match *name {
             "tree" => shader::walked_by_tree(&shader::source("scene")),
             "passes" => shader::passes_source("transport"),
             "maths" => shader::with_own_maths(&shader::source("transport")),
+            "gather" => shader::gathered_source("transport"),
             name => shader::source(name),
         };
         translate(name, &source, None);
@@ -64,6 +66,20 @@ fn the_kernels_variants_compile_for_vulkan_and_metal() {
     }
 }
 
+/// The kernel that gathers the light the product sends onto the floor, with
+/// ray queries and by a tree, with every part and with none, and with its
+/// own maths.
+#[test]
+fn the_gathering_kernel_compiles_for_vulkan_and_metal() {
+    let source = shader::gathered_source("transport");
+    let walked = shader::walked_by_tree(&source);
+    for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
+        translate(&format!("transport-gather-{label}"), &source, Some((kernel, 0, "gather_main")));
+        translate(&format!("transport-gather-tree-{label}"), &walked, Some((kernel, 0, "gather_main")));
+        translate(&format!("transport-gather-own-maths-{label}"), &shader::made_over(&walked), Some((kernel, 0, "gather_main")));
+    }
+}
+
 /// The kernel that keeps a render's passes, with ray queries and by a tree,
 /// with every part and with none.
 #[test]
@@ -106,6 +122,7 @@ fn the_transport_kernel_fits_metals_buffer_slots() {
         ("the transport kernel", shader::source("transport")),
         ("the transport kernel split", shader::split_source("transport")),
         ("the transport kernel with passes", shader::passes_source("transport")),
+        ("the transport kernel gathering", shader::gathered_source("transport")),
     ] {
         let module = naga::front::wgsl::parse_str(&source).expect("transport.wgsl parses");
         let buffers: Vec<String> = module

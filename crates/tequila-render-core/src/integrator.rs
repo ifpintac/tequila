@@ -819,11 +819,28 @@ pub fn trace_path_with_caustics(
             return PathResult { escaped: true, ..unmet() };
         }
     }
+    trace_path_from(intersector, config, ray, None, film, sampler, aovs, caustic_map)
+}
+
+/// The path along `ray`, whose nearest hit is `first` where it has been found
+/// already: a floor asks whether its ray meets anything before a path is set
+/// up for it, and the path then sets out from what it met.
+#[allow(clippy::too_many_arguments)]
+fn trace_path_from(
+    intersector: &dyn Intersector,
+    config: &IntegratorConfig,
+    ray: Ray,
+    first: Option<Hit>,
+    film: Vec2,
+    sampler: &mut Sampler,
+    aovs: &mut PathAovs,
+    caustic_map: Option<&caustics::CausticMap>,
+) -> PathResult {
     if config.spectral.resolve(intersector.scene()) {
         let wavelengths = crate::spectral::Wavelengths::new(sampler.wavelength());
-        trace(intersector, config, ray, film, sampler, aovs, caustic_map, &wavelengths)
+        trace(intersector, config, ray, first, film, sampler, aovs, caustic_map, &wavelengths)
     } else {
-        trace(intersector, config, ray, film, sampler, aovs, caustic_map, &crate::spectral::Rgb)
+        trace(intersector, config, ray, first, film, sampler, aovs, caustic_map, &crate::spectral::Rgb)
     }
 }
 
@@ -897,6 +914,8 @@ fn trace<C: PathColour>(
     intersector: &dyn Intersector,
     config: &IntegratorConfig,
     mut ray: Ray,
+    // What `ray` meets first, where that is known (`trace_path_from`).
+    mut first: Option<Hit>,
     // Where on the film this path started, in `[0, 1]`. Needed only by a
     // backplate, which is mapped to the frame rather than to a direction.
     film: Vec2,
@@ -1160,8 +1179,12 @@ fn trace<C: PathColour>(
         let flight = drawn.as_ref().map(|d| d.reach);
         let hit = match flight {
             Some(reach) => intersector.intersect(&Ray { t_max: reach, ..ray }),
-            None => intersector.intersect(&ray),
+            None => match first.take() {
+                Some(met) => Some(met),
+                None => intersector.intersect(&ray),
+            },
         };
+        first = None;
 
         // The lamps a seeing bounce meets (`SeenFrom`): no geometry, they are
         // looked for along the ray - straight on from the surface, past
@@ -3471,7 +3494,9 @@ fn light_from_the_product(
     child.floor_reflection_only = false;
     child.gathering_for_floor = true;
     child.view = None;
-    let back = trace_path(intersector, &child, ray, Vec2::ZERO, sampler);
+    // Drawn from a copy: the floor's reflection goes on from here as if this
+    // path had not been, so a card may trace it later (`gather.wgsl`).
+    let back = trace_path_from(intersector, &child, ray, Some(seen), Vec2::ZERO, &mut sampler.clone(), &mut PathAovs::default(), None);
     // Out through a hole of what it met: the open light again.
     if back.escaped {
         return Spectrum::ZERO;
@@ -3535,7 +3560,8 @@ fn floor_reflection(
     mirror_config.view = None;
     // From the floor's own point on the film, whose piece of a backplate is
     // the one the glass in the reflection stands before.
-    let seen = trace_path(intersector, &mirror_config, Ray::new(hit.offset(normal), mirror.direction), film, sampler);
+    let ray = Ray::new(hit.offset(normal), mirror.direction);
+    let seen = trace_path_from(intersector, &mirror_config, ray, mirror.met, film, sampler, &mut PathAovs::default(), None);
     if seen.escaped {
         return None;
     }
@@ -3549,8 +3575,10 @@ struct FloorMirror {
     /// How much the product closes in on the floor there, where the
     /// reflection fades by that.
     near: f32,
-    /// How far off the first thing it meets is, where that was asked.
+    /// How far off the first thing it meets is, where that was asked; and
+    /// that hit, for the reflection's path to set out from.
     first: f32,
+    met: Option<Hit>,
 }
 
 /// The way a floor's reflection looks from `hit`, or `None` where it meets
@@ -3588,26 +3616,26 @@ fn floor_mirror(
     // in on it within the fade, sampled as ambient occlusion is: most of the
     // floor has nothing near and is done with in one short ray.
     let mut near = 1.0;
-    let first = match catcher.reflection_fade {
+    let met = match catcher.reflection_fade {
         Some(fade) if catcher.reflection_fade_by_distance => {
             near = nearness_at(intersector, hit, normal, fade, sampler);
             if near <= 0.0 {
                 return None;
             }
-            if asked { intersector.intersect(&Ray::new(origin, reflected))?.t } else { 0.0 }
+            if asked { Some(intersector.intersect(&Ray::new(origin, reflected))?) } else { None }
         }
         Some(fade) => match intersector.intersect(&Ray::new(origin, reflected)) {
             None => return None,
             Some(first) if first.t * reflected.dot(normal) >= fade => return None,
-            Some(first) => first.t,
+            first => first,
         },
         // A reflection that never fades: the mirror ray still meets nothing
         // over most of the floor, which one intersection says as surely as
         // the path traced to find it - a path that meets nothing has
         // escaped, whatever it is - for less than the path's setup.
-        None => intersector.intersect(&Ray::new(origin, reflected))?.t,
+        None => Some(intersector.intersect(&Ray::new(origin, reflected))?),
     };
-    Some(FloorMirror { direction: reflected, near, first })
+    Some(FloorMirror { direction: reflected, near, first: met.map_or(0.0, |met| met.t), met })
 }
 
 /// How much of what the floor shows is its reflection, which met something

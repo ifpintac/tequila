@@ -42,6 +42,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("settle", include_str!("wgsl/settle.wgsl")),
     ("tree", include_str!("wgsl/tree.wgsl")),
     ("passes", include_str!("wgsl/passes.wgsl")),
+    ("gather", include_str!("wgsl/gather.wgsl")),
     ("maths", include_str!("wgsl/maths.wgsl")),
 ];
 
@@ -64,7 +65,7 @@ pub fn source(name: &str) -> String {
     let mut done: Vec<&str> = Vec::new();
     let mut out = String::new();
     join(name, &mut done, &mut Vec::new(), &mut out);
-    split_lines(&passes_lines(&hoist_enables(&out), false), false)
+    chosen_lines(&passes_lines(&hoist_enables(&out), false), &[])
 }
 
 /// [`source`] as a render that asks for passes or light groups runs it
@@ -75,8 +76,22 @@ pub fn passes_source(name: &str) -> String {
     let mut done: Vec<&str> = Vec::new();
     let mut out = String::new();
     join(name, &mut done, &mut Vec::new(), &mut out);
-    let mut out = split_lines(&passes_lines(&hoist_enables(&out), true), false);
+    let mut out = chosen_lines(&passes_lines(&hoist_enables(&out), true), &[]);
     out.push_str(module("passes").expect("it is above"));
+    out
+}
+
+/// [`source`] with the light the product sends onto the floor traced by the
+/// workgroup together (`gather.wgsl`, whose entry point it is then), for the
+/// scenes whose floor shows it on the cards it is known to help
+/// ([`crate::device::gathers`]). The picture is [`source`]'s but for the
+/// order its sums are added in.
+pub fn gathered_source(name: &str) -> String {
+    let mut done: Vec<&str> = Vec::new();
+    let mut out = String::new();
+    join(name, &mut done, &mut Vec::new(), &mut out);
+    let mut out = chosen_lines(&passes_lines(&hoist_enables(&out), false), &["gather"]);
+    out.push_str(module("gather").expect("it is above"));
     out
 }
 
@@ -106,7 +121,7 @@ pub fn split_source(name: &str) -> String {
     let mut done: Vec<&str> = Vec::new();
     let mut out = String::new();
     join(name, &mut done, &mut Vec::new(), &mut out);
-    crate::lanes::expand(&split_lines(&passes_lines(&hoist_enables(&out), false), true))
+    crate::lanes::expand(&chosen_lines(&passes_lines(&hoist_enables(&out), false), &["split"]))
 }
 
 /// A joined source as a card without ray queries runs it (`docs/07` R5.1):
@@ -292,43 +307,39 @@ pub fn bound_buffers(source: &str) -> usize {
         .count()
 }
 
-/// The lines between `//#if split` and `//#else` (or `//#endif`) kept where
-/// `split`, those between `//#else` and `//#endif` where not, and the
-/// directives dropped; not split, the shade's gate on the turn's steps
-/// (`SPLIT_STAGE != SPLIT_SHADE && `) taken out of the lines that carry it.
-fn split_lines(text: &str, split: bool) -> String {
-    if !text.contains("//#if split") {
+/// The lines between `//#if name` and `//#else` (or `//#endif`) kept where
+/// `chosen` has that name - `split` or `gather` - those between `//#else`
+/// and `//#endif` where not, and the directives dropped; not split, the
+/// shade's gate on the turn's steps (`SPLIT_STAGE != SPLIT_SHADE && `) taken
+/// out of the lines that carry it.
+fn chosen_lines(text: &str, chosen: &[&str]) -> String {
+    const NAMES: [&str; 2] = ["split", "gather"];
+    if !text.contains("//#if ") {
         return text.to_string();
     }
-    #[derive(PartialEq)]
-    enum Part {
-        Both,
-        Split,
-        Whole,
-    }
-    let mut part = Part::Both;
+    let split = chosen.contains(&"split");
+    // Within an //#if: whether its name is chosen, and whether past its
+    // //#else.
+    let mut part: Option<(bool, bool)> = None;
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
         match line.trim() {
-            "//#if split" => {
-                assert!(part == Part::Both, "a //#if split inside another");
-                part = Part::Split;
-            }
             "//#else" => {
-                assert!(part == Part::Split, "a //#else outside a //#if split");
-                part = Part::Whole;
+                let Some((on, false)) = part else { panic!("a //#else outside an //#if") };
+                part = Some((on, true));
             }
             "//#endif" => {
-                assert!(part != Part::Both, "a //#endif with no //#if split");
-                part = Part::Both;
+                assert!(part.is_some(), "a //#endif with no //#if");
+                part = None;
             }
-            _ => {
-                let keep = match part {
-                    Part::Both => true,
-                    Part::Split => split,
-                    Part::Whole => !split,
-                };
-                if keep {
+            trimmed => {
+                if let Some(name) = trimmed.strip_prefix("//#if ") {
+                    assert!(part.is_none(), "an //#if {name} inside another");
+                    assert!(NAMES.contains(&name), "an //#if {name}, which nothing chooses");
+                    part = Some((chosen.contains(&name), false));
+                    continue;
+                }
+                if part.is_none_or(|(on, past_else)| on != past_else) {
                     if split {
                         out.push_str(line);
                     } else {
@@ -339,7 +350,7 @@ fn split_lines(text: &str, split: bool) -> String {
             }
         }
     }
-    assert!(part == Part::Both, "a //#if split that is never closed");
+    assert!(part.is_none(), "an //#if that is never closed");
     out
 }
 
@@ -422,6 +433,13 @@ mod tests {
         }
         let split = split_source("transport");
         assert!(split.contains("override SPLIT_STAGE") && split.contains("fn stage_main") && split.contains("fn program_main"));
+        // Nor does either gather the floor's light, which only the kernel
+        // that does has the code of.
+        let gathered = super::gathered_source("transport");
+        for only in ["gathered_at", "NOT_GATHERED", "fn gather_main", "var<workgroup>"] {
+            assert!(!whole.contains(only) && !split.contains(only) && gathered.contains(only), "{only} is in the wrong kernel");
+        }
+        assert!(!gathered.contains("floor_resume = true") && !gathered.contains("//#if"));
         for directive in ["//#if", "//#else", "//#endif", "//#lanes"] {
             assert!(!split.contains(directive), "a {directive} is left in the split's source");
         }

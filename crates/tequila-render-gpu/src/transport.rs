@@ -1303,7 +1303,7 @@ fn kept_pipeline(kept: &CardKept, device: &wgpu::Device, layout: &wgpu::Pipeline
         return pipeline;
     }
     let pipeline_cache = cache.pipeline_cache(device, kernel);
-    let pipeline = build_pipeline(device, layout, crate::variants::cold_salt(), crate::shader::source("transport"), kernel, pipeline_cache.as_ref());
+    let pipeline = build_pipeline(device, layout, crate::variants::cold_salt(), kernel_source(device, kernel), kernel, pipeline_cache.as_ref());
     cache.keep(kernel, pipeline_cache.as_ref());
     kept.keep(kernel, &pipeline);
     pipeline
@@ -1410,7 +1410,20 @@ impl FloorScene {
 /// to the driver without changing what it does, so its shader cache cannot
 /// answer for it: how long a cold compile takes is measured so.
 fn transport_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, salt: Option<u32>, kernel: KernelFeatures) -> wgpu::ComputePipeline {
-    transport_pipeline_of(device, layout, salt, crate::shader::source("transport"), kernel)
+    transport_pipeline_of(device, layout, salt, kernel_source(device, kernel), kernel)
+}
+
+/// The transport's source as one pipeline, as `device`'s card runs it with
+/// the parts `kernel` keeps: with the floor's light from the product
+/// gathered (`gather.wgsl`) where the scene has one and the card is known to
+/// gain by it, but for a spectral kernel, whose paths carry more than is set
+/// down.
+fn kernel_source(device: &wgpu::Device, kernel: KernelFeatures) -> String {
+    if kernel.contains(KernelFeatures::PRODUCT_LIGHT) && !kernel.contains(KernelFeatures::SPECTRAL) && crate::device::gathers(device) {
+        crate::shader::gathered_source("transport")
+    } else {
+        crate::shader::source("transport")
+    }
 }
 
 fn transport_pipeline_of(device: &wgpu::Device, layout: &wgpu::PipelineLayout, salt: Option<u32>, source: String, kernel: KernelFeatures) -> wgpu::ComputePipeline {
@@ -1493,6 +1506,7 @@ fn build_stage(
     cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::ComputePipeline {
     let entry = match stage {
+        0 if source.contains("fn gather_main(") => "gather_main",
         0 => "transport_main",
         SPLIT_PROGRAMS => "program_main",
         _ => "stage_main",
@@ -1530,7 +1544,10 @@ mod salt {
     /// the split's must both hold one.
     #[test]
     fn the_kernel_has_somewhere_for_the_salt() {
-        assert!(crate::shader::source("transport").contains(super::SALT_SITE), "transport_main no longer starts with {:?}", super::SALT_SITE);
+        for (entry, source) in [("transport_main", crate::shader::source("transport")), ("gather_main", crate::shader::gathered_source("transport"))] {
+            let main = &source[source.find(&format!("fn {entry}(")).expect("the entry point is there")..];
+            assert!(main.contains(super::SALT_SITE), "{entry} no longer starts with {:?}", super::SALT_SITE);
+        }
         assert!(crate::shader::split_source("transport").contains(super::SPLIT_SALT_SITE), "the split's stages no longer start with {:?}", super::SPLIT_SALT_SITE);
     }
 }
@@ -1716,7 +1733,7 @@ pub fn cold_compile_time_edited(renderer: &GpuRenderer, salt: u32, edit: &dyn Fn
 
 /// [`cold_compile_time_edited`] of the kernel with the parts `kernel` keeps.
 pub fn cold_compile_time_edited_of(renderer: &GpuRenderer, salt: u32, edit: &dyn Fn(String) -> String, kernel: KernelFeatures) -> std::time::Duration {
-    let source = edit(crate::shader::source("transport"));
+    let source = edit(kernel_source(&renderer.gpu.device, kernel));
     let started = std::time::Instant::now();
     let _pipeline = transport_pipeline_of(&renderer.gpu.device, &renderer.layout, Some(salt), source, kernel);
     renderer.gpu.wait();
@@ -2374,7 +2391,7 @@ impl GpuRenderer {
         self.wait_for_aside();
         self.aside = None;
         self.kernel = kernel | self.features;
-        self.pipeline = Some(transport_pipeline_of(&self.gpu.device, &self.layout, None, edit(crate::shader::source("transport")), self.kernel));
+        self.pipeline = Some(transport_pipeline_of(&self.gpu.device, &self.layout, None, edit(kernel_source(&self.gpu.device, self.kernel)), self.kernel));
     }
 
     /// [`floor_limits`] of the scene this renders, under `config`.

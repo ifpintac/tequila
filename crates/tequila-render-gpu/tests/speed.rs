@@ -138,7 +138,7 @@ const STAND_INS: &[(&str, &str, &str)] = &[
     ("sky draw", "let e = env_sample_sky(select(facing, vec3<f32>(0.0), finite), here.u_sky);", "var e: EnvSample; e.ok = true; e.direction = surf.geometric; e.pdf = 1.0; e.radiance = vec3<f32>(1.0); if ({G}) { e = env_sample_sky(select(facing, vec3<f32>(0.0), finite), here.u_sky); }"),
     ("glow draw", "if (medium || (frame.glass_flags & SCENE_EMITTERS) == 0u) {", "if (medium || (frame.glass_flags & SCENE_EMITTERS) == 0u || !({G})) {"),
     ("light value", "let value = openpbr_eval_selective_given(bsdf, wo, wi, bsdf.into, diffuse, specular);", "var value = vec3<f32>(0.1); if ({G}) { value = openpbr_eval_selective_given(bsdf, wo, wi, bsdf.into, diffuse, specular); }"),
-    ("light densities", "let densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM);", "var densities = vec2<f32>(0.3, 0.1); if ({G}) { densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM); }"),
+    ("light densities", "let densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM);", "var densities = vec3<f32>(0.3, 0.1, 0.3); if ({G}) { densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM); }"),
     // The share the layers over the substrate turn back, over all angles.
     ("stack transmittance", "coat_weight: f32, specular_average: f32, specular_scale: f32) -> f32 {\n    let has_coat = with_coat && b.has_coat;\n", "coat_weight: f32, specular_average: f32, specular_scale: f32) -> f32 {\n    if (!({G})) { return 0.9; }\n    let has_coat = with_coat && b.has_coat;\n"),
     // What the layers over a lobe let through, wherever it is asked.
@@ -152,10 +152,17 @@ fn edits() -> Vec<(String, Box<dyn Fn(String) -> String>)> {
     // The kernel's whole source from each file `TEQUILA_SOURCE_FILE` names,
     // a semicolon between them: an earlier revision's, joined (shader.rs's
     // `source`), or a change being tried, for comparing what it costs to
-    // compile or to run. Each goes by its file's name.
+    // compile or to run. Each goes by its file's name. `alone` is this
+    // kernel tracing the floor's light lane by lane, `gathered` the
+    // workgroup together (`gather.wgsl`), whichever the card takes.
     if let Ok(paths) = std::env::var("TEQUILA_SOURCE_FILE") {
         for path in paths.split(';') {
-            let text = std::fs::read_to_string(path).expect("the source is there").replace("\r\n", "\n");
+            let text = match path {
+                "alone" => tequila_render_gpu::shader::source("transport"),
+                "gathered" => tequila_render_gpu::shader::gathered_source("transport"),
+                path => std::fs::read_to_string(path).expect("the source is there"),
+            }
+            .replace("\r\n", "\n");
             let name = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().into_owned();
             out.push((name, Box::new(move |_: String| text.clone())));
         }
@@ -231,6 +238,89 @@ fn what_the_parts_cost_to_render() {
             times[i + 1],
             apart(i + 1)
         );
+    }
+}
+
+/// What a change to the kernel buys where it changes the picture's grain:
+/// the variant and each file `TEQUILA_SOURCE_FILE` names, in turns, each
+/// render from two seeds, `TEQUILA_ROUNDS` (3) times at `TEQUILA_SAMPLES`
+/// (64) samples. The noise is the two pictures' distance over the square root
+/// of two, as the bench has it, of a plain curve's display values; the score
+/// is the time to as clean a picture as the variant's, the variant's own time
+/// 100. And whether the light stayed: the mean, and how far tiles of 30 x 30
+/// pixels are from the variant's against how far its own two seeds' are; and
+/// for a change that is to leave the picture alone, how many pixels are more
+/// than a thousandth from the variant's, seed for seed.
+/// `TEQUILA_SCENES`, names as `TEQUILA_SCENE` takes them with a semicolon
+/// between, for several.
+#[test]
+#[ignore]
+fn what_a_change_buys() {
+    let names = std::env::var("TEQUILA_SCENES").ok();
+    let names: Vec<String> = names.map_or_else(|| vec![std::env::var("TEQUILA_SCENE").unwrap_or_else(|_| "first_headphones".into())], |n| n.split(';').map(str::to_string).collect());
+    let rounds = env_or("TEQUILA_ROUNDS", 3usize);
+    let samples = env_or("TEQUILA_SAMPLES", 64u32);
+    let files = std::env::var("TEQUILA_SOURCE_FILE").map_or(0, |paths| paths.split(';').count());
+    let all = edits();
+    for name in names {
+        let Some(gpu) = device::for_test(Needs::RayQueries) else { return };
+        // SAFETY: the test's own thread reads it, in `opened`, just below.
+        unsafe { std::env::set_var("TEQUILA_SCENE", &name) };
+        let (scene, settings, label) = shot(1);
+        let mut renderer = GpuRenderer::new(gpu, &scene);
+        let variant = renderer.features;
+        let mut times = vec![Vec::new(); files + 1];
+        let mut pictures: Vec<[Vec<[f32; 3]>; 2]> = vec![[Vec::new(), Vec::new()]; files + 1];
+        for _ in 0..rounds {
+            for which in 0..=files {
+                match which {
+                    0 => renderer.set_kernel_edited(variant, &plain),
+                    _ => renderer.set_kernel_edited(variant, &*all[which - 1].1),
+                }
+                renderer.render_pass(&mut Framebuffer::new(WIDTH, HEIGHT), &settings, 4);
+                for seed in 0..2 {
+                    let settings = FrameSettings { scene_seed: seed as u32 + 1, config: settings.config.clone(), ..settings };
+                    let mut framebuffer = Framebuffer::new(WIDTH, HEIGHT);
+                    let started = std::time::Instant::now();
+                    renderer.render_pass(&mut framebuffer, &settings, samples);
+                    times[which].push(started.elapsed().as_secs_f64());
+                    pictures[which][seed] = framebuffer.pixels().iter().map(|p| [p.sum.r, p.sum.g, p.sum.b].map(|v| v / samples as f32)).collect();
+                }
+            }
+        }
+        let shown = |v: f32| ((1.0 - (-v.max(0.0)).exp()) as f64).powf(1.0 / 2.2);
+        let noise = |[a, b]: &[Vec<[f32; 3]>; 2]| {
+            let squares: f64 = a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (shown(*x) - shown(*y)).powi(2)).sum();
+            (squares / (3 * a.len()) as f64 / 2.0).sqrt()
+        };
+        let mean = |[a, b]: &[Vec<[f32; 3]>; 2]| a.iter().chain(b).flatten().map(|v| *v as f64).sum::<f64>() / (6 * a.len()) as f64;
+        const TILE: usize = 30;
+        let tiles = |pictures: &[&Vec<[f32; 3]>]| {
+            let mut sums = vec![0.0f64; (WIDTH / TILE) * (HEIGHT / TILE)];
+            for picture in pictures {
+                for (i, p) in picture.iter().enumerate() {
+                    sums[i / WIDTH / TILE * (WIDTH / TILE) + i % WIDTH / TILE] += (p[0] + p[1] + p[2]) as f64 / (3 * TILE * TILE * pictures.len()) as f64;
+                }
+            }
+            sums
+        };
+        let apart = |a: &[f64], b: &[f64]| (a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f64>() / a.len() as f64).sqrt();
+        let own = tiles(&[&pictures[0][0], &pictures[0][1]]);
+        let (first, clean) = (median(&times[0]), noise(&pictures[0]));
+        eprintln!("{label}, {samples} samples; its two seeds' tiles {:.5} apart", apart(&tiles(&[&pictures[0][0]]), &tiles(&[&pictures[0][1]])));
+        for which in 0..=files {
+            let (t, n) = (median(&times[which]), noise(&pictures[which]));
+            eprintln!(
+                "  {:<24} {t:.3} s ({:.0}%), noise {n:.5} ({:.0}% of its square), score {:.0}; mean {:.5}, tiles {:.5} from the variant's, {} pixels",
+                if which == 0 { "the variant" } else { &all[which - 1].0 },
+                100.0 * t / first,
+                100.0 * (n / clean).powi(2),
+                100.0 * t / first * (n / clean).powi(2),
+                mean(&pictures[which]),
+                apart(&own, &tiles(&[&pictures[which][0], &pictures[which][1]])),
+                (0..2).map(|seed| pictures[0][seed].iter().zip(&pictures[which][seed]).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| (a - b).abs() > 1e-3 * a.abs().max(1e-3))).count()).sum::<usize>()
+            );
+        }
     }
 }
 

@@ -2,6 +2,11 @@
 //! `fractal_noise.h`, `noisetex.h`), in one to four dimensions: the Noise
 //! Texture node, value for value. The scalar (GPU) formulation is the one
 //! ported; Cycles' SIMD processor kernels round differently in the last bit.
+//!
+//! A cell's corners are worked out in one loop with nothing in it to branch
+//! on, which the compiler does several at a time: 17 ns a point in three
+//! dimensions where a corner after another took 74, and the same number to
+//! the bit (`docs/07` §2.6 item 33).
 
 use super::hash::*;
 
@@ -15,49 +20,62 @@ fn fade(t: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
+/// `value`, negated where bit `bit` of `hash` is set: Cycles' `negate_if`,
+/// by the sign alone.
 #[inline]
-fn negate_if(value: f32, condition: i32) -> f32 {
-    if condition != 0 { -value } else { value }
+fn negate_by(value: f32, hash: u32, bit: u32) -> f32 {
+    f32::from_bits(value.to_bits() ^ ((hash >> bit & 1) << 31))
+}
+
+/// `a` where `chosen`, else `b`, with no branch.
+#[inline]
+fn pick(chosen: bool, a: f32, b: f32) -> f32 {
+    let mask = (chosen as u32).wrapping_neg();
+    f32::from_bits((a.to_bits() & mask) | (b.to_bits() & !mask))
 }
 
 /// `floorf`, its integer, and what is left.
 #[inline]
 pub(crate) fn floorfrac(x: f32) -> (f32, i32) {
+    // Below 2^23 the whole part is an integer's, found without the C
+    // library's floorf, a call on a processor promised no more than SSE2.
+    // `+ 0.0`: what is left of -0.0 is +0.0.
+    if x.abs() < 8_388_608.0 {
+        let x = x + 0.0;
+        let toward_zero = x as i32;
+        let whole = toward_zero - (toward_zero as f32 > x) as i32;
+        return (x - whole as f32, whole);
+    }
     let f = x.floor();
     (x - f, f as i32)
 }
 
 #[inline]
 fn grad1(hash: u32, x: f32) -> f32 {
-    let h = (hash & 15) as i32;
-    let g = 1.0 + (h & 7) as f32;
-    negate_if(g, h & 8) * x
+    negate_by(1.0 + (hash & 7) as f32, hash, 3) * x
 }
 
 #[inline]
 fn grad2(hash: u32, x: f32, y: f32) -> f32 {
-    let h = (hash & 7) as i32;
-    let u = if h < 4 { x } else { y };
-    let v = 2.0 * if h < 4 { y } else { x };
-    negate_if(u, h & 1) + negate_if(v, h & 2)
+    let near = hash & 4 == 0;
+    negate_by(pick(near, x, y), hash, 0) + negate_by(2.0 * pick(near, y, x), hash, 1)
 }
 
 #[inline]
 fn grad3(hash: u32, x: f32, y: f32, z: f32) -> f32 {
-    let h = (hash & 15) as i32;
-    let u = if h < 8 { x } else { y };
-    let vt = if h == 12 || h == 14 { x } else { z };
-    let v = if h < 4 { y } else { vt };
-    negate_if(u, h & 1) + negate_if(v, h & 2)
+    let u = pick(hash & 8 == 0, x, y);
+    // 12 and 14 of the sixteen.
+    let vt = pick(hash & 13 == 12, x, z);
+    let v = pick(hash & 12 == 0, y, vt);
+    negate_by(u, hash, 0) + negate_by(v, hash, 1)
 }
 
 #[inline]
 fn grad4(hash: u32, x: f32, y: f32, z: f32, w: f32) -> f32 {
-    let h = (hash & 31) as i32;
-    let u = if h < 24 { x } else { y };
-    let v = if h < 16 { y } else { z };
-    let s = if h < 8 { z } else { w };
-    negate_if(u, h & 1) + negate_if(v, h & 2) + negate_if(s, h & 4)
+    let u = pick(hash & 24 != 24, x, y);
+    let v = pick(hash & 16 == 0, y, z);
+    let s = pick(hash & 24 == 0, z, w);
+    negate_by(u, hash, 0) + negate_by(v, hash, 1) + negate_by(s, hash, 2)
 }
 
 #[inline]
@@ -83,37 +101,29 @@ pub fn perlin_1d(x: f32) -> f32 {
 pub fn perlin_2d(x: f32, y: f32) -> f32 {
     let (fx, xi) = floorfrac(x);
     let (fy, yi) = floorfrac(y);
-    let (u, v) = (fade(fx), fade(fy));
-    let h = |dx: i32, dy: i32| hash_uint2(xi.wrapping_add(dx) as u32, yi.wrapping_add(dy) as u32);
-    bi_mix(
-        grad2(h(0, 0), fx, fy),
-        grad2(h(1, 0), fx - 1.0, fy),
-        grad2(h(0, 1), fx, fy - 1.0),
-        grad2(h(1, 1), fx - 1.0, fy - 1.0),
-        u,
-        v,
-    )
+    let mut corners = [0.0f32; 4];
+    for (i, corner) in (0u32..).zip(&mut corners) {
+        let (dx, dy) = (i & 1, i >> 1);
+        *corner = grad2(hash_uint2((xi as u32).wrapping_add(dx), (yi as u32).wrapping_add(dy)), fx - dx as f32, fy - dy as f32);
+    }
+    bi_mix(corners[0], corners[1], corners[2], corners[3], fade(fx), fade(fy))
 }
 
 pub fn perlin_3d(x: f32, y: f32, z: f32) -> f32 {
     let (fx, xi) = floorfrac(x);
     let (fy, yi) = floorfrac(y);
     let (fz, zi) = floorfrac(z);
-    let (u, v, w) = (fade(fx), fade(fy), fade(fz));
-    let g = |dx: i32, dy: i32, dz: i32| {
-        grad3(
-            hash_uint3(xi.wrapping_add(dx) as u32, yi.wrapping_add(dy) as u32, zi.wrapping_add(dz) as u32),
+    let mut corners = [0.0f32; 8];
+    for (i, corner) in (0u32..).zip(&mut corners) {
+        let (dx, dy, dz) = (i & 1, i >> 1 & 1, i >> 2);
+        *corner = grad3(
+            hash_uint3((xi as u32).wrapping_add(dx), (yi as u32).wrapping_add(dy), (zi as u32).wrapping_add(dz)),
             fx - dx as f32,
             fy - dy as f32,
             fz - dz as f32,
-        )
-    };
-    tri_mix(
-        [g(0, 0, 0), g(1, 0, 0), g(0, 1, 0), g(1, 1, 0), g(0, 0, 1), g(1, 0, 1), g(0, 1, 1), g(1, 1, 1)],
-        u,
-        v,
-        w,
-    )
+        );
+    }
+    tri_mix(corners, fade(fx), fade(fy), fade(fz))
 }
 
 pub fn perlin_4d(x: f32, y: f32, z: f32, w: f32) -> f32 {
@@ -121,34 +131,21 @@ pub fn perlin_4d(x: f32, y: f32, z: f32, w: f32) -> f32 {
     let (fy, yi) = floorfrac(y);
     let (fz, zi) = floorfrac(z);
     let (fw, wi) = floorfrac(w);
-    let (u, v, t, s) = (fade(fx), fade(fy), fade(fz), fade(fw));
-    let g = |dx: i32, dy: i32, dz: i32, dw: i32| {
-        grad4(
-            hash_uint4(
-                xi.wrapping_add(dx) as u32,
-                yi.wrapping_add(dy) as u32,
-                zi.wrapping_add(dz) as u32,
-                wi.wrapping_add(dw) as u32,
-            ),
-            fx - dx as f32,
-            fy - dy as f32,
-            fz - dz as f32,
-            fw - dw as f32,
-        )
-    };
-    let near = tri_mix(
-        [g(0, 0, 0, 0), g(1, 0, 0, 0), g(0, 1, 0, 0), g(1, 1, 0, 0), g(0, 0, 1, 0), g(1, 0, 1, 0), g(0, 1, 1, 0), g(1, 1, 1, 0)],
-        u,
-        v,
-        t,
-    );
-    let far = tri_mix(
-        [g(0, 0, 0, 1), g(1, 0, 0, 1), g(0, 1, 0, 1), g(1, 1, 0, 1), g(0, 0, 1, 1), g(1, 0, 1, 1), g(0, 1, 1, 1), g(1, 1, 1, 1)],
-        u,
-        v,
-        t,
-    );
-    mix(near, far, s)
+    let mut corners = [[0.0f32; 8]; 2];
+    for (dw, corners) in (0u32..).zip(&mut corners) {
+        for (i, corner) in (0u32..).zip(corners) {
+            let (dx, dy, dz) = (i & 1, i >> 1 & 1, i >> 2);
+            *corner = grad4(
+                hash_uint4((xi as u32).wrapping_add(dx), (yi as u32).wrapping_add(dy), (zi as u32).wrapping_add(dz), (wi as u32).wrapping_add(dw)),
+                fx - dx as f32,
+                fy - dy as f32,
+                fz - dz as f32,
+                fw - dw as f32,
+            );
+        }
+    }
+    let (u, v, t) = (fade(fx), fade(fy), fade(fz));
+    mix(tri_mix(corners[0], u, v, t), tri_mix(corners[1], u, v, t), fade(fw))
 }
 
 /// Repeat every 100000 on each axis, half a cell over from a million out,
@@ -498,6 +495,101 @@ mod tests {
             assert!(perlin_2d(x, 2.0).abs() < 1e-6);
             assert!(perlin_3d(x, 2.0, -1.0).abs() < 1e-6);
             assert!(perlin_4d(x, 2.0, -1.0, 5.0).abs() < 1e-6);
+        }
+    }
+
+    /// Cycles' own way, a corner at a time and with its branches
+    /// (`kernel/svm/noise.h`): what the loops above are to equal.
+    mod as_cycles_has_it {
+        use super::super::super::hash::*;
+        use super::super::{bi_mix, fade, mix, tri_mix};
+
+        fn floorfrac(x: f32) -> (f32, i32) {
+            (x - x.floor(), x.floor() as i32)
+        }
+
+        fn negate_if(value: f32, condition: u32) -> f32 {
+            if condition != 0 { -value } else { value }
+        }
+
+        fn grad1(hash: u32, x: f32) -> f32 {
+            let h = hash & 15;
+            negate_if(1.0 + (h & 7) as f32, h & 8) * x
+        }
+
+        fn grad2(hash: u32, x: f32, y: f32) -> f32 {
+            let h = hash & 7;
+            let u = if h < 4 { x } else { y };
+            let v = 2.0 * if h < 4 { y } else { x };
+            negate_if(u, h & 1) + negate_if(v, h & 2)
+        }
+
+        fn grad3(hash: u32, x: f32, y: f32, z: f32) -> f32 {
+            let h = hash & 15;
+            let u = if h < 8 { x } else { y };
+            let vt = if h == 12 || h == 14 { x } else { z };
+            let v = if h < 4 { y } else { vt };
+            negate_if(u, h & 1) + negate_if(v, h & 2)
+        }
+
+        fn grad4(hash: u32, x: f32, y: f32, z: f32, w: f32) -> f32 {
+            let h = hash & 31;
+            let u = if h < 24 { x } else { y };
+            let v = if h < 16 { y } else { z };
+            let s = if h < 8 { z } else { w };
+            negate_if(u, h & 1) + negate_if(v, h & 2) + negate_if(s, h & 4)
+        }
+
+        pub fn perlin([x, y, z, w]: [f32; 4], dims: usize) -> f32 {
+            let ((fx, xi), (fy, yi), (fz, zi), (fw, wi)) = (floorfrac(x), floorfrac(y), floorfrac(z), floorfrac(w));
+            let (u, v, t) = (fade(fx), fade(fy), fade(fz));
+            let at = |i: i32, d: i32| i.wrapping_add(d) as u32;
+            let g = |dx: i32, dy: i32, dz: i32, dw: i32| {
+                let (px, py, pz, pw) = (fx - dx as f32, fy - dy as f32, fz - dz as f32, fw - dw as f32);
+                match dims {
+                    1 => grad1(hash_uint(at(xi, dx)), px),
+                    2 => grad2(hash_uint2(at(xi, dx), at(yi, dy)), px, py),
+                    3 => grad3(hash_uint3(at(xi, dx), at(yi, dy), at(zi, dz)), px, py, pz),
+                    _ => grad4(hash_uint4(at(xi, dx), at(yi, dy), at(zi, dz), at(wi, dw)), px, py, pz, pw),
+                }
+            };
+            let cell = |dw| {
+                let corners = [g(0, 0, 0, dw), g(1, 0, 0, dw), g(0, 1, 0, dw), g(1, 1, 0, dw), g(0, 0, 1, dw), g(1, 0, 1, dw), g(0, 1, 1, dw), g(1, 1, 1, dw)];
+                tri_mix(corners, u, v, t)
+            };
+            match dims {
+                1 => mix(g(0, 0, 0, 0), g(1, 0, 0, 0), u),
+                2 => bi_mix(g(0, 0, 0, 0), g(1, 0, 0, 0), g(0, 1, 0, 0), g(1, 1, 0, 0), u, v),
+                3 => cell(0),
+                _ => mix(cell(0), cell(1), fade(fw)),
+            }
+        }
+    }
+
+    /// Worked out several corners at a time, the noise is Cycles' to the
+    /// bit: near and far, on the lattice, a hair either side of it and at
+    /// -0.0.
+    #[test]
+    fn the_corners_together_are_the_corners_one_by_one() {
+        let mut state = 0x9e37_79b9u32;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let odd = [0.0f32, -0.0, 1.0, -1.0, 1e-10, -1e-10, 0.99999994, -0.99999994, 8_388_607.5, -8_388_607.5, 8_388_608.0, -8_388_609.0, 3e9, -3e9];
+        for k in 0..200_000usize {
+            let reach = [0.01f32, 1.0, 50.0, 90_000.0, 1e7][k % 5];
+            let p = [(); 4].map(|_| {
+                let r = random();
+                if r % 16 == 0 { odd[(r >> 8) as usize % odd.len()] } else { (random() as f32 / u32::MAX as f32 - 0.5) * reach }
+            });
+            let [x, y, z, w] = p;
+            for (dims, here) in [(1, perlin_1d(x)), (2, perlin_2d(x, y)), (3, perlin_3d(x, y, z)), (4, perlin_4d(x, y, z, w))] {
+                let there = as_cycles_has_it::perlin(p, dims);
+                assert_eq!(here.to_bits(), there.to_bits(), "{dims} dimensions at {p:?}: {here} and {there}");
+            }
         }
     }
 

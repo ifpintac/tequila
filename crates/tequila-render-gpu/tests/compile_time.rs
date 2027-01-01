@@ -377,8 +377,9 @@ fn what_driven_transmission_costs_to_compile() {
     }
 }
 
-/// The renderer for a scene of the parity set, or for the Headphones
-/// sample ("headphones"), with the whole kernel built.
+/// The renderer for a scene of the parity set, for the Headphones sample
+/// ("headphones") or for a project named by its file, with the whole kernel
+/// built.
 fn renderer_for(name: &str) -> Option<GpuRenderer> {
     renderer_with(name, Some(KernelFeatures::ALL))
 }
@@ -389,6 +390,8 @@ fn renderer_with(name: &str, kernel: Option<KernelFeatures>) -> Option<GpuRender
     let (document, mut cache) = if name == "headphones" {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
         (tequila_format::load(&path).expect("the Headphones sample loads").document, MeshCache::new())
+    } else if name.ends_with(".tequila") {
+        (tequila_format::load(std::path::Path::new(name)).expect("the project loads").document, MeshCache::new())
     } else {
         let scene = parity::scene(name).expect("the parity set has it");
         (scene.document(), scene.cache())

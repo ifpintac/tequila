@@ -67,6 +67,22 @@ pub fn loose_maths(device: &wgpu::Device) -> bool {
     asked.unwrap_or(info.vendor != NVIDIA && info.backend != wgpu::Backend::Metal)
 }
 
+/// Whether the light the product sends onto the floor is traced by the
+/// workgroup together on `device`'s card (`gather.wgsl`): on NVIDIA's, where
+/// it takes near a third off a frame of frosted glass (`docs/07` §2.6 item
+/// 33). Another maker's keeps the kernel without it until one has been
+/// measured: `TEQUILA_CARD_GATHER=on` asks for it on any card, and `=off`
+/// for none.
+pub fn gathers(device: &wgpu::Device) -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("TEQUILA_CARD_GATHER").ok()?.trim() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or(device.adapter_info().vendor == NVIDIA)
+}
+
 /// A wgpu device and its queue, with what was chosen and why. A clone is the
 /// same device, so an application can keep one across renders.
 #[derive(Clone)]

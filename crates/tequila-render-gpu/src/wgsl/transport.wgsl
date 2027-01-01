@@ -5164,6 +5164,11 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
     var floor_reflected = false;
     var floor_alone_at = false;
     var floor_wavelength_at = 0.0;
+    // The sampler as that path set out: it draws from a copy, and the
+    // floor's reflection goes on from here, as if there had been no such
+    // path, so that a kernel that traces it later (gather.wgsl) draws the
+    // same.
+    var floor_s: Sampler;
     var escaped = false;
     var depth = 0.0;
     // The mirror ray's first hit, found before its path is set up.
@@ -5202,6 +5207,21 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
     var start_s: Sampler;
     var keep_cut = false;
     var out: PathOut;
+//#if gather
+    // Where the light the product sends onto the floor the path is at was
+    // set down to be traced (gathered), and what this sample's floors
+    // awaited before it.
+    var floor_owed = NOT_GATHERED;
+    let owed_before = owed_count;
+    // A path another lane set down, in the camera's place.
+    if (gathered_at != NOT_GATHERED) {
+        let set_down = gathered[gathered_at];
+        s = set_down.s;
+        st = path_start(set_down.origin, set_down.direction, set_down.max_bounces, set_down.reflected != 0u, true);
+        st.clear = false;
+        product = true;
+    }
+//#endif
 //#if split
     if (resuming) {
         lane_at = lane_base;
@@ -5897,6 +5917,17 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                     continue;
                                 }
                             } else if (met.catcher == NO_CATCHER && ((scene_materials[hit_material(first)].glass & GLASS_PANE) == 0u || found.stopped)) {
+//#if gather
+                                // Not traced here but set down for the
+                                // workgroup to trace with the others'
+                                // (gather.wgsl), once for each floor: a
+                                // segment run again sets the same down in
+                                // the same place.
+                                if (floor_owed == NOT_GATHERED) {
+                                    floor_owed = atomicAdd(&gathered_count, 1u);
+                                }
+                                gathered[floor_owed] = Gathered(product_from, min(st.max_bounces, 4u), mirror_dir, select(0u, 1u, st.reflected), s);
+//#else
                                 floor_raw = raw;
                                 floor_slot = seg_hit.instance_custom_data;
                                 floor_max_bounces = st.max_bounces;
@@ -5906,11 +5937,13 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                 st = path_start(product_from, mirror_dir, min(st.max_bounces, 4u), st.reflected, true);
                                 st.clear = false;
                                 product = true;
+                                floor_s = s;
                                 next = first;
 //#aov                                 pass_now.off = true;
                                 have_next = true;
                                 ended = false;
                                 break;
+//#endif
                             }
                         }
                     }
@@ -6453,8 +6486,15 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
         // shows; and the floor's segment taken up again at its reflection,
         // the path that met it as it was there.
         if (FEATURE_PRODUCT_LIGHT && product) {
+//#if gather
+            // Traced for the lane that set it down, which adds it to its
+            // floor.
+            out.radiance = finished(result);
+            break;
+//#else
             floor.caught.radiance += floor.behind * (finished(result) * cy_div(PI, product_open));
             product = false;
+            s = floor_s;
             floor_resume = true;
             st.direction = floor.view;
             st.max_bounces = floor_max_bounces;
@@ -6469,6 +6509,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
             st.alone = floor_alone_at;
             st.wavelength = floor_wavelength_at;
             continue;
+//#endif
         }
         // The denoiser's guides the path hands on: its own, or where it
         // ended on a floor the camera sees, the floor's.
@@ -6525,8 +6566,22 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                     }
                 }
             } else {
+//#if gather
+                // The product's light is still to come where this floor
+                // awaits it: the floor is kept until it is there, and what
+                // it shows worked out then (gather.wgsl's paid), as it is here.
+                if (FEATURE_PRODUCT_LIGHT && floor_owed != NOT_GATHERED) {
+                    owed[owed_count] = Owed(floor_owed, product_open, floor.caught.radiance, share, floor.behind, floor.ceiling, floor.throughput, floor.bounce, floor.radiance, 0.0, finished(result), select(vec3<f32>(0.0), st.aov_albedo, st.aov_set), vec3<f32>(0.0));
+                    owed_count += 1u;
+                    floor_owed = NOT_GATHERED;
+                    result = floor.radiance;
+                } else {
+                    result = floor.radiance + clamp_light(floor.throughput * caught.radiance, floor.ceiling);
+                }
+//#else
                 let shown = clamp_light(floor.throughput * caught.radiance, floor.ceiling);
                 result = floor.radiance + shown;
+//#endif
 //#aov                 pass_floor(shown);
             }
             if (floor.bounce == 0u && floor.camera) {
@@ -6545,6 +6600,15 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
         // camera's light; the camera's path goes on, or ends there.
         if (reflecting) {
             split_light += carried * finished(result) * split_share;
+//#if gather
+            // A floor it ended on that awaits its light: the reflection's
+            // share is taken of the whole, then.
+            if (owed_count > owed_before) {
+                split_light = vec3<f32>(0.0);
+                owed[owed_before].carried = carried;
+                owed[owed_before].split_share = split_share;
+            }
+//#endif
             st = parked;
             reflecting = false;
             if (parked_ends || (parked_roulette && !russian_roulette(&st, &s))) {
@@ -6552,11 +6616,19 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 if (FEATURE_SPECTRAL && spectral_on) {
                     parked_result = spectral_rgb(st.rad4);
                 }
+//#if gather
+                path_light = parked_result;
+                path_split = split_light;
+//#endif
                 out = PathOut(finished(parked_result + split_light), background, coverage, st.wavelength, spectral_hue(st.alone), select(vec3<f32>(0.0), st.aov_albedo, st.aov_set), select(-st.direction, st.aov_normal, st.aov_set), object);
                 break;
             }
             continue;
         }
+//#if gather
+        path_light = result;
+        path_split = split_light;
+//#endif
         // Guides never set: no albedo, and the way back along the path's
         // last ray as the normal (ic:2662-2664).
         out = PathOut(finished(result + split_light), background, coverage, wavelength, spectral_hue(alone), select(vec3<f32>(0.0), aov_albedo, aov_set), select(-aov_way, aov_normal, aov_set), object);
@@ -6588,13 +6660,17 @@ fn transport_main(@builtin(global_invocation_id) global: vec3<u32>) {
     }
     let pixel = y * frame.width + id.x;
     let pixels = frame.width * frame.height;
-//#if split
     for (var i = 0u; ; i++) {
-        let s = next_sample(pixel, i);
+        let s = next_sample(pixel, i, 0u);
         if (s == NO_SAMPLE) {
             break;
         }
+//#if split
         let out = path(frame.window_x + id.x, frame.window_y + y, s, false);
+//#else
+        let out = path(frame.window_x + id.x, frame.window_y + y, s);
+//#endif
+//#aov         pass_keep(pixel);
         sample_out(pixel, pixels, i, out);
     }
 }
@@ -6628,6 +6704,7 @@ fn write_sample(pixel: u32, pixels: u32, i: u32, out: PathOut) {
     frame_samples[at + 3u] = vec4<f32>(out.normal, 0.0);
 }
 
+//#if split
 // ---- The split's pipelines (docs/07 D5, lanes.rs) -------------------------
 // The trace (SPLIT_STAGE 1) and the shade (3): each invocation takes a lane
 // of its queue (lanes.wgsl hands out the queues) and runs its samples on
@@ -6651,7 +6728,7 @@ fn stage_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let at = item_pixel(item);
         let x = at.x;
         let y = at.y;
-        let s = next_sample(y * frame.width + x, i);
+        let s = next_sample(y * frame.width + x, i, 0u);
         // The pixel's samples done (or none to draw, settled): the next
         // pixel no lane has taken, or none, and the lane is done.
         if (s == NO_SAMPLE) {
@@ -6712,38 +6789,5 @@ fn program_main(@builtin(global_invocation_id) id: vec3<u32>) {
     lw_ProgShaded(shaded);
     lanes.words[lane_word(lane, 2u)] = LANE_ANSWERED;
     lane_enqueue(SPLIT_TRACE, lane);
-}
-//#else
-    for (var i = 0u; ; i++) {
-        let s = next_sample(pixel, i);
-        if (s == NO_SAMPLE) {
-            break;
-        }
-        let out = path(frame.window_x + id.x, frame.window_y + y, s);
-//#aov         pass_keep(pixel);
-        if ((frame.mode & 1u) != 0u) {
-            // How luminous the film finds the light a dispersed path
-            // carries (Pixel::accumulate_with's hue), 1 for any other.
-            var hue = 1.0;
-            if (FEATURE_SPECTRAL && spectral_on) {
-                hue = max(out.hue, 1e-3);
-            } else if (FEATURE_DISPERSION && out.wavelength > 0.0) {
-                hue = max(luminance(dispersion_weight(out.wavelength)), 1e-3);
-            }
-            accumulate(pixel, out.radiance, out.background, out.coverage, hue, FEATURE_SPECTRAL && spectral_on, out.albedo, out.normal, out.object);
-        } else {
-            write_sample(pixel, pixels, i, out);
-        }
-    }
-}
-
-// A sample written out for the processor to add up (the split's
-// write_sample).
-fn write_sample(pixel: u32, pixels: u32, i: u32, out: PathOut) {
-    let at = (i * pixels + pixel) * SAMPLE_VECTORS;
-    frame_samples[at] = vec4<f32>(out.radiance, out.coverage);
-    frame_samples[at + 1u] = vec4<f32>(out.background, select(out.wavelength, out.hue, FEATURE_SPECTRAL && spectral_on));
-    frame_samples[at + 2u] = vec4<f32>(out.albedo, select(f32(out.object), -1.0, out.object == NO_INSTANCE));
-    frame_samples[at + 3u] = vec4<f32>(out.normal, 0.0);
 }
 //#endif

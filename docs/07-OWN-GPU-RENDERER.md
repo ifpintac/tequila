@@ -534,6 +534,30 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - Run here, all passing: the parity set (99, and its 19 floor and shadow scenes again on the last code), the card's other tests, the processor's, Cycles' and the app's. The whole kernel builds cold in 22 s, split. Not run on a Mac or another card.
    - Left: matte parts and fibres get the light from below the horizon as if the floor let it by, as in Cycles. In a scene with clear glass that shadow rays pass, the light sample stops at the floor and the bounces carry all of it: right, with more grain, as before. And in coloured light the shadow in the metal is as dark in every colour, as the floor's own is, where Cycles keeps the sky's blue in it.
 
+33. **Faster frosted glass** (`own-renderer`, 2027-01-01, on the Windows laptop). Item 32 had made it dearer: 3.1 s to a clean picture on the card before, 5.8 after, Cycles 4.4. Seconds to a clean picture (noise 0.01) at 960 × 540, the build before and this one in turns, on the RTX 4070 Laptop and the i9-14900HX:
+
+   | | Card before | Card now | Cycles, same card |
+   |---|---|---|---|
+   | Frosted glass, studio | 5.8 | 3.8 | 4.4 |
+   | Frosted glass, sun | 6.4 | 4.2 | 10.1 |
+   | Frosted glass, three lamps | 4.4 | 2.9 | 4.2 |
+   | Frosted acrylic, studio | 4.3 | 2.7 | 4.9 |
+   | Satin nickel, studio | 1.1 | 0.7 | 1.7 |
+   | Clear glass, studio | 2.1 | 2.1 | 8.1 |
+
+   On the processor frosted glass went from 30.2 to 20.3 s and, by three lamps, 23.3 to 16.4; frosted acrylic, which has no grain, 19.6 to 19.2.
+
+   - **The card: the floor's light from the product, traced together** (`gather.wgsl`). Where a path ends on the floor, one direction from there may meet the product and is a path of its own; a few lanes of a warp find one and the rest waited, about half the time of a frame seen through frosted glass. A lane sets such a path down now and goes on with its own samples; the workgroup takes them up together, a full warp at a time, and each lane then adds to its samples what their floors were sent, in the order they were drawn. The same paths and the same draws, so the picture is the plain kernel's to the bit (`tests/gather.rs`: a lamp in a product, a product on its floor, every look over a lit floor, the Headphones; added up on the card and off it, whole and cut finely).
+   - It is a kernel of its own, for a scene whose floor shows that light (`device::gathers`). **Only on NVIDIA's cards**, the one maker measured; `TEQUILA_CARD_GATHER=on` asks for it on another, a Mac's among them. Not in the split's pipelines, the passes' or a spectral render.
+   - **The path of that light draws from a copy of the sampler**, so that the floor's reflection goes on as if it had not been. That is why a floor with a reflection has other grain than before (the Headphones, Palma P8, the Scent lantern: 0.04 of 255 apart on the mean, 22 of 576,000 pixels more than 8), and frosted glass and the Perfume bottle are the same files.
+   - **The processor: the grain.** The fine relief on frosted glass is Perlin noise, 45% of its render. A Noise node worked out its colour, the pattern twice more, where only its height was read; and a cell's corners went one after another through branches. Now the colour is worked out for the output that is one, and the corners in one loop without branches: 17 ns a point where it took 74, the same to the bit (`the_corners_together_are_the_corners_one_by_one`, in one to four dimensions). Every material with a Noise gains by it, not frosted glass alone.
+   - The processor also asked twice what the floor's ray to the product and its mirror ray meet; the path sets out from the hit now (`trace_path_from`). A little, not a third.
+   - **In the samples**, final renders on the card at 960 × 600 and 128 samples, medians of three, in turns: Headphones 5.99 and 4.82 s, Palma P8 5.63 and 4.76, Perfume bottle 1.55 and 1.47, Scent lantern 10.17 and 10.52 (no gain there). On the processor at 64, Headphones 10.3 and 8.9.
+   - **What it costs.** The card's first build of a kernel, once for a kind of scene and a driver, takes longer where it gathers (`what_a_change_costs_the_variants`, cold): Headphones 8.0 and 9.2 s, Palma P8 10.3 and 12.5, Scent lantern 16.6 and 20.0, a plain product on its floor 6.4 and 6.5.
+   - **Tried and left**: keeping the grain's hashes from one of the bump's three readings to the next on the card (no gain); aiming the product's rays at its box (2 to 5% more on top of the queue); four samples kept back at once for eight (7% slower); more room in the queue (1%). The grain's program is still near 40% of frosted glass on the card.
+   - Run here, all passing: the parity set (100), the card's other tests, and the processor's, the materials', the scene's, the files', Cycles' and the app's (128 programs and the card's 41).
+   - Not run on a Mac or another maker's card.
+
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
 - Nothing is released until the owner asks.
