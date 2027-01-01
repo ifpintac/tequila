@@ -23,8 +23,20 @@
 //! ([`MEDIA_ATTRIBUTE`]), which the material's shader reads: the outside
 //! index in red, less one so that a mesh without it reads air, and in
 //! green how far the surface is no boundary.
+//!
+//! Only along the line where two surfaces cross does it change over a
+//! surface, so only there is a mesh made finer (`refined_where`), and only a
+//! part whose box meets another's is looked at at all.
+//!
+//! A liquid may also be drawn flush with its glass, the two walls one. What
+//! a point of such a wall is inside of is rounding's to say, so the
+//! question is asked there just off the surface, on its outer side
+//! ([`OFF`]), where the liquid's wall is in the glass and the glass's in the
+//! liquid, as where they overlap; and the liquid's is moved that little
+//! into the glass.
 
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 use tequila_core::math::Vec3;
 use tequila_render_core::scene::SceneSnapshot;
 
@@ -37,9 +49,14 @@ pub const MEDIA_ATTRIBUTE: &str = "tq_media";
 /// corners alone would spread "under the liquid" over the whole wall.
 const FINEST_EDGE: f32 = 0.001;
 
+/// How near to each other two walls are one wall, drawn flush, as a share of
+/// the finest edge: a twentieth of a millimetre on a bottle.
+const OFF: f32 = 0.05;
+
 /// The most triangles a medium's mesh is refined to, past which its edges
 /// stay longer than [`FINEST_EDGE`] and the line it meets another along is
-/// that much softer.
+/// that much softer. Only surfaces that lie in one another over a large area
+/// come near it.
 const MOST_TRIANGLES: usize = 1_500_000;
 
 /// A medium's mesh as it goes to Cycles - refined where its edges were too
@@ -63,43 +80,43 @@ pub fn attributes(scene: &SceneSnapshot) -> HashMap<usize, Outside> {
         transform: &'a tequila_core::math::Transform,
         solid: Solid,
     }
-    let mut parts = Vec::new();
-    for (index, instance) in scene.instances.iter().enumerate() {
-        if instance.light_proxy || instance.shadow_catcher.is_some() {
-            continue;
-        }
-        let (Some(mesh), Some(material)) = (scene.meshes.get(instance.mesh.index()), scene.materials.get(instance.material.index())) else {
-            continue;
-        };
-        if !clear(mesh, material) {
-            continue;
-        }
-        let world: Vec<Vec3> = mesh.positions.iter().map(|p| instance.transform.matrix.transform_point(*p)).collect();
-        let triangles: Vec<[Vec3; 3]> = mesh
-            .indices
-            .chunks_exact(3)
-            .filter_map(|t| Some([*world.get(t[0] as usize)?, *world.get(t[1] as usize)?, *world.get(t[2] as usize)?]))
-            .collect();
-        if !closed(&triangles) {
-            continue;
-        }
-        parts.push(Part {
-            instance: index,
-            priority: material.medium_priority,
-            ior: material.specular_ior,
-            mesh,
-            transform: &instance.transform,
-            solid: Solid::new(triangles),
-        });
-    }
-    let mut out = HashMap::new();
-    if parts.len() < 2 {
-        return out;
-    }
-    for a in &parts {
+    // Those whose boxes meet another's: a lens on its own, however fine its
+    // mesh, costs nothing here.
+    let boxes = clear_boxes(scene);
+    let near: Vec<usize> =
+        boxes.par_iter().filter(|(index, a)| boxes.iter().any(|(other, b)| other != index && a.overlaps(b))).map(|(index, _)| *index).collect();
+    let parts: Vec<Part> = near
+        .into_par_iter()
+        .filter_map(|index| {
+            let instance = &scene.instances[index];
+            let (mesh, material) = (scene.meshes.get(instance.mesh.index())?, scene.materials.get(instance.material.index())?);
+            let world: Vec<Vec3> = mesh.positions.iter().map(|p| instance.transform.matrix.transform_point(*p)).collect();
+            let triangles: Vec<[Vec3; 3]> = mesh
+                .indices
+                .chunks_exact(3)
+                .filter_map(|t| Some([*world.get(t[0] as usize)?, *world.get(t[1] as usize)?, *world.get(t[2] as usize)?]))
+                .collect();
+            closed(&triangles).then(|| Part {
+                instance: index,
+                priority: material.medium_priority,
+                ior: material.specular_ior,
+                mesh,
+                transform: &instance.transform,
+                solid: Solid::new(triangles),
+            })
+        })
+        .collect();
+    // Which of two parts flush with each other goes into the other: the one
+    // that wins where both are, a liquid; of two alike, the smaller, which
+    // is what stands in the other if either does.
+    let goes_into = |a: &Part, b: &Part| {
+        let size = |p: &Part| (p.solid.bounds.hi - p.solid.bounds.lo).length();
+        b.priority.total_cmp(&a.priority).then(size(a).total_cmp(&size(b))).then(a.instance.cmp(&b.instance)).is_lt()
+    };
+    let outside = |a: &Part| {
         let others: Vec<&Part> = parts.iter().filter(|b| b.instance != a.instance && a.solid.bounds.overlaps(&b.solid.bounds)).collect();
         if others.is_empty() {
-            continue;
+            return None;
         }
         // Fine enough, in the part's own units, for the line it meets
         // another along: a millimetre on a bottle, a three-hundredth of it
@@ -108,34 +125,94 @@ pub fn attributes(scene: &SceneSnapshot) -> HashMap<usize, Outside> {
         let scale = [Vec3::X, Vec3::Y, Vec3::Z].iter().map(|v| m.transform_vector(*v).length()).sum::<f32>() / 3.0;
         let size = (a.solid.bounds.hi - a.solid.bounds.lo).length();
         let finest = FINEST_EDGE.max(size / 300.0);
-        let mesh = refined(a.mesh, finest / scale.max(1e-9), MOST_TRIANGLES);
-        let mut values = vec![[0.0f32, 0.0, 0.0, 1.0]; mesh.positions.len()];
+        let off = finest * OFF;
+        // Out of the part, by the way its triangles are wound.
+        let out = if a.solid.volume() < 0.0 { -1.0 } else { 1.0 };
+        // And only where it crosses another's surface: anywhere else a
+        // triangle is all in the other or all out of it, its corners alike.
+        // Refined all over, a shelf of twelve bottles took 29 s on one core,
+        // and went to Cycles as millions of triangles.
+        let mesh = refined_where(a.mesh, finest / scale.max(1e-9), MOST_TRIANGLES, |t| {
+            let t = t.map(|p| m.transform_point(p));
+            let n = normal(&t).try_normalize().unwrap_or(Vec3::ZERO) * out;
+            others.iter().any(|b| {
+                let within = |p: Vec3| b.solid.contains(if b.solid.flush(p, n, off) { p + n * off } else { p });
+                b.solid.meets(&t, off) || within(t[0]) != within(t[1]) || within(t[1]) != within(t[2])
+            })
+        });
+        let world: Vec<Vec3> = mesh.positions.par_iter().map(|p| m.transform_point(*p)).collect();
+        let mut places = Places::default();
+        places.add(&mesh.positions);
+        let triangles: Vec<[usize; 3]> = mesh.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]].map(|i| i as usize)).collect();
+        let mut values = vec![[0.0f32, 0.0, 0.0, 1.0]; world.len()];
         // The priority of the medium each vertex is found to meet so far.
-        let mut meets = vec![f32::NEG_INFINITY; mesh.positions.len()];
+        let mut meets = vec![f32::NEG_INFINITY; world.len()];
+        // Where each place goes to lie in what it is flush with.
+        let mut moved = vec![Vec3::ZERO; places.count()];
         let mut any = false;
-        for b in others {
-            for (v, p) in mesh.positions.iter().enumerate() {
-                let p = m.transform_point(*p);
-                if !b.solid.contains(p) {
-                    continue;
-                }
+        for b in &others {
+            // The way out of each place on a wall flush with one of `b`'s:
+            // nought anywhere else.
+            let flush: Vec<(usize, Vec3)> = triangles
+                .par_iter()
+                .filter_map(|&t| {
+                    let n = normal(&t.map(|i| world[i])).try_normalize()? * out;
+                    let at = t.map(|i| b.solid.flush(world[i], n, off).then_some((places.of[i] as usize, n)));
+                    at.iter().any(Option::is_some).then_some(at)
+                })
+                .flatten_iter()
+                .flatten()
+                .collect();
+            let mut ways = vec![Vec3::ZERO; if flush.is_empty() { 0 } else { places.count() }];
+            for (place, n) in flush {
+                ways[place] += n;
+            }
+            let way = |v: usize| ways.get(places.of[v] as usize).and_then(|n| n.try_normalize()).map(|n| n * off);
+            let within: Vec<bool> = world.par_iter().enumerate().map(|(v, p)| b.solid.contains(way(v).map_or(*p, |n| *p + n))).collect();
+            for (v, _) in within.iter().enumerate().filter(|(_, within)| **within) {
                 any = true;
                 if b.priority > a.priority {
                     // Inside a medium that wins here: no boundary.
                     values[v][1] = 1.0;
-                } else if b.priority > meets[v] {
+                    continue;
+                }
+                if b.priority > meets[v] {
                     // Meeting `b` rather than the air: the highest-priority
                     // of the media around it that do not win over it.
                     meets[v] = b.priority;
                     values[v][0] = (b.ior - 1.0).max(0.0);
                 }
+                if goes_into(a, b) {
+                    if let Some(n) = way(v) {
+                        moved[places.of[v] as usize] = n * 2.0;
+                    }
+                }
             }
         }
-        if any {
-            out.insert(a.instance, Outside { mesh, values });
+        if !any {
+            return None;
         }
-    }
-    out
+        // A liquid flush with its glass, a hair into it, as one is modelled:
+        // of two walls in one place a ray meets either or both, and drinks
+        // came out streaked and short of their colour.
+        if moved.iter().all(|by| *by == Vec3::ZERO) {
+            return Some((a.instance, Outside { mesh, values }));
+        }
+        let pushed = |(v, p): (usize, &Vec3)| {
+            let by = moved[places.of[v] as usize];
+            if by == Vec3::ZERO { *p } else { a.transform.inverse.transform_point(world[v] + by) }
+        };
+        let positions = mesh.positions.iter().enumerate().map(pushed).collect();
+        let mut apart = tequila_render_core::scene::Mesh::new(positions, mesh.indices);
+        if !mesh.normals.is_empty() {
+            apart = apart.with_normals(mesh.normals);
+        }
+        if !mesh.uvs.is_empty() {
+            apart = apart.with_uvs(mesh.uvs);
+        }
+        Some((a.instance, Outside { mesh: apart, values }))
+    };
+    parts.par_iter().filter_map(outside).collect()
 }
 
 /// Whether a part may be a clear solid: something a path is inside once it is
@@ -202,35 +279,89 @@ fn clear_boxes(scene: &SceneSnapshot) -> Vec<(usize, Bounds)> {
         .collect()
 }
 
+/// The place each vertex is at, one number for all the vertices there.
+#[derive(Default)]
+struct Places {
+    numbers: HashMap<[u32; 3], u32>,
+    of: Vec<u32>,
+}
+
+impl Places {
+    /// Number the places of `positions`, those numbered already left out.
+    fn add(&mut self, positions: &[Vec3]) {
+        for p in &positions[self.of.len()..] {
+            let next = self.numbers.len() as u32;
+            // Nought and minus nought are one place.
+            self.of.push(*self.numbers.entry([p.x + 0.0, p.y + 0.0, p.z + 0.0].map(f32::to_bits)).or_insert(next));
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.numbers.len()
+    }
+}
+
 /// `mesh` with every edge longer than `longest` split at its middle,
-/// again and again until none is, or until it has `most` triangles. An
-/// edge two triangles share is split once, for both, so nothing cracks
-/// open; the normals and UVs at a new vertex are its edge's ends' between.
-pub fn refined(mesh: &tequila_render_core::scene::Mesh, longest: f32, most: usize) -> tequila_render_core::scene::Mesh {
+/// again and again until none is, or until it has `most` triangles, in the
+/// triangles `wanted` says yes to, asked of them and then of what they are
+/// split into. An edge two triangles share is split once, for both, wanted
+/// or not, and whether or not they share its corners' vertices - a hard
+/// edge's faces each have their own - so nothing cracks open; the normals
+/// and UVs at a new vertex are its edge's ends' between.
+pub fn refined_where(
+    mesh: &tequila_render_core::scene::Mesh,
+    longest: f32,
+    most: usize,
+    wanted: impl Fn([Vec3; 3]) -> bool + Sync,
+) -> tequila_render_core::scene::Mesh {
     let mut positions = mesh.positions.clone();
     let shaded = mesh.normals.len() == positions.len();
     let mapped = mesh.uvs.len() == positions.len();
     let mut normals = if shaded { mesh.normals.clone() } else { Vec::new() };
     let mut uvs = if mapped { mesh.uvs.clone() } else { Vec::new() };
-    let mut triangles: Vec<[u32; 3]> = mesh
+    // Each triangle, and whether it may still be wanted: what is split off
+    // one that is not is not either.
+    let mut triangles: Vec<([u32; 3], bool)> = mesh
         .indices
         .chunks_exact(3)
         .filter(|t| t.iter().all(|&i| (i as usize) < positions.len()))
-        .map(|t| [t[0], t[1], t[2]])
+        .map(|t| ([t[0], t[1], t[2]], true))
         .collect();
     let limit = longest * longest;
+    let long = |positions: &[Vec3], a: u32, b: u32| (positions[a as usize] - positions[b as usize]).length_squared() > limit;
+    let mut places = Places::default();
     for _ in 0..16 {
         if triangles.len() >= most {
             break;
         }
+        triangles.par_iter_mut().for_each(|(t, may)| {
+            if *may && (0..3).any(|e| long(&positions, t[e], t[(e + 1) % 3])) {
+                *may = wanted(t.map(|i| positions[i as usize]));
+            }
+        });
+        let asked = |(t, may): &&([u32; 3], bool)| *may && (0..3).any(|e| long(&positions, t[e], t[(e + 1) % 3]));
+        if !triangles.iter().any(|t| asked(&t)) {
+            break;
+        }
+        places.add(&positions);
+        let at = |a: u32, b: u32| {
+            let (a, b) = (places.of[a as usize], places.of[b as usize]);
+            (a.min(b), a.max(b))
+        };
+        let split: HashSet<(u32, u32)> = triangles
+            .iter()
+            .filter(asked)
+            .flat_map(|(t, _)| (0..3).map(|e| (t[e], t[(e + 1) % 3])))
+            .filter(|&(a, b)| long(&positions, a, b))
+            .map(|(a, b)| at(a, b))
+            .collect();
         let mut middles: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut next = Vec::with_capacity(triangles.len() * 2);
-        let mut split_any = false;
-        for t in &triangles {
+        let mut next = Vec::with_capacity(triangles.len() + 3 * split.len());
+        for &(t, may) in &triangles {
             let mut middle = [None; 3];
             for e in 0..3 {
                 let (a, b) = (t[e], t[(e + 1) % 3]);
-                if (positions[a as usize] - positions[b as usize]).length_squared() <= limit {
+                if !long(&positions, a, b) || !split.contains(&at(a, b)) {
                     continue;
                 }
                 let key = (a.min(b), a.max(b));
@@ -246,16 +377,16 @@ pub fn refined(mesh: &tequila_render_core::scene::Mesh, longest: f32, most: usiz
                     (positions.len() - 1) as u32
                 });
                 middle[e] = Some(m);
-                split_any = true;
             }
+            let mut push = |t: [u32; 3]| next.push((t, may));
             match middle.iter().filter(|m| m.is_some()).count() {
-                0 => next.push(*t),
+                0 => push(t),
                 1 => {
                     // Turned so the split edge is the first.
                     let e = middle.iter().position(|m| m.is_some()).unwrap();
                     let (v0, v1, v2, m0) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3], middle[e].unwrap());
-                    next.push([v0, m0, v2]);
-                    next.push([m0, v1, v2]);
+                    push([v0, m0, v2]);
+                    push([m0, v1, v2]);
                 }
                 2 => {
                     // Turned so the edge left whole is the last.
@@ -263,25 +394,22 @@ pub fn refined(mesh: &tequila_render_core::scene::Mesh, longest: f32, most: usiz
                     let r = (whole + 1) % 3;
                     let (v0, v1, v2) = (t[r], t[(r + 1) % 3], t[(r + 2) % 3]);
                     let (m0, m1) = (middle[r].unwrap(), middle[(r + 1) % 3].unwrap());
-                    next.push([m0, v1, m1]);
-                    next.push([v0, m0, m1]);
-                    next.push([v0, m1, v2]);
+                    push([m0, v1, m1]);
+                    push([v0, m0, m1]);
+                    push([v0, m1, v2]);
                 }
                 _ => {
                     let (m0, m1, m2) = (middle[0].unwrap(), middle[1].unwrap(), middle[2].unwrap());
-                    next.push([t[0], m0, m2]);
-                    next.push([m0, t[1], m1]);
-                    next.push([m2, m1, t[2]]);
-                    next.push([m0, m1, m2]);
+                    push([t[0], m0, m2]);
+                    push([m0, t[1], m1]);
+                    push([m2, m1, t[2]]);
+                    push([m0, m1, m2]);
                 }
             }
         }
         triangles = next;
-        if !split_any {
-            break;
-        }
     }
-    let mut out = tequila_render_core::scene::Mesh::new(positions, triangles.into_iter().flatten().collect());
+    let mut out = tequila_render_core::scene::Mesh::new(positions, triangles.into_iter().flat_map(|(t, _)| t).collect());
     if shaded {
         out = out.with_normals(normals);
     }
@@ -337,6 +465,10 @@ impl Bounds {
 
     fn overlaps(&self, other: &Bounds) -> bool {
         self.lo.x <= other.hi.x && other.lo.x <= self.hi.x && self.lo.y <= other.hi.y && other.lo.y <= self.hi.y && self.lo.z <= other.hi.z && other.lo.z <= self.hi.z
+    }
+
+    fn grown(&self, by: f32) -> Bounds {
+        Bounds { lo: self.lo - Vec3::splat(by), hi: self.hi + Vec3::splat(by) }
     }
 
     fn contains(&self, p: Vec3) -> bool {
@@ -417,6 +549,66 @@ impl Solid {
         odd >= 2
     }
 
+    /// What the surface encloses, above nought if its triangles are wound
+    /// to face out of it.
+    fn volume(&self) -> f64 {
+        let from = self.bounds.lo;
+        self.triangles.iter().map(|t| f64::from((t[0] - from).dot((t[1] - from).cross(t[2] - from)))).sum::<f64>() / 6.0
+    }
+
+    /// Whether the surface has a wall within `off` of `p` along one there
+    /// that faces `n`.
+    fn flush(&self, p: Vec3, n: Vec3, off: f32) -> bool {
+        let around = Bounds::of([p]).grown(off);
+        let mut stack = vec![0usize];
+        while let Some(at) = stack.pop() {
+            let node = &self.nodes[at];
+            if !node.bounds.overlaps(&around) {
+                continue;
+            }
+            if node.count == 0 {
+                stack.push(node.first as usize);
+                stack.push(node.first as usize + 1);
+                continue;
+            }
+            let own = &self.triangles[node.first as usize..(node.first + node.count) as usize];
+            if own.iter().any(|o| Bounds::of(*o).overlaps(&around) && along(n, normal(o)) && depth(&[p; 3], o) >= -off) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the surface crosses triangle `t`, or ends at it. Not where
+    /// the two lie along each other, no more than `off` into one another:
+    /// walls drawn flush, which nothing changes over.
+    fn meets(&self, t: &[Vec3; 3], off: f32) -> bool {
+        let furthest = [self.bounds.lo, self.bounds.hi, t[0], t[1], t[2]].iter().flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()]).fold(0.0f32, f32::max);
+        let slack = 1e-6 * furthest;
+        let around = Bounds::of(*t).grown(slack);
+        let mut stack = vec![0usize];
+        while let Some(at) = stack.pop() {
+            let node = &self.nodes[at];
+            if !node.bounds.overlaps(&around) {
+                continue;
+            }
+            if node.count == 0 {
+                stack.push(node.first as usize);
+                stack.push(node.first as usize + 1);
+                continue;
+            }
+            let own = &self.triangles[node.first as usize..(node.first + node.count) as usize];
+            let crossed = |o: &[Vec3; 3]| {
+                let deep = depth(t, o);
+                deep >= -slack && (deep > off || !along(normal(t), normal(o)))
+            };
+            if own.iter().any(|o| Bounds::of(*o).overlaps(&around) && crossed(o)) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn crossings(&self, origin: Vec3, direction: Vec3) -> usize {
         let inverse = tequila_core::math::vec3(1.0 / direction.x, 1.0 / direction.y, 1.0 / direction.z);
         let mut count = 0;
@@ -439,6 +631,50 @@ impl Solid {
         }
         count
     }
+}
+
+fn normal(t: &[Vec3; 3]) -> Vec3 {
+    (t[1] - t[0]).cross(t[2] - t[0])
+}
+
+/// Whether triangles with the normals `n` and `m` lie along each other,
+/// within 25 degrees: two round walls of one size, each in facets of its own.
+fn along(n: Vec3, m: Vec3) -> bool {
+    n.dot(m).abs() > 0.906 * n.length() * m.length()
+}
+
+/// How deep triangles `a` and `b` are in one another, or, below nought, how
+/// far apart they are at least, by the directions that tell two triangles
+/// apart if any does: their normals, an edge of each across the other, and,
+/// for two in one plane, across each edge within it.
+fn depth(a: &[Vec3; 3], b: &[Vec3; 3]) -> f32 {
+    // From a corner of `a`, where the sums lose least.
+    let (p, q) = (a.map(|v| v - a[0]), b.map(|v| v - a[0]));
+    let edges = |t: &[Vec3; 3]| [t[1] - t[0], t[2] - t[1], t[0] - t[2]];
+    let (e, f) = (edges(&p), edges(&q));
+    let (n, m) = (e[0].cross(e[1]), f[0].cross(f[1]));
+    let mut least = f32::INFINITY;
+    let mut look = |way: Vec3| {
+        let long = way.length();
+        if !(long > 0.0) {
+            return;
+        }
+        let span = |t: &[Vec3; 3]| t.iter().map(|v| v.dot(way)).fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), d| (lo.min(d), hi.max(d)));
+        let ((a_lo, a_hi), (b_lo, b_hi)) = (span(&p), span(&q));
+        least = least.min((a_hi - b_lo).min(b_hi - a_lo) / long);
+    };
+    look(n);
+    look(m);
+    for x in e {
+        for y in f {
+            look(x.cross(y));
+        }
+    }
+    for k in 0..3 {
+        look(n.cross(e[k]));
+        look(m.cross(f[k]));
+    }
+    least
 }
 
 /// Whether the ray from `origin` along `direction` crosses triangle `t`
@@ -498,6 +734,7 @@ mod tests {
     fn refining_splits_long_edges_and_keeps_the_solid_closed() {
         let (positions, indices) = boxed(vec3(0.0, 0.0, 0.0), vec3(0.1, 0.01, 0.002), false);
         let mesh = tequila_render_core::scene::Mesh::new(positions, indices);
+        let refined = |mesh: &tequila_render_core::scene::Mesh, longest: f32, most: usize| refined_where(mesh, longest, most, |_| true);
         let fine = refined(&mesh, 0.001, 1_000_000);
         let longest = fine
             .indices
@@ -518,6 +755,49 @@ mod tests {
         };
         assert!((volume(&fine) / volume(&mesh) - 1.0).abs() < 1e-4, "the solid changed");
         assert!(refined(&mesh, 0.0001, 5_000).indices.len() / 3 < 20_000, "the budget was not kept");
+    }
+
+    /// Refined in one corner of one face, a box whose faces each have their
+    /// own vertices stays closed: the face beside it is split where it is,
+    /// though they share no vertex. And away from there nothing is split.
+    #[test]
+    fn refining_part_of_a_solid_cracks_no_edge_open() {
+        let (shared, indices) = boxed(vec3(0.0, 0.0, 0.0), vec3(0.1, 0.1, 0.1), false);
+        // A vertex a corner of each face, as a hard edge has them.
+        let positions: Vec<Vec3> = indices.iter().map(|&i| shared[i as usize]).collect();
+        let count = positions.len() as u32;
+        let mesh = tequila_render_core::scene::Mesh::new(positions, (0..count).collect());
+        let corner = Solid::new(triangles(&shared, &indices).iter().map(|t| t.map(|p| p * 0.05 - Vec3::splat(0.001))).collect());
+        let fine = refined_where(&mesh, 0.001, 1_000_000, |t| corner.meets(&t, 0.0));
+        let made = triangles(&fine.positions, &fine.indices);
+        // Every edge shared by two, none let off.
+        let mut edges: HashMap<[[u32; 3]; 2], u32> = HashMap::new();
+        for t in &made {
+            for e in 0..3 {
+                let mut ends = [t[e], t[(e + 1) % 3]].map(|p| [p.x + 0.0, p.y + 0.0, p.z + 0.0].map(f32::to_bits));
+                ends.sort_unstable();
+                *edges.entry(ends).or_insert(0) += 1;
+            }
+        }
+        assert!(edges.values().all(|&uses| uses == 2), "an edge is split on one side and not on the other");
+        assert!(made.len() > 100, "the corner was not refined: {} triangles", made.len());
+        assert!(made.len() < 2_000, "the box was refined all over: {} triangles", made.len());
+    }
+
+    /// Triangles apart, touching and crossing, in one plane and not.
+    #[test]
+    fn triangles_that_cross_are_told_from_those_that_do_not() {
+        let apart = |a: &[Vec3; 3], b: &[Vec3; 3], slack: f32| depth(a, b) < -slack;
+        let t = [vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)];
+        let moved = |by: Vec3| t.map(|p| p + by);
+        assert!(apart(&t, &moved(vec3(0.0, 0.0, 0.01)), 1e-6), "one above the other");
+        assert!(!apart(&t, &t, 1e-6), "the same");
+        assert!(apart(&t, &moved(vec3(1.01, 0.0, 0.0)), 1e-6), "side by side in a plane");
+        assert!(apart(&t, &t.map(|p| vec3(1.02 - p.x, 1.02 - p.y, 0.0)), 1e-6), "in a plane, their boxes over one another");
+        assert!(!apart(&t, &moved(vec3(1.0, 0.0, 0.0)), 1e-6), "a corner touches");
+        let through = [vec3(0.2, 0.2, -1.0), vec3(0.2, 0.2, 1.0), vec3(0.3, 0.2, 1.0)];
+        assert!(!apart(&t, &through, 1e-6), "one through the other");
+        assert!(apart(&t, &through.map(|p| p + vec3(0.5, 0.5, 0.0)), 1e-6), "past its slanting side");
     }
 
     /// A hollow box of glass and a liquid in it, and beside them a block of
@@ -592,9 +872,18 @@ mod tests {
         use tequila_materials::material_type::MaterialType;
         let scene = liquid_in_glass();
         let found = attributes(&scene);
+        // What the surface carries at `p`, a point on it: its triangle's
+        // corners' between them, as the renderer reads it.
         let at = |outside: &Outside, p: Vec3| {
-            let nearest = outside.mesh.positions.iter().enumerate().min_by(|a, b| (*a.1 - p).length().total_cmp(&(*b.1 - p).length())).unwrap();
-            outside.values[nearest.0]
+            let found = outside.mesh.indices.chunks_exact(3).find_map(|t| {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| outside.mesh.positions[i as usize]);
+                let n = (b - a).cross(c - a);
+                let share = |x: Vec3, y: Vec3| (y - x).cross(p - x).dot(n) / n.dot(n);
+                let w = [share(b, c), share(c, a), share(a, b)];
+                let on = (p - a).dot(n).abs() <= 1e-6 * n.length() && w.iter().all(|w| *w >= -1e-4);
+                on.then(|| [0, 1, 2, 3].map(|k| (0..3).map(|v| w[v] * outside.values[t[v] as usize][k]).sum::<f32>()))
+            });
+            found.expect("a point on the surface")
         };
         let liquid = found.get(&1).expect("the liquid meets its glass");
         let glass_ior = MaterialType::GlassSolid.defaults().specular_ior;
@@ -604,11 +893,126 @@ mod tests {
         assert_eq!((top[0], top[1]), (0.0, 0.0), "the liquid's surface meets the air");
         let glass = found.get(&0).expect("the glass meets its liquid");
         let under = at(glass, vec3(0.027, 0.025, 0.0));
-        assert_eq!(under[1], 1.0, "the wall under the liquid reads {under:?}");
+        assert!((under[1] - 1.0).abs() < 1e-4, "the wall under the liquid reads {under:?}");
         let above = at(glass, vec3(0.027, 0.065, 0.0));
         assert_eq!((above[0], above[1]), (0.0, 0.0), "the wall above the liquid reads {above:?}");
         let outer = at(glass, vec3(0.03, 0.025, 0.0));
         assert_eq!((outer[0], outer[1]), (0.0, 0.0), "the glass's outside reads {outer:?}");
+    }
+
+    /// The triangles of `scene`'s first two parts refined all over.
+    fn all_over(scene: &SceneSnapshot) -> usize {
+        scene.meshes[..2].iter().map(|m| refined_where(m, FINEST_EDGE, MOST_TRIANGLES, |_| true).indices.len() / 3).sum()
+    }
+
+    /// What each part carries is right all over it and not only at its
+    /// corners, and is carried on few triangles: refined where the surfaces
+    /// cross and nowhere else. They were refined all over, and a shelf of
+    /// bottles took half a minute to get ready for Cycles.
+    #[test]
+    fn what_a_part_meets_is_right_all_over_it_on_few_triangles() {
+        let scene = liquid_in_glass();
+        let found = attributes(&scene);
+        let solid = |i: usize| Solid::new(triangles(&scene.meshes[i].positions, &scene.meshes[i].indices));
+        let solids = [solid(0), solid(1)];
+        let ior = |i: usize| scene.materials[i].specular_ior - 1.0;
+        let mut count = 0;
+        for (part, other) in [(0usize, 1usize), (1, 0)] {
+            let outside = &found[&part];
+            count += outside.mesh.indices.len() / 3;
+            let (mut looked, mut inside) = (0, 0);
+            for t in outside.mesh.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]].map(|i| i as usize)) {
+                let corners = t.map(|i| outside.mesh.positions[i]);
+                // A triangle the other's surface crosses is part in, part out.
+                if solids[other].meets(&corners, FINEST_EDGE * OFF) {
+                    let longest = (0..3).map(|e| (corners[e] - corners[(e + 1) % 3]).length()).fold(0.0f32, f32::max);
+                    assert!(longest <= FINEST_EDGE + 1e-6, "part {part} changes over a triangle {longest} long");
+                    continue;
+                }
+                for w in [[0.9, 0.05, 0.05], [0.05, 0.9, 0.05], [0.05, 0.05, 0.9], [0.34, 0.33, 0.33]] {
+                    let p = corners[0] * w[0] + corners[1] * w[1] + corners[2] * w[2];
+                    let has = [0, 1].map(|c| (0..3).map(|k| outside.values[t[k]][c] * w[k]).sum::<f32>());
+                    let within = solids[other].contains(p);
+                    // The liquid wins where both are: the glass is no
+                    // boundary there, and the liquid meets the glass.
+                    let wants = if !within { [0.0, 0.0] } else if part == 0 { [0.0, 1.0] } else { [ior(0), 0.0] };
+                    assert!((0..2).all(|c| (has[c] - wants[c]).abs() < 1e-5), "part {part} at {p:?} carries {has:?}, not {wants:?}");
+                    (looked, inside) = (looked + 1, inside + usize::from(within));
+                }
+            }
+            assert!(looked > 100 && inside > 0 && inside < looked, "part {part}: {inside} of {looked} points inside the other");
+        }
+        let all_over = all_over(&scene);
+        assert!(count * 5 < all_over, "{count} triangles for a box and its liquid, {all_over} refined all over");
+    }
+
+    /// A liquid drawn flush with its glass is sent a tenth of a millimetre
+    /// into it and meets it all along, and its glass's wall is no boundary
+    /// under it: as one drawn into the glass, on as few triangles, with a
+    /// Priority of its own or not. In one place the two walls were anybody's,
+    /// and cut fine all over for it.
+    #[test]
+    fn a_liquid_flush_with_its_glass_goes_into_it() {
+        use std::sync::Arc;
+        let mut scene = liquid_in_glass();
+        let (positions, indices) = boxed(vec3(-0.027, 0.003, -0.027), vec3(0.027, 0.05, 0.027), false);
+        scene.meshes[1] = Arc::new(tequila_render_core::scene::Mesh::new(positions, indices));
+        for priority in [1.0, 0.0] {
+            scene.materials[1].medium_priority = priority;
+            let found = attributes(&scene);
+            let count: usize = found.values().map(|o| o.mesh.indices.len() / 3).sum();
+            let all_over = all_over(&scene);
+            assert!(count * 5 < all_over, "{count} triangles for a box and its liquid, {all_over} refined all over");
+            let liquid = &found[&1];
+            let bounds = liquid.mesh.bounds();
+            for (is, was) in [(bounds.min.x, -0.027f32), (bounds.max.x, 0.027), (bounds.min.z, -0.027), (bounds.max.z, 0.027), (bounds.min.y, 0.003)] {
+                let by = if was == 0.003 { was - is } else { is.abs() - was.abs() };
+                assert!((0.3e-4..=1.1e-4).contains(&by), "priority {priority}: a wall at {was} went {by} into the glass");
+            }
+            assert!(closed(&triangles(&liquid.mesh.positions, &liquid.mesh.indices)), "moving its walls opened the liquid");
+            let meets_glass = scene.materials[0].specular_ior - 1.0;
+            let (mut walls, mut tops) = (0, 0);
+            for (p, v) in liquid.mesh.positions.iter().zip(&liquid.values) {
+                let rim = p.x.abs().max(p.z.abs()) > 0.0269;
+                if rim || p.y < 0.01 {
+                    assert!((v[0] - meets_glass).abs() < 1e-5 && v[1] == 0.0, "priority {priority}: the wall at {p:?} reads {v:?}");
+                    walls += 1;
+                } else {
+                    assert!(v[0] == 0.0 && v[1] == 0.0, "priority {priority}: the surface at {p:?} reads {v:?}");
+                    tops += 1;
+                }
+            }
+            assert!(walls > 8 && tops > 8, "{walls} vertices on the walls and {tops} on the surface");
+            // The glass stays where it is, and its wall knows the liquid.
+            let glass = &found[&0];
+            let (glass_bounds, its) = (glass.mesh.bounds(), scene.meshes[0].bounds());
+            assert!((glass_bounds.min - its.min).length() == 0.0 && (glass_bounds.max - its.max).length() == 0.0, "the glass moved");
+            let under = glass.mesh.positions.iter().zip(&glass.values).filter(|(p, _)| (p.x - 0.027).abs() < 1e-6 && p.y < 0.049 && p.z.abs() < 0.0271);
+            for (p, v) in under {
+                let wants = if priority > 0.0 { [0.0, 1.0] } else { [scene.materials[1].specular_ior - 1.0, 0.0] };
+                assert!((v[0] - wants[0]).abs() < 1e-5 && v[1] == wants[1], "priority {priority}: the glass's wall at {p:?} reads {v:?}");
+            }
+        }
+    }
+
+    /// Clear parts near each other that do not touch - lenses under a cover -
+    /// go to Cycles as they are.
+    #[test]
+    fn clear_parts_that_do_not_touch_are_not_refined() {
+        use std::sync::Arc;
+        let mut scene = liquid_in_glass();
+        // The liquid a small block in the middle of the cavity, clear of it.
+        let (positions, indices) = boxed(vec3(-0.01, 0.02, -0.01), vec3(0.01, 0.04, 0.01), false);
+        scene.meshes[1] = Arc::new(tequila_render_core::scene::Mesh::new(positions, indices));
+        assert!(attributes(&scene).is_empty(), "in the cavity's air it meets nothing");
+        // And one wholly in the glass block beside it: it meets the glass all
+        // over, and is one value all over.
+        let (positions, indices) = boxed(vec3(0.21, 0.01, -0.01), vec3(0.23, 0.03, 0.01), false);
+        scene.meshes[1] = Arc::new(tequila_render_core::scene::Mesh::new(positions, indices));
+        let found = attributes(&scene);
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(found[&1].mesh.indices.len() / 3, 12, "one value needs no more triangles");
+        assert!(found[&1].values.iter().all(|v| (v[0] - (scene.materials[0].specular_ior - 1.0)).abs() < 1e-6 && v[1] == 0.0));
     }
 
     /// A box knows what is inside it, edges and corners included; an open
