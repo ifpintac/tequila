@@ -583,6 +583,29 @@ Written on the RTX 2060 PC at main `fe66f34f`, for the sessions that carry on on
    - `the_processor_draws_the_view_while_the_card_gets_ready` failed by turns on the quiet laptop, the code it tests unchanged: it looked for the note a second and a half after the request, where the view gives the card its second from its first picture, half a second and more later where the card's denoiser is made first; and its picture was so small that the processor could finish it before the card came. It waits for the note now, within two seconds of the first picture and before the card's, on a larger one.
    - Run, all on the Legion laptop (RTX 4070 Laptop, Windows): the processor's crates, 76 programs, 1 740 tests; Cycles', 21 programs, 101 tests; the application, 861 and the one above thirty times over; the card's 41 programs, its pictures against the processor's, 102 of 102. Not run: a Mac, a card of another maker, software Vulkan, and what is ignored by default, `many_lights_noise` and `manifold_noise` among it.
 
+35. **Solid glass took Cycles up to a minute to get ready** (`own-renderer`, 2027-01-01, on the Windows laptop). A user wrote that Cycles takes a very long time to prepare glass, and that Thin Wall is quick but looks wrong. It was Tequila's own step before Cycles starts, `media::attributes`, in every release since November 2026: what each clear solid is inside of, a liquid in its glass. A thin wall has no inside and skips it.
+   - **The cause.** Every clear part whose box met another's was cut into triangles of a millimetre all over, up to 1.5 million and more, and each corner looked up in each neighbour, on one core, before it was known whether the two touched at all. Cycles then got the millions of triangles too.
+   - **Now** a mesh is cut only where two surfaces cross (`refined_where`, `Solid::meets`): anywhere else a triangle is all in the other part or all out of it. What is left runs on every core, and a part near no other clear one costs nothing. Edges are split by place and not by vertex, so a hard edge does not crack open.
+   - **Seconds to get the scene ready**, OptiX, the old build and the new in turns:
+
+     | | triangles drawn | old | new | as thin walls |
+     |---|---|---|---|---|
+     | Ceiling lamp, 1.7 m, a bowl and 60 drops | 247 000 | 55.7, 55.7 | 1.4, 1.4 | 0.2, 0.2 |
+     | Twelve bottles and what is in them | 31 000 | 30.5, 30.3 | 0.5, 0.6 | 0.2, 0.3 |
+     | The same, drawn flush | 31 000 | 30.0, 30.0 | 1.0, 1.8 | |
+     | Eight lenses in a row | 295 000 | 1.4, 1.3 | 0.5, 0.5 | |
+     | The lamp at 0.28 m | 247 000 | 2.1, 2.0 | 0.6, 0.5 | |
+     | A drink with ice | 8 000 | 2.2, 2.0 | 0.3, 0.2 | 0.2, 0.2 |
+     | Perfume bottle sample | | 2.9, 1.5 | 0.5, 0.3 | |
+
+     And 32 samples of the lamp at 960 × 540 take 2.4 s for 4.9, of the bottles 2.5 for 3.6-5.2.
+
+   - **The pictures are the same** at 640 × 400 and 1 024 samples: a drink with ice, a chandelier and eight lenses in a row within 5 of 255 at every pixel; the two samples with liquids differ by more than 12 in 0.01% of pixels, twelve bottles in 0.15%, all on the line where the liquid's surface meets the glass. Against one cut ten times finer the new pictures are nearer: 0.05 of 255 apart on average for 0.10 on the bottles, 0.04 for 0.07 on the Perfume bottle.
+   - **A liquid drawn flush with its glass was streaked and short of colour**, and is mended with it: of two walls in one place a ray meets either or both, and rounding said which side a point was on. Walls within a twentieth of a millimetre are taken as one, asked about just off the surface, and the liquid is sent to Cycles a tenth of a millimetre into its glass; the same bottles drawn flush are now within 0.2 of 255 on average of those drawn overlapping. Tequila's own renderer still gets flush liquids wrong (one bottle of twelve lost its drink), and this does not touch it.
+   - Not the cause: the card's programs. From an empty cache those for rounded edges took 78 s, once, as item 14 has it; a drink with light patterns set to Manifold after that took 1.1 s the first time and 0.6 s the second.
+   - Tests, in `media.rs`: what a part meets right all over its surface and not only at its corners, on a fifth of the triangles at most; no crack; parts that do not touch left as they are; a flush liquid moved into its glass and closed.
+   - Run, all on the Legion laptop (RTX 4070 Laptop, Windows): Cycles' 21 programs, 106 tests; the application, 862. Not run: a Mac, a card of another maker. The user's own scene was not seen: that this is their wait is read off what they wrote.
+
 **The owner's words, 2026-11-27, which stand** (§6.2):
 - Pull requests that are ready merge without waiting for the owner.
 - Nothing is released until the owner asks.
