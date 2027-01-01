@@ -50,12 +50,17 @@ pub enum Known {
 }
 
 /// Whether Tequila's pictures have been compared with the processor's on
-/// `gpu`'s kind of card, the whole parity set: NVIDIA's with ray tracing in
-/// hardware, and Apple's own. Another's, or one that walks a tree
-/// (`TEQUILA_CARD_RAYS=tree` with it), is checked as it goes.
+/// `gpu`'s kind of card, the whole parity set, by the kernels as they are:
+/// NVIDIA's with ray tracing in hardware. Another's, or one that walks a
+/// tree (`TEQUILA_CARD_RAYS=tree` with it), is checked as it goes.
+///
+/// Apple's were compared in December 2026, on an M3 Max, and were left out
+/// until the kernels had changed a good deal with no Mac to compare them on;
+/// and the virtual card of GitHub's Macs, which walks a tree, drew a picture
+/// with caustics without them (`docs/07` §2.6 item 22). They go back in
+/// once the parity set and `tests/caustics.rs` have passed on a real one.
 pub fn tried(gpu: &GpuDevice) -> bool {
-    let apples = gpu.info.backend == wgpu::Backend::Metal && gpu.info.name.trim().starts_with("Apple");
-    gpu.rays == Rays::Queries && (gpu.info.vendor == crate::device::NVIDIA || apples)
+    gpu.rays == Rays::Queries && gpu.info.vendor == crate::device::NVIDIA
 }
 
 /// The kernel a frame of `settings` renders with, one that keeps `passes` or

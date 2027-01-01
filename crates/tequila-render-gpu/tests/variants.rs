@@ -6,7 +6,7 @@
 
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_gpu::device::{self, Needs};
-use tequila_render_gpu::transport::{FrameSettings, GpuRenderer};
+use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, Whole};
 use tequila_render_gpu::variants::KernelFeatures;
 use tequila_scene::parity;
 use tequila_scene::snapshot::{snapshot, MeshCache};
@@ -273,7 +273,8 @@ fn parity_shot(name: &str) -> (tequila_render_core::scene::SceneSnapshot, FrameS
 /// scene, whose variant the machine has not built, starts at once with the
 /// whole kernel, split, and takes its variant up once it is built -
 /// mid-render, with the picture the variant alone gives; and a scene whose
-/// variant is kept starts with it.
+/// variant is kept starts with it. A card never given the whole kernel
+/// (`Whole::Never`) builds each scene's own variant, and nothing aside.
 #[test]
 fn a_kept_kernel_starts_the_next_scene_at_once() {
     use tequila_render_gpu::variants::KernelCache;
@@ -281,6 +282,18 @@ fn a_kept_kernel_starts_the_next_scene_at_once() {
     let dir = std::env::temp_dir().join(format!("tequila-kernels-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cache = KernelCache::new(&dir, &gpu.info);
+
+    if Whole::on(&gpu) == Whole::Never {
+        for name in ["grey_product", "lamp_lit"] {
+            let (scene, _, _, _) = parity_shot(name);
+            let renderer = GpuRenderer::with_cache(gpu.clone(), &scene, &cache);
+            assert!(renderer.kernel == renderer.features && !renderer.is_split(), "{name}");
+            renderer.wait_for_aside();
+            assert!(cache.knows(renderer.features) && !cache.knows(KernelFeatures::ALL) && !cache.knows_split(KernelFeatures::ALL), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
 
     // Nothing built: the grey product's own variant, the whole kernel aside.
     let (grey, _, _, _) = parity_shot("grey_product");
