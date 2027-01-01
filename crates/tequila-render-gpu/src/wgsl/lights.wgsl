@@ -96,6 +96,13 @@ struct GpuLightNode {
     centre: vec4<f32>,
     // The emission axis; w the power.
     axis: vec4<f32>,
+    // The power of the lamps kept out of reflections (x), and of those kept
+    // to them (y).
+    kept: vec2<f32>,
+    // A root's next root, and a light whose light links are its tree's;
+    // LIGHT_LEAF for none.
+    next: u32,
+    links_of: u32,
     cos_o: f32,
     sin_o: f32,
     cos_e: f32,
@@ -103,13 +110,20 @@ struct GpuLightNode {
     // The children, LIGHT_LEAF for a leaf.
     left: u32,
     right: u32,
-    // The node above, LIGHT_LEAF at the root.
+    // The node above, LIGHT_LEAF at a root.
     parent: u32,
     // A leaf's light (LightSet::order[first]).
     light: u32,
 };
 
 const LIGHT_LEAF: u32 = 0xFFFFFFFFu;
+
+// light.rs's Takes: which of the lamps' light a surface can take.
+const TAKES_BOTH_SIDES: u32 = 1u;
+const TAKES_MATTE: u32 = 2u;
+const TAKES_GLOSSY: u32 = 4u;
+const TAKES_ALL: u32 = 6u;
+const GLOSS_OVER_MATTE: f32 = 0.1;
 
 fn light_has(l: GpuLight, flag: u32) -> bool {
     return (l.flags & flag) != 0u;
@@ -602,10 +616,18 @@ fn light_density_along(l: GpuLight, at: vec3<f32>, direction: vec3<f32>) -> f32 
     return 0.0;
 }
 
+// LightNode::power_for: the power of the lamps that can light a surface by
+// what it takes.
+fn light_node_power(n: GpuLightNode, takes: u32) -> f32 {
+    let matte = (takes & TAKES_MATTE) != 0u;
+    let gloss = select(0.0, select(1.0, GLOSS_OVER_MATTE, matte), (takes & TAKES_GLOSSY) != 0u);
+    return n.axis.w + select(0.0, n.kept.x, matte) + n.kept.y * gloss;
+}
+
 // LightNode::importance: how much a subtree is worth sampling from `point`,
 // by cosines as the processor works it.
-fn light_node_importance(n: GpuLightNode, point: vec3<f32>, normal: vec3<f32>, two_sided: bool) -> f32 {
-    let power = n.axis.w;
+fn light_node_importance(n: GpuLightNode, point: vec3<f32>, normal: vec3<f32>, takes: u32) -> f32 {
+    let power = light_node_power(n, takes);
     if (power <= 0.0) {
         return 0.0;
     }
@@ -635,7 +657,7 @@ fn light_node_importance(n: GpuLightNode, point: vec3<f32>, normal: vec3<f32>, t
         distance_squared = kept * kept;
     }
     var cos_i = clamp(dot(direction, normal), -1.0, 1.0);
-    if (two_sided) {
+    if ((takes & TAKES_BOTH_SIDES) != 0u) {
         cos_i = abs(cos_i);
     }
     var cos_incident = 1.0;

@@ -375,10 +375,11 @@ const NO_INSTANCE: u32 = 0xFFFFFFFFu;
 // The surface a seeing bounce left, or a mirror's view, or the camera's
 // view through glass (ic:2654's SeenFrom): where it was and its hit's
 // magnitude, its geometric normal on the side the bounce left by, whether
-// it lets light through (its light sample chose lamps on both sides), the
-// way it left, its instance (by its index in the snapshot; NO_INSTANCE for
+// it lets light through (its light sample chose lamps on both sides) and
+// which of their light it takes (Takes), the way it left, its instance (by its index in the snapshot; NO_INSTANCE for
 // the camera's view and a split reflection's start), whether it is the
-// camera's view, whether it sees glass that bends light as glass, the
+// camera's view, whether that has gone through glass that bends light,
+// whether it sees glass that bends light as glass, the
 // density the lobes that see gave that way (PDF_INFINITE off a
 // mirror-smooth lobe, which no light sample stands in for), the share of
 // the value its glossy lobes gave, which way its light sample drew the sky
@@ -390,20 +391,32 @@ struct SeenFrom {
     magnitude: f32,
     normal: vec3<f32>,
     two_sided: bool,
+    matte: bool,
+    glossy_too: bool,
     direction: vec3<f32>,
     instance: u32,
     camera: bool,
+    bent: bool,
     sees_glass: bool,
     density: f32,
     glossy: vec3<f32>,
     sky_facing: vec3<f32>,
     met: bool,
+    // Whether `instance` is a cloudy part the path last scattered in and has
+    // left through clear parts alone (SeenFrom::cloud): what it meets lights
+    // the cloud.
+    cloud: bool,
 };
+
+// Which of the lamps' light the surface it left takes (Takes).
+fn seen_takes(seen: SeenFrom) -> u32 {
+    return select(0u, TAKES_BOTH_SIDES, seen.two_sided) | select(0u, TAKES_MATTE, seen.matte) | select(0u, TAKES_GLOSSY, seen.glossy_too);
+}
 
 // A mirror's view, or the camera's through glass (ic:2467-2497): the lamps
 // it meets are its whole.
-fn seen_view(position: vec3<f32>, magnitude: f32, normal: vec3<f32>, direction: vec3<f32>, instance: u32, camera: bool) -> SeenFrom {
-    return SeenFrom(true, position, magnitude, normal, false, direction, instance, camera, false, PDF_INFINITE, vec3<f32>(1.0), vec3<f32>(0.0), false);
+fn seen_view(position: vec3<f32>, magnitude: f32, normal: vec3<f32>, direction: vec3<f32>, instance: u32, camera: bool, bent: bool) -> SeenFrom {
+    return SeenFrom(true, position, magnitude, normal, false, true, true, direction, instance, camera, bent, false, PDF_INFINITE, vec3<f32>(1.0), vec3<f32>(0.0), false, false);
 }
 
 // Whether a lamp's stand-in shows where a path meets it (stand_in_shows,
@@ -416,15 +429,26 @@ fn stand_in_shows(specular_chain: bool, straight: bool, gathering: bool) -> bool
 }
 
 // SeenFrom::meets: as the bounce or the mirror it is (met_by_bounces), or,
-// for the camera's view through glass, a panel or a bulb it sees at all.
+// for the camera's view through glass, a panel or a bulb: one it sees at
+// all, and past glass that bends light a hidden one too.
 fn seen_meets(seen: SeenFrom, light: GpuLight) -> bool {
     if (seen.camera) {
-        return (light.flags & (LF_CAN_BE_MET | LF_CAMERA)) == (LF_CAN_BE_MET | LF_CAMERA) && light.kind != LIGHT_DISTANT;
+        let shown = select(LF_CAN_BE_MET | LF_CAMERA, LF_CAN_BE_MET, seen.bent);
+        return (light.flags & shown) == shown && light.kind != LIGHT_DISTANT;
     }
     if (seen.instance == NO_INSTANCE) {
         return (light.flags & (LF_CAN_BE_MET | LF_SPECULAR)) == (LF_CAN_BE_MET | LF_SPECULAR);
     }
+    if (FEATURE_SCATTERING && seen.cloud) {
+        return lamp_lights_cloud(light, seen.instance);
+    }
     return lamp_met_by_bounces(light, seen.instance);
+}
+
+// lets_light_through: whether a part is clear, all that comes through it
+// going on as through glass, nearly smooth (FOCUSING_ROUGHNESS).
+fn lets_light_through(m: GpuMaterial) -> bool {
+    return m.transmission_color.w >= 0.999 && m.base_metalness <= 0.0 && m.subsurface_color.w <= 0.0 && m.fuzz_weight <= 0.0 && m.specular_roughness <= 0.3;
 }
 
 // A medium a path is inside (ic:338's Medium, without Volume Maps): the
@@ -2223,7 +2247,7 @@ fn light_past_part(st: ptr<function, PathState>, hit: RayIntersection, place: Su
         if (!is_sky) {
             // SeenFrom::weight_of_lamp.
             if (seen.density < PDF_INFINITE) {
-                let chosen = lamps_selection_pdf_at(frame.light_hierarchy != 0u, seen.position, seen.normal, seen.two_sided, i);
+                let chosen = lamps_selection_pdf_at(frame.light_hierarchy != 0u, seen.position, seen.normal, seen_takes(seen), seen.instance, i);
                 let straight = light_density_along(light, seen.position, seen.direction) * chosen;
                 if (seen.met) {
                     let from_seen = light_met_along(light, seen.position, seen.direction);
@@ -2401,6 +2425,9 @@ struct PathState {
     walk_albedo: vec4<f32>,
     lit_from: u32,
     lit_pdf: f32,
+    // The cloudy part the path last scattered in (its solid), while it has
+    // met nothing since but clear parts (ic's scattered); NO_SOLID for none.
+    scattered: u32,
     // The walk under a surface the path came in on, guided back towards
     // where it came in (ic:822's WalkGuide; NO_WALK for none).
     guide: WalkGuide,
@@ -2416,9 +2443,10 @@ struct PathState {
 
 // A path from `origin` along `direction` (trace's set-up): the camera's, a
 // split reflection's (`reflected`), which shows the lamps as a reflection
-// from its start (ic:935-951), or a floor's reflection's (`in_floor`),
-// which sees no floor as the camera would.
-fn path_start(origin: vec3<f32>, direction: vec3<f32>, max_bounces: u32, reflected: bool, in_floor: bool) -> PathState {
+// from its start (ic:935-951) - those that light the glass it is split off,
+// `glass` (NO_INSTANCE: none asked) - or a floor's reflection's
+// (`in_floor`), which sees no floor as the camera would.
+fn path_start(origin: vec3<f32>, direction: vec3<f32>, max_bounces: u32, reflected: bool, glass: u32, in_floor: bool) -> PathState {
     var st: PathState;
     st.origin = origin;
     st.direction = direction;
@@ -2439,7 +2467,7 @@ fn path_start(origin: vec3<f32>, direction: vec3<f32>, max_bounces: u32, reflect
     st.seen.valid = false;
     if (reflected && (frame.lamp_flags & LAMPS_IN_MIRRORS) != 0u) {
         let magnitude = max(max(abs(origin.x), abs(origin.y)), abs(origin.z));
-        st.seen = SeenFrom(true, origin, magnitude, direction, false, direction, NO_INSTANCE, false, false, PDF_INFINITE, vec3<f32>(1.0), vec3<f32>(0.0), false);
+        st.seen = SeenFrom(true, origin, magnitude, direction, false, true, true, direction, glass, false, false, false, PDF_INFINITE, vec3<f32>(1.0), vec3<f32>(0.0), false, false);
     }
     st.ray = select(RAY_CAMERA, RAY_GLOSSY, reflected || in_floor);
     st.eta_scale = 1.0;
@@ -2466,6 +2494,7 @@ fn path_start(origin: vec3<f32>, direction: vec3<f32>, max_bounces: u32, reflect
     st.walk_sigma = vec4<f32>(0.0);
     st.walk_albedo = vec4<f32>(0.0);
     st.lit_from = NO_SOLID;
+    st.scattered = NO_SOLID;
     st.lit_pdf = 0.0;
     st.guide = md_no_guide();
     st.aov_set = false;
@@ -2804,7 +2833,7 @@ fn meet_and_escape(st: ptr<function, PathState>, hit: RayIntersection, start: u3
             emitted = met.radiance;
             lobes = select(seen.glossy, vec3<f32>(1.0), light_has(light, LF_DIFFUSE));
             if (seen.density < PDF_INFINITE) {
-                let chosen = lamps_selection_pdf_at(frame.light_hierarchy != 0u, seen.position, seen.normal, seen.two_sided, i);
+                let chosen = lamps_selection_pdf_at(frame.light_hierarchy != 0u, seen.position, seen.normal, seen_takes(seen), seen.instance, i);
                 straight = light_density_along(light, seen.position, seen.direction) * chosen;
                 if (seen.met) {
                     let from_seen = light_met_along(light, seen.position, seen.direction);
@@ -2973,6 +3002,9 @@ struct LightSampleAt {
     floored: u32,
     bounce: u32,
     fallback: Pcg32,
+    // Whether `instance` is a cloudy part whose light comes out here (ic's
+    // cloud), which takes the lamps' light as a matte surface does.
+    cloud: bool,
 };
 
 const FLOORED_NONE: u32 = 0u;
@@ -3053,6 +3085,7 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
     let transmissive = here.transmissive;
     let facing = here.facing;
     let medium = FEATURE_SCATTERING && here.medium;
+    let cloud = FEATURE_SCATTERING && here.cloud && !here.medium;
     var direct = vec3<f32>(0.0);
     var parts: Direct;
     for (var source = 0u; source < 3u; source++) {
@@ -3168,6 +3201,12 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
             }
             // Shared with the bounces that meet it (ic:4686).
             is_shared = !medium && (frame.lamp_flags & LAMPS_SEEN) != 0u && frame.shadows != 0u && !draw.is_delta && lamp_met_by_bounces(light, instance);
+            // Where a cloudy part's light comes out, whole by a lamp that
+            // lights diffusely and by no other.
+            if (cloud) {
+                specular = diffuse;
+                is_shared = frame.shadows != 0u && !draw.is_delta && lamp_lights_cloud(light, instance);
+            }
         }
         // Lit from behind only through a surface that transmits. A
         // collision's stack is the phase function; the surface's
@@ -3188,7 +3227,10 @@ fn direct_light(s: ptr<function, Sampler>, here: LightSampleAt) -> Direct {
             continue;
         }
         // The stack's density, and its seeing lobes', in one pass.
-        let densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM);
+        var densities = openpbr_densities(bsdf, wo, wi, SEEN_UP_TO, PASSED_FROM);
+        if (cloud) {
+            densities.y = densities.x;
+        }
         let phase = md_phase(md_dot(wo, draw.direction), here.g);
         let bsdf_pdf = select(densities.x, 0.0, draw.is_delta);
 //#aov         var open_light = vec3<f32>(0.0);
@@ -3907,6 +3949,8 @@ struct SplitOff {
     share: f32,
     carried: vec3<f32>,
     camera_ends: bool,
+    // The part whose glass it is.
+    glass: u32,
 };
 
 // Whether a flight of `reach` under a surface meets anything at all, by the
@@ -3974,8 +4018,11 @@ fn walk_carry(st: ptr<function, PathState>, s: ptr<function, Sampler>, chance: v
 // The way on from a walk's collision at `at` in a medium of anisotropy `g`
 // (ic:1200-1240): guided about the entry's normal, or by the phase function
 // about the way the path was going; one call of the turn.
-fn walk_turn(st: ptr<function, PathState>, s: ptr<function, Sampler>, at: vec3<f32>, g: f32, guiding: bool) {
+fn walk_turn(st: ptr<function, PathState>, s: ptr<function, Sampler>, at: vec3<f32>, g: f32, guiding: bool, medium: Medium) {
     (*st).met_matte = true;
+    if (FEATURE_SCATTERING) {
+        (*st).scattered = select(medium.solid, NO_SOLID, medium.doorway);
+    }
     // Through a local: naga's SPIR-V writer cannot pass a pointer to a
     // member.
     var guide = (*st).guide;
@@ -4199,9 +4246,21 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     // or rough bounce as Cycles' Filter Glossy blurs it - built again, all
     // its lobes at least that rough (one call site, for the code's size).
     let kept = passing || seeing;
-    let floor = select(select(0.0, frame.regularization_roughness, bounce >= frame.regularization_start && !(*st).specular_chain), 0.0, kept);
+    // The cloudy part whose light this clear part lets out (ic's cloud): the
+    // lamps met from here light that part, and the bounces here meet them.
+    var cloud = NO_SOLID;
+    if (FEATURE_SCATTERING) {
+        if (exiting_walk || !lets_light_through(material)) {
+            (*st).scattered = NO_SOLID;
+        }
+        if (!kept) {
+            cloud = (*st).scattered;
+        }
+    }
+    let clouded = FEATURE_SCATTERING && cloud != NO_SOLID;
+    let floor = select(select(0.0, frame.regularization_roughness, (bounce >= frame.regularization_start && !(*st).specular_chain) || clouded), 0.0, kept);
     var blur = 0.0;
-    if ((frame.lamp_flags & LAMPS_IN_MIRRORS) != 0u && frame.regularization_roughness > 0.0 && !kept) {
+    if ((frame.lamp_flags & LAMPS_IN_MIRRORS) != 0u && frame.regularization_roughness > 0.0 && !kept && !clouded) {
         blur = filtered_roughness((*st).least_pdf);
     }
     var roughness_floor = floor;
@@ -4267,7 +4326,8 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
         // lamp's where it lights this part, the glowing part's.
         var lit = surf;
         lit.shading = side;
-        *light = LightSampleAt(true, false, bsdf, f, wo, lit, inst.instance, transmissive, (*st).sky_facing, (*st).throughput, light_ceiling((*st).specular_chain, bounce, (*st).roulette), vec3<f32>(0.0), 0.0, (*st).tp4, (*st).alone, disperses, vec2<f32>(0.0), LampChoice(false, 0u, 0.0), vec2<f32>(0.0), 0.0, vec2<f32>(0.0), (*st).clear && glassy, (*st).view, FLOORED_NONE, bounce, (*s).fallback);
+        let lit_part = select(inst.instance, cloud, clouded);
+        *light = LightSampleAt(true, false, bsdf, f, wo, lit, lit_part, transmissive, (*st).sky_facing, (*st).throughput, light_ceiling((*st).specular_chain, bounce, (*st).roulette), vec3<f32>(0.0), 0.0, (*st).tp4, (*st).alone, disperses, vec2<f32>(0.0), LampChoice(false, 0u, 0.0), vec2<f32>(0.0), 0.0, vec2<f32>(0.0), (*st).clear && glassy, (*st).view, FLOORED_NONE, bounce, (*s).fallback, clouded);
         if (frame.env_intensity > 0.0) {
             (*light).u_sky = sampler_light_sample(s);
         }
@@ -4276,9 +4336,9 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
             (*light).fallback = (*s).fallback;
         }
         if (FEATURE_LAMPS && frame.light_count > 0u) {
-            let choice = lamps_select_at(frame.light_count, frame.light_hierarchy != 0u, surf.position, side, transmissive, sampler_light_select(s));
+            let choice = lamps_select_at(frame.light_count, frame.light_hierarchy != 0u, surf.position, side, takes_from(openpbr_takes(bsdf), clouded), lit_part, sampler_light_select(s));
             (*light).choice = choice;
-            if (choice.ok && lamp_lights(scene_lights[choice.index], inst.instance)) {
+            if (choice.ok && lamp_lights(scene_lights[choice.index], lit_part)) {
                 (*light).u_lamp = sampler_light_sample(s);
             }
         }
@@ -4338,7 +4398,7 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
             if (FEATURE_SPECTRAL && spectral_on) {
                 carried = vec3<f32>((*st).tp4.x);
             }
-            *split = SplitOff(offset_at(surf.position, surf.geometric, surf.magnitude), mirrored, share, carried, false);
+            *split = SplitOff(offset_at(surf.position, surf.geometric, surf.magnitude), mirrored, share, carried, false, inst.instance);
             splitting = true;
         }
     } else {
@@ -4456,7 +4516,9 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     let lit_through = samples_lights && frame.shadows != 0u && frame.shadow_glass != GLASS_SOLID;
     let seen_on = (frame.lamp_flags & LAMPS_SEEN) != 0u;
     var sees = false;
-    if (samples_lights && frame.shadows != 0u && !onward && seen_on && chosen.roughness >= 0.0) {
+    if (clouded) {
+        sees = samples_lights && frame.shadows != 0u && !onward;
+    } else if (samples_lights && frame.shadows != 0u && !onward && seen_on && chosen.roughness >= 0.0) {
         if (sample.is_delta) {
             sees = true;
         } else {
@@ -4485,28 +4547,35 @@ fn shade_vertex(st: ptr<function, PathState>, s: ptr<function, Sampler>, hit: Ra
     // mirror's view, which no light sample stands in for; the camera's view
     // through its first glass.
     let lamps_in_mirrors = (frame.lamp_flags & LAMPS_IN_MIRRORS) != 0u;
+    let refracts = sample.is_transmission && (material.glass & GLASS_THIN) == 0u && material.specular_ior > 1.001;
     if (sees) {
         var glossy = vec3<f32>(1.0);
         var density = PDF_INFINITE;
         if (!sample.is_delta) {
-            density = chosen.seen;
+            density = select(chosen.seen, sample.pdf, clouded);
             if ((frame.lamp_flags & LAMPS_FOR_REFLECTIONS) != 0u) {
                 // Whole vectors, not a lane by a run-time index in a loop:
                 // this driver has written such a lane into the wrong one.
                 glossy = select(vec3<f32>(0.0), clamp(chosen.glossy / sample.f, vec3<f32>(0.0), vec3<f32>(1.0)), sample.f > vec3<f32>(0.0));
             }
         }
-        (*st).seen = SeenFrom(true, surf.position, surf.magnitude, side, transmissive, wi_world, inst.instance, false, true, density, glossy, (*st).sky_facing, false);
+        let takes = takes_from(openpbr_takes(bsdf), clouded);
+        (*st).seen = SeenFrom(true, surf.position, surf.magnitude, select(side, -side, clouded && sample.is_transmission), (takes & TAKES_BOTH_SIDES) != 0u, (takes & TAKES_MATTE) != 0u, (takes & TAKES_GLOSSY) != 0u, wi_world, select(inst.instance, cloud, clouded), false, false, true, density, glossy, (*st).sky_facing, false, clouded);
     } else if (sample.is_delta && !samples_lights && (seeing || passing)) {
         (*st).seen.met = (*st).seen.met || (seeing && bends);
     } else if (!(sample.is_delta && lamps_in_mirrors)) {
         (*st).seen.valid = false;
+    } else if (clouded) {
+        // Out of a cloudy part through a mirror-smooth clear one.
+        (*st).seen = seen_view(surf.position, surf.magnitude, surf.geometric, wi_world, cloud, false, refracts);
+        (*st).seen.cloud = true;
     } else if (!sample.is_transmission) {
-        (*st).seen = seen_view(surf.position, surf.magnitude, surf.geometric, wi_world, inst.instance, false);
+        (*st).seen = seen_view(surf.position, surf.magnitude, surf.geometric, wi_world, inst.instance, false, false);
     } else if ((*st).seen.valid && !(*st).seen.sees_glass) {
         // On through smooth glass, the mirror's view or the camera's.
+        (*st).seen.bent = (*st).seen.bent || refracts;
     } else if (!(*st).seen.valid && (*st).specular_chain) {
-        (*st).seen = seen_view(surf.position, surf.magnitude, surf.geometric, wi_world, NO_INSTANCE, true);
+        (*st).seen = seen_view(surf.position, surf.magnitude, surf.geometric, wi_world, NO_INSTANCE, true, refracts);
     } else {
         (*st).seen.valid = false;
     }
@@ -5100,7 +5169,7 @@ fn path(x: u32, y: u32, sample_index: u32, resume: bool) -> PathOut {
             spectral_base = frame.spectral_base;
             spectral_begin(sampler_wavelength(&s));
         }
-        st = path_start(ray.origin, ray.direction, frame.max_bounces, false, false);
+        st = path_start(ray.origin, ray.direction, frame.max_bounces, false, NO_INSTANCE, false);
     } else {
         cy_zero = frame.mode & 0x80000000u;
         spectral_on = FEATURE_SPECTRAL && (frame.mode & MODE_SPECTRAL) != 0u;
@@ -5131,7 +5200,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
         spectral_begin(sampler_wavelength(&s));
     }
 
-    var st = path_start(ray.origin, ray.direction, frame.max_bounces, false, false);
+    var st = path_start(ray.origin, ray.direction, frame.max_bounces, false, NO_INSTANCE, false);
 //#aov     pass_begin();
 //#endif
     var background = vec3<f32>(0.0);
@@ -5217,7 +5286,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
     if (gathered_at != NOT_GATHERED) {
         let set_down = gathered[gathered_at];
         s = set_down.s;
-        st = path_start(set_down.origin, set_down.direction, set_down.max_bounces, set_down.reflected != 0u, true);
+        st = path_start(set_down.origin, set_down.direction, set_down.max_bounces, set_down.reflected != 0u, NO_INSTANCE, true);
         st.clear = false;
         product = true;
     }
@@ -5522,7 +5591,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                 break;
                             }
                             st.lit_from = NO_SOLID;
-                            walk_turn(&st, &s, st.origin + cy_exact3(st.direction * flight.depth), walk.g, guiding);
+                            walk_turn(&st, &s, st.origin + cy_exact3(st.direction * flight.depth), walk.g, guiding, present);
                         }
                         if (ends) {
                             break;
@@ -5707,7 +5776,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                 st.lit_from = medium.solid;
                                 st.sky_facing = vec3<f32>(0.0);
                             }
-                            walk_turn(&st, &s, at, walk.g, guiding);
+                            walk_turn(&st, &s, at, walk.g, guiding, medium);
                             ended = false;
                             if (colliding) {
                                 cut_next = hit_next;
@@ -5934,7 +6003,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                                 floor_reflected = st.reflected;
                                 floor_alone_at = st.alone;
                                 floor_wavelength_at = st.wavelength;
-                                st = path_start(product_from, mirror_dir, min(st.max_bounces, 4u), st.reflected, true);
+                                st = path_start(product_from, mirror_dir, min(st.max_bounces, 4u), st.reflected, NO_INSTANCE, true);
                                 st.clear = false;
                                 product = true;
                                 floor_s = s;
@@ -6003,7 +6072,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                             floor.near = mirror_near;
                             floor_wavelength = st.wavelength;
                             floor_alone = st.alone;
-                            st = path_start(origin, mirror_dir, min(st.max_bounces, 3u), st.reflected, true);
+                            st = path_start(origin, mirror_dir, min(st.max_bounces, 3u), st.reflected, NO_INSTANCE, true);
                             mirror = true;
                             next = first;
 //#aov                             pass_now.off = true;
@@ -6450,7 +6519,7 @@ fn path(x: u32, y: u32, sample_index: u32) -> PathOut {
                 split_share = off.share;
                 carried = off.carried;
                 reflecting = true;
-                st = path_start(off.origin, off.direction, max(frame.max_bounces, 1u) - 1u, true, false);
+                st = path_start(off.origin, off.direction, max(frame.max_bounces, 1u) - 1u, true, off.glass, false);
                 st.view = parked.view;
                 ended = false;
             }

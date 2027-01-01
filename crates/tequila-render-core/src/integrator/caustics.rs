@@ -34,12 +34,16 @@
 use super::*;
 use tequila_core::math::{Aabb, Vec3};
 
-/// Photons traced per pass.
+/// Photons traced a pass for a picture of so many pixels: one each, which
+/// costs a quarter to a half on top of a pass and did more for a picture than
+/// that time on samples; no fewer than §6.5's Caustics Quality of 1, and no
+/// more than a pass can hold without a thought for memory.
 ///
-/// §6.5 maps a Caustics Quality of 1 to 50 onto 100 000 photons each; this
-/// is quality 1. The radius shrinks every pass, so more passes are what
-/// sharpen a caustic, and a viewport pass is not held up.
-pub const PHOTONS_PER_PASS: u32 = 100_000;
+/// The radius shrinks every pass, so more passes are what sharpen a caustic,
+/// and a viewport pass is not held up.
+pub fn photons_per_pass(pixels: usize) -> u32 {
+    pixels.clamp(100_000, 1_500_000) as u32
+}
 
 /// Progressive radius reduction, §6.5's α.
 const ALPHA: f32 = 0.7;
@@ -253,12 +257,8 @@ fn plan_with(scene: &crate::scene::SceneSnapshot, floor: Option<&Floor>, glowing
             continue;
         }
         let bounds = local.transformed(&instance.transform);
-        let radius = if floor.is_some() {
-            let centre = bounds.center();
-            mesh.positions.iter().map(|&p| (instance.transform.point(p) - centre).length_squared()).fold(0.0, f32::max).sqrt()
-        } else {
-            bounds.bounding_radius()
-        };
+        let centre = bounds.center();
+        let radius = mesh.positions.iter().map(|&p| (instance.transform.point(p) - centre).length_squared()).fold(0.0, f32::max).sqrt();
         parts.push((bounds, radius));
     }
     let bounds = parts.iter().fold(Aabb::EMPTY, |mut all, (bounds, _)| {
@@ -270,7 +270,7 @@ fn plan_with(scene: &crate::scene::SceneSnapshot, floor: Option<&Floor>, glowing
     }
     let centre = bounds.center();
     let radius = bounds.bounding_radius().max(1e-4);
-    let targets = if floor.is_some() { targets(parts) } else { vec![Target { centre, radius }] };
+    let targets = targets(parts);
 
     // Each source's share, by the light it sends through the target's cross
     // section: a few fixed samples each, which only have to be about right —
@@ -283,7 +283,16 @@ fn plan_with(scene: &crate::scene::SceneSnapshot, floor: Option<&Floor>, glowing
             shares.push(flux);
         }
     };
+    let reads = |light: &crate::light::Light| {
+        light.links.is_all()
+            || match floor {
+                Some(floor) => light.links.lights(floor.ground.0),
+                None => (0..).zip(&scene.instances).any(|(i, part)| light.links.lights(i) && !part.light_proxy && !focuses(scene, part.material)),
+            }
+    };
     const PILOT: u32 = 64;
+    let scene_bounds = scene.bounds();
+    let far = (scene_bounds.bounding_radius() + (scene_bounds.center() - centre).length() + radius) * 1.5 + 1e-3;
     let pilot = |i: u32| {
         tequila_core::math::vec2(
             (i as f32 + 0.5) / PILOT as f32,
@@ -304,21 +313,29 @@ fn plan_with(scene: &crate::scene::SceneSnapshot, floor: Option<&Floor>, glowing
         }
         add(Source::Environment, index, environment / PILOT as f32 * area);
         for (number, light) in scene.lights.lights().iter().enumerate() {
-            // A lamp that casts no shadow lets its light by everything, as its
-            // shadow rays pass it all: nothing focuses it (`trace_photon`).
-            if !light.enabled || !light.visibility.lights_anything() || !light.visibility.shadow {
+            // One kept to parts that focus it, or to none in sight of the
+            // floor, lights nothing a photon of its lands on.
+            if !reads(light) {
                 continue;
             }
-            let mut flux = 0.0f32;
-            for i in 0..PILOT {
-                if let Some(sample) = light.sample(centre, pilot(i)) {
-                    let density = if sample.is_delta { 1.0 } else { sample.pdf };
-                    if density > 0.0 {
-                        flux += sample.radiance.luminance() / density;
-                    }
-                }
+            // A lamp that casts no shadow lets its light by everything, as its
+            // shadow rays pass it all: nothing focuses it (`trace_photon`).
+            // One that shows in reflections and lights nothing diffusely
+            // lights nothing through glass either.
+            if !light.enabled || !light.visibility.diffuse || !light.visibility.shadow {
+                continue;
             }
-            add(Source::Light(number), index, flux / PILOT as f32 * area);
+            let flux: f32 = (0..PILOT)
+                .filter_map(|i| aimed(light, centre, radius, far, pilot(i), pilot((i * 29 + 7) % PILOT), pilot((i * 13 + 5) % PILOT)))
+                .filter(|(ray, _)| target.met_by(ray))
+                .map(|(_, power)| power.luminance())
+                .sum();
+            // A beam that only grazes the sphere, which none of them took.
+            let least = match &light.kind {
+                crate::light::LightKind::Spot(spot) if flux <= 0.0 && grazes(spot, target) => spot.power() * 0.25,
+                _ => 0.0,
+            };
+            add(Source::Light(number), index, flux.max(least) / PILOT as f32);
         }
         let flux = (0..PILOT)
             .filter_map(|i| {
@@ -341,8 +358,6 @@ fn plan_with(scene: &crate::scene::SceneSnapshot, floor: Option<&Floor>, glowing
         })
         .collect();
 
-    let scene_bounds = scene.bounds();
-    let far = (scene_bounds.bounding_radius() + (scene_bounds.center() - centre).length() + radius) * 1.5 + 1e-3;
     Some(CausticPlan { centre, radius, targets, sources, cdf, far, glow })
 }
 
@@ -431,7 +446,7 @@ impl CausticPlan {
     /// that target's to send: of all it passes, the first in the list, so that
     /// where they overlap no photon is sent twice.
     fn sends(&self, ray: &Ray, target: usize) -> bool {
-        self.targets.len() == 1 || self.targets.iter().position(|t| t.met_by(ray)) == Some(target)
+        self.targets.iter().position(|t| t.met_by(ray)) == Some(target)
     }
 }
 
@@ -440,6 +455,73 @@ fn on_disc(centre: Vec3, normal: Vec3, radius: f32, u: tequila_core::math::Vec2)
     let frame = Onb::from_normal(normal);
     let d = tequila_core::sampling::sample_uniform_disk_concentric(u);
     centre + frame.t * (d.x * radius) + frame.b * (d.y * radius)
+}
+
+/// Whether any of a spotlight's cone meets `target`.
+fn grazes(spot: &crate::light::SpotLight, target: &Target) -> bool {
+    let to = target.centre - spot.position;
+    let d = to.length();
+    d <= target.radius || (to / d).dot(spot.direction).clamp(-1.0, 1.0).acos() < spot.outer_angle + (target.radius / d).asin()
+}
+
+/// The cone a spotlight shines in: its solid angle.
+fn cone_of(spot: &crate::light::SpotLight) -> f32 {
+    std::f32::consts::TAU * (1.0 - spot.outer_angle.cos())
+}
+
+/// A photon on its way from `light` to the sphere at `centre`, and its power
+/// were it the only one; `None` for a draw that carries nothing.
+///
+/// Aimed at the sphere as the light sees it: a disc through its middle,
+/// facing a point on the light, wide enough to catch every line from that
+/// point that touches the sphere. Or, from a spotlight whose cone is
+/// narrower than that, anywhere in its cone. What the light sends to the
+/// sphere's very middle is not asked: a beam onto one end of a row of
+/// glasses, or a panel's narrow spread, passes the middle by.
+fn aimed(light: &crate::light::Light, centre: Vec3, radius: f32, far: f32, first: Vec2, second: Vec2, third: Vec2) -> Option<(Ray, Spectrum)> {
+    use crate::light::LightKind;
+    let wide_at = |d: f32| {
+        if d.is_finite() && d > radius * 1.001 {
+            radius * d / (d * d - radius * radius).sqrt()
+        } else if d.is_finite() {
+            radius * 4.0
+        } else {
+            radius
+        }
+    };
+    let area = |r: f32| std::f32::consts::PI * r * r;
+    if let LightKind::Spot(spot) = &light.kind {
+        let d = (centre - spot.position).length();
+        let wide = wide_at(d);
+        let cone = cone_of(spot);
+        if cone * d * d < area(wide) {
+            let cos = 1.0 - second.x * (1.0 - spot.outer_angle.cos());
+            let sin = (1.0 - cos * cos).max(0.0).sqrt();
+            let (y, x) = (std::f32::consts::TAU * second.y).sin_cos();
+            let direction = Onb::from_normal(spot.direction).to_world(Vec3 { x: sin * x, y: sin * y, z: cos });
+            let power = spot.intensity * (spot.falloff_at(cos) * cone);
+            return (light.enabled && !power.is_black()).then(|| (Ray::new(spot.position, direction), power));
+        }
+    }
+    let (way, d) = match (&light.kind, light.sample(centre, first)) {
+        (_, Some(sample)) => (sample.direction, sample.distance),
+        (LightKind::Area(crate::light::AreaLight { position, .. }) | LightKind::Spot(crate::light::SpotLight { position, .. }) | LightKind::Ies(crate::light::IesLight { position, .. }), None) => {
+            let to = *position - centre;
+            (to.try_normalize()?, to.length())
+        }
+        _ => return None,
+    };
+    let wide = wide_at(d);
+    let at = on_disc(centre, way, wide, second);
+    let sample = light.sample(at, third)?;
+    let density = if sample.is_delta { 1.0 } else { sample.pdf };
+    if density <= 0.0 || sample.radiance.is_black() {
+        return None;
+    }
+    let facing = sample.direction.dot(way).abs();
+    let power = sample.radiance * (facing * area(wide) / density);
+    let origin = at + sample.direction * if sample.distance.is_finite() { sample.distance * (1.0 - 1e-4) } else { far };
+    Some((Ray::new(origin, -sample.direction), power))
 }
 
 /// Trace photons `range` of `total` for pass `pass`, adding those that land
@@ -504,35 +586,9 @@ pub(super) fn trace_photons_onto(
             }
             Source::Light(light) => {
                 let Some(light) = scene.lights.lights().get(light) else { continue };
-                // Aim at the sphere as the light sees it: a disc through its
-                // centre, facing a point on the light, wide enough to catch
-                // every line from that point that touches the sphere.
-                let Some(towards) = light.sample(centre, sampler.next_unstructured2()) else {
-                    continue;
-                };
-                let d = towards.distance;
-                let r = radius;
-                let wide = if d.is_finite() && d > r * 1.001 {
-                    r * d / (d * d - r * r).sqrt()
-                } else if d.is_finite() {
-                    r * 4.0
-                } else {
-                    r
-                };
-                let at = on_disc(centre, towards.direction, wide, sampler.next_unstructured2());
-                let Some(sample) = light.sample(at, sampler.next_unstructured2()) else { continue };
-                let density = if sample.is_delta { 1.0 } else { sample.pdf };
-                if density <= 0.0 || sample.radiance.is_black() {
-                    continue;
-                }
-                let facing = sample.direction.dot(towards.direction).abs();
-                let power = sample.radiance * (facing * area(wide) / (density * emitted));
-                let origin = if sample.distance.is_finite() {
-                    at + sample.direction * (sample.distance * (1.0 - 1e-4))
-                } else {
-                    at + sample.direction * plan.far
-                };
-                (Ray::new(origin, -sample.direction), power)
+                let draws = (sampler.next_unstructured2(), sampler.next_unstructured2(), sampler.next_unstructured2());
+                let Some((ray, power)) = aimed(light, centre, radius, plan.far, draws.0, draws.1, draws.2) else { continue };
+                (ray, power * (1.0 / emitted))
             }
             Source::Glow => {
                 let (u, uv, way) = (sampler.next_unstructured(), sampler.next_unstructured2(), sampler.next_unstructured2());
@@ -548,13 +604,14 @@ pub(super) fn trace_photons_onto(
 
 /// Follow one photon through mirror-smooth surfaces to where it lands.
 ///
-/// From `lamp`, or the environment for `None`. On its way from there it
-/// passes what that light's shadow rays pass - a part that casts no shadow,
-/// one the lamp's shadows are linked away from - as the light it is passes
-/// it: a glass that casts no shadow focuses none of the light it lets by,
-/// which the light samples beyond it already count, so its caustic was that
-/// light twice. And it lands only on what the lamp lights (light linking),
-/// as manifold caustics do.
+/// From `lamp`, or the environment for `None`. It passes what that light's
+/// shadow rays pass - a part that casts no shadow, one the lamp's shadows are
+/// linked away from - as the light it is passes it: a glass that casts no
+/// shadow focuses none of the light it lets by, which the light samples
+/// beyond it already count, so its caustic was that light twice. Bent by
+/// another glass first it passes it still: a part inside a glass that casts
+/// no shadow cast one in the light the glass focuses. And it lands only on
+/// what the lamp lights (light linking), as manifold caustics do.
 fn trace_photon(
     intersector: &dyn Intersector,
     config: &IntegratorConfig,
@@ -602,10 +659,9 @@ fn trace_photon(
             Ray::new(hit.offset(-geometric), ray.direction)
         };
 
-        // A light's visible stand-in is not there for light, and on its way
-        // from the light the photon passes what casts none of its shadow.
-        let open = smooth_events == 0
-            && (!instance.casts_shadows || lamp.is_some_and(|lamp| !lamp.shadow_links.lights(hit.instance.0)));
+        // A light's visible stand-in is not there for light, and the photon
+        // passes what casts none of its light's shadow.
+        let open = !instance.casts_shadows || lamp.is_some_and(|lamp| !lamp.shadow_links.lights(hit.instance.0));
         if instance.light_proxy || open {
             if crossings >= MAX_CUTOUT_CROSSINGS {
                 return;
@@ -858,6 +914,16 @@ pub struct CausticMap {
     sky: Vec<(Vec3, f32)>,
 }
 
+/// How finely a reading's width is chosen ([`CausticMap::estimate`]): at its
+/// narrowest, an eighth of the pass's radius.
+const RINGS: usize = 64;
+
+/// How many photons a reading wants ([`CausticMap::estimate`]): where more lie
+/// within the pass's radius, it is as narrow as holds these. Against long
+/// references of three pictures of glass, 8 came out nearer than 16, 32 or no
+/// limit, in the same time.
+const ENOUGH: f32 = 8.0;
+
 fn cell_of(p: Vec3, cell: f32) -> (i32, i32, i32) {
     ((p.x / cell).floor() as i32, (p.y / cell).floor() as i32, (p.z / cell).floor() as i32)
 }
@@ -914,11 +980,40 @@ impl CausticMap {
         if self.photons.is_empty() {
             return Spectrum::ZERO;
         }
-        let buckets = self.starts.len() - 1;
         let r2 = self.radius * self.radius;
-        let low = cell_of(position - Vec3::splat(self.radius), self.cell);
-        let high = cell_of(position + Vec3::splat(self.radius), self.cell);
+        // How many lie within each of `RINGS` discs about the point, each a
+        // ring of the same area wider than the last.
+        let mut within = [0u32; RINGS];
+        self.near(position, normal, r2, |_, distance| within[((distance / r2 * RINGS as f32) as usize).min(RINGS - 1)] += 1);
+        for ring in 1..RINGS {
+            within[ring] += within[ring - 1];
+        }
+        // As wide as it takes to hold `ENOUGH` of them, by how close they lie
+        // at each step in: a fixed share of a disc's area at a time, so that
+        // how wide it ends depends on how close they lie and not on where
+        // the last of them happens to be, which would make it brighter.
+        let mut rings = RINGS;
+        loop {
+            let found = within[rings - 1] as f32;
+            let wanted = (rings as f32 * ENOUGH / found.max(1.0)).ceil().max(1.0) as usize;
+            if wanted >= rings {
+                break;
+            }
+            rings = wanted;
+        }
+        let r2 = r2 * rings as f32 / RINGS as f32;
         let mut sum = Spectrum::ZERO;
+        self.near(position, normal, r2, |photon, _| sum += response(photon.from) * photon.power);
+        sum * (1.0 / (std::f32::consts::PI * r2))
+    }
+
+    /// Every photon on the side `normal` faces whose distance from `position`
+    /// is within `reach_squared`, and that distance, squared.
+    fn near(&self, position: Vec3, normal: Vec3, reach_squared: f32, mut each: impl FnMut(&Photon, f32)) {
+        let buckets = self.starts.len() - 1;
+        let reach = reach_squared.sqrt();
+        let low = cell_of(position - Vec3::splat(reach), self.cell);
+        let high = cell_of(position + Vec3::splat(reach), self.cell);
         // At most two cells a side: a cell is a diameter wide.
         let mut seen = [usize::MAX; 8];
         let mut seen_len = 0;
@@ -936,15 +1031,15 @@ impl CausticMap {
                     }
                     for &i in &self.order[self.starts[h] as usize..self.starts[h + 1] as usize] {
                         let photon = &self.photons[i as usize];
-                        if (photon.position - position).length_squared() > r2 || photon.normal.dot(normal) < 0.7 {
+                        let distance = (photon.position - position).length_squared();
+                        if distance > reach_squared || photon.normal.dot(normal) < 0.7 {
                             continue;
                         }
-                        sum += response(photon.from) * photon.power;
+                        each(photon, distance);
                     }
                 }
             }
         }
-        sum * (1.0 / (std::f32::consts::PI * r2))
     }
 
     /// The irradiance, as luminance, the environment and the lights would

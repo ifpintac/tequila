@@ -2151,7 +2151,7 @@ pub(crate) fn read_integrator(value: &Value, default: IntegratorConfig) -> Integ
         in_floor_reflection: false,
         floor_reflection_only: false,
         gathering_for_floor: false,
-        reflected: false,
+        reflected: None,
         view: None,
         picture: None,
         cycles: read_cycles_transport(value.get("cycles")),

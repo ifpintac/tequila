@@ -408,6 +408,66 @@ fn panes_in_front_of_the_lamps_are_the_processors_picture() {
     same_picture("pane_and_lamps");
 }
 
+/// The same with the lamps hidden from the camera and the panes solid: glass
+/// that bends light shows a hidden lamp, which the bare view does not.
+#[test]
+fn solid_panes_in_front_of_hidden_lamps_are_the_processors_picture() {
+    use tequila_scene::command::{Command, CommandBus};
+    let scene = parity::scene("pane_and_lamps").expect("the parity set has it");
+    let mut document = scene.document();
+    let (mut lamps, mut panes) = (0, 0);
+    let lit: Vec<_> = document.tree.iter().filter_map(|n| n.kind.light().map(|settings| (n.id, settings.clone()))).collect();
+    for (node, mut settings) in lit {
+        settings.visibility.camera = false;
+        CommandBus::new().apply(&mut document, Command::SetLight { node, settings: Box::new(settings) }).expect("the lamp hidden");
+        lamps += 1;
+    }
+    let keys: Vec<_> = document.materials.keys().collect();
+    for key in keys {
+        let mut definition = document.materials.get(key).expect("its own key").clone();
+        let material = definition.graph.material_mut();
+        if material.geometry_thin_walled && material.transmission_weight > 0.5 {
+            material.geometry_thin_walled = false;
+            document.materials.insert_with_key(key, definition);
+            panes += 1;
+        }
+    }
+    assert!(lamps >= 2 && panes == 2, "{lamps} lamps and {panes} panes");
+    let camera = scene.camera(&document);
+    same_shot(Shot { name: "solid_panes_and_hidden_lamps".into(), document, camera, width: scene.width, height: scene.height, samples: scene.samples, seed: scene.seed, cache: scene.cache() });
+}
+
+/// Milk in a glass under lamps: a panel and a small one that light all, and
+/// one linked to the milk alone, each met by the paths that leave the milk
+/// through the glass and by the light samples on its faces.
+#[test]
+fn milk_in_glass_under_lamps_is_the_processors_picture() {
+    use tequila_scene::command::{Command, CommandBus};
+    use tequila_scene::lighting::{Intensity, LightSettings, LightShape};
+    use tequila_core::math::{vec3, Transform, Vec3};
+    let scene = parity::scene("milk_in_glass").expect("the parity set has it");
+    let mut document = scene.document();
+    let milk = document.tree.iter().find(|n| n.name == "Milky Liquid").expect("the milk").id;
+    let down = Transform::rotation(Vec3::X, std::f32::consts::FRAC_PI_2);
+    for (name, size, lumens, at, links) in [
+        ("Key", 0.7, 60.0, vec3(0.55, 1.2, 0.95), None),
+        ("Small", 0.05, 15.0, vec3(0.0, 0.9, 1.2), None),
+        ("For the milk", 0.5, 40.0, vec3(0.3, 1.0, 0.6), Some(milk)),
+    ] {
+        let mut settings = LightSettings { shape: LightShape::Area { width: size, height: size, disc: false, two_sided: false }, intensity: Intensity::Lumens(lumens), ..LightSettings::default() };
+        if let Some(node) = links {
+            settings.links = Some(tequila_scene::lighting::LightLinking { exclude: false, nodes: vec![node], product: false });
+        }
+        let before: Vec<_> = document.tree.iter().map(|n| n.id).collect();
+        let mut bus = CommandBus::new();
+        bus.apply(&mut document, Command::AddLight { parent: None, name: name.into(), settings: Box::new(settings) }).expect("the lamp added");
+        let node = document.tree.iter().map(|n| n.id).find(|id| !before.contains(id)).expect("the lamp's node");
+        bus.apply(&mut document, Command::set_transform(node, Transform::translation(at) * down)).expect("the lamp placed");
+    }
+    let camera = scene.camera(&document);
+    same_shot(Shot { name: "milk_in_glass_under_lamps".into(), document, camera, width: scene.width, height: scene.height, samples: scene.samples, seed: scene.seed, cache: scene.cache() });
+}
+
 /// A liquid in a hollow glass: nested media by priority, the wall inside
 /// the liquid no interface.
 #[test]

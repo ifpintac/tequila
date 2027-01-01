@@ -944,3 +944,59 @@ fn an_ies_luminaire_aims_where_the_node_points() {
         "aimed at the ceiling, the floor still gets {up} against {down}"
     );
 }
+
+/// A large softbox kept to reflections, or linked to another part, leaves a
+/// matte floor as it was: no brighter, no darker and no noisier. The lamp a light sample goes to was
+/// chosen by power alone, so that beside a softbox a hundred times the
+/// power of the lamp that lights the floor nearly all the floor's samples
+/// went to the softbox, which lights none of it; the few that were left
+/// stood so far above the rest that they were taken for fireflies, and a
+/// floor lit by a spotlight went to a fifth of its light when the softbox was
+/// switched on.
+#[test]
+fn a_softbox_that_does_not_light_the_floor_leaves_it_alone() {
+    let floor = || {
+        Mesh::new(vec![vec3(-2.0, 0.0, -2.0), vec3(2.0, 0.0, -2.0), vec3(2.0, 0.0, 2.0), vec3(-2.0, 0.0, 2.0)], vec![0, 2, 1, 0, 3, 2])
+            .with_normals(vec![Vec3::Y; 4])
+    };
+    let spot = Light::new(LightKind::Spot(SpotLight {
+        position: vec3(0.0, 3.0, 0.0),
+        direction: -Vec3::Y,
+        intensity: Spectrum::splat(9.0),
+        inner_angle: 0.6,
+        outer_angle: 0.9,
+        falloff: 1.0,
+    }));
+    let softbox = Light::new(LightKind::Area(AreaLight {
+        position: vec3(1.5, 2.0, 0.0),
+        half_u: vec3(1.0, 0.0, 0.0),
+        half_v: vec3(0.0, 0.0, 1.0),
+        radiance: Spectrum::splat(100.0),
+        disc: false,
+        two_sided: false,
+        spread: std::f32::consts::PI,
+        falloff: 0.0,
+        fade: 0.0,
+    }));
+    let picture = |lights: Vec<Light>| {
+        let mut matte = tequila_materials::material_type::MaterialType::Diffuse.defaults();
+        matte.specular_weight = 0.0;
+        let scene = SceneSnapshot::new(
+            vec![Arc::new(floor())],
+            vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0)).with_transform(Transform::IDENTITY)],
+            vec![matte],
+            dark(),
+        )
+        .with_lights(Arc::new(LightSet::new(lights)));
+        render(scene, 32)
+    };
+    let a = mean(&picture(vec![spot.clone()]));
+    assert!(a > 1e-3, "the spotlight lights nothing");
+    let kept = softbox.clone().with_visibility(tequila_render_core::light::Visibility { diffuse: false, ..Default::default() });
+    let mut linked = softbox;
+    linked.links = tequila_render_core::light::LightLinks::Only(Arc::from(vec![1u32]));
+    for (how, softbox) in [("kept to reflections", kept), ("linked to another part", linked)] {
+        let b = mean(&picture(vec![spot.clone(), softbox]));
+        assert!((b / a - 1.0).abs() < 1e-3, "the floor is {b} beside a softbox {how} and {a} without it");
+    }
+}

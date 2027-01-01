@@ -960,22 +960,43 @@ fn openpbr_eval_selective_given(b: OpenPbr, wo: vec3<f32>, wi: vec3<f32>, into: 
     return total;
 }
 
+// Whether a lobe is mirror-smooth.
+fn openpbr_lobe_smooth(b: OpenPbr, slot: u32) -> bool {
+    switch slot {
+        case LOBE_COAT: { return ggx_is_smooth(b.coat.distribution); }
+        case LOBE_FLAKE: { return ggx_is_smooth(b.flake.distribution); }
+        case LOBE_METAL: { return ggx_is_smooth(b.metal.distribution); }
+        case LOBE_SPECULAR: { return ggx_is_smooth(b.specular.distribution); }
+        case LOBE_TRANSMISSION: { return ggx_is_smooth(b.transmission.distribution); }
+        default: { return false; }
+    }
+}
+
 // flags().contains(DELTA): a mirror-smooth reflection among the lobes.
 fn openpbr_has_delta(b: OpenPbr) -> bool {
+    for (var slot = 0u; slot < OPENPBR_LOBES; slot++) {
+        if (openpbr_has(b, slot) && openpbr_lobe_smooth(b, slot)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// light.rs's Takes::of(flags()): which of the lamps' light the stack takes,
+// in lights.wgsl's TAKES_ bits.
+fn openpbr_takes(b: OpenPbr) -> u32 {
+    var takes = select(0u, 1u, openpbr_transmits(b));
     for (var slot = 0u; slot < OPENPBR_LOBES; slot++) {
         if (!openpbr_has(b, slot)) {
             continue;
         }
-        switch slot {
-            case LOBE_COAT: { if (ggx_is_smooth(b.coat.distribution)) { return true; } }
-            case LOBE_FLAKE: { if (ggx_is_smooth(b.flake.distribution)) { return true; } }
-            case LOBE_METAL: { if (ggx_is_smooth(b.metal.distribution)) { return true; } }
-            case LOBE_SPECULAR: { if (ggx_is_smooth(b.specular.distribution)) { return true; } }
-            case LOBE_TRANSMISSION: { if (ggx_is_smooth(b.transmission.distribution)) { return true; } }
-            default: {}
+        if (slot == LOBE_DIFFUSE || slot == LOBE_SUBSURFACE) {
+            takes |= 2u;
+        } else if (!openpbr_lobe_smooth(b, slot)) {
+            takes |= 4u;
         }
     }
-    return false;
+    return takes;
 }
 
 // flags().contains(TRANSMISSION): the transmission lobe is in the stack (a

@@ -261,7 +261,7 @@ fn pass(
     // This pass's caustic photons (§6.5), numbered by how far the image has
     // got, so each pass reads a fresh set with a smaller radius.
     let caustic_map = if context.config.photon_caustics() {
-        build_caustics(intersector, &context.config, framebuffer.max_samples(), context.scene_seed)
+        build_caustics(intersector, &context.config, framebuffer.pixels().len(), framebuffer.max_samples(), context.scene_seed)
     } else {
         None
     };
@@ -383,17 +383,19 @@ fn pass(
 }
 
 /// Trace a pass's caustic photons and index them: `None` where the scene
-/// has nothing mirror-smooth or nothing to light it. In chunks across the
+/// has nothing mirror-smooth or nothing to light it. As many as the picture's
+/// `pixels` call for (`caustics::photons_per_pass`), in chunks across the
 /// pool, gathered in chunk order, so the map is the same on any number of
 /// threads.
 pub fn build_caustics(
     intersector: &dyn Intersector,
     config: &IntegratorConfig,
+    pixels: usize,
     pass: u32,
     seed: u32,
 ) -> Option<CausticMap> {
     let plan = caustics::plan(intersector)?;
-    let total = caustics::PHOTONS_PER_PASS;
+    let total = caustics::photons_per_pass(pixels);
     const CHUNK: u32 = 2048;
     let chunks: Vec<Vec<caustics::Photon>> = (0..total.div_ceil(CHUNK))
         .into_par_iter()

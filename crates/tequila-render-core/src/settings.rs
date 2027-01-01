@@ -81,8 +81,9 @@ pub struct IntegratorConfig {
     /// Set on the path traced for what plain glass the camera sees reflects,
     /// split off the camera's path there (`integrator::trace`): it splits
     /// no glass of its own, and the sky it reaches is a reflection's, not
-    /// the backdrop the camera sees. Never saved.
-    pub reflected: bool,
+    /// the backdrop the camera sees. The part whose glass it is, by which the
+    /// lamps' light links say which of them it shows. Never saved.
+    pub reflected: Option<tequila_core::ids::InstanceId>,
     /// With [`Self::reflected`], the way the camera's own path set out, by
     /// which glass past the reflection shows the backdrop or the room
     /// (`environment::GlassView`). `None` is the path's own. Never saved.
@@ -531,7 +532,7 @@ impl IntegratorConfig {
             in_floor_reflection: false,
             floor_reflection_only: false,
             gathering_for_floor: false,
-            reflected: false,
+            reflected: None,
             view: None,
             picture: None,
             cycles: CyclesTransport::NONE,

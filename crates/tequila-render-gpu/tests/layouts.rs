@@ -103,7 +103,7 @@ fn records_have_one_layout_on_both_sides() {
             shadow_link_count,
         }
     );
-    layout!(&module, GpuLightNode { centre, axis, cos_o, sin_o, cos_e, distant, left, right, parent, light });
+    layout!(&module, GpuLightNode { centre, axis, kept, next, links_of, cos_o, sin_o, cos_e, distant, left, right, parent, light });
     let source = shader::source("emitters");
     let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
     layout!(&module, GpuEmitterNode { centre, axis, a, b, c, normal, radiance, power, parent, left, right, instance, primitive, _pad });

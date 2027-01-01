@@ -75,6 +75,13 @@ pub struct GpuLightNode {
     pub centre: [f32; 4],
     /// The emission axis; `[3]` the power.
     pub axis: [f32; 4],
+    /// The power of the lamps kept out of reflections, and of those kept to
+    /// them (`LightNodeView::matte`, `::glossy`).
+    pub kept: [f32; 2],
+    /// A root's next root, and a light whose light links are its tree's;
+    /// [`LEAF`] for none (`LightNodeView::next`, `::links_of`).
+    pub next: u32,
+    pub links_of: u32,
     pub cos_o: f32,
     pub sin_o: f32,
     pub cos_e: f32,
@@ -82,13 +89,13 @@ pub struct GpuLightNode {
     /// The children, [`LEAF`] for a leaf.
     pub left: u32,
     pub right: u32,
-    /// The node above, [`LEAF`] at the root.
+    /// The node above, [`LEAF`] at a root.
     pub parent: u32,
     /// A leaf's light.
     pub light: u32,
 }
 
-/// [`GpuLightNode::left`] of a leaf, and [`GpuLightNode::parent`] of the root.
+/// [`GpuLightNode::left`] of a leaf, and [`GpuLightNode::parent`] of a root.
 pub const LEAF: u32 = u32::MAX;
 
 pub const KIND_AREA: u32 = 0;
@@ -314,6 +321,9 @@ impl LightRecords {
                 GpuLightNode {
                     centre: v4(node.centre, node.half),
                     axis: v4(node.axis, node.power),
+                    kept: [node.matte, node.glossy],
+                    next: node.next,
+                    links_of: node.links_of,
                     cos_o: node.cos_o,
                     sin_o: node.sin_o,
                     cos_e: node.cos_e,
@@ -392,11 +402,10 @@ pub const LAMPS_SKY_PAST_FLOORS: u32 = 256;
 pub struct LampScene {
     panes: bool,
     /// A lamp a ray can meet that shows in reflections, one of those that
-    /// lights nothing diffusely, and one a ray can meet that shows in
-    /// reflections or to the camera.
+    /// lights nothing diffusely, and one a ray can meet at all.
     met_specular: bool,
     met_specular_only: bool,
-    met_specular_or_camera: bool,
+    met_any: bool,
     shadowless_parts: bool,
     /// One of them is no shadow-catching floor.
     shadowless_beside_floors: bool,
@@ -413,7 +422,7 @@ impl LampScene {
             panes: scene.has_panes(),
             met_specular: lights.iter().filter(met).any(|l| l.visibility.specular),
             met_specular_only: lights.iter().filter(met).any(|l| l.visibility.specular && !l.visibility.diffuse),
-            met_specular_or_camera: lights.iter().filter(met).any(|l| l.visibility.specular || l.visibility.camera),
+            met_any: lights.iter().any(Light::can_be_met),
             shadowless_parts: scene.has_shadowless_parts(),
             shadowless_beside_floors: scene.has_shadowless_parts_beside_floors(),
             met_past_parts: lights.iter().filter(met).any(|l| !l.visibility.shadow || !l.shadow_links.is_all()),
@@ -426,7 +435,7 @@ impl LampScene {
         let meets_glass = config.shadow_glass() == ShadowGlass::Clear && self.panes;
         let meets_lamps = config.direct_lighting && config.shadows && self.met_specular;
         let for_reflections = meets_lamps && self.met_specular_only;
-        let in_mirrors = config.direct_lighting && self.met_specular_or_camera;
+        let in_mirrors = config.direct_lighting && self.met_any;
         let passes_parts = config.shadows && (self.shadowless_parts || self.met_past_parts);
         let sky_passes_parts = config.shadows && (self.shadowless_beside_floors || self.met_past_parts);
         let sky_past_floors = tequila_render_core::integrator::sky_past_floors_of(config, sky_passes_parts, self.panes, self.infinite_dome);

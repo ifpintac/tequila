@@ -1030,12 +1030,12 @@ fn trace<C: PathColour>(
     let mut catcher_view = !config.in_floor_reflection;
     // Whether the path has been reflected, and sees what the product sees of
     // a floor that glows for it (`ShadowCatcher::bounce`).
-    let mut mirrored = config.reflected;
+    let mut mirrored = config.reflected.is_some();
     // What kind of ray this is, for the parts some rays do not see
     // (`Instance::seen_by_diffuse` and the rest).
     let mut seen_as = if config.in_floor_reflection {
         Seen::FloorMirror
-    } else if config.reflected {
+    } else if config.reflected.is_some() {
         Seen::Glossy
     } else {
         Seen::Camera
@@ -1086,6 +1086,10 @@ fn trace<C: PathColour>(
     // on from it straight, or through mirror-smooth glass, alone
     // (`SeenFrom`).
     let mut seen_from: Option<SeenFrom> = None;
+    // The cloudy part the path last scattered in, while it has met nothing
+    // since but clear parts, which light that part's light goes through
+    // (`SeenFrom::cloud`).
+    let mut scattered: Option<InstanceId> = None;
     // Which way the surface the path last sampled the sky from faced, where
     // it drew only what it could see (`Environment::sample_facing`): what a
     // bounce that meets the sky is weighed against. `None` is the whole sky,
@@ -1110,18 +1114,21 @@ fn trace<C: PathColour>(
     // Without the lamps lighting the scene, a stand-in shows as it always
     // did, wherever the camera sees along.
     let lamps_in_mirrors = config.direct_lighting
-        && scene.lights.lights().iter().any(|light| light.can_be_met() && (light.visibility.specular || light.visibility.camera));
+        && scene.lights.lights().iter().any(|light| light.can_be_met());
     // The reflection split off the first glass the camera sees is a
-    // reflection from its start, and shows the lamps as one.
-    if config.reflected && lamps_in_mirrors {
+    // reflection from its start, and shows the lamps as one: those that
+    // light the glass. Off a floor it goes on to, all of them.
+    if config.reflected.is_some() && lamps_in_mirrors {
         seen_from = Some(SeenFrom {
             position: ray.origin,
             magnitude: ray.origin.abs().max_component(),
             normal: ray.direction,
-            two_sided: false,
+            takes: crate::light::Takes::ALL,
             direction: ray.direction,
-            instance: None,
+            instance: config.reflected.filter(|_| !config.in_floor_reflection),
+            cloud: false,
             camera: false,
+            bent: false,
             sees_glass: false,
             density: f32::INFINITY,
             glossy: Spectrum::ONE,
@@ -1428,6 +1435,7 @@ fn trace<C: PathColour>(
                 lit_phase_pdf = henyey_greenstein(ray.direction.dot(next), walk.anisotropy);
                 least_pdf = least_pdf.min(lit_phase_pdf);
                 met_matte = true;
+                scattered = media.top(None).filter(|m| !m.doorway).map(|m| m.instance);
                 ray = Ray::new(at, next);
                 // The sky this reaches straight out of a lit medium is
                 // weighted against the direct sample above; anything else it
@@ -1517,7 +1525,7 @@ fn trace<C: PathColour>(
         // and in mirrors, the lamp itself shows (`SeenFrom`), and the
         // stand-in is passed as by every other path, and by the one that
         // looks for light on the camera's floor (`light_from_the_product`).
-        let stand_in_shows = specular_chain && !config.gathering_for_floor && (!lamps_in_mirrors || (bounce == 0 && !config.reflected));
+        let stand_in_shows = specular_chain && !config.gathering_for_floor && (!lamps_in_mirrors || (bounce == 0 && config.reflected.is_none()));
         // The density with which a lit medium's last event sent the path
         // here, if it did: what the sky past a part that casts no shadow is
         // weighed by (`light_past`).
@@ -2318,7 +2326,16 @@ fn trace<C: PathColour>(
         // visually far longer than uniform noise and break denoisers. Not on
         // a chain of mirrors and clear glass from the camera, which is what
         // the picture shows and has no such fireflies.
-        let regularized = bounce >= config.regularization_start_bounce && !specular_chain;
+        // The cloudy part whose light this clear part lets out: the white
+        // heart of an ice cube, milk in a glass. The lamps met from here
+        // light that part, by its light links, and the bounces here meet
+        // them (`SeenFrom::cloud`).
+        let clear_part = fibre.is_none() && !exiting_walk && lets_light_through(material);
+        if !clear_part {
+            scattered = None;
+        }
+        let cloud = scattered.filter(|_| !(passing || seeing || bent));
+        let regularized = (bounce >= config.regularization_start_bounce && !specular_chain) || cloud.is_some();
         let floor = if read_caustics || passing || seeing || !regularized { 0.0 } else { config.regularization_roughness };
         let scattering = |floor: f32| {
             if let Some(fibre) = &fibre {
@@ -2343,7 +2360,7 @@ fn trace<C: PathColour>(
         // it (`filtered_roughness`). Only one with a mirror-smooth lobe, so
         // a glossy surface the bounce meets is as it always was.
         // A regularization as §3.5's floor is, off with it.
-        let blur = if lamps_in_mirrors && config.regularization_roughness > 0.0 && !(read_caustics || passing || seeing) {
+        let blur = if lamps_in_mirrors && config.regularization_roughness > 0.0 && !(read_caustics || passing || seeing || cloud.is_some()) {
             filtered_roughness(least_pdf)
         } else {
             0.0
@@ -2399,8 +2416,9 @@ fn trace<C: PathColour>(
         // for a direction: the share of what the light samples below find
         // through glass that bends light, and of the lamps such bounces can
         // meet, that the samples leave to them.
-        let seen_density = |wi: Vec3| bsdf.pdf_reflection(wo, wi, seeing_share);
-        let seen: Option<&dyn Fn(Vec3) -> f32> = (meets_glass || meets_lamps).then_some(&seen_density);
+        // All of them where a cloudy part's light comes out.
+        let seen_density = |wi: Vec3| if cloud.is_some() { bsdf.pdf(wo, wi) } else { bsdf.pdf_reflection(wo, wi, seeing_share) };
+        let seen: Option<&dyn Fn(Vec3) -> f32> = (meets_glass || meets_lamps || cloud.is_some()).then_some(&seen_density);
         // The same of the lobes whose bounces see a floor with the shadow on
         // it (`catcher_view`): every reflection, and every way through glass.
         let floor_density = |wi: Vec3| match wi.z < 0.0 {
@@ -2458,6 +2476,7 @@ fn trace<C: PathColour>(
                     passes,
                     seen,
                     sky_facing,
+                    cloud,
                 )
             };
             // The glowing surfaces too, unless light source materials are
@@ -2496,8 +2515,11 @@ fn trace<C: PathColour>(
             // over: a walk costs tens of rays where a shadow ray costs one,
             // and the caustic a bounce carries is dim beside the one the
             // camera sees.
+            // Not where a cloudy part's light comes out, which the bounces
+            // follow through the next glass themselves.
             let manifold_here = config.manifold_caustics()
                 && !bent
+                && cloud.is_none()
                 && (specular_chain || sampler.next_unstructured() * MANIFOLD_PAST_BOUNCE < 1.0);
             let (manifold_direct, manifold_layer, crossed) = if manifold_here {
                 let (lit, layer, crossed) = manifold::sample_caustic(
@@ -2636,7 +2658,7 @@ fn trace<C: PathColour>(
             Some(colour.rgb(throughput))
         };
         let split = if bounce == 0
-            && !config.reflected
+            && config.reflected.is_none()
             && !config.in_floor_reflection
             && !config.floor_reflection_only
             && aovs.is_off()
@@ -2653,7 +2675,7 @@ fn trace<C: PathColour>(
             let mirrored = onb.to_world(Vec3 { x: -wo.x, y: -wo.y, z: wo.z });
             if share > 0.0 && mirrored.dot(geometric_normal) > 0.0 {
                 let reflection = IntegratorConfig {
-                    reflected: true,
+                    reflected: Some(hit.instance),
                     view: Some(sight.view),
                     max_bounces: config.max_bounces.saturating_sub(1),
                     ..config.clone()
@@ -2779,6 +2801,7 @@ fn trace<C: PathColour>(
             && !onward
             && seen.is_some()
             && match reflection {
+                _ if cloud.is_some() => true,
                 Some(_) if sample.is_delta => true,
                 Some(roughness) => {
                     let share = seeing_share(roughness);
@@ -2807,11 +2830,15 @@ fn trace<C: PathColour>(
             Some(SeenFrom {
                 position: hit.position,
                 magnitude: hit.magnitude,
-                normal: side.curve,
-                two_sided: bsdf.flags().contains(BsdfFlags::TRANSMISSION),
+                // The side it left by: for a bounce that sees, the way
+                // through too where a cloudy part's light comes out.
+                normal: if sample.is_transmission { -side.curve } else { side.curve },
+                takes: takes_from(bsdf.flags(), cloud),
                 direction: wi_world,
-                instance: Some(hit.instance),
+                instance: Some(cloud.unwrap_or(hit.instance)),
+                cloud: cloud.is_some(),
                 camera: false,
+                bent: false,
                 sees_glass: true,
                 density: if sample.is_delta { f32::INFINITY } else { seen_density(sample.wi) },
                 glossy: if lamps_for_reflections && !sample.is_delta {
@@ -2833,14 +2860,17 @@ fn trace<C: PathColour>(
         } else {
             // A mirror's view, which no light sample stands in for, and the
             // camera's through glass: the lamps they meet are theirs whole.
+            let refracts = sample.is_transmission && !shaded.geometry_thin_walled && shaded.specular_ior > 1.0 + 1e-3;
             let view = |instance: Option<InstanceId>, camera: bool| SeenFrom {
                 position: hit.position,
                 magnitude: hit.magnitude,
                 normal: geometric_normal,
-                two_sided: false,
+                takes: crate::light::Takes::ALL,
                 direction: wi_world,
                 instance,
+                cloud: false,
                 camera,
+                bent: refracts,
                 sees_glass: false,
                 density: f32::INFINITY,
                 glossy: Spectrum::ONE,
@@ -2849,12 +2879,14 @@ fn trace<C: PathColour>(
                 met: false,
             };
             match seen_from {
+                // Out of a cloudy part through a mirror-smooth clear one.
+                _ if cloud.is_some() => Some(SeenFrom { cloud: true, ..view(cloud, false) }),
                 // Off a mirror-smooth reflection - a mirror, chrome, the face
                 // of a glass - which shows the lamps this surface's light
                 // links let light it.
                 _ if !sample.is_transmission => Some(view(Some(hit.instance), false)),
                 // On through smooth glass, a mirror's view or the camera's.
-                Some(from) if !from.sees_glass => Some(from),
+                Some(from) if !from.sees_glass => Some(SeenFrom { bent: from.bent || refracts, ..from }),
                 // The camera's view through its first glass.
                 None if specular_chain => Some(view(None, true)),
                 _ => None,
@@ -2869,7 +2901,7 @@ fn trace<C: PathColour>(
         } else {
             config.shadow_glass()
         };
-        after_manifold = bent || (samples_lights && config.manifold_caustics());
+        after_manifold = bent || (samples_lights && config.manifold_caustics() && cloud.is_none());
         specular_chain = specular_chain && sample.is_delta;
         sight.clear = sight.clear && (sample.is_delta || (sample.is_transmission && glassy));
         sight.through |= sample.is_transmission;
@@ -3018,8 +3050,9 @@ struct SeenFrom {
     /// curve's where relief stands on that ([`LitSide`]).
     normal: Vec3,
     /// Whether the surface lets light through, so the light sample there
-    /// chose lamps on both sides of it (`LightSet::select_at`).
-    two_sided: bool,
+    /// chose lamps on both sides of it, and which of their light it takes
+    /// (`LightSet::select_at`).
+    takes: crate::light::Takes,
     /// The way the bounce left.
     direction: Vec3,
     /// The surface that reflects what the path meets, whose light links
@@ -3027,10 +3060,27 @@ struct SeenFrom {
     /// glass, and for the reflection split off the first glass the camera
     /// sees, which starts a path of its own.
     instance: Option<InstanceId>,
+    /// Whether `instance` is not a surface but a cloudy part the path last
+    /// scattered in, which it left through clear parts alone: what it meets
+    /// lights the cloud. So it meets the lamps that light that part, as a
+    /// matte surface's light samples take them, at every clear part on the
+    /// way, by the bounce as by the light sample there.
+    ///
+    /// Only the light sample had them, past a surface 0.09 rough (the
+    /// regularization), which sends on towards a lamp one path in hundreds
+    /// and that one hundreds of times over: specks, cut as fireflies. A
+    /// cloudy ball in glass had a thirtieth of the light a glowing panel in
+    /// the lamp's place gave it, and the white heart of an ice cube was
+    /// black.
+    cloud: bool,
     /// Whether the path is the camera's view through glass alone, which
-    /// shows a lamp as the camera sees it - by its own visibility, and
-    /// only a lamp a stand-in would show - rather than as a reflection.
+    /// shows a lamp as the camera sees it - only a lamp a stand-in would
+    /// show - rather than as a reflection.
     camera: bool,
+    /// Whether that view has gone through glass that bends light: what it
+    /// shows then is the glass's picture of the studio, a lamp hidden from
+    /// the camera too, as a mirror shows one.
+    bent: bool,
     /// Whether it sees glass that bends light as glass (`seeing_share`):
     /// a bounce off a surface that sampled the lights, whose light samples
     /// share with it what lies past such glass. A mirror's view, or the
@@ -3134,17 +3184,49 @@ fn met_by_bounces(light: &crate::light::Light, instance: InstanceId) -> bool {
     light.can_be_met() && light.visibility.specular && light.links.lights(instance.0)
 }
 
+/// The same of the light a cloudy part's own scattering takes, met through
+/// the clear parts round it ([`SeenFrom::cloud`]): what would light it there
+/// if nothing stood in the way (`medium_direct_light`).
+fn lights_cloud(light: &crate::light::Light, instance: InstanceId) -> bool {
+    light.can_be_met() && light.visibility.diffuse && light.links.lights(instance.0)
+}
+
+/// Which lamps' light a surface of these lobes takes: where a cloudy part's
+/// light comes out through it, what that part takes.
+fn takes_from(flags: BsdfFlags, cloud: Option<InstanceId>) -> crate::light::Takes {
+    let takes = crate::light::Takes::of(flags);
+    match cloud {
+        Some(_) => crate::light::Takes { two_sided: takes.two_sided, ..crate::light::Takes::MATTE },
+        None => takes,
+    }
+}
+
+/// Whether a part is clear: all that comes through it goes on as through
+/// glass, nearly smooth, and nothing of it is a surface of its own.
+fn lets_light_through(material: &crate::material::Material) -> bool {
+    material.transmission_weight >= 0.999
+        && material.base_metalness <= 0.0
+        && material.subsurface_weight <= 0.0
+        && material.fuzz_weight <= 0.0
+        && material.specular_roughness <= caustics::FOCUSING_ROUGHNESS
+}
+
 impl SeenFrom {
     /// Whether this view meets `light`: as the bounce or the mirror it
     /// is ([`met_by_bounces`]), or as the camera sees a lamp through glass
-    /// - one it sees at all, and a panel or a bulb, which is what a stand-in
-    /// shows; a sun the camera does not see straight on, and does not
-    /// through glass.
+    /// - a panel or a bulb, which is what a stand-in shows; a sun the camera
+    /// does not see straight on, and does not through glass. Through a
+    /// window one hidden from the camera is hidden still; through glass that
+    /// bends light it shows, as it does in the real bottle beside it and in
+    /// Cycles: without it the glass had only what its faces reflect, a
+    /// twentieth of the studio's light, and the softboxes of the studio kit
+    /// are all hidden.
     fn meets(&self, light: &crate::light::Light) -> bool {
         if self.camera {
-            return light.can_be_met() && light.visibility.camera && !matches!(light.kind, crate::light::LightKind::Distant(_));
+            return light.can_be_met() && (light.visibility.camera || self.bent) && !matches!(light.kind, crate::light::LightKind::Distant(_));
         }
         match self.instance {
+            Some(instance) if self.cloud => lights_cloud(light, instance),
             Some(instance) => met_by_bounces(light, instance),
             None => light.can_be_met() && light.visibility.specular,
         }
@@ -3162,7 +3244,7 @@ impl SeenFrom {
         // Not past glass it saw, the way it left is the way it met the
         // lamp, which nothing on it stopped.
         let scene = intersector.scene();
-        let chosen = scene.lights.selection_pdf_at(self.position, self.normal, self.two_sided, tequila_core::ids::LightId(index as u32));
+        let chosen = scene.lights.selection_pdf_at(self.position, self.normal, self.takes, self.instance.map_or(u32::MAX, |i| i.0), tequila_core::ids::LightId(index as u32));
         let straight = light.density_along(self.position, self.direction) * chosen;
         if self.met {
             let along = light.met_along(self.position, self.direction).map_or(f32::INFINITY, |(_, t)| t);
@@ -3251,7 +3333,7 @@ fn past_the_scene(
 ) -> Spectrum {
     if sight.past_glass() {
         sight.onwards(config, film).sees(scene, ray.origin, ray.direction)
-    } else if bounce == 0 && !config.reflected {
+    } else if bounce == 0 && config.reflected.is_none() {
         scene.background.radiance(&scene.environment, ray.origin, ray.direction, film)
     } else {
         scene.environment.radiance_from(ray.origin, ray.direction)
@@ -5342,8 +5424,12 @@ fn sample_analytic_lights(
     passes: bool,
     seen: Option<&dyn Fn(Vec3) -> f32>,
     facing: Option<Vec3>,
+    cloud: Option<InstanceId>,
 ) -> (Lit, crate::lpe::LightGroup) {
     let scene = intersector.scene();
+    // The part whose light this is, for the lamps' links: the cloudy one it
+    // comes out of here (`SeenFrom::cloud`), or this.
+    let lit = cloud.unwrap_or(hit.instance);
     if scene.lights.is_empty() {
         return (Lit::default(), 0);
     }
@@ -5354,7 +5440,7 @@ fn sample_analytic_lights(
     let Some((id, p_select)) =
         scene
             .lights
-            .select_at(hit.position, side.curve, bsdf.flags().contains(BsdfFlags::TRANSMISSION), sampler.light_select())
+            .select_at(hit.position, side.curve, takes_from(bsdf.flags(), cloud), lit.0, sampler.light_select())
     else {
         return (Lit::default(), 0);
     };
@@ -5362,7 +5448,7 @@ fn sample_analytic_lights(
         return (Lit::default(), 0);
     };
     // Light linking: a light kept to other parts lights nothing here.
-    if !light.links.lights(hit.instance.0) {
+    if !light.links.lights(lit.0) {
         return (Lit::default(), 0);
     }
 
@@ -5403,7 +5489,13 @@ fn sample_analytic_lights(
     // not wash the product out diffusely, a fill that casts no shadow. They
     // restrict which *lobes* the light reaches, not whether the light is
     // sampled — refusing the whole light would be a cruder feature.
-    let f = bsdf.eval_selective(wo, wi, light.visibility.diffuse, light.visibility.specular);
+    // A cloudy part's light, coming out here, is lit as that part is: whole by
+    // a lamp that lights diffusely, by no other.
+    let (diffuse, specular) = match cloud {
+        Some(_) => (light.visibility.diffuse, light.visibility.diffuse),
+        None => (light.visibility.diffuse, light.visibility.specular),
+    };
+    let f = bsdf.eval_selective(wo, wi, diffuse, specular);
     if f.is_black() {
         return (Lit::default(), 0);
     }
@@ -5462,7 +5554,7 @@ fn sample_analytic_lights(
     // Shared whether it casts shadows or not: the bounces meet a lamp past
     // what its shadow rays pass (`lamps_past`), everything for one that
     // casts none.
-    if let Some(seen) = seen.filter(|_| config.shadows && !sample.is_delta && met_by_bounces(light, hit.instance)) {
+    if let Some(seen) = seen.filter(|_| config.shadows && !sample.is_delta && if cloud.is_some() { lights_cloud(light, lit) } else { met_by_bounces(light, hit.instance) }) {
         // The sample's own density is the lamp's along that way
         // (`Light::density_along` must agree with `Light::sample`).
         let (passing, _, seen_pdf) = left_to_bounces(pdf_bsdf, seen(wi));

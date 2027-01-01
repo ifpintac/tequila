@@ -3253,20 +3253,31 @@ mod tests {
         }
         let _turn = CardTurn::take();
         *crate::card::VIEW_SETUP_DELAY.lock().unwrap() = Some(Duration::from_secs(3));
+        // Large enough that the processor has work left when the card comes:
+        // at 96 x 64 a laptop had all 4 096 samples of the picture within
+        // the three seconds once in a while, and the card nothing to draw.
+        let mut wanted = card_request();
+        (wanted.width, wanted.height) = (480, 270);
         let renderer = Orchestrator::new();
         let asked = Instant::now();
-        renderer.submit(card_request());
+        renderer.submit(wanted);
         let (first, _) = pictures_until(&renderer, 30, |i| i.samples > 0);
         let waited = asked.elapsed();
+        // The card is asked for as the first picture is begun, which is some
+        // time after the request: the denoiser on the card is made first,
+        // half a second or more on a laptop. Looked at a second and a half
+        // after the request, the second the card is given had as often as not
+        // not passed.
+        let drawing = Instant::now();
         assert_eq!(first.engine, tequila_scene::render::RenderEngine::Tequila, "the first picture is the processor's");
         assert!(waited < Duration::from_secs(1), "the first picture took {waited:?}");
-        let (_, before) = pictures_until(&renderer, 30, |_| asked.elapsed() > Duration::from_millis(1500));
+        let (_, before) = pictures_until(&renderer, 30, |i| {
+            assert_eq!(i.engine, tequila_scene::render::RenderEngine::Tequila, "the card took over and nothing had been said of it");
+            matches!(renderer.engine_note(), Some(EngineNote::Preparing(_)))
+        });
+        let said = drawing.elapsed();
         assert!(!before.is_empty());
-        assert!(
-            matches!(renderer.engine_note(), Some(EngineNote::Preparing(_))),
-            "a second and a half in, the view says nothing of the card: {:?}",
-            renderer.engine_note()
-        );
+        assert!(said < Duration::from_secs(2), "the view said nothing of the card for {said:?} after its first picture");
         let (card, _) = pictures_until(&renderer, 120, |i| i.engine == tequila_scene::render::RenderEngine::TequilaGpu);
         assert!(asked.elapsed() >= Duration::from_secs(3), "the card drew before it was ready");
         assert!(card.samples >= 1);
