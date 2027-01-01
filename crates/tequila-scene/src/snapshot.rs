@@ -157,6 +157,8 @@ pub struct MeshCache {
     fuzz_areas: BTreeMap<usize, (Arc<RenderMesh>, f64)>,
     /// What was worked out of the parts that stand in a liquid.
     media: crate::media::MediaCache,
+    /// What was worked out of the clear parts that touch another.
+    touching: crate::touching::TouchingCache,
     /// The ground quad, with what it was asked for as and the extent it was
     /// built to.
     ///
@@ -776,6 +778,7 @@ pub fn snapshot_with(
         programs.iter().flatten().chain(&kept).flat_map(|p| p.requirements.textures.iter().chain(&p.requirements.volumes).copied()).collect();
     cache.keep_textures(|id| asked.contains(&id));
 
+    let parts = instances.len();
     displace_instances(&mut meshes, &mut instances, &instance_meshes, &programs, &textures, cache);
     let copied = crate::media::displace_liquids(&meshes, &mut instances, &liquids, &mut materials, &mut programs, &mut cache.media);
     occlude_instances(&mut meshes, &mut instances, &programs, cache);
@@ -783,6 +786,7 @@ pub fn snapshot_with(
     let densities = density_fields(&meshes, &instances, &programs, &textures);
     add_bubbles(&mut meshes, &mut instances, &programs, cache);
     add_fuzz(&mut meshes, &mut instances, &materials, &programs, &textures, &mut mapping, cache);
+    crate::touching::part_touching(&mut meshes, &mut instances[..parts], &liquids, &materials, &mut cache.touching);
 
     // The ground goes in last, so its instance id is past every node's and
     // the mapping from instance to node stays a plain index. It has no node —

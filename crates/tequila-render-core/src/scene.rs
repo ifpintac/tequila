@@ -181,6 +181,13 @@ impl Mesh {
         }
     }
 
+    /// This mesh with its vertices at `positions`, all else as it is.
+    pub fn with_positions(&self, positions: Vec<Vec3>) -> Self {
+        debug_assert_eq!(positions.len(), self.positions.len());
+        let Mesh { positions, bounds, .. } = Mesh::new(positions, Vec::new());
+        Mesh { positions, bounds, ..self.clone() }
+    }
+
     /// A mesh of fibres and nothing else.
     pub fn of_fibres(fibres: Fibres) -> Self {
         let bounds = fibres.bounds();

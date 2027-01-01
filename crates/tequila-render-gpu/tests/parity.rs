@@ -475,6 +475,18 @@ fn a_liquid_in_glass_is_the_processors_picture() {
     same_picture("liquid_in_glass");
 }
 
+/// Parts drawn touching - a drink against its glass, a white filling, glass
+/// on a table - are put a hair apart before either renderer has them. A
+/// drink against its glass was there for the processor in streaks and for
+/// the card in some glasses and not in others.
+#[test]
+fn clear_parts_that_touch_are_the_processors_picture() {
+    use tequila_core::math::{vec3, Vec3};
+    let mut camera = tequila_render_core::camera::Camera::look_at(vec3(0.0, 0.23, 0.42), vec3(0.0, 0.035, 0.0), Vec3::Y);
+    camera.set_vertical_fov(0.42, 320.0 / 224.0);
+    same_shot(Shot { name: "touching_parts".into(), document: tequila_scene::demo::touching_parts(0.0), camera, width: 320, height: 224, samples: 256, seed: 7, cache: Default::default() });
+}
+
 /// Glows a program drives: a checker's colour, a picture's luminance,
 /// found by bounces alone and weighed whole.
 #[test]

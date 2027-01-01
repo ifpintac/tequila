@@ -56,6 +56,7 @@ pub mod studio_kit;
 pub mod templates;
 pub mod textures;
 pub mod tree;
+mod touching;
 pub mod units;
 pub mod uv;
 pub mod wireframe;

@@ -42,6 +42,7 @@ pub mod sky;
 pub mod preview;
 pub mod scene;
 pub mod shade;
+pub mod solids;
 pub mod spectral;
 pub mod surface_bump;
 pub mod scheduler;
