@@ -1,0 +1,31 @@
+[package]
+name = "tequila-documents"
+description = "Files handed to the Assistant - PDFs, office documents, text, pictures - read into text and pictures on this computer"
+version.workspace = true
+edition.workspace = true
+# hayro needs a newer compiler than the workspace's floor.
+rust-version = "1.92"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tequila-core.workspace = true
+tequila-texture.workspace = true
+png = "0.17"
+# Apache-2.0 OR MIT. PDF in pure Rust: its pages drawn, and its text. The
+# fonts and character maps a PDF may count on without carrying are built in.
+hayro = "0.10"
+# MIT. Excel workbooks, the old .xls included.
+calamine = "0.41"
+# MIT. Word and PowerPoint files, and OpenDocument ones, are ZIP archives of
+# XML; both at the versions calamine already brings.
+quick-xml = "0.42"
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
+# (Apache-2.0 OR MIT) AND BSD-3-Clause. Text in the older encodings.
+encoding_rs = "0.8"
+
+[dev-dependencies]
+# MIT. The container an old .xls is written in, to make one in a test; the
+# version calamine reads it with.
+cfb = "0.17"

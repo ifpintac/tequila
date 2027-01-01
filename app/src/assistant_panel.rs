@@ -3,7 +3,7 @@
 //! From the top: the chat's title with the list of past chats, New chat,
 //! and the button that moves the panel into a window of its own; the
 //! conversation; and the message box, with what can go into a message on
-//! its left - a picture, the viewport as it is, a part or material by name -
+//! its left - files, the viewport as it is, a part or material by name -
 //! and who answers on its right: how hard it thinks, which model, Send.
 //!
 //! What the panel draws is the chat ([`tequila_ai::chat`]), whoever is
@@ -13,8 +13,11 @@
 
 use crate::assistant::{Action, Around, Assistant, Backend, Setup};
 use crate::assistant_agents as agents;
+use crate::attachments::Attachments;
+use crate::attachments_ui;
 use crate::icons::{self, Icon};
 use crate::theme;
+use crate::paste::{self, Pasted};
 use std::collections::HashMap;
 use tequila_ai::acp;
 use tequila_ai::chat::{Item, Picture, Status, Summary};
@@ -40,15 +43,18 @@ pub struct State {
     past: Option<(std::time::Instant, Vec<Summary>)>,
     /// A chat asked to be deleted, waiting for a second click.
     deleting: Option<String>,
-    /// Pictures attached to the message being written.
-    pub(crate) attached: Vec<Picture>,
+    /// Files, folders and pictures attached to the message being written.
+    pub(crate) attached: Attachments,
+    /// Watches the message box for files and pictures pasted into it.
+    pasting: paste::Watch,
     /// Things named in the message being written.
     mentions: Vec<Thing>,
     /// The list of things to name is showing, opened by the button.
     naming: bool,
     /// Pictures as the graphics card holds them, by [`Picture::id`].
     textures: HashMap<u64, egui::TextureHandle>,
-    /// Where the panel is in the window, for a file dropped on it.
+    /// Where the panel is in the main window, for a file dropped on it;
+    /// nowhere while it is not shown there.
     pub(crate) rect: Option<egui::Rect>,
     /// What an install or a sign-in last said.
     notice: Option<String>,
@@ -88,23 +94,15 @@ fn day(updated: u64, now: u64) -> &'static str {
     }
 }
 
+/// The longest side a picture is kept at on the graphics card: as large as
+/// the largest is drawn, on a display of two pixels to a point.
+const DRAWN: usize = PICTURE as usize * 2;
+
 /// A PNG as a picture egui can draw.
 fn decode(png_bytes: &[u8]) -> Option<egui::ColorImage> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info().ok()?;
-    let mut buffer = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buffer).ok()?;
-    let pixels = &buffer[..info.buffer_size()];
-    let size = [info.width as usize, info.height as usize];
-    match info.color_type {
-        png::ColorType::Rgba => Some(egui::ColorImage::from_rgba_unmultiplied(size, pixels)),
-        png::ColorType::GrayscaleAlpha => {
-            let rgba: Vec<u8> = pixels.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect();
-            Some(egui::ColorImage::from_rgba_unmultiplied(size, &rgba))
-        }
-        _ => None,
-    }
+    let (width, height, rgba) = crate::assistant::read_png(png_bytes)?;
+    let (width, height, rgba) = crate::render_window::shrink(width, height, &rgba, DRAWN);
+    Some(egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba))
 }
 
 /// One piece of a line of the reply: plain, bold, or code.
@@ -222,7 +220,7 @@ fn reasoning(ui: &mut egui::Ui, text: &str) {
 
 /// A small button that is only its icon, for the header and the message
 /// box: quiet until the pointer is on it.
-fn quiet(ui: &mut egui::Ui, icon: Icon, on: bool) -> egui::Response {
+pub(crate) fn quiet(ui: &mut egui::Ui, icon: Icon, on: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let p = theme::p();
@@ -259,7 +257,7 @@ impl State {
         self.past = None;
     }
 
-    fn texture(&mut self, ctx: &egui::Context, picture: &Picture) -> Option<egui::TextureHandle> {
+    pub(crate) fn texture(&mut self, ctx: &egui::Context, picture: &Picture) -> Option<egui::TextureHandle> {
         if let Some(texture) = self.textures.get(&picture.id) {
             return Some(texture.clone());
         }
@@ -270,7 +268,7 @@ impl State {
     }
 
     /// Pictures in a row, each no longer than `longest`.
-    fn pictures(&mut self, ui: &mut egui::Ui, pictures: &[Picture], longest: f32) {
+    pub(crate) fn pictures(&mut self, ui: &mut egui::Ui, pictures: &[Picture], longest: f32) {
         for picture in pictures {
             if let Some(texture) = self.texture(ui.ctx(), picture) {
                 let size = texture.size_vec2();
@@ -278,6 +276,14 @@ impl State {
                 ui.add(egui::Image::new(&texture).fit_to_exact_size(size * scale).rounding(6.0));
             }
         }
+    }
+
+    /// What the model is told of the things of the scene `text` names; the
+    /// next message starts with none.
+    pub(crate) fn named(&mut self, text: &str) -> String {
+        self.naming = false;
+        let named: Vec<String> = std::mem::take(&mut self.mentions).into_iter().filter(|thing| text.contains(&format!("@{}", thing.label))).map(|thing| thing.context).collect();
+        if named.is_empty() { String::new() } else { format!("(In this scene: {}.)", named.join("; ")) }
     }
 
     /// Forget drawn pictures no chat on screen has any more.
@@ -310,59 +316,45 @@ impl Assistant {
         }
     }
 
-    /// Attach a picture to the message being written: shrunk to what a
-    /// model is sent, and kept as a PNG.
-    pub fn attach(&mut self, png: &[u8]) {
-        match crate::assistant::prepare_image(png) {
-            Some(png) => self.panel.attached.push(Picture::new(png)),
-            None => self.panel.notice = Some("That picture could not be read.".into()),
+    /// Attach files and folders to the message being written: dropped,
+    /// picked, pasted, or named by a script. They are read at once, and
+    /// sent when the person sends the message.
+    pub fn attach(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) {
+        for path in paths {
+            self.panel.attached.add(&path);
         }
-    }
-
-    /// Attach a picture from a file: any kind Tequila reads as a texture.
-    pub fn attach_file(&mut self, path: &std::path::Path) {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Ok(image) = tequila_texture::Image::load_raw(path) else {
-            self.panel.notice = Some(format!("{name} could not be read as a picture."));
-            return;
-        };
-        let (width, height, channels) = (image.width, image.height, image.channels.max(1));
-        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let mut rgba = Vec::with_capacity(width * height * 4);
-        for pixel in image.data.chunks_exact(channels) {
-            match channels {
-                1 => rgba.extend([byte(pixel[0]), byte(pixel[0]), byte(pixel[0]), 255]),
-                2 => rgba.extend([byte(pixel[0]), byte(pixel[0]), byte(pixel[0]), byte(pixel[1])]),
-                3 => rgba.extend([byte(pixel[0]), byte(pixel[1]), byte(pixel[2]), 255]),
-                _ => rgba.extend([byte(pixel[0]), byte(pixel[1]), byte(pixel[2]), byte(pixel[3])]),
-            }
-        }
-        let mut png = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut png, width as u32, height as u32);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let Some(mut writer) = encoder.write_header().ok() else { return };
-            if writer.write_image_data(&rgba).is_err() {
-                return;
-            }
-        }
-        self.attach(&png);
         self.open = true;
         self.focus_input = true;
+        self.panel.show_history(false);
     }
 
-    /// Whether a picture file dropped at `at` is for the message box.
-    pub fn takes_drop(&self, at: Option<egui::Pos2>, path: &std::path::Path) -> bool {
-        let picture = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"].contains(&e.to_ascii_lowercase().as_str()));
-        picture && self.open && self.panel.rect.zip(at).is_some_and(|(rect, at)| rect.contains(at))
+    /// Whether files let go of at `at` in the main window are for the
+    /// message box.
+    pub fn takes_drop(&self, at: Option<egui::Pos2>) -> bool {
+        self.open && self.panel.rect.zip(at).is_some_and(|(rect, at)| rect.contains(at))
+    }
+
+    /// In a window of its own, everything dropped is for the message.
+    fn own_window_drops(&mut self, ui: &egui::Ui) {
+        let (held, dropped) = ui.input(|i| (i.raw.hovered_files.len(), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>()));
+        if held > 0 {
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("assistant-file-drop")));
+            attachments_ui::drop_sign(&painter, ui.ctx().screen_rect(), held, true);
+        }
+        if !dropped.is_empty() {
+            self.attach(dropped);
+        }
     }
 
     /// The panel. `things` lists what a message can name with `@`, asked
     /// for only while that list is open.
     pub fn show(&mut self, ui: &mut egui::Ui, can_undo_turn: bool, around: &Around, things: &dyn Fn() -> Vec<Thing>) -> Action {
         let mut action = Action::None;
-        self.panel.rect = Some(ui.max_rect());
+        if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+            self.panel.rect = Some(ui.max_rect());
+        } else {
+            self.own_window_drops(ui);
+        }
         let p = theme::p();
         let working = self.is_working();
 
@@ -462,34 +454,34 @@ impl Assistant {
         let working = self.is_working();
         let id = ui.make_persistent_id("assistant-input");
         // Enter sends; Shift+Enter is a new line.
-        let enter = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let writing = ui.memory(|m| m.has_focus(id));
+        let enter = writing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        if writing {
+            match ui.input_mut(|i| self.panel.pasting.frame(i, std::time::Instant::now(), paste::clipboard)) {
+                Some(Pasted::Files(paths)) => self.attach(paths),
+                Some(Pasted::Picture { width, height, rgba }) => self.panel.attached.add_picture("Pasted picture", width, height, &rgba),
+                None => {}
+            }
+        }
         let mut send = false;
         egui::Frame::none().fill(p.field).rounding(12.0).stroke(egui::Stroke::new(1.0_f32, p.line_strong)).inner_margin(egui::Margin::symmetric(8.0, 8.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if let Some(notice) = self.panel.notice.clone() {
+            if let Some(notice) = self.panel.notice.clone().or(self.panel.attached.notice.clone()) {
                 ui.horizontal(|ui| {
                     ui.add(egui::Label::new(egui::RichText::new(notice).small().color(p.danger)).wrap());
                     if ui.small_button("OK").clicked() {
                         self.panel.notice = None;
+                        self.panel.attached.notice = None;
                     }
                 });
             }
-            // What is attached, each with a way to take it off again.
+            // What is attached, each with a way to take it off again, and
+            // where it will go.
             if !self.panel.attached.is_empty() {
-                let mut removed = None;
-                ui.horizontal_wrapped(|ui| {
-                    for (index, picture) in self.panel.attached.clone().iter().enumerate() {
-                        let Some(texture) = self.panel.texture(ui.ctx(), picture) else { continue };
-                        let size = texture.size_vec2();
-                        let scale = 44.0 / size.y.max(1.0);
-                        let shown = ui.add(egui::Image::new(&texture).fit_to_exact_size(size * scale).rounding(6.0).sense(egui::Sense::click())).on_hover_text("Click to take it off the message");
-                        if shown.clicked() {
-                            removed = Some(index);
-                        }
-                    }
-                });
-                if let Some(index) = removed {
-                    self.panel.attached.remove(index);
+                attachments_ui::attached(ui, &mut self.panel, action);
+                ui.add_space(3.0);
+                if let Some(goes) = self.goes() {
+                    ui.add(egui::Label::new(egui::RichText::new(goes).size(11.0).color(theme::dim())).wrap());
                 }
                 ui.add_space(4.0);
             }
@@ -541,10 +533,9 @@ impl Assistant {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if quiet(ui, Icon::Plus, false).on_hover_text("Attach a picture (or drop one here)").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"]).pick_file() {
-                        self.attach_file(&path);
-                    }
+                let picked = attachments_ui::add_button(ui);
+                if !picked.is_empty() {
+                    self.attach(picked);
                 }
                 if quiet(ui, Icon::Camera, false).on_hover_text("Send the viewport as it is now").clicked() {
                     *action = Action::SendViewport;
@@ -555,17 +546,25 @@ impl Assistant {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Send, or Stop while it works: one round button.
-                    let ready = !self.input.trim().is_empty() || !self.panel.attached.is_empty();
+                    let ready = !self.input.trim().is_empty() || self.panel.attached.sendable();
                     let (rect, button) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
                     let live = working || ready;
                     ui.painter().circle_filled(rect.center(), 14.0, if live { p.accent } else { p.control });
-                    if working {
+                    if self.sending {
+                        ui.put(rect.shrink(6.0), egui::Spinner::new().size(16.0).color(p.on_accent));
+                    } else if working {
                         ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(9.0)), 2.0, p.on_accent);
                     } else {
                         icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(15.0)), Icon::ArrowUp, if ready { p.on_accent } else { p.text_faint });
                     }
-                    let button = button.on_hover_text(if working { "Stop" } else { "Send (Enter)" });
-                    if working && button.clicked() {
+                    let button = button.on_hover_text(match (self.sending, working) {
+                        (true, _) => "Sends when your files have been read. Click to wait.",
+                        (_, true) => "Stop",
+                        _ => "Send (Enter)",
+                    });
+                    if self.sending && button.clicked() {
+                        self.sending = false;
+                    } else if working && button.clicked() {
                         *action = Action::Stop;
                     } else if !working && ready && (button.clicked() || enter) {
                         send = true;
@@ -578,14 +577,26 @@ impl Assistant {
                 });
             });
         });
-        if send {
-            let text = std::mem::take(&mut self.input).trim().to_string();
-            // What the model is told of the things the message names.
-            let named: Vec<String> = std::mem::take(&mut self.panel.mentions).into_iter().filter(|thing| text.contains(&format!("@{}", thing.label))).map(|thing| thing.context).collect();
-            let context = if named.is_empty() { String::new() } else { format!("(In this scene: {}.)", named.join("; ")) };
-            *action = Action::Ask { text, context, pictures: std::mem::take(&mut self.panel.attached) };
-            self.panel.naming = false;
+        if send && !self.sending {
+            *action = Action::Send;
         }
+    }
+
+    /// Where what is attached will go, and when: said before it does.
+    fn goes(&self) -> Option<String> {
+        if self.sending {
+            return Some("Sending as soon as your files have been read\u{2026}".into());
+        }
+        let reader = self.reader()?;
+        let mut goes = if reader.local {
+            format!("{} reads this on your computer. Nothing is sent over the internet.", reader.name)
+        } else {
+            format!("Goes to {} when you press Send.", reader.name)
+        };
+        if self.sees() == Some(false) {
+            goes.push_str(" It can't see pictures, so it only gets the words.");
+        }
+        Some(goes)
     }
 
     /// Which model answers: the agent's own models while it runs, each
@@ -875,15 +886,16 @@ impl Assistant {
         let working = self.is_working();
         let items = self.chat.items.clone();
         let thinking = self.chat.is_thinking() && working;
+        let chips: Vec<Picture> = self.panel.attached.items.iter().filter_map(|item| item.thumbnail.clone()).collect();
         self.panel.forget_textures(
             items
                 .iter()
                 .flat_map(|item| match item {
-                    Item::You { pictures, .. } => pictures.clone(),
+                    Item::You { pictures, files, .. } => pictures.iter().chain(files.iter().flat_map(|file| &file.pictures)).cloned().collect(),
                     Item::Step(step) => step.pictures.clone(),
                     _ => Vec::new(),
                 })
-                .chain(self.panel.attached.clone())
+                .chain(chips)
                 .map(|picture| picture.id),
         );
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
@@ -916,7 +928,7 @@ impl Assistant {
                 }
                 previous_step = step;
                 match item {
-                    Item::You { text, pictures } => {
+                    Item::You { text, pictures, files } => {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                             egui::Frame::none().fill(p.card).rounding(12.0).inner_margin(egui::Margin::symmetric(10.0, 7.0)).show(ui, |ui| {
                                 ui.set_max_width((ui.available_width() * 0.88).max(120.0));
@@ -926,6 +938,9 @@ impl Assistant {
                                     }
                                     if !pictures.is_empty() {
                                         ui.horizontal_wrapped(|ui| self.panel.pictures(ui, pictures, 96.0));
+                                    }
+                                    if !files.is_empty() {
+                                        attachments_ui::sent(ui, &mut self.panel, files);
                                     }
                                 });
                             });

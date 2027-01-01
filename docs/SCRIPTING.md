@@ -315,7 +315,11 @@ opens it), and the `transcript` as the panel shows it. Each
 entry of the transcript has a `kind` (`you`, `said`, `thought`, `step`,
 `running step`, `failed step`, `picture`, `asked`, `problem`, `note`) and
 its `text`; an `asked` one has its `id`, `detail` and, once answered, its
-`answer`.
+`answer`. A `file` entry is one sent with the message before it.
+`attached` lists what waits to be sent, each with a `kind` (`folder`,
+`reading`, `ready`, `failed` or `to open`), its name as `text` and what it
+is, or why it could not be read, as `detail`; `reading` is `true` until
+all of it has been read.
 
 More for a script to set the panel up with, all optional and in one
 request if wanted:
@@ -328,6 +332,9 @@ request if wanted:
 | `answer` | `{"id": N, "allow": true}`: the person's answer to a question |
 | `draft` | puts words in the message box, without sending them |
 | `viewport` | `true` attaches the viewport's picture to the message |
+| `attach` | a list of files and folders by their full paths, attached as though dropped on the chat; the next `ask` sends them |
+| `clear` | `true` takes off what is attached |
+| `drop` | `{"paths": [...], "at": [x, y], "hold": true}` holds files over the window at a point, as a drag does; without `hold` they are let go of there, on the chat or beside it; `{}` takes the drag away |
 | `history` | shows or hides the list of past chats |
 | `window` | `true` moves the panel into a window of its own (`screenshot` takes it as `"window": "assistant"`) |
 | `install`, `retry` | the buttons of the card that says what an agent still needs |

@@ -518,14 +518,14 @@ impl Agent {
         };
         let content: Vec<Value> = blocks
             .iter()
-            .filter_map(|block| match block {
-                Block::Text(text) => Some(text_block(text)),
+            .map(|block| match block {
+                Block::Text(text) => text_block(text),
                 Block::Picture(png) if self.abilities.pictures => {
                     let mut out = Object::new();
                     out.set("type", "image").set("mimeType", "image/png").set("data", crate::base64::encode(png));
-                    Some(out.build())
+                    out.build()
                 }
-                Block::Picture(_) => None,
+                Block::Picture(_) => text_block(crate::conversation::UNSEEN),
             })
             .collect();
         let mut params = Object::new();
@@ -1446,5 +1446,37 @@ mod tests {
         assert!(inside(Path::new("sub/new.txt"), &folder), "a relative path is the folder's");
         assert!(!inside(&folder.join("way-out/secret.txt"), &folder));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What a message carries reaches the agent in its order, each picture
+    /// where it stood; an agent that takes none is told where they were.
+    #[test]
+    fn attached_pictures_reach_an_agent_that_takes_them() {
+        for takes in [true, false] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let mut agent = stand_in(launch(), move |message, write| match message.get("method").and_then(Value::as_str) {
+                Some("initialize") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1,"agentCapabilities":{{"promptCapabilities":{{"image":{takes}}}}}}}}}"#, id(message))),
+                Some("session/new") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},{OPENED}}}"#, id(message))),
+                Some("session/prompt") => {
+                    let read: Vec<String> = message
+                        .get("params")
+                        .and_then(|p| p.get("prompt"))
+                        .map(Value::as_array)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|b| b.get("text").or(b.get("data")).and_then(Value::as_str).unwrap_or_default().to_string())
+                        .collect();
+                    tell.send(read).unwrap();
+                    write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"stopReason":"end_turn"}}}}"#, id(message)));
+                }
+                _ => {}
+            });
+            until(&mut agent, |e| !e.is_empty());
+            assert_eq!(agent.takes_pictures(), takes);
+            agent.prompt(&[Block::Text("page 1:".into()), Block::Picture(vec![1, 2, 3]), Block::Text("Match this".into())]).unwrap();
+            let read = told.recv_timeout(Duration::from_secs(5)).unwrap();
+            let picture = if takes { crate::base64::encode(&[1, 2, 3]) } else { crate::conversation::UNSEEN.to_string() };
+            assert_eq!(read, ["page 1:".to_string(), picture, "Match this".to_string()]);
+        }
     }
 }

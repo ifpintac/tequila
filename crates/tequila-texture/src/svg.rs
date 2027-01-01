@@ -65,6 +65,39 @@ pub(crate) fn rasterize_bytes(bytes: &[u8], folder: Option<&Path>) -> Result<(us
     Ok((width as usize, height as usize, rgba))
 }
 
+/// An SVG from anywhere, drawn with nothing but what is in it: a picture it
+/// names by a path or an address is left out, where [`rasterize`] would read
+/// that file. For a drawing whose picture leaves this computer, so that a
+/// file handed over cannot bring along another one nobody handed over. Its
+/// long side comes out at `long_side`.
+pub fn rasterize_alone(bytes: &[u8], long_side: u32) -> Result<(usize, usize, Vec<u8>), String> {
+    let options = usvg::Options {
+        fontdb: fonts(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(bytes, &options).map_err(|e| e.to_string())?;
+    let size = tree.size();
+    let scale = long_side.min(MAX_LONG_SIDE) as f32 / size.width().max(size.height()).max(f32::MIN_POSITIVE);
+    let side = |v: f32| ((v * scale).round() as u32).clamp(1, MAX_LONG_SIDE);
+    let (width, height) = (side(size.width()), side(size.height()));
+    let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or_else(|| format!("cannot make a {width}x{height} picture"))?;
+    let transform = tiny_skia::Transform::from_scale(width as f32 / size.width(), height as f32 / size.height());
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let rgba = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    Ok((width as usize, height as usize, rgba))
+}
+
 /// An SVG drawn at exactly `width` by `height` pixels, its viewBox filling
 /// them, and written as an 8-bit RGBA PNG: a picture made here as a drawing
 /// first, a UV layout, saved as an image.
@@ -271,5 +304,27 @@ mod tests {
             }
         }
         !crc
+    }
+
+    /// A drawing can name another file on the computer as a picture in it.
+    /// [`rasterize`] reads that, for artwork that came with its pictures;
+    /// [`rasterize_alone`] must not, but keeps a picture stored inside.
+    #[test]
+    fn a_drawing_on_its_own_reads_no_other_file() {
+        let folder = std::env::temp_dir().join(format!("tequila-svg-alone-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let red = render_png(br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="#ff0000"/></svg>"##, 2, 2).unwrap();
+        let private = folder.join("private.png");
+        std::fs::write(&private, &red).unwrap();
+        for name in ["private.png".to_string(), private.display().to_string()] {
+            let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{name}"/></svg>"##);
+            std::fs::write(folder.join("art.svg"), &svg).unwrap();
+            let beside = rasterize(&folder.join("art.svg")).unwrap();
+            assert_eq!(pixel(&beside, 2000, 2000), [255, 0, 0, 255], "artwork on a part brings its pictures: {name}");
+            let alone = rasterize_alone(svg.as_bytes(), 64).unwrap();
+            assert_eq!((alone.0, alone.1), (64, 64));
+            assert!(alone.2.iter().all(|&v| v == 0), "nothing of {name} may show");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

@@ -138,7 +138,11 @@ POSSIBILITY OF SUCH DAMAGE.
 | `bitflags` | MIT OR Apache-2.0 | BSDF flag sets |
 | `rayon` | MIT OR Apache-2.0 | Tile-parallel rendering, table precomputation |
 | `exr` | BSD-3-Clause | OpenEXR reading |
-| `tiff`, `weezl` | MIT (weezl: MIT OR Apache-2.0) | TIFF textures (`tequila-texture`) and TIFF output (`tequila-format`) |
+| `tiff`, `weezl` | MIT (weezl: MIT OR Apache-2.0) | TIFF textures (`tequila-texture`) and TIFF output (`tequila-format`); a second version, with `fax` (MIT), for pictures on the Mac's clipboard (`arboard`) |
+| `hayro`, `hayro-ccitt`, `hayro-cmap`, `hayro-font`, `hayro-interpret`, `hayro-jbig2`, `hayro-jpeg2000`, `hayro-postscript`, `hayro-syntax` | Apache-2.0 OR MIT; built in are PDFium's stand-in fonts (Copyright 2014 PDFium Authors, Foxit Software Inc., BSD-3-Clause), Adobe's character maps (Copyright 1990-2023 Adobe, BSD-3-Clause) and two colour profiles (CC0-1.0) | PDFs attached in the Assistant (`tequila-documents`) |
+| `vello_cpu`, `vello_common`, `glifo`, `kurbo`, `peniko`, `color`, `polycool`, `linebender_resource_handle`, `skrifa`, `read-fonts`, `font-types`, `fearless_simd`, `fearless_simd_macros`, `guillotiere`, `phf`, `phf_macros`, `phf_generator`, `phf_shared`, `brotli`, `pic-scale`, `pxfm` | MIT OR Apache-2.0 (phf: MIT; brotli: BSD-3-Clause AND MIT; pic-scale, pxfm: BSD-3-Clause OR Apache-2.0) | `hayro`'s own dependencies |
+| `calamine`, `cfb`, `codepage`, `atoi_simd`, `debug_unsafe`, `fast-float2`, `fnv`, `uuid` | MIT (codepage, atoi_simd, debug_unsafe, fast-float2, fnv, uuid: MIT OR Apache-2.0) | Excel workbooks attached in the Assistant, and what reads them |
+| `quick-xml`, `zip`, `nix` (0.32), `typed-path`, `zopfli`, `constant_time_eq`, `encoding_rs`, `core_detect`, `multiversion_no_op` | MIT (typed-path, core_detect, multiversion_no_op: MIT OR Apache-2.0; zopfli: Apache-2.0; constant_time_eq: CC0-1.0 OR MIT-0 OR Apache-2.0; encoding_rs: (Apache-2.0 OR MIT) AND BSD-3-Clause) | Word, PowerPoint and OpenDocument files attached in the Assistant, and text in older encodings |
 | `image-webp`, `byteorder-lite`, `quick-error` | MIT OR Apache-2.0 (byteorder-lite: Unlicense OR MIT) | WebP textures |
 | `gif`, `color_quant` | MIT OR Apache-2.0 (color_quant: MIT) | GIF textures |
 | `bcdec_rs` | MIT | Block-compressed (BC1 to BC7) DDS textures |

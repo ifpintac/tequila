@@ -550,6 +550,8 @@ fn stop(app: &mut TequilaApp, job: Option<u64>, all: bool) -> Reply {
     Reply::Value(out.build())
 }
 
+const DROP: &str = "`drop` is {\"paths\": [files or folders], \"at\": [x, y] in the window, \"hold\": true to keep them held over it}; {} lets go of them elsewhere";
+
 /// The built-in Assistant, from a script: `open` its panel, `stop` it, `ask`
 /// it something as though typed and sent. Answers with what it is doing
 /// and the conversation as the panel shows it, so a script can follow a
@@ -590,6 +592,32 @@ fn assistant(app: &mut TequilaApp, request: &Value) -> Reply {
     if let Some(history) = request.get("history").and_then(Value::as_bool) {
         app.assistant.panel.show_history(history);
     }
+    // Files and folders for the message: taken off, attached as though
+    // picked, or dragged onto the window as though by hand - `hold` leaves
+    // them held over it, for a picture of the sign that shows.
+    if request.get("clear").and_then(Value::as_bool) == Some(true) {
+        app.assistant.panel.attached = Default::default();
+    }
+    let paths = |list: &Value| -> Vec<std::path::PathBuf> { list.as_array().iter().filter_map(Value::as_str).map(std::path::PathBuf::from).collect() };
+    if let Some(list) = request.get("attach") {
+        let paths = paths(list);
+        if let Some(missing) = paths.iter().find(|path| !path.exists()) {
+            return Reply::Failed(format!("there is no file at {}", missing.display()));
+        }
+        app.assistant.attach(paths);
+    }
+    if let Some(drop) = request.get("drop") {
+        let at = drop.get("at").map(Value::as_array).unwrap_or(&[]);
+        app.scripted_drop = match (drop.get("paths").map(paths), at) {
+            (Some(paths), [x, y]) if !paths.is_empty() => {
+                let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) else { return Reply::Failed(DROP.into()) };
+                let hold = drop.get("hold").and_then(Value::as_bool).unwrap_or(false);
+                Some(crate::ScriptedDrop { paths, at: egui::pos2(x as f32, y as f32), hold, dropped: false })
+            }
+            (None, []) => None,
+            _ => return Reply::Failed(DROP.into()),
+        };
+    }
     // The buttons of the card that says what an agent still needs: install
     // its program, or try it again after signing in.
     if request.get("install").and_then(Value::as_bool) == Some(true) {
@@ -616,10 +644,10 @@ fn assistant(app: &mut TequilaApp, request: &Value) -> Reply {
         }
         app.start_screen.open = false;
         app.assistant.open = true;
+        app.assistant.input = text.to_string();
         let around = app.around();
-        let mut assistant = std::mem::take(&mut app.assistant);
-        assistant.ask(text.trim().to_string(), "", Vec::new(), &around);
-        app.assistant = assistant;
+        // With whatever is attached, once that has been read.
+        app.assistant.send(&around);
     }
     Reply::Value(app.assistant.status())
 }
