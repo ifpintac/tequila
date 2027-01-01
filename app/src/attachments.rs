@@ -157,7 +157,7 @@ pub fn badge(key: &str, name: &str) -> String {
         "slides" => "PPT",
         "picture" => "IMG",
         "drawing" => "SVG",
-        _ => "FILE",
+        _ => return ending.unwrap_or_else(|| "FILE".into()),
     }
     .into()
 }

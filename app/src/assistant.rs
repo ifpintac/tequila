@@ -205,6 +205,9 @@ pub enum Action {
     None,
     /// Send what is in the message box, with what is attached to it.
     Send,
+    /// Send words of Tequila's own - an idea that was clicked, "Carry on" -
+    /// beside whatever is in the message box.
+    Ask { text: String, context: String },
     /// Bring an attached file into Tequila rather than have it read: a
     /// model imported, a project opened.
     Bring(PathBuf),
@@ -318,6 +321,13 @@ impl Assistant {
         self.settings_path = Some(path);
         for complaint in complaints {
             self.chat.push(Item::Problem(complaint));
+        }
+    }
+
+    /// The request being worked on is over: how long it took is kept with it.
+    fn finished(&mut self) {
+        if let Some(asked) = self.asked.take() {
+            self.chat.finished(asked.elapsed().as_secs_f32());
         }
     }
 
@@ -738,7 +748,7 @@ impl Assistant {
         self.shot = None;
         self.plugin_wait = None;
         self.live = None;
-        self.asked = None;
+        self.finished();
         self.chat.settle();
         self.chat.push(Item::Note("Stopped.".into()));
         self.keep_chat();
@@ -756,7 +766,7 @@ impl Assistant {
     }
 
     /// What it is doing, in a few words, and the same as a word for a script.
-    fn doing(&self) -> (String, &'static str) {
+    pub(crate) fn doing(&self) -> (String, &'static str) {
         if self.is_asking() {
             return ("Waiting for your answer".into(), "asking");
         }
@@ -794,23 +804,6 @@ impl Assistant {
             (None, true) => ("Sending".into(), "reading"),
             (_, false) => ("Carrying out its steps".into(), "tools"),
         }
-    }
-
-    /// The line under the conversation while it works: what it is doing,
-    /// how much it has written, which step.
-    pub(crate) fn status_line(&self) -> String {
-        let (doing, phase) = self.doing();
-        let mut line = doing;
-        if let Some(live) = &self.live {
-            if matches!(phase, "thinking" | "writing" | "calling") && live.tokens > 0 {
-                line.push_str(&format!(" · {} tokens", tequila_ai::ollama::thousands(live.tokens as u32)));
-            }
-        }
-        let step = self.session.as_ref().map(Session::steps).unwrap_or(0);
-        if step > 0 {
-            line.push_str(&format!(" · step {}", step + 1));
-        }
-        line
     }
 
     /// What the Assistant is doing, for a script: whether it is working and
@@ -902,6 +895,15 @@ impl Assistant {
             }
         }
         out.set("transcript", Value::Array(entries));
+        let offered = self.offered();
+        if !offered.is_empty() {
+            let ideas = offered.iter().map(|idea| {
+                let mut row = tequila_format::json_write::Object::new();
+                row.set("title", idea.title.clone()).set("detail", idea.detail.clone()).set("ask", idea.ask.clone());
+                row.build()
+            });
+            out.set("suggestions", Value::Array(ideas.collect()));
+        }
         let attached = &self.panel.attached;
         if !attached.is_empty() {
             let mut rows = Vec::new();
@@ -1052,6 +1054,7 @@ impl Assistant {
                 }
                 self.chat = chat;
                 self.focus_input = true;
+                self.panel.to_end = true;
             }
             Err(error) => self.chat.push(Item::Problem(error)),
         }
@@ -1153,7 +1156,7 @@ impl Assistant {
     }
 
     /// One of the Assistant's requests has been carried out: what it
-    /// changed is the request's, for "Undo request" to take back.
+    /// changed is the request's, for "Undo this request" to take back.
     pub fn touched(&mut self, bus: &tequila_scene::CommandBus) {
         if self.turn_start.is_some_and(|start| bus.depth() > start) {
             self.turn_end = Some((bus.depth(), bus.changes()));
@@ -1287,7 +1290,7 @@ impl Assistant {
                         acp::Stop::Other(why) => self.chat.push(Item::Note(format!("It stopped: {why}."))),
                     }
                     self.finish_turn(app);
-                    self.asked = None;
+                    self.finished();
                     self.keep_chat();
                 }
                 acp::Event::Failed(error) => {
@@ -1304,7 +1307,7 @@ impl Assistant {
                         self.chat.push(Item::Note("The conversation is kept: ask again to carry on.".into()));
                     }
                     self.queued = None;
-                    self.asked = None;
+                    self.finished();
                     self.keep_chat();
                 }
                 acp::Event::Exited(said) => {
@@ -1339,7 +1342,7 @@ impl Assistant {
                     if opened {
                         self.queued = None;
                     }
-                    self.asked = None;
+                    self.finished();
                     self.keep_chat();
                 }
             }
@@ -1455,7 +1458,7 @@ impl Assistant {
                 self.keep_chat();
             }
         } else {
-            self.asked = None;
+            self.finished();
             self.live = None;
             self.keep_chat();
         }
@@ -3063,11 +3066,11 @@ mod tests {
             thinking_from: Some(std::time::Instant::now()),
             thought_for: std::time::Duration::from_secs(12),
         });
-        assert_eq!(assistant.status_line(), "Thinking · 1,312 tokens");
+        assert_eq!(assistant.doing().0, "Thinking");
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                assistant.show(ui, false, &Around::default(), &Vec::new);
+                assistant.show(ui, false, &Around::default(), &Vec::new, &Default::default);
             });
         });
         let status = assistant.status();
@@ -3394,10 +3397,10 @@ mod tests {
         let mut words = Vec::new();
         for _ in 0..2 {
             words = drawn(&ctx, Vec::new(), |ui| {
-                assistant.show(ui, false, &Around::default(), &Vec::new);
+                assistant.show(ui, false, &Around::default(), &Vec::new, &Default::default);
             });
         }
-        let said = |what: &str| words.iter().any(|(word, _)| word.starts_with(what));
+        let said = |what: &str| words.iter().any(|(word, _)| word.contains(what));
         (said("Paid for by a subscription (Claude Max)."), said("Medium effort"))
     }
 
@@ -3536,7 +3539,7 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                assistant.show(ui, false, &Around::default(), &Vec::new);
+                assistant.show(ui, false, &Around::default(), &Vec::new, &Default::default);
             });
         });
         assert!(assistant.agent.is_none() && matches!(assistant.setup, Some(Setup::Failed(_))));
@@ -3808,16 +3811,32 @@ mod tests {
         assistant.attach([folder.join("notes.md")]);
         let ctx = egui::Context::default();
         let things = || vec![crate::assistant_panel::Thing { label: "Grille".into(), kind: "part".into(), context: "@Grille is the part with id 12".into() }];
-        for history in [false, true] {
+        let scene = || crate::assistant_ideas::Facts { name: Some("Headphones".into()), parts: 8, ..Default::default() };
+        let mut draw = |assistant: &mut Assistant| {
             assistant.input = "Now @gr".into();
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    assistant.show(ui, true, &Around::default(), &things);
+                    assistant.show(ui, true, &Around::default(), &things, &scene);
                 });
             });
-            assistant.panel.toggle_history();
-            let _ = history;
-        }
+        };
+        let items = assistant.chat.items.len();
+        draw(&mut assistant);
+        // Working, with a reply on its way.
+        assistant.asked = Some(std::time::Instant::now());
+        assistant.live = Some(Progress { phase: Phase::Writing, since: std::time::Instant::now(), reasoning: "Part 12.".into(), text: "The grille is".into(), tokens: 6, thinking_from: None, thought_for: std::time::Duration::ZERO });
+        draw(&mut assistant);
+        assert_eq!(assistant.chat.items.len(), items, "drawing the chat leaves it as it is");
+        assistant.asked = None;
+        assistant.panel.toggle_history();
+        draw(&mut assistant);
+        assistant.panel.toggle_history();
+        // And an empty chat, with someone to answer and with nobody.
+        assistant.chat = Chat::default();
+        assistant.setup = None;
+        draw(&mut assistant);
+        assistant.settings.active = Some("nobody".into());
+        draw(&mut assistant);
         // Nothing is beside a test's application for an agent to reach the
         // scene through, and the panel says so rather than starting one.
         assert!(assistant.agent.is_none());

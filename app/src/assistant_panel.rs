@@ -2,9 +2,11 @@
 //!
 //! From the top: the chat's title with the list of past chats, New chat,
 //! and the button that moves the panel into a window of its own; the
-//! conversation; and the message box, with what can go into a message on
-//! its left - files, the viewport as it is, a part or material by name -
-//! and who answers on its right: how hard it thinks, which model, Send.
+//! conversation ([`crate::assistant_chat`]), or in an empty chat what could
+//! be asked of the scene ([`crate::assistant_ideas`]); and the message box,
+//! with what can go into a message on its left - files, the viewport as it
+//! is, a part or material by name - and on its right who answers and how
+//! hard it thinks, and Send.
 //!
 //! What the panel draws is the chat ([`tequila_ai::chat`]), whoever is
 //! answering it. What it cannot do itself - start a request, answer a
@@ -13,14 +15,18 @@
 
 use crate::assistant::{Action, Around, Assistant, Backend, Setup};
 use crate::assistant_agents as agents;
+use crate::assistant_chat::{line, push, side, Viewing};
+use crate::assistant_ideas::Facts;
 use crate::attachments::Attachments;
 use crate::attachments_ui;
 use crate::icons::{self, Icon};
 use crate::theme;
 use crate::paste::{self, Pasted};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Instant;
 use tequila_ai::acp;
-use tequila_ai::chat::{Item, Picture, Status, Summary};
+use tequila_ai::chat::{Picture, Summary};
 
 /// Something of the scene a message can name: the selection, a part, a
 /// material.
@@ -49,8 +55,16 @@ pub struct State {
     pasting: paste::Watch,
     /// Things named in the message being written.
     mentions: Vec<Thing>,
-    /// The list of things to name is showing, opened by the button.
+    /// The list of things to name is showing, opened by the button; which
+    /// of them the arrow keys are on; and the `@` it was closed at with Esc.
     naming: bool,
+    pointed: usize,
+    unlisted: Option<usize>,
+    /// Where that list was drawn last: a click in it takes the keyboard from
+    /// the message box, and it has to stand until the click is over.
+    listed: Option<egui::Rect>,
+    /// Where the message box was drawn last, for the list above it.
+    boxed: Option<egui::Rect>,
     /// Pictures as the graphics card holds them, by [`Picture::id`].
     textures: HashMap<u64, egui::TextureHandle>,
     /// Where the panel is in the main window, for a file dropped on it;
@@ -58,10 +72,28 @@ pub struct State {
     pub(crate) rect: Option<egui::Rect>,
     /// What an install or a sign-in last said.
     notice: Option<String>,
+    /// How tall each finished request was drawn, and at what width, by its
+    /// first item: one out of sight only keeps its place. Of which chat.
+    pub(crate) heights: HashMap<usize, (f32, f32)>,
+    pub(crate) heights_of: String,
+    /// Go down to the latest at the next chance.
+    pub(crate) to_end: bool,
+    /// When a line of the conversation was last opened or closed.
+    pub(crate) toggled: Option<Instant>,
+    /// The answer copied last, and when, for the tick that says so.
+    pub(crate) copied: Option<(usize, Instant)>,
+    /// A picture of the chat, open large.
+    pub(crate) viewing: Option<Viewing>,
+    /// What the ideas of an empty chat go by, and when it was looked at;
+    /// how often other ideas were asked for; and what the model is told
+    /// with one that was put in the message box to change.
+    pub(crate) facts: Option<(Instant, Facts)>,
+    pub(crate) others: usize,
+    pub(crate) suggested: Option<String>,
+    /// What past chats are looked through for, and their last pictures.
+    search: String,
+    covers: HashMap<PathBuf, Option<egui::TextureHandle>>,
 }
-
-/// The longest a picture is drawn in the conversation, in points.
-const PICTURE: f32 = 220.0;
 
 /// `0:42`, `12:05`, `1:02:03`.
 pub(crate) fn clock(elapsed: std::time::Duration) -> String {
@@ -84,6 +116,26 @@ pub(crate) fn spoken(seconds: f32) -> String {
     }
 }
 
+/// How long ago a chat was last touched: "5 min ago", "3 days ago".
+fn ago(updated: u64, now: u64) -> String {
+    let seconds = now.saturating_sub(updated);
+    let many = |n: u64, one: &str, more: &str| if n == 1 { format!("1 {one} ago") } else { format!("{n} {more} ago") };
+    match seconds {
+        0..=59 => "just now".into(),
+        60..=3_599 => many(seconds / 60, "min", "min"),
+        3_600..=86_399 => many(seconds / 3_600, "hour", "hours"),
+        86_400..=2_591_999 => many(seconds / 86_400, "day", "days"),
+        _ => many(seconds / 2_592_000, "month", "months"),
+    }
+}
+
+/// Whether a past chat has every one of `words` in its title or in what the
+/// person wrote.
+fn holds(chat: &Summary, words: &[String]) -> bool {
+    let (title, said) = (chat.title.to_lowercase(), chat.words.to_lowercase());
+    words.iter().all(|word| title.contains(word) || said.contains(word))
+}
+
 /// When a chat was last touched, as the list says it.
 fn day(updated: u64, now: u64) -> &'static str {
     match now.saturating_sub(updated) / 86_400 {
@@ -94,128 +146,24 @@ fn day(updated: u64, now: u64) -> &'static str {
     }
 }
 
-/// The longest side a picture is kept at on the graphics card: as large as
-/// the largest is drawn, on a display of two pixels to a point.
-const DRAWN: usize = PICTURE as usize * 2;
+/// The longest side a picture of the conversation is kept at on the
+/// graphics card: as large as the largest is drawn there, on a display of
+/// two pixels to a point.
+const DRAWN: usize = 440;
 
-/// A PNG as a picture egui can draw.
-fn decode(png_bytes: &[u8]) -> Option<egui::ColorImage> {
+/// How large a PNG is, read from its first bytes: enough to leave the room
+/// for a picture that is not on screen yet.
+pub(crate) fn png_size(png_bytes: &[u8]) -> Option<egui::Vec2> {
+    let side = |at: usize| Some(u32::from_be_bytes(png_bytes.get(at..at + 4)?.try_into().ok()?) as f32);
+    let (width, height) = (side(16)?, side(20)?);
+    (png_bytes.starts_with(b"\x89PNG") && width >= 1.0 && height >= 1.0).then(|| egui::vec2(width, height))
+}
+
+/// A PNG as a picture egui can draw, its longest side no more than `limit`.
+pub(crate) fn decode(png_bytes: &[u8], limit: usize) -> Option<egui::ColorImage> {
     let (width, height, rgba) = crate::assistant::read_png(png_bytes)?;
-    let (width, height, rgba) = crate::render_window::shrink(width, height, &rgba, DRAWN);
+    let (width, height, rgba) = crate::render_window::shrink(width, height, &rgba, limit);
     Some(egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba))
-}
-
-/// One piece of a line of the reply: plain, bold, or code.
-#[derive(Debug, PartialEq)]
-enum Span<'a> {
-    Plain(&'a str),
-    Bold(&'a str),
-    Code(&'a str),
-}
-
-/// A line of a reply split at its `**bold**` and `` `code` ``, which is as
-/// much of Markdown as a chat about a scene uses within a line. A mark
-/// that is never closed is left as it was written.
-fn spans(line: &str) -> Vec<Span<'_>> {
-    let mut out = Vec::new();
-    let mut rest = line;
-    loop {
-        let bold = rest.find("**");
-        let code = rest.find('`');
-        let (at, mark, bolded) = match (bold, code) {
-            (Some(b), Some(c)) if b < c => (b, "**", true),
-            (_, Some(c)) => (c, "`", false),
-            (Some(b), None) => (b, "**", true),
-            (None, None) => break,
-        };
-        let after = &rest[at + mark.len()..];
-        let Some(end) = after.find(mark).filter(|end| *end > 0) else { break };
-        if at > 0 {
-            out.push(Span::Plain(&rest[..at]));
-        }
-        out.push(if bolded { Span::Bold(&after[..end]) } else { Span::Code(&after[..end]) });
-        rest = &after[end + mark.len()..];
-    }
-    if !rest.is_empty() {
-        out.push(Span::Plain(rest));
-    }
-    out
-}
-
-/// A reply, drawn: paragraphs, headings, lists and blocks of code, with
-/// bold and code within a line.
-fn reply(ui: &mut egui::Ui, text: &str) {
-    let p = theme::p();
-    let size = 13.5;
-    let line_of = |ui: &mut egui::Ui, line: &str, heading: bool| {
-        let mut job = egui::text::LayoutJob::default();
-        let plain = egui::TextFormat { font_id: if heading { theme::strong(size + 1.0) } else { egui::FontId::proportional(size) }, color: p.text, ..Default::default() };
-        for span in spans(line) {
-            match span {
-                Span::Plain(text) => job.append(text, 0.0, plain.clone()),
-                Span::Bold(text) => job.append(text, 0.0, egui::TextFormat { font_id: theme::strong(size), ..plain.clone() }),
-                Span::Code(text) => job.append(text, 0.0, egui::TextFormat { font_id: egui::FontId::monospace(size - 1.0), background: p.field, ..plain.clone() }),
-            }
-        }
-        ui.add(egui::Label::new(job).wrap());
-    };
-    let mut code: Option<Vec<&str>> = None;
-    let mut gap = false;
-    for line in text.trim().lines() {
-        if line.trim_start().starts_with("```") {
-            match code.take() {
-                Some(lines) => {
-                    egui::Frame::none().fill(p.field).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(egui::RichText::new(lines.join("\n")).monospace().size(size - 1.5).color(p.text)).wrap());
-                    });
-                }
-                None => code = Some(Vec::new()),
-            }
-            continue;
-        }
-        if let Some(lines) = &mut code {
-            lines.push(line);
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            gap = true;
-            continue;
-        }
-        if std::mem::take(&mut gap) {
-            ui.add_space(6.0);
-        }
-        let indent = (line.len() - line.trim_start().len()) as f32 * 4.0;
-        if let Some(heading) = trimmed.strip_prefix('#').map(|h| h.trim_start_matches('#').trim_start()) {
-            ui.add_space(2.0);
-            line_of(ui, heading, true);
-        } else if let Some(item) = ["- ", "* ", "+ "].iter().find_map(|mark| trimmed.strip_prefix(mark)) {
-            ui.horizontal_top(|ui| {
-                ui.add_space(4.0 + indent);
-                ui.label(egui::RichText::new("\u{2022}").size(size).color(p.text_dim));
-                ui.vertical(|ui| line_of(ui, item, false));
-            });
-        } else {
-            ui.horizontal_top(|ui| {
-                ui.add_space(indent);
-                ui.vertical(|ui| line_of(ui, trimmed, false));
-            });
-        }
-    }
-    // A block of code still being written.
-    if let Some(lines) = code {
-        egui::Frame::none().fill(p.field).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(egui::RichText::new(lines.join("\n")).monospace().size(size - 1.5).color(p.text)).wrap());
-        });
-    }
-}
-
-/// Reasoning, as the panel shows it: small and dimmed, beside the answer
-/// rather than part of it.
-fn reasoning(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(egui::RichText::new(text.trim()).small().italics().color(theme::dim())).wrap());
 }
 
 /// A small button that is only its icon, for the header and the message
@@ -226,7 +174,7 @@ pub(crate) fn quiet(ui: &mut egui::Ui, icon: Icon, on: bool) -> egui::Response {
         let p = theme::p();
         let enabled = ui.is_enabled();
         let ease = ui.ctx().animate_bool_with_time(response.id.with("ease"), enabled && response.hovered(), 0.1);
-        let fill = if on { p.control } else { theme::mix(p.panel, p.hover, ease) };
+        let fill = if on { p.control } else { p.hover.gamma_multiply(ease) };
         ui.painter().rect_filled(rect, 6.0, fill);
         let colour = if enabled { theme::mix(p.text_dim, p.text, ease.max(if on { 1.0 } else { 0.0 })) } else { p.text_faint };
         icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(15.0)), icon, colour);
@@ -234,16 +182,86 @@ pub(crate) fn quiet(ui: &mut egui::Ui, icon: Icon, on: bool) -> egui::Response {
     response
 }
 
-/// A choice shown as a small outlined word with a menu behind it: the
-/// model, how hard it thinks.
-fn pill<R>(ui: &mut egui::Ui, label: &str, menu: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
+/// A menu over `button`, its right bottom corner at `corner`, while `id` is
+/// the open popup: any click closes it, as Esc does.
+fn popup_above(ui: &egui::Ui, id: egui::Id, button: &egui::Response, corner: egui::Pos2, contents: impl FnOnce(&mut egui::Ui)) {
+    if !ui.memory(|m| m.is_popup_open(id)) {
+        return;
+    }
+    egui::Area::new(id).kind(egui::UiKind::Popup).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_BOTTOM).fixed_pos(corner).show(ui.ctx(), |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), contents));
+    });
+    if button.clicked_elsewhere() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ui.memory_mut(|m| m.close_popup());
+    }
+}
+
+/// The button that opens the list of things to name.
+fn at_sign(ui: &mut egui::Ui, on: bool) -> egui::Response {
     let p = theme::p();
-    let button = egui::Button::new(egui::RichText::new(format!("{label} \u{23f7}")).size(11.5).color(p.text_dim)).fill(p.panel).stroke(egui::Stroke::new(1.0_f32, p.line_strong)).rounding(6.0);
-    // Closer set than a button in a form: the row has five things in it.
-    let padding = std::mem::replace(&mut ui.spacing_mut().button_padding, egui::vec2(6.0, 3.0));
-    let shown = egui::menu::menu_custom_button(ui, button, menu).inner;
-    ui.spacing_mut().button_padding = padding;
-    shown
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+    let ease = ui.ctx().animate_bool_with_time(response.id.with("ease"), on || response.hovered(), 0.1);
+    ui.painter().rect_filled(rect, 6.0, p.hover.gamma_multiply(ease));
+    ui.painter().text(rect.center() - egui::vec2(0.0, 0.5), egui::Align2::CENTER_CENTER, "@", egui::FontId::proportional(15.0), theme::mix(p.text_dim, p.text, ease));
+    response
+}
+
+/// A small heading over a group in a menu or a list.
+fn heading(ui: &mut egui::Ui, text: &str) {
+    let p = theme::p();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 21.0), egui::Sense::hover());
+    line(ui, egui::pos2(rect.left() + 8.0, rect.center().y), rect.width() - 12.0, text, theme::bold(11.5), p.text_dim);
+}
+
+fn rule(ui: &mut egui::Ui) {
+    ui.add_space(5.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme::p().line);
+    ui.add_space(5.0);
+}
+
+/// A choice in the menu of who answers: its name, a line about it, and a
+/// tick on the one chosen.
+fn option(ui: &mut egui::Ui, name: &str, about: &str, on: bool) -> bool {
+    let p = theme::p();
+    let height = if about.is_empty() { 29.0 } else { 43.0 };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, name));
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 7.0, p.hover);
+    } else if on {
+        ui.painter().rect_filled(rect, 7.0, p.accent_fill);
+    }
+    let (left, width) = (rect.left() + 9.0, rect.width() - 40.0);
+    let middle = if about.is_empty() { rect.center().y } else { rect.top() + 14.0 };
+    line(ui, egui::pos2(left, middle), width, name, if on { theme::bold(13.0) } else { egui::FontId::proportional(13.0) }, p.text);
+    if !about.is_empty() {
+        line(ui, egui::pos2(left, rect.top() + 30.0), width, about, egui::FontId::proportional(11.5), p.text_dim);
+    }
+    if on {
+        icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(rect.right() - 17.0, rect.center().y), egui::Vec2::splat(14.0)), Icon::Check, p.accent_text);
+    }
+    let clicked = response.clicked();
+    // In full, where the line has no room for it.
+    if about.chars().count() > 40 {
+        response.on_hover_text(about);
+    }
+    clicked
+}
+
+/// A short choice among a few in a row.
+fn chip(ui: &mut egui::Ui, name: &str, about: &str, on: bool) -> bool {
+    let p = theme::p();
+    let colour = if on { p.on_accent } else { p.text };
+    let galley = ui.painter().layout_no_wrap(name.to_string(), if on { theme::bold(12.0) } else { egui::FontId::proportional(12.0) }, colour);
+    let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(18.0, 10.0), egui::Sense::click());
+    ui.painter().rect_filled(rect, rect.height() / 2.0, if on { p.accent } else if response.hovered() { p.hover } else { p.control });
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, colour);
+    let clicked = response.clicked();
+    if !about.is_empty() {
+        response.on_hover_text(about);
+    }
+    clicked
 }
 
 impl State {
@@ -261,34 +279,24 @@ impl State {
         if let Some(texture) = self.textures.get(&picture.id) {
             return Some(texture.clone());
         }
-        let image = decode(&picture.png)?;
+        let image = decode(&picture.png, DRAWN)?;
         let texture = ctx.load_texture(format!("assistant-picture-{}", picture.id), image, egui::TextureOptions::LINEAR);
         self.textures.insert(picture.id, texture.clone());
         Some(texture)
-    }
-
-    /// Pictures in a row, each no longer than `longest`.
-    pub(crate) fn pictures(&mut self, ui: &mut egui::Ui, pictures: &[Picture], longest: f32) {
-        for picture in pictures {
-            if let Some(texture) = self.texture(ui.ctx(), picture) {
-                let size = texture.size_vec2();
-                let scale = (longest / size.x.max(size.y).max(1.0)).min(1.0);
-                ui.add(egui::Image::new(&texture).fit_to_exact_size(size * scale).rounding(6.0));
-            }
-        }
     }
 
     /// What the model is told of the things of the scene `text` names; the
     /// next message starts with none.
     pub(crate) fn named(&mut self, text: &str) -> String {
         self.naming = false;
+        self.unlisted = None;
         let named: Vec<String> = std::mem::take(&mut self.mentions).into_iter().filter(|thing| text.contains(&format!("@{}", thing.label))).map(|thing| thing.context).collect();
-        if named.is_empty() { String::new() } else { format!("(In this scene: {}.)", named.join("; ")) }
+        let named = (!named.is_empty()).then(|| format!("(In this scene: {}.)", named.join("; ")));
+        self.suggested.take().into_iter().chain(named).collect::<Vec<_>>().join("\n")
     }
 
     /// Forget drawn pictures no chat on screen has any more.
-    fn forget_textures(&mut self, kept: impl Iterator<Item = u64>) {
-        let kept: std::collections::HashSet<u64> = kept.collect();
+    pub(crate) fn forget_textures(&mut self, kept: &HashSet<u64>) {
         self.textures.retain(|id, _| kept.contains(id));
     }
 }
@@ -347,8 +355,9 @@ impl Assistant {
     }
 
     /// The panel. `things` lists what a message can name with `@`, asked
-    /// for only while that list is open.
-    pub fn show(&mut self, ui: &mut egui::Ui, can_undo_turn: bool, around: &Around, things: &dyn Fn() -> Vec<Thing>) -> Action {
+    /// for only while that list is open; `scene` what the ideas go by, only
+    /// while the chat is empty.
+    pub fn show(&mut self, ui: &mut egui::Ui, can_undo_turn: bool, around: &Around, things: &dyn Fn() -> Vec<Thing>, scene: &dyn Fn() -> Facts) -> Action {
         let mut action = Action::None;
         if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
             self.panel.rect = Some(ui.max_rect());
@@ -365,24 +374,27 @@ impl Assistant {
             self.start_agent(kind, around);
         }
 
-        egui::TopBottomPanel::top("assistant-header").frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(8.0, 6.0))).show_inside(ui, |ui| {
+        let header = egui::TopBottomPanel::top("assistant-header").show_separator_line(false).frame(egui::Frame::none().inner_margin(egui::Margin { left: 8.0, right: 8.0, top: 8.0, bottom: 7.0 })).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
-                if quiet(ui, Icon::History, self.panel.history).on_hover_text("Past chats").clicked() {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let (icon, hint) = if self.panel.history { (Icon::ChevronLeft, "Back to the chat") } else { (Icon::History, "Past chats") };
+                if quiet(ui, icon, false).on_hover_text(hint).clicked() {
                     self.panel.toggle_history();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if quiet(ui, Icon::Close, false).on_hover_text("Close the Assistant").clicked() {
                         action = Action::Close;
                     }
-                    let (icon, hint) = if self.detached { (Icon::Download, "Back beside the viewport") } else { (Icon::ExternalLink, "Open in its own window") };
+                    let (icon, hint) = if self.detached { (Icon::PanelRight, "Back beside the viewport") } else { (Icon::ExternalLink, "Open in its own window") };
                     if quiet(ui, icon, false).on_hover_text(hint).clicked() {
                         action = Action::Detach(!self.detached);
                     }
-                    if quiet(ui, Icon::Pencil, false).on_hover_text("New chat").clicked() {
+                    if quiet(ui, Icon::NewChat, false).on_hover_text("New chat").clicked() {
                         action = Action::NewChat;
-                        self.panel.history = false;
+                        self.panel.show_history(false);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add_space(3.0);
                         let title = if self.panel.history {
                             "Chats".to_string()
                         } else if self.chat.title.is_empty() {
@@ -390,61 +402,135 @@ impl Assistant {
                         } else {
                             self.chat.title.clone()
                         };
-                        ui.add(egui::Label::new(egui::RichText::new(title).font(theme::strong(13.5)).color(p.text)).truncate());
+                        ui.add(egui::Label::new(egui::RichText::new(title).font(theme::bold(13.5)).color(p.text)).truncate());
                     });
                 });
             });
         });
+        ui.painter().hline(header.response.rect.x_range(), header.response.rect.bottom(), egui::Stroke::new(1.0_f32, p.line));
 
         if !self.panel.history {
-            egui::TopBottomPanel::bottom("assistant-prompt").frame(egui::Frame::none().inner_margin(egui::Margin { left: 10.0, right: 10.0, top: 4.0, bottom: 10.0 })).show_inside(ui, |ui| {
-                self.status_row(ui, can_undo_turn, &mut action);
+            let sides = side(ui.available_width());
+            egui::TopBottomPanel::bottom("assistant-prompt").show_separator_line(false).frame(egui::Frame::none().inner_margin(egui::Margin { left: sides - 4.0, right: sides - 4.0, top: 4.0, bottom: 12.0 })).show_inside(ui, |ui| {
                 self.message_box(ui, around, things, &mut action);
             });
         }
 
-        egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 0.0))).show_inside(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| {
             if self.panel.history {
                 self.history(ui, &mut action);
             } else {
-                self.conversation(ui, around, &mut action);
+                self.conversation(ui, around, scene, can_undo_turn, &mut action);
             }
         });
+        if matches!(action, Action::Send | Action::Ask { .. }) {
+            self.panel.to_end = true;
+        }
         action
     }
 
-    /// The line above the message box: what it is doing and for how long,
-    /// or the way to take the last request back.
-    fn status_row(&mut self, ui: &mut egui::Ui, can_undo_turn: bool, action: &mut Action) {
-        let working = self.is_working();
-        if !working && !can_undo_turn {
-            return;
+    /// The word being written after an `@`, and where that is, unless it is
+    /// a name already chosen.
+    fn naming_word(&self) -> Option<(usize, String)> {
+        let at = self.input.rfind('@').filter(|at| self.panel.unlisted != Some(*at))?;
+        let word = &self.input[at + 1..];
+        // An `@` inside a word is an address, not a name.
+        let starts = self.input[..at].chars().next_back().is_none_or(char::is_whitespace);
+        (starts && word.len() < 30 && !word.contains('\n') && !self.panel.mentions.iter().any(|named| word.starts_with(&named.label))).then(|| (at, word.to_string()))
+    }
+
+    /// Put `thing`'s name in the message, in place of what was written of it.
+    fn name(&mut self, thing: Thing) {
+        if let Some((at, _)) = self.naming_word() {
+            self.input.truncate(at);
         }
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match self.asked.filter(|_| working) {
-                    Some(asked) => {
-                        ui.label(egui::RichText::new(clock(asked.elapsed())).monospace().small().color(theme::dim()))
-                            .on_hover_text("How long it has been working on this request");
-                    }
-                    None if can_undo_turn => {
-                        if ui.add(egui::Button::new(egui::RichText::new("Undo request").small()).frame(false)).on_hover_text("Take back everything the last request changed").clicked() {
-                            *action = Action::UndoTurn;
-                        }
-                    }
-                    None => {}
+        if !self.input.is_empty() && !self.input.ends_with([' ', '\n']) {
+            self.input.push(' ');
+        }
+        self.input.push_str(&format!("@{} ", thing.label));
+        self.panel.mentions.push(thing);
+        self.panel.naming = false;
+        self.focus_input = true;
+    }
+
+    /// What can be named, over the message box: the arrow keys and Enter
+    /// choose from it while a name is being written. The name chosen.
+    fn names(&mut self, ui: &mut egui::Ui, writing: bool, things: &dyn Fn() -> Vec<Thing>) -> Option<Thing> {
+        const MOST: usize = 8;
+        let within = self.panel.listed.take().is_some_and(|listed| ui.input(|i| i.pointer.latest_pos()).is_some_and(|at| listed.contains(at)));
+        let word = self.naming_word().filter(|_| writing || within);
+        if word.is_none() && !self.panel.naming {
+            self.panel.pointed = 0;
+            return None;
+        }
+        let filter = word.as_ref().map(|(_, word)| word.trim().to_lowercase()).unwrap_or_default();
+        let mut matching: Vec<Thing> = things().into_iter().filter(|thing| filter.is_empty() || thing.label.to_lowercase().contains(&filter)).collect();
+        // What starts with it before what only has it in it.
+        matching.sort_by_key(|thing| !thing.label.to_lowercase().starts_with(&filter));
+        let more = matching.len().saturating_sub(MOST);
+        matching.truncate(MOST);
+        if matching.is_empty() && !self.panel.naming {
+            return None;
+        }
+        let key = |ui: &mut egui::Ui, key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let mut chosen = None;
+        if writing || self.panel.naming {
+            if key(ui, egui::Key::Escape) {
+                self.panel.naming = false;
+                self.panel.unlisted = word.map(|(at, _)| at);
+                return None;
+            }
+            let count = matching.len().max(1);
+            if key(ui, egui::Key::ArrowDown) {
+                self.panel.pointed = (self.panel.pointed + 1) % count;
+            }
+            if key(ui, egui::Key::ArrowUp) {
+                self.panel.pointed = (self.panel.pointed + count - 1) % count;
+            }
+            self.panel.pointed = self.panel.pointed.min(count - 1);
+            if !matching.is_empty() && (key(ui, egui::Key::Enter) || key(ui, egui::Key::Tab)) {
+                chosen = matching.get(self.panel.pointed).cloned();
+            }
+        }
+        let p = theme::p();
+        let over = self.panel.boxed.unwrap_or_else(|| ui.max_rect());
+        let shown = egui::Area::new(ui.id().with("assistant-names")).order(egui::Order::Foreground).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(over.left_top() - egui::vec2(0.0, 6.0)).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(6.0).show(ui, |ui| {
+                ui.set_width(over.width() - 14.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                if matching.is_empty() {
+                    ui.label(egui::RichText::new("Nothing in the scene to name yet.").size(12.0).color(p.text_dim));
                 }
-                if working {
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        if !self.is_asking() {
-                            ui.add(egui::Spinner::new().size(12.0));
-                        }
-                        ui.add(egui::Label::new(egui::RichText::new(self.status_line()).small().color(theme::dim())).truncate());
-                    });
+                for (index, thing) in matching.iter().enumerate() {
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), egui::Sense::click());
+                    let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+                    if response.hovered() && moved {
+                        self.panel.pointed = index;
+                    }
+                    if self.panel.pointed == index {
+                        ui.painter().rect_filled(rect, 6.0, p.accent_fill);
+                    }
+                    let icon = match thing.kind.as_str() {
+                        "part" => Icon::Part,
+                        "group" => Icon::Group,
+                        "material" => Icon::Material,
+                        _ => Icon::Pointer,
+                    };
+                    icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(rect.left() + 15.0, rect.center().y), egui::Vec2::splat(14.0)), icon, p.text_dim);
+                    let kind = ui.painter().text(rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, &thing.kind, egui::FontId::proportional(11.5), p.text_dim);
+                    line(ui, egui::pos2(rect.left() + 30.0, rect.center().y), kind.left() - rect.left() - 38.0, &thing.label, egui::FontId::proportional(13.0), p.text);
+                    if response.clicked() {
+                        chosen = Some(thing.clone());
+                    }
+                }
+                if more > 0 {
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(format!("  and {more} more: write a few letters of the name")).size(11.5).color(p.text_dim));
                 }
             });
         });
-        ui.add_space(4.0);
+        self.panel.listed = Some(shown.response.rect);
+        chosen
     }
 
     /// The message box: what is attached, the words, and the row under
@@ -453,8 +539,12 @@ impl Assistant {
         let p = theme::p();
         let working = self.is_working();
         let id = ui.make_persistent_id("assistant-input");
-        // Enter sends; Shift+Enter is a new line.
         let writing = ui.memory(|m| m.has_focus(id));
+        // The list of names has the keys first: its Enter chooses a name.
+        if let Some(thing) = self.names(ui, writing, things) {
+            self.name(thing);
+        }
+        // Enter sends; Shift+Enter is a new line.
         let enter = writing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         if writing {
             match ui.input_mut(|i| self.panel.pasting.frame(i, std::time::Instant::now(), paste::clipboard)) {
@@ -464,7 +554,9 @@ impl Assistant {
             }
         }
         let mut send = false;
-        egui::Frame::none().fill(p.field).rounding(12.0).stroke(egui::Stroke::new(1.0_f32, p.line_strong)).inner_margin(egui::Margin::symmetric(8.0, 8.0)).show(ui, |ui| {
+        let lit = ui.ctx().animate_bool_with_time(id.with("lit"), writing, 0.12);
+        let edge = egui::Stroke::new(1.0 + 0.25 * lit, theme::mix(p.line_strong, p.accent, 0.75 * lit));
+        let shown = egui::Frame::none().fill(if p.dark { p.field } else { p.card }).rounding(16.0).stroke(edge).inner_margin(egui::Margin { left: 9.0, right: 8.0, top: 10.0, bottom: 7.0 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(notice) = self.panel.notice.clone().or(self.panel.attached.notice.clone()) {
                 ui.horizontal(|ui| {
@@ -485,77 +577,70 @@ impl Assistant {
                 }
                 ui.add_space(4.0);
             }
-            let response = ui.add(
-                egui::TextEdit::multiline(&mut self.input)
-                    .id(id)
-                    .frame(false)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Ask for anything"),
-            );
+            // As tall as its words, to a point: a long message scrolls
+            // rather than push the conversation out of the panel.
+            let tallest = (ui.ctx().screen_rect().height() * 0.3).clamp(90.0, 260.0);
+            let response = egui::ScrollArea::vertical().id_salt("assistant-writing").max_height(tallest).auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.input)
+                        .id(id)
+                        .frame(false)
+                        .font(egui::FontId::proportional(13.5))
+                        .margin(egui::Margin { left: 5.0, right: 4.0, top: 1.0, bottom: 3.0 })
+                        .desired_rows(1)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(egui::RichText::new("Ask for anything").color(p.text_dim)),
+                )
+            });
+            let response = response.inner;
+            if self.panel.listed.is_some() {
+                // Esc closes the list and Tab chooses from it, where either
+                // would take the keyboard from the box.
+                let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+                ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+            }
             if std::mem::take(&mut self.focus_input) {
                 response.request_focus();
+                // After what is there, to go on writing.
+                let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                let end = egui::text::CCursor::new(self.input.chars().count());
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                state.store(ui.ctx(), id);
             }
-            // Naming a part or a material: the list opens at an `@` being
-            // written, or from the button.
-            let typing = self.input.rfind('@').map(|at| self.input[at + 1..].to_string()).filter(|word| word.len() < 30 && !word.contains('\n') && !self.panel.mentions.iter().any(|m| word.starts_with(&m.label)));
-            if typing.is_some() || self.panel.naming {
-                let filter = typing.clone().unwrap_or_default().to_lowercase();
-                let matching: Vec<Thing> = things().into_iter().filter(|thing| filter.is_empty() || thing.label.to_lowercase().contains(&filter)).take(8).collect();
-                if !matching.is_empty() {
-                    egui::Frame::none().fill(p.raised).rounding(8.0).stroke(egui::Stroke::new(1.0_f32, p.line)).inner_margin(4.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        for thing in matching {
-                            let row = ui.horizontal(|ui| {
-                                let chosen = ui.add(egui::Button::new(egui::RichText::new(&thing.label).size(12.5)).frame(false));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(egui::RichText::new(&thing.kind).small().color(theme::dim())));
-                                chosen.clicked()
-                            });
-                            if row.inner {
-                                // The word being written gives way to the name.
-                                if let (Some(_), Some(at)) = (&typing, self.input.rfind('@')) {
-                                    self.input.truncate(at);
-                                }
-                                if !self.input.is_empty() && !self.input.ends_with([' ', '\n']) {
-                                    self.input.push(' ');
-                                }
-                                self.input.push_str(&format!("@{} ", thing.label));
-                                self.panel.mentions.push(thing);
-                                self.panel.naming = false;
-                                self.focus_input = true;
-                            }
-                        }
-                    });
-                } else if self.panel.naming {
-                    ui.label(egui::RichText::new("Nothing in the scene to name yet.").small().color(theme::dim()));
-                }
+            if self.input.is_empty() {
+                self.panel.suggested = None;
+                self.panel.unlisted = None;
             }
-            ui.add_space(2.0);
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 3.0;
                 let picked = attachments_ui::add_button(ui);
                 if !picked.is_empty() {
                     self.attach(picked);
                 }
-                if quiet(ui, Icon::Camera, false).on_hover_text("Send the viewport as it is now").clicked() {
+                if quiet(ui, Icon::Camera, false).on_hover_text("Add a picture of the view as it is now").clicked() {
                     *action = Action::SendViewport;
                 }
-                let name = ui.add(egui::Button::new(egui::RichText::new("@").size(14.0).color(p.text_dim)).frame(false).min_size(egui::vec2(26.0, 26.0))).on_hover_text("Name a part, a material or the selection");
-                if name.clicked() {
+                if at_sign(ui, self.panel.naming).on_hover_text("Name a part, a material or the selection").clicked() {
                     self.panel.naming = !self.panel.naming;
+                    self.panel.unlisted = None;
+                    self.focus_input = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Send, or Stop while it works: one round button.
                     let ready = !self.input.trim().is_empty() || self.panel.attached.sendable();
-                    let (rect, button) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                    let (rect, button) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
                     let live = working || ready;
-                    ui.painter().circle_filled(rect.center(), 14.0, if live { p.accent } else { p.control });
+                    let ease = ui.ctx().animate_bool_with_time(button.id.with("ease"), live, 0.12);
+                    let fill = theme::mix(p.control, p.accent, ease);
+                    ui.painter().circle_filled(rect.center(), 15.0, if live && button.hovered() { theme::mix(fill, p.text, 0.14) } else { fill });
+                    let ink = theme::mix(p.text_dim, p.on_accent, ease);
                     if self.sending {
-                        ui.put(rect.shrink(6.0), egui::Spinner::new().size(16.0).color(p.on_accent));
+                        ui.put(rect.shrink(7.0), egui::Spinner::new().size(16.0).color(ink));
                     } else if working {
-                        ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(9.0)), 2.0, p.on_accent);
+                        ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(10.0)), 2.5, ink);
                     } else {
-                        icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(15.0)), Icon::ArrowUp, if ready { p.on_accent } else { p.text_faint });
+                        icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0)), Icon::ArrowUp, ink);
                     }
                     let button = button.on_hover_text(match (self.sending, working) {
                         (true, _) => "Sends when your files have been read. Click to wait.",
@@ -569,14 +654,17 @@ impl Assistant {
                     } else if !working && ready && (button.clicked() || enter) {
                         send = true;
                     }
-                    self.model_picker(ui, around);
-                    // How hard it thinks, where the row has room for it.
-                    if ui.available_width() > 76.0 {
-                        self.thinking_picker(ui);
-                    }
+                    ui.add_space(4.0);
+                    self.who_answers(ui, around);
                 });
             });
         });
+        self.panel.boxed = Some(shown.response.rect);
+        // Anywhere in the box is a place to start writing.
+        if !writing && ui.input(|i| i.pointer.primary_clicked()) && ui.rect_contains_pointer(shown.response.rect) && ui.ctx().memory(|m| m.focused().is_none()) && ui.ctx().dragged_id().is_none() {
+            let below = ui.input(|i| i.pointer.interact_pos()).is_some_and(|at| at.y > shown.response.rect.bottom() - 40.0);
+            self.focus_input |= !below;
+        }
         if send && !self.sending {
             *action = Action::Send;
         }
@@ -599,63 +687,119 @@ impl Assistant {
         Some(goes)
     }
 
-    /// Which model answers: the agent's own models while it runs, each
-    /// connected provider, and the way to connect more.
-    fn model_picker(&mut self, ui: &mut egui::Ui, around: &Around) {
-        let label = self.answering();
+    /// How hard the model thinks, where the one answering offers a choice.
+    fn thinking(&self) -> Option<acp::Setting> {
+        // Only that of the agent that is chosen: another's may still be
+        // running.
+        let Some(Backend::Agent(kind)) = self.backend() else { return None };
+        let (_, agent) = self.agent.as_ref().filter(|(running, _)| *running == kind)?;
+        agent.setting("thought_level").cloned()
+    }
+
+    /// Who answers, as one quiet word with a menu behind it: the agent's own
+    /// models while it runs, each connected provider, how hard it thinks,
+    /// and the way to connect more.
+    fn who_answers(&mut self, ui: &mut egui::Ui, around: &Around) {
+        let p = theme::p();
         let working = self.is_working();
+        let thinking = self.thinking();
+        let mut label = self.answering();
+        if let Some(level) = &thinking {
+            label = format!("{label} \u{b7} {}", level.current_name());
+        }
+        // Its words, cut to the room there is, and a chevron.
+        let mut job = egui::text::LayoutJob::simple_singleline(label, egui::FontId::proportional(12.0), egui::Color32::PLACEHOLDER);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((ui.available_width() - 30.0).clamp(20.0, 260.0));
+        let galley = ui.fonts(|f| f.layout_job(job));
+        let (rect, button) = ui.allocate_exact_size(egui::vec2(galley.size().x + 27.0, 26.0), egui::Sense::click());
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Who answers"));
+        let menu = ui.id().with("assistant-who");
+        let open = ui.memory(|m| m.is_popup_open(menu));
+        let ease = ui.ctx().animate_bool_with_time(button.id.with("ease"), button.hovered() || open, 0.1);
+        let ink = theme::mix(p.text_dim, p.text, ease);
+        ui.painter().rect_filled(rect, 7.0, p.hover.gamma_multiply(ease));
+        ui.painter().galley(egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+        icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(rect.right() - 11.0, rect.center().y), egui::Vec2::splat(12.0)), Icon::ChevronDown, ink);
+        let button = button.on_hover_text("Who answers, and how hard it thinks");
+        if button.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(menu));
+        }
+
         let mut chosen: Option<(Backend, Option<(String, String)>)> = None;
+        let mut level = None;
         let mut connections = false;
-        pill(ui, &label, |ui| {
-            ui.set_min_width(200.0);
+        let tallest = (ui.ctx().screen_rect().height() - 180.0).clamp(160.0, 520.0);
+        let right = self.panel.boxed.map_or(rect.right(), |boxed| boxed.right());
+        popup_above(ui, menu, &button, egui::pos2(right, rect.top() - 6.0), |ui| {
+            ui.set_width(278.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
             let current = self.backend();
-            for kind in agents::Kind::ALL {
-                ui.label(egui::RichText::new(kind.name()).small().color(theme::dim()));
-                let running = self.agent.as_ref().filter(|(running, _)| *running == kind).and_then(|(_, agent)| agent.setting("model"));
-                match running {
-                    Some(model) => {
-                        let mut group = "";
-                        for choice in &model.choices {
-                            if choice.group != group && !choice.group.is_empty() {
-                                ui.label(egui::RichText::new(&choice.group).small().color(theme::dim()));
+            egui::ScrollArea::vertical().max_height(tallest).show(ui, |ui| {
+                for kind in agents::Kind::ALL {
+                    let on = current == Some(Backend::Agent(kind));
+                    let running = self.agent.as_ref().filter(|(running, _)| *running == kind).and_then(|(_, agent)| agent.setting("model"));
+                    match running {
+                        Some(model) => {
+                            let mut group = "";
+                            heading(ui, kind.name());
+                            for choice in &model.choices {
+                                if choice.group != group && !choice.group.is_empty() {
+                                    heading(ui, &choice.group);
+                                }
+                                group = &choice.group;
+                                if option(ui, &choice.name, &choice.description, on && model.current == choice.value) {
+                                    chosen = Some((Backend::Agent(kind), Some((model.id.clone(), choice.value.clone()))));
+                                }
                             }
-                            group = &choice.group;
-                            let on = current == Some(Backend::Agent(kind)) && model.current == choice.value;
-                            let row = ui.selectable_label(on, &choice.name);
-                            let row = if choice.description.is_empty() { row } else { row.on_hover_text(&choice.description) };
-                            if row.clicked() {
-                                chosen = Some((Backend::Agent(kind), Some((model.id.clone(), choice.value.clone()))));
-                                ui.close_menu();
+                            ui.add_space(5.0);
+                        }
+                        None => {
+                            if option(ui, kind.name(), "", on) {
+                                chosen = Some((Backend::Agent(kind), None));
                             }
                         }
                     }
-                    None => {
-                        if ui.selectable_label(current == Some(Backend::Agent(kind)), kind.name()).clicked() {
-                            chosen = Some((Backend::Agent(kind), None));
-                            ui.close_menu();
+                }
+                if !self.settings.providers.is_empty() {
+                    ui.add_space(5.0);
+                    heading(ui, "Your keys and this computer");
+                    for provider in &self.settings.providers {
+                        if option(ui, &provider.name, &provider.model, current.as_ref().is_some_and(|c| c.id() == provider.id)) {
+                            chosen = Some((Backend::Provider(provider.clone()), None));
                         }
                     }
                 }
-            }
-            if !self.settings.providers.is_empty() {
-                ui.separator();
-                ui.label(egui::RichText::new("API keys and this computer").small().color(theme::dim()));
-                for provider in &self.settings.providers {
-                    let on = current.as_ref().is_some_and(|c| c.id() == provider.id);
-                    if ui.selectable_label(on, format!("{} \u{b7} {}", provider.name, provider.model)).clicked() {
-                        chosen = Some((Backend::Provider(provider.clone()), None));
-                        ui.close_menu();
+            });
+            if let Some(thinking) = &thinking {
+                rule(ui);
+                heading(ui, "How hard it thinks");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    ui.add_space(6.0);
+                    for choice in &thinking.choices {
+                        if chip(ui, &choice.name, &choice.description, choice.value == thinking.current) {
+                            level = Some(choice.value.clone());
+                        }
                     }
-                }
+                });
+                ui.add_space(3.0);
             }
-            ui.separator();
-            if ui.button("Connections\u{2026}").clicked() {
-                connections = true;
-                ui.close_menu();
+            rule(ui);
+            connections = option(ui, "Connections\u{2026}", "", false);
+            if working {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new("  Another can be chosen once it has finished.").size(11.5).color(p.text_dim));
             }
         });
         if connections {
             self.set_providers_open(true);
+        }
+        if let (Some(value), Some(level), Some(Backend::Agent(kind))) = (level, thinking, self.backend()) {
+            self.settings.choices.insert(format!("{}/thought_level", kind.id()), value.clone());
+            self.save_settings();
+            if let Some((_, agent)) = &mut self.agent {
+                agent.set(&level.id, &value);
+            }
         }
         if let Some((backend, setting)) = chosen.filter(|_| !working) {
             self.choose(&backend);
@@ -672,102 +816,125 @@ impl Assistant {
         }
     }
 
-    /// How hard the model thinks, where the one answering offers that.
-    fn thinking_picker(&mut self, ui: &mut egui::Ui) {
-        let Some(Backend::Agent(kind)) = self.backend() else { return };
-        let Some((_, agent)) = self.agent.as_ref().filter(|(running, _)| *running == kind) else { return };
-        let Some(level) = agent.setting("thought_level").cloned() else { return };
-        let mut chosen = None;
-        let shown = pill(ui, level.current_name(), |ui| {
-            ui.label(egui::RichText::new("How hard it thinks").small().color(theme::dim()));
-            for choice in &level.choices {
-                let row = ui.selectable_label(choice.value == level.current, &choice.name);
-                let row = if choice.description.is_empty() { row } else { row.on_hover_text(&choice.description) };
-                if row.clicked() {
-                    chosen = Some(choice.value.clone());
-                    ui.close_menu();
-                }
-            }
+    /// The past chats, newest first, under the day they were last touched:
+    /// each with its last picture, who answered it and when.
+    fn history(&mut self, ui: &mut egui::Ui, action: &mut Action) {
+        let p = theme::p();
+        let stale = self.panel.past.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(10));
+        if stale {
+            let chats = self.store.as_ref().map(|store| store.list()).unwrap_or_default();
+            self.panel.past = Some((Instant::now(), chats));
+        }
+        let chats = self.panel.past.as_ref().map(|(_, chats)| chats.clone()).unwrap_or_default();
+        if chats.is_empty() {
+            theme::empty_state(ui, Icon::History, p.accent_text, "No chats yet", "What you ask the Assistant is kept here, to open again and carry on.");
+            return;
+        }
+        let sides = side(ui.available_width());
+        egui::Frame::none().inner_margin(egui::Margin { left: sides, right: sides, top: 10.0, bottom: 6.0 }).show(ui, |ui| {
+            theme::search_field(ui, &mut self.panel.search, "Search your chats");
         });
-        let _ = shown;
-        if let Some(value) = chosen {
-            self.settings.choices.insert(format!("{}/thought_level", kind.id()), value.clone());
-            self.save_settings();
-            if let Some((_, agent)) = &mut self.agent {
-                agent.set(&level.id, &value);
-            }
+        let wanted: Vec<String> = self.panel.search.to_lowercase().split_whitespace().map(str::to_string).collect();
+        let found: Vec<&Summary> = chats.iter().filter(|chat| holds(chat, &wanted)).collect();
+        let now = tequila_ai::chat::now();
+        let mut ready = true;
+        egui::ScrollArea::vertical().id_salt("assistant-history").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::none().inner_margin(egui::Margin { left: sides - 6.0, right: sides - 6.0, top: 0.0, bottom: 14.0 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if found.is_empty() {
+                    theme::empty_state(ui, Icon::SearchX, p.text_dim, "Nothing found", "No chat has those words in it.");
+                }
+                let mut group = "";
+                for chat in found {
+                    let when = day(chat.updated, now);
+                    if when != group {
+                        ui.add_space(if group.is_empty() { 2.0 } else { 12.0 });
+                        heading(ui, when);
+                        group = when;
+                    }
+                    self.past_chat(ui, chat, now, &mut ready, action);
+                }
+            });
+        });
+        if !ready {
+            ui.ctx().request_repaint();
         }
     }
 
-    /// The list of past chats, newest first, under the day they were last
-    /// touched.
-    fn history(&mut self, ui: &mut egui::Ui, action: &mut Action) {
+    /// One past chat in the list. `ready` is unset by the first picture read
+    /// this frame: the next is read in the next one, so a long list opens at
+    /// once and fills in.
+    fn past_chat(&mut self, ui: &mut egui::Ui, chat: &Summary, now: u64, ready: &mut bool, action: &mut Action) {
         let p = theme::p();
-        let stale = self.panel.past.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(2));
-        if stale {
-            let chats = self.store.as_ref().map(|store| store.list()).unwrap_or_default();
-            self.panel.past = Some((std::time::Instant::now(), chats));
+        let id = ui.id().with(("past", &chat.id));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
         }
-        let chats = self.panel.past.as_ref().map(|(_, chats)| chats.clone()).unwrap_or_default();
-        let now = tequila_ai::chat::now();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if chats.is_empty() {
-                ui.add_space(24.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("No chats yet").font(theme::strong(13.5)));
-                    ui.label(egui::RichText::new("What you ask the Assistant is kept here, to open again and carry on.").small().color(theme::dim()));
-                });
-                return;
+        let response = ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let title = if chat.title.is_empty() { "Untitled" } else { chat.title.as_str() };
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+        let over = ui.rect_contains_pointer(rect);
+        let open = chat.id == self.chat.id;
+        let ease = ui.ctx().animate_bool_with_time(id.with("ease"), over, 0.1);
+        ui.painter().rect_filled(rect, 10.0, if open { theme::mix(p.panel, p.accent, 0.13 + 0.05 * ease) } else { p.hover.gamma_multiply(ease * 0.8) });
+
+        let cover = egui::Rect::from_min_size(rect.min + egui::vec2(7.0, 6.0), egui::Vec2::splat(44.0));
+        let texture = chat.picture.as_ref().and_then(|path| match self.panel.covers.get(path) {
+            Some(cover) => cover.clone(),
+            None if *ready => {
+                *ready = false;
+                let image = std::fs::read(path).ok().and_then(|png| decode(&png, 128));
+                let texture = image.map(|image| ui.ctx().load_texture("assistant-chat-cover", image, egui::TextureOptions::LINEAR));
+                self.panel.covers.insert(path.clone(), texture.clone());
+                texture
             }
-            let mut heading = "";
-            for chat in &chats {
-                let when = day(chat.updated, now);
-                if when != heading {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new(when).small().color(theme::dim()));
-                    heading = when;
-                }
-                let open = chat.id == self.chat.id;
-                let row = egui::Frame::none().fill(if open { p.control } else { p.panel }).rounding(6.0).inner_margin(egui::Margin::symmetric(8.0, 5.0)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let deleting = self.panel.deleting.as_deref() == Some(chat.id.as_str());
-                            if deleting {
-                                if ui.add(egui::Button::new(egui::RichText::new("Delete").small().color(p.danger)).frame(false)).clicked() {
-                                    *action = Action::DeleteChat(chat.id.clone());
-                                    self.panel.deleting = None;
-                                    self.panel.past = None;
-                                }
-                            } else if quiet(ui, Icon::Trash, false).on_hover_text("Delete this chat").clicked() {
-                                self.panel.deleting = Some(chat.id.clone());
-                            }
-                            let by = agents::Kind::from_id(&chat.backend).map(|kind| kind.name().to_string()).unwrap_or_else(|| {
-                                self.settings.providers.iter().find(|p| p.id == chat.backend).map(|p| p.name.clone()).unwrap_or_default()
-                            });
-                            ui.label(egui::RichText::new(by).small().color(theme::dim()));
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let title = if chat.title.is_empty() { "Untitled" } else { chat.title.as_str() };
-                                ui.add(egui::Label::new(egui::RichText::new(title).size(13.0)).truncate().sense(egui::Sense::click())).clicked()
-                            })
-                            .inner
-                        })
-                        .inner
-                    })
-                    .inner
-                });
-                let clicked = row.inner || row.response.interact(egui::Sense::click()).clicked();
-                if clicked && !matches!(action, Action::DeleteChat(_)) {
-                    *action = Action::OpenChat(chat.id.clone());
-                    self.panel.history = false;
-                }
-            }
+            None => None,
         });
+        match texture {
+            Some(texture) => crate::assistant_chat::picture(ui, cover, &texture, false),
+            None => {
+                ui.painter().rect_filled(cover, 8.0, p.control);
+                icons::paint(ui.painter(), cover.shrink(14.0), Icon::Assistant, p.text_faint);
+            }
+        }
+
+        // Deleting is asked once more, in the same place.
+        let deleting = self.panel.deleting.as_deref() == Some(chat.id.as_str());
+        let mut end = rect.right() - 10.0;
+        if deleting || over {
+            let mut beside = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            beside.spacing_mut().item_spacing.x = 5.0;
+            if deleting {
+                if push(&mut beside, None, "Keep", false).clicked() {
+                    self.panel.deleting = None;
+                }
+                let delete = egui::Button::new(egui::RichText::new("Delete").font(theme::bold(12.5)).color(egui::Color32::WHITE)).fill(p.danger).rounding(8.0).min_size(egui::vec2(0.0, 29.0));
+                if beside.add(delete).clicked() {
+                    *action = Action::DeleteChat(chat.id.clone());
+                    self.panel.deleting = None;
+                    self.panel.past = None;
+                }
+            } else if quiet(&mut beside, Icon::Trash, false).on_hover_text("Delete this chat").clicked() {
+                self.panel.deleting = Some(chat.id.clone());
+            }
+            end = beside.min_rect().left() - 8.0;
+        }
+        let by = agents::Kind::from_id(&chat.backend).map(|kind| kind.name().to_string()).or_else(|| self.settings.providers.iter().find(|p| p.id == chat.backend).map(|p| p.name.clone()));
+        let messages = if chat.messages == 1 { "1 message".to_string() } else { format!("{} messages", chat.messages) };
+        let says: Vec<String> = by.into_iter().chain([ago(chat.updated, now), messages]).collect();
+        let left = cover.right() + 11.0;
+        line(ui, egui::pos2(left, rect.top() + 19.0), end - left, title, theme::bold(13.0), p.text);
+        line(ui, egui::pos2(left, rect.top() + 37.5), end - left, &says.join(" \u{b7} "), egui::FontId::proportional(11.5), p.text_dim);
+        if response.clicked() && !deleting && !matches!(action, Action::DeleteChat(_)) {
+            *action = Action::OpenChat(chat.id.clone());
+            self.panel.show_history(false);
+        }
     }
 
     /// What stands between the person and an agent that answers: a card
     /// that says so, with the button that deals with it.
-    fn setup_card(&mut self, ui: &mut egui::Ui, around: &Around) {
+    pub(crate) fn setup_card(&mut self, ui: &mut egui::Ui, around: &Around) {
         let p = theme::p();
         let Some(Backend::Agent(kind)) = self.backend() else { return };
         let Some(setup) = &self.setup else { return };
@@ -777,37 +944,43 @@ impl Assistant {
         let mut sign_in: Option<acp::SignIn> = None;
         let mut authenticate: Option<String> = None;
         let mut subscribe = false;
-        egui::Frame::none().fill(p.card).rounding(10.0).stroke(egui::Stroke::new(1.0_f32, p.line)).inner_margin(12.0).show(ui, |ui| {
+        egui::Frame::none().fill(p.card).rounding(12.0).stroke(egui::Stroke::new(1.0_f32, p.line_strong)).inner_margin(14.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let say = |ui: &mut egui::Ui, text: &str| {
+                ui.add_space(4.0);
                 ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(p.text_dim)).wrap());
             };
+            let head = |ui: &mut egui::Ui, text: String| {
+                ui.add(egui::Label::new(egui::RichText::new(text).font(theme::bold(14.0)).color(p.text)).wrap());
+            };
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
             match setup {
                 Setup::Missing { node: true } => {
-                    ui.label(egui::RichText::new(format!("{} is not on this computer yet", kind.name())).font(theme::strong(13.5)));
+                    head(ui, format!("{} is not on this computer yet", kind.name()));
                     say(ui, &kind.install_says());
-                    ui.add_space(6.0);
-                    install = ui.button("Install").clicked();
+                    ui.add_space(12.0);
+                    install = push(ui, Some(Icon::Download), "Install", true).clicked();
                 }
                 Setup::Missing { node: false } => {
-                    ui.label(egui::RichText::new(format!("{} needs Node.js", kind.name())).font(theme::strong(13.5)));
+                    head(ui, format!("{} needs Node.js", kind.name()));
                     say(ui, &format!("The program that runs {} here is installed with Node.js, which is not on this computer. Install Node.js, then try again.", kind.name()));
-                    ui.add_space(6.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Get Node.js").clicked() {
+                        if push(ui, None, "Get Node.js", true).clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab("https://nodejs.org"));
                         }
-                        retry = ui.button("Try again").clicked();
+                        retry = push(ui, Some(Icon::Refresh), "Try again", false).clicked();
                     });
                 }
                 Setup::Installing(_) => {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(14.0));
-                        ui.label(format!("Installing {}\u{2026} this can take a few minutes.", kind.name()));
+                        ui.label(egui::RichText::new(format!("Installing {}\u{2026}", kind.name())).font(theme::bold(14.0)).color(p.text));
                     });
+                    say(ui, "This can take a few minutes. You can go on working.");
                 }
                 Setup::SignIn { ways, subscription } => {
-                    ui.label(egui::RichText::new(format!("{} needs an account to answer", kind.name())).font(theme::strong(13.5)));
+                    head(ui, format!("{} needs an account to answer", kind.name()));
                     match kind {
                         agents::Kind::Claude if !self.settings.claude_subscription => {
                             if *subscription {
@@ -819,12 +992,13 @@ impl Assistant {
                         agents::Kind::ChatGpt => say(ui, "Sign in with your ChatGPT account on OpenAI's own page, which opens in your browser, or connect an OpenAI API key, billed by use. Tequila never sees the login."),
                         agents::Kind::Gemini => say(ui, "Sign in with your Google account on Google's own page, which opens in your browser, or connect a Gemini API key, billed by use. Tequila never sees the login."),
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(12.0);
                     ui.horizontal_wrapped(|ui| {
                         // A key is signed in with by connecting it, not by a
                         // button that has nothing to hand over.
-                        for way in ways.iter().filter(|way| !way.id.contains("api-key")) {
-                            let button = ui.button(&way.name);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        for (index, way) in ways.iter().filter(|way| !way.id.contains("api-key")).enumerate() {
+                            let button = push(ui, None, &way.name, index == 0);
                             let button = if way.description.is_empty() { button } else { button.on_hover_text(&way.description) };
                             if button.clicked() {
                                 match way.terminal {
@@ -834,28 +1008,28 @@ impl Assistant {
                             }
                         }
                         if kind == agents::Kind::Claude && !self.settings.claude_subscription {
-                            subscribe = ui
-                                .button("Use my Claude subscription")
+                            subscribe = push(ui, None, "Use my Claude subscription", false)
                                 .on_hover_text("Signs in with your Claude plan, in Claude's own program. Nothing is billed by use. You can turn it off again under Connections.")
                                 .clicked();
                         }
-                        key = ui.button("Add an API key\u{2026}").clicked();
-                        retry = ui.button("Try again").on_hover_text("After signing in or adding a key").clicked();
+                        key = push(ui, None, "Add an API key\u{2026}", false).clicked();
+                        retry = push(ui, Some(Icon::Refresh), "Try again", false).on_hover_text("After signing in or adding a key").clicked();
                     });
                 }
                 Setup::SigningIn => {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(14.0));
-                        ui.label(egui::RichText::new(format!("Signing in to {}", kind.name())).font(theme::strong(13.5)));
+                        head(ui, format!("Signing in to {}", kind.name()));
                     });
                     say(ui, "Finish in the browser page that opened. This goes away by itself when it is done.");
-                    ui.add_space(6.0);
-                    retry = ui.button("Start over").clicked();
+                    ui.add_space(12.0);
+                    retry = push(ui, None, "Start over", false).clicked();
                 }
                 Setup::Failed(error) => {
-                    ui.add(egui::Label::new(egui::RichText::new(error).color(p.danger)).wrap());
-                    ui.add_space(6.0);
-                    retry = ui.button("Try again").clicked();
+                    head(ui, format!("{} could not start", kind.name()));
+                    say(ui, error);
+                    ui.add_space(12.0);
+                    retry = push(ui, Some(Icon::Refresh), "Try again", false).clicked();
                 }
             }
         });
@@ -878,201 +1052,30 @@ impl Assistant {
             self.retry(around);
         }
     }
-
-    /// The conversation: each thing said and done, in order, then the
-    /// reply on its way.
-    fn conversation(&mut self, ui: &mut egui::Ui, around: &Around, action: &mut Action) {
-        let p = theme::p();
-        let working = self.is_working();
-        let items = self.chat.items.clone();
-        let thinking = self.chat.is_thinking() && working;
-        let chips: Vec<Picture> = self.panel.attached.items.iter().filter_map(|item| item.thumbnail.clone()).collect();
-        self.panel.forget_textures(
-            items
-                .iter()
-                .flat_map(|item| match item {
-                    Item::You { pictures, files, .. } => pictures.iter().chain(files.iter().flat_map(|file| &file.pictures)).cloned().collect(),
-                    Item::Step(step) => step.pictures.clone(),
-                    _ => Vec::new(),
-                })
-                .chain(chips)
-                .map(|picture| picture.id),
-        );
-        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            if items.is_empty() {
-                ui.add_space(28.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("What should we make?").font(theme::strong(16.0)));
-                    ui.add_space(2.0);
-                    ui.add(egui::Label::new(egui::RichText::new("Describe it, and the Assistant sets it up in the scene: materials, lighting, camera. Every step can be undone.").size(12.5).color(theme::dim())).wrap());
-                });
-                ui.add_space(12.0);
-                if self.backend().is_none() {
-                    ui.vertical_centered(|ui| {
-                        for kind in agents::Kind::ALL {
-                            if ui.button(format!("Use {}", kind.name())).clicked() {
-                                self.choose(&Backend::Agent(kind));
-                            }
-                        }
-                        if ui.button("Connect an API key or a model on this computer\u{2026}").clicked() {
-                            self.set_providers_open(true);
-                        }
-                    });
-                }
-            }
-            let mut previous_step = false;
-            for (index, item) in items.iter().enumerate() {
-                let step = matches!(item, Item::Step(_));
-                if !(step && previous_step) {
-                    ui.add_space(6.0);
-                }
-                previous_step = step;
-                match item {
-                    Item::You { text, pictures, files } => {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            egui::Frame::none().fill(p.card).rounding(12.0).inner_margin(egui::Margin::symmetric(10.0, 7.0)).show(ui, |ui| {
-                                ui.set_max_width((ui.available_width() * 0.88).max(120.0));
-                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                    if !text.is_empty() {
-                                        ui.add(egui::Label::new(egui::RichText::new(text).size(13.5).color(p.text)).wrap());
-                                    }
-                                    if !pictures.is_empty() {
-                                        ui.horizontal_wrapped(|ui| self.panel.pictures(ui, pictures, 96.0));
-                                    }
-                                    if !files.is_empty() {
-                                        attachments_ui::sent(ui, &mut self.panel, files);
-                                    }
-                                });
-                            });
-                        });
-                    }
-                    Item::Said(text) => reply(ui, text),
-                    Item::Thought { text, seconds } => {
-                        let live = thinking && index + 1 == items.len();
-                        let title = if live { "Thinking\u{2026}".to_string() } else { format!("Thought for {}", spoken(*seconds)) };
-                        let title = egui::RichText::new(title).small().color(theme::dim());
-                        egui::CollapsingHeader::new(title).id_salt(("assistant-thought", index)).default_open(false).show(ui, |ui| reasoning(ui, text));
-                    }
-                    Item::Step(step) => {
-                        let row = ui.horizontal(|ui| {
-                            // A rule down the left ties a run of steps together.
-                            let (rule, _) = ui.allocate_exact_size(egui::vec2(2.0, 18.0), egui::Sense::hover());
-                            ui.painter().rect_filled(rule.expand2(egui::vec2(0.0, 2.0)), 1.0, p.line_strong);
-                            let (mark, colour) = match step.status {
-                                Status::Running => (None, theme::dim()),
-                                Status::Done => (Some(Icon::Check), theme::dim()),
-                                Status::Failed => (Some(Icon::Close), p.danger),
-                            };
-                            match mark {
-                                Some(icon) => {
-                                    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(13.0), egui::Sense::hover());
-                                    icons::paint(ui.painter(), rect, icon, colour);
-                                }
-                                None => {
-                                    ui.add(egui::Spinner::new().size(11.0));
-                                }
-                            }
-                            ui.add(egui::Label::new(egui::RichText::new(&step.title).size(12.0).color(colour)).truncate())
-                        });
-                        if !step.detail.is_empty() {
-                            row.inner.on_hover_text(&step.detail);
-                        }
-                        if !step.pictures.is_empty() {
-                            ui.horizontal(|ui| {
-                                ui.add_space(22.0);
-                                ui.vertical(|ui| self.panel.pictures(ui, &step.pictures, PICTURE));
-                            });
-                        }
-                    }
-                    Item::Asked(asked) => {
-                        let amber = p.busy;
-                        egui::Frame::none().fill(theme::mix(p.panel, amber, 0.12)).rounding(10.0).stroke(egui::Stroke::new(1.0_f32, theme::mix(p.panel, amber, 0.55))).inner_margin(10.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(egui::RichText::new(&asked.title).font(theme::strong(13.5)).color(p.text));
-                            if !asked.detail.is_empty() {
-                                ui.add(egui::Label::new(egui::RichText::new(&asked.detail).size(12.0).color(p.text_dim)).wrap());
-                            }
-                            ui.add_space(4.0);
-                            match asked.answer {
-                                None => {
-                                    ui.horizontal(|ui| {
-                                        if ui.button(egui::RichText::new("Allow").strong()).clicked() {
-                                            *action = Action::Answer { question: asked.id, allow: true };
-                                        }
-                                        if ui.button("Deny").clicked() {
-                                            *action = Action::Answer { question: asked.id, allow: false };
-                                        }
-                                    });
-                                }
-                                Some(true) => {
-                                    ui.label(egui::RichText::new("Allowed").small().color(p.success));
-                                }
-                                Some(false) => {
-                                    ui.label(egui::RichText::new("Not allowed").small().color(theme::dim()));
-                                }
-                            }
-                        });
-                    }
-                    Item::Problem(text) => {
-                        ui.add(egui::Label::new(egui::RichText::new(text).color(p.danger)).wrap());
-                    }
-                    Item::Note(text) => {
-                        ui.add(egui::Label::new(egui::RichText::new(text).small().italics().color(theme::dim())).wrap());
-                    }
-                }
-            }
-            // The reply on its way from Tequila's own loop: its reasoning
-            // as it streams, dimmed and folding away, then its words.
-            if let Some(live) = self.live.clone().filter(|_| working) {
-                ui.add_space(6.0);
-                if !live.reasoning.trim().is_empty() {
-                    let title = if live.phase == tequila_ai::Phase::Thinking { "Thinking\u{2026}" } else { "Its reasoning" };
-                    let title = egui::RichText::new(title).small().color(theme::dim());
-                    egui::CollapsingHeader::new(title).id_salt("assistant-live-reasoning").default_open(true).show(ui, |ui| {
-                        egui::ScrollArea::vertical().id_salt("assistant-live-reasoning-text").max_height(150.0).stick_to_bottom(true).show(ui, |ui| {
-                            reasoning(ui, &live.reasoning);
-                        });
-                    });
-                }
-                if !live.text.trim().is_empty() {
-                    reply(ui, live.text.trim());
-                }
-            }
-            if self.setup.is_some() {
-                ui.add_space(8.0);
-                self.setup_card(ui, around);
-            }
-            // How far the one answering reaches, where that is further than
-            // Tequila's own tools: said before anything is asked of it.
-            if let (Some(Backend::Agent(kind)), true) = (self.backend(), items.is_empty()) {
-                if let Some(caveat) = kind.caveat() {
-                    ui.add_space(8.0);
-                    ui.add(egui::Label::new(egui::RichText::new(caveat).small().color(theme::dim())).wrap());
-                }
-            }
-            // And what pays for it: an agent's to say, so not said of a
-            // provider, whose key does.
-            if let (Some(Backend::Agent(_)), Some((kind, label)), true) = (self.backend(), &self.account, items.is_empty()) {
-                ui.add_space(8.0);
-                let paid = match kind.as_str() {
-                    "account" => "a subscription",
-                    "api_key" => "an API key, by use",
-                    "none" => "",
-                    _ => "its own account",
-                };
-                if !paid.is_empty() {
-                    let who = if label.is_empty() { String::new() } else { format!(" ({label})") };
-                    ui.vertical_centered(|ui| ui.label(egui::RichText::new(format!("Paid for by {paid}{who}.")).small().color(theme::dim())));
-                }
-            }
-            ui.add_space(6.0);
-        });
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pictures_size_is_read_from_its_first_bytes() {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 3, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_image_data(&[200; 24]).unwrap();
+        assert_eq!(png_size(&png), Some(egui::vec2(3.0, 2.0)));
+        assert_eq!(png_size(&png[..20]), None);
+        assert_eq!(png_size(b"not a picture, though long enough"), None);
+    }
+
+    #[test]
+    fn a_past_chat_is_found_by_its_title_or_its_words() {
+        let chat = Summary { id: "a".into(), title: "Premium edition".into(), backend: String::new(), model: String::new(), updated: 0, messages: 1, words: "Tan leather, champagne metal".into(), picture: None };
+        let words = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert!(holds(&chat, &[]) && holds(&chat, &words("leather premium")) && !holds(&chat, &words("leather glass")));
+        assert_eq!([ago(100, 130), ago(100, 160), ago(0, 7300), ago(0, 90_000), ago(0, 5_300_000)], ["just now", "1 min ago", "2 hours ago", "1 day ago", "2 months ago"]);
+    }
 
     #[test]
     fn times_read_at_a_glance() {
@@ -1082,20 +1085,6 @@ mod tests {
         assert_eq!(spoken(7.6), "8 s");
         assert_eq!(spoken(125.0), "2 min 5 s");
         assert_eq!(spoken(120.0), "2 min");
-    }
-
-    #[test]
-    fn a_line_is_split_at_its_bold_and_its_code() {
-        assert_eq!(spans("Plain words."), [Span::Plain("Plain words.")]);
-        assert_eq!(
-            spans("The **grille** is `part 12`, done."),
-            [Span::Plain("The "), Span::Bold("grille"), Span::Plain(" is "), Span::Code("part 12"), Span::Plain(", done.")]
-        );
-        // A mark never closed is words, not formatting.
-        assert_eq!(spans("2 ** 3 is eight"), [Span::Plain("2 ** 3 is eight")]);
-        assert_eq!(spans("`code` first"), [Span::Code("code"), Span::Plain(" first")]);
-        // Stars inside code stay as they are.
-        assert_eq!(spans("`a ** b` then **bold**"), [Span::Code("a ** b"), Span::Plain(" then "), Span::Bold("bold")]);
     }
 
     #[test]

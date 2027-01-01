@@ -16,11 +16,16 @@
 
 mod assistant;
 mod assistant_agents;
+mod assistant_chat;
 mod assistant_connections;
+mod assistant_ideas;
 mod assistant_panel;
+mod assistant_words;
 mod attachments;
 mod attachments_ui;
 mod axis_legend;
+#[cfg(target_os = "macos")]
+mod bold_font;
 mod box_select;
 mod channel;
 use tequila_core::clock;
@@ -1889,6 +1894,7 @@ impl eframe::App for TequilaApp {
             let around = self.around();
             let mut assistant = std::mem::take(&mut self.assistant);
             let things = || self.assistant_things();
+            let scene = || self.assistant_facts();
             let action = if assistant.detached {
                 // A window of its own, to put beside Tequila or on another
                 // display; closing it closes the Assistant.
@@ -1901,7 +1907,7 @@ impl eframe::App for TequilaApp {
                     resizable: true,
                     margin: 0.0,
                 };
-                let shown = windows::show(ctx, spec, &mut open, |window| window.default_width(420.0).default_height(560.0).resizable(true), |ui| assistant.show(ui, can_undo, &around, &things));
+                let shown = windows::show(ctx, spec, &mut open, |window| window.default_width(420.0).default_height(560.0).resizable(true), |ui| assistant.show(ui, can_undo, &around, &things, &scene));
                 match (shown.inner, open) {
                     (_, false) => assistant::Action::Close,
                     (Some(action), true) => action,
@@ -1913,11 +1919,12 @@ impl eframe::App for TequilaApp {
                     .default_width(400.0)
                     .width_range(320.0..=680.0)
                     .frame(egui::Frame::none().fill(theme::p().panel))
-                    .show(ctx, |ui| assistant.show(ui, can_undo, &around, &things))
+                    .show(ctx, |ui| assistant.show(ui, can_undo, &around, &things, &scene))
                     .inner
             };
             match action {
                 assistant::Action::Send => assistant.send(&around),
+                assistant::Action::Ask { text, context } => assistant.ask(text, &context, Default::default(), &around),
                 assistant::Action::Bring(path) => self.open_given(path),
                 assistant::Action::Stop => assistant.stop(),
                 assistant::Action::UndoTurn => assistant.undo_turn(self),
@@ -7732,6 +7739,14 @@ impl TequilaApp {
             channel: self.channel.as_ref().and_then(|channel| channel.own_file()).or_else(|| self.channel_record.clone()),
             program: connect_apps::server_program(),
         }
+    }
+
+    /// What the Assistant's ideas for an empty chat go by.
+    fn assistant_facts(&self) -> assistant_ideas::Facts {
+        let document = self.project.document();
+        let named = self.project.path.is_some().then(|| render_window::project_name(&document.meta.name, self.project.path.as_deref()));
+        let facts = assistant_ideas::Facts::of(document, self.project.selection.nodes());
+        assistant_ideas::Facts { name: facts.name.clone().or(named), ..facts }
     }
 
     /// What a message to the Assistant can name with `@`: the selection,

@@ -276,23 +276,65 @@ fn folder_line(ui: &mut egui::Ui, panel: &mut Panel, index: usize, off: &mut Opt
     }
 }
 
-/// The files of a message already sent: pictures as pictures, the rest as
-/// chips.
-pub fn sent(ui: &mut egui::Ui, panel: &mut Panel, files: &[chat::Attached]) {
+/// The files and pictures of a message already sent, at the right, over its
+/// words: pictures as pictures, the rest as chips, no wider than `widest`
+/// together. The picture that was clicked, if one was.
+pub fn sent(ui: &mut egui::Ui, panel: &mut Panel, pictures: &[chat::Picture], files: &[chat::Attached], widest: f32) -> Option<chat::Picture> {
+    const GAP: f32 = 6.0;
     let p = theme::p();
     let shown = |file: &&chat::Attached| matches!(file.kind.as_str(), "picture" | "drawing") && !file.pictures.is_empty();
-    let pictures: Vec<chat::Picture> = files.iter().filter(shown).flat_map(|file| file.pictures.clone()).collect();
-    if !pictures.is_empty() {
-        ui.horizontal_wrapped(|ui| panel.pictures(ui, &pictures, 96.0));
+    let mut opened = None;
+    let drawn: Vec<(&chat::Picture, egui::Vec2)> = pictures
+        .iter()
+        .chain(files.iter().filter(shown).flat_map(|file| &file.pictures))
+        .map(|picture| (picture, crate::assistant_panel::png_size(&picture.png).unwrap_or(egui::Vec2::splat(1.0))))
+        .collect();
+    let height = if drawn.len() == 1 { 132.0 } else { 84.0 };
+    let width_of = |size: egui::Vec2| (height * size.x / size.y).clamp(height * 0.6, height * 1.9).min(widest).floor();
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut taken = f32::INFINITY;
+    for (index, (_, size)) in drawn.iter().enumerate() {
+        let width = width_of(*size);
+        if taken + GAP + width > widest {
+            rows.push(Vec::new());
+            taken = -GAP;
+        }
+        taken += GAP + width;
+        rows.last_mut().expect("a row was just begun").push(index);
     }
-    for file in files.iter().filter(|file| !shown(file)) {
-        let width = ui.available_width().min(250.0);
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CHIP), egui::Sense::hover());
+    for (number, row) in rows.iter().enumerate() {
+        if number > 0 {
+            ui.add_space(GAP);
+        }
+        let (place, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+        let whole: f32 = row.iter().map(|index| width_of(drawn[*index].1) + GAP).sum::<f32>() - GAP;
+        let mut x = place.right() - whole;
+        for index in row {
+            let (picture, size) = drawn[*index];
+            let rect = egui::Rect::from_min_size(egui::pos2(x, place.top()), egui::vec2(width_of(size), height));
+            x = rect.right() + GAP;
+            // Read once it is on screen.
+            let Some(texture) = ui.is_rect_visible(rect).then(|| panel.texture(ui.ctx(), picture)).flatten() else { continue };
+            let response = ui.interact(rect, ui.id().with(("sent-picture", picture.id)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            crate::assistant_chat::picture(ui, rect, &texture, response.hovered());
+            if response.clicked() {
+                opened = Some(picture.clone());
+            }
+        }
+    }
+    for (index, file) in files.iter().filter(|file| !shown(file)).enumerate() {
+        if index > 0 || !rows.is_empty() {
+            ui.add_space(GAP - 1.0);
+        }
+        let (place, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), CHIP), egui::Sense::hover());
+        let rect = egui::Rect::from_min_max(egui::pos2(place.right() - widest.min(250.0), place.top()), place.max);
+        let response = ui.interact(rect, ui.id().with(("sent-file", index)), egui::Sense::hover());
         let square = chip(ui, rect, &file.name, &file.says, p.text_dim, 8.0);
-        let first = file.pictures.first().and_then(|picture| panel.texture(ui.ctx(), picture));
+        let first = file.pictures.first().filter(|_| ui.is_rect_visible(rect)).and_then(|picture| panel.texture(ui.ctx(), picture));
         tile(ui, square, first.as_ref(), &attachments::badge(&file.kind, &file.name), false, p.text_dim);
         response.on_hover_text(format!("{}\n{}", file.name, file.says));
     }
+    opened
 }
 
 /// Over the chat while files are held above it: `here` when letting go

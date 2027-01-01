@@ -319,7 +319,9 @@ its `text`; an `asked` one has its `id`, `detail` and, once answered, its
 `attached` lists what waits to be sent, each with a `kind` (`folder`,
 `reading`, `ready`, `failed` or `to open`), its name as `text` and what it
 is, or why it could not be read, as `detail`; `reading` is `true` until
-all of it has been read.
+all of it has been read. `suggestions` lists the ideas an empty chat
+offers for the scene as it is, each with its `title`, `detail` and the
+`ask` it sends.
 
 More for a script to set the panel up with, all optional and in one
 request if wanted:
@@ -329,6 +331,7 @@ request if wanted:
 | `use` | who answers: `"claude"`, `"chatgpt"`, `"gemini"`, or a connected provider's name or id |
 | `new_chat` | `true` starts a new chat |
 | `chat` | opens a past chat by its id |
+| `suggestion` | sends one of the ideas an empty chat offers, by its number from 1 |
 | `answer` | `{"id": N, "allow": true}`: the person's answer to a question |
 | `draft` | puts words in the message box, without sending them |
 | `viewport` | `true` attaches the viewport's picture to the message |
