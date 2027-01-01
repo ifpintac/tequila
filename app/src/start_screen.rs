@@ -40,12 +40,12 @@ pub const SAMPLES: [Sample; 3] = [
         file: "assets/samples/Perfume bottle.tequila",
         banner: include_bytes!("../assets/start/perfume-bottle.png"),
     },
-    // Its textures ship in `palma P8.textures` beside it.
+    // Its textures ship in `palma P10.textures` beside it.
     Sample {
-        name: "palma P8",
-        about: "Clear lime polycarbonate over its boards, and a pixel-art screen",
-        file: "assets/samples/palma P8.tequila",
-        banner: include_bytes!("../assets/start/palma-p8.png"),
+        name: "palma P10",
+        about: "Clear lime polycarbonate over its boards, a dotted rubber grip, and a pixel-art screen",
+        file: "assets/samples/palma P10.tequila",
+        banner: include_bytes!("../assets/start/palma-p10.png"),
     },
 ];
 
