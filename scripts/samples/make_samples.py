@@ -15,6 +15,7 @@ Cycles, the bottle - glass with a liquid inside - in Tequila's own renderer.
 """
 import json
 import os
+import re
 import shutil
 import sys
 import zipfile
@@ -313,6 +314,19 @@ def ship_textures(project, folder):
             archive.writestr(info, data)
 
 
+def forget_folders(project):
+    """An import notes the whole path of the file it came from. A shipped
+    sample says the file's name, not where it lay on the computer it was made
+    on."""
+    with zipfile.ZipFile(project) as archive:
+        entries = [(info, archive.read(info.filename)) for info in archive.infolist()]
+    with zipfile.ZipFile(project, 'w') as archive:
+        for info, data in entries:
+            if info.filename == 'scene.json':
+                data = re.sub(rb'("Source file": ")(?:[^"]*[\\/])?([^"\\/]+)"', rb'\1\2"', data)
+            archive.writestr(info, data)
+
+
 def main():
     models, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     samples = int(sys.argv[3]) if len(sys.argv) > 3 else 512
@@ -360,6 +374,7 @@ def main():
             archive.writestr('preview.png', preview.read_bytes())
         if look.get('textures'):
             ship_textures(project, look['textures'])
+        forget_folders(project)
         print(f'{name}: {project.stat().st_size / 1e6:.1f} MB', flush=True)
 
 
