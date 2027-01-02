@@ -376,6 +376,10 @@ pub fn map_resource_usage(ty: &wgt::BindingType) -> MTLResourceUsage {
     }
 }
 
+// TEQUILA PATCH: a buffer that is not given is left unset, where upstream
+// unwraps it. An application that asks for an acceleration structure's sizes
+// has none yet, and Metal reads none to give them; Vulkan's side takes it so
+// already. See vendor/wgpu-hal/TEQUILA-PATCH.md.
 pub fn map_acceleration_structure_descriptor<'a>(
     entries: &'a crate::AccelerationStructureEntries<'a, super::Buffer>,
     flags: crate::AccelerationStructureBuildFlags,
@@ -387,7 +391,7 @@ pub fn map_acceleration_structure_descriptor<'a>(
                 MTLAccelerationStructureInstanceDescriptorType::Indirect,
             );
             descriptor.setInstanceCount(instances.count as usize);
-            descriptor.setInstanceDescriptorBuffer(Some(&instances.buffer.unwrap().raw));
+            descriptor.setInstanceDescriptorBuffer(instances.buffer.map(|buffer| &*buffer.raw));
             unsafe {
                 descriptor.setInstanceDescriptorBufferOffset(instances.offset as usize);
             }
@@ -399,7 +403,7 @@ pub fn map_acceleration_structure_descriptor<'a>(
                 .map(|triangles| {
                     let descriptor = MTLAccelerationStructureTriangleGeometryDescriptor::new();
                     if let Some(indices) = triangles.indices.as_ref() {
-                        descriptor.setIndexBuffer(Some(&indices.buffer.unwrap().raw));
+                        descriptor.setIndexBuffer(indices.buffer.map(|buffer| &*buffer.raw));
                         unsafe {
                             descriptor.setIndexBufferOffset(indices.offset as usize);
                         }
@@ -408,7 +412,7 @@ pub fn map_acceleration_structure_descriptor<'a>(
                     } else {
                         descriptor.setTriangleCount(triangles.vertex_count as usize / 3);
                     }
-                    descriptor.setVertexBuffer(Some(&triangles.vertex_buffer.unwrap().raw));
+                    descriptor.setVertexBuffer(triangles.vertex_buffer.map(|buffer| &*buffer.raw));
                     unsafe {
                         descriptor.setVertexBufferOffset(
                             triangles.first_vertex as usize * triangles.vertex_stride as usize,
@@ -455,7 +459,7 @@ pub fn map_acceleration_structure_descriptor<'a>(
                 .iter()
                 .map(|aabbs| {
                     let descriptor = MTLAccelerationStructureBoundingBoxGeometryDescriptor::new();
-                    descriptor.setBoundingBoxBuffer(Some(&aabbs.buffer.unwrap().raw));
+                    descriptor.setBoundingBoxBuffer(aabbs.buffer.map(|buffer| &*buffer.raw));
                     descriptor.setBoundingBoxCount(aabbs.count as usize);
                     unsafe {
                         descriptor.setBoundingBoxStride(aabbs.stride as usize);
