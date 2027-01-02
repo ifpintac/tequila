@@ -27,7 +27,7 @@ pub struct Sample {
     banner: &'static [u8],
 }
 
-pub const SAMPLES: [Sample; 4] = [
+pub const SAMPLES: [Sample; 3] = [
     Sample {
         name: "Headphones",
         about: "Soft-touch shells, sewn leather and brushed steel, rim-lit in the dark",
@@ -35,14 +35,8 @@ pub const SAMPLES: [Sample; 4] = [
         banner: include_bytes!("../assets/start/headphones.png"),
     },
     Sample {
-        name: "Scent lantern",
-        about: "Cut crystal, amber oil and polished steel in low sun, light thrown on the floor",
-        file: "assets/samples/Scent lantern.tequila",
-        banner: include_bytes!("../assets/start/scent-lantern.png"),
-    },
-    Sample {
         name: "Perfume bottle",
-        about: "Flint glass round amber parfum and gold, backlit by a warm glow",
+        about: "Cut crystal and amber parfum, throwing a ring of light and rainbows on the table",
         file: "assets/samples/Perfume bottle.tequila",
         banner: include_bytes!("../assets/start/perfume-bottle.png"),
     },

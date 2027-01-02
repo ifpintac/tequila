@@ -3,6 +3,7 @@
 //! built rightly from one that was not, and what came of it is remembered.
 
 use tequila_render_core::aov::AovSet;
+use tequila_render_core::camera::Camera;
 use tequila_render_core::framebuffer::{AovBuffers, Framebuffer};
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::scheduler::ProgressiveSchedule;
@@ -99,9 +100,9 @@ fn a_wrong_kernel_is_found_and_remembered() {
     let _ = std::fs::remove_dir_all(&folder);
     let cache = |name: &str| KernelCache::for_card(folder.join(name), "a card");
     let drawn = std::sync::atomic::AtomicU32::new(0);
-    let draw = |framebuffer: &mut Framebuffer, samples: u32| {
+    let draw = |camera: &Camera, framebuffer: &mut Framebuffer, samples: u32| {
         drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        by_processor(&scene, &settings, framebuffer, samples);
+        by_processor(&scene, &FrameSettings { camera: *camera, ..settings.clone() }, framebuffer, samples);
     };
 
     // One whose rays go another way than they were sent.
@@ -116,8 +117,12 @@ fn a_wrong_kernel_is_found_and_remembered() {
     let said = check::agrees(&wrong, &cache("wrong"), &settings, &draw).expect_err("a wrong kernel is found out");
     assert!(said.contains("draws this scene wrongly"), "{said}");
     assert_eq!(cache("wrong").known(kernel), Known::Wrong);
+    // Five pictures where its light is near enough the processor's to ask
+    // what the scene does by itself, and one where it is not.
+    let looked = drawn.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(looked == 1 || looked == 5, "{looked}");
     assert_eq!(check::agrees(&wrong, &cache("wrong"), &settings, &draw), Err(said));
-    assert_eq!(drawn.load(std::sync::atomic::Ordering::Relaxed), 1, "looked at once");
+    assert_eq!(drawn.load(std::sync::atomic::Ordering::Relaxed), looked, "looked at once");
 
     // Two tries that never came back: not a third.
     let lost = cache("lost");
@@ -131,7 +136,7 @@ fn a_wrong_kernel_is_found_and_remembered() {
     assert_eq!(check::agrees(&right, &cache("right"), &settings, &draw), Ok(()));
     assert_eq!(cache("right").known(kernel), Known::Right);
     assert!(!check::wanted(&right, &cache("right"), &settings));
-    assert_eq!(drawn.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(drawn.load(std::sync::atomic::Ordering::Relaxed), looked + 1);
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -148,10 +153,12 @@ fn a_kernel_with_wrong_passes_is_found_out() {
     let _ = std::fs::remove_dir_all(&folder);
     let cache = |name: &str| KernelCache::for_card(folder.join(name), "a card");
     let empty = |width: usize, height: usize| AovBuffers::new(width, height, &set);
-    let draw = |framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| by_processor_with(&scene, &settings, framebuffer, Some((passes, &set)), samples);
+    let draw = |camera: &Camera, framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| {
+        by_processor_with(&scene, &FrameSettings { camera: *camera, ..settings.clone() }, framebuffer, Some((passes, &set)), samples)
+    };
     // The processor's passes for its own, of light half as bright.
-    let dim = |framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| {
-        draw(framebuffer, passes, samples);
+    let dim = |camera: &Camera, framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| {
+        draw(camera, framebuffer, passes, samples);
         for light in passes.direct_visible.iter_mut() {
             *light = *light * 0.5;
         }
@@ -186,11 +193,13 @@ fn a_render_kept_for_relighting_is_held_to_its_light_groups_alone() {
     let _ = std::fs::remove_dir_all(&folder);
     let cache = |name: &str| KernelCache::for_card(folder.join(name), "a card");
     let empty = |width: usize, height: usize| AovBuffers::new(width, height, &set);
-    let draw = |framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| by_processor_with(&scene, &settings, framebuffer, Some((passes, &set)), samples);
+    let draw = |camera: &Camera, framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| {
+        by_processor_with(&scene, &FrameSettings { camera: *camera, ..settings.clone() }, framebuffer, Some((passes, &set)), samples)
+    };
     let renderer = GpuRenderer::new(gpu, &scene);
     // A light group that is wrong is found out.
-    let twice = |framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| {
-        draw(framebuffer, passes, samples);
+    let twice = |camera: &Camera, framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples: u32| {
+        draw(camera, framebuffer, passes, samples);
         let once = passes.passes.clone();
         passes.passes.merge(&once);
     };

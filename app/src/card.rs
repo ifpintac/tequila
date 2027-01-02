@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use tequila_render_core::devices::{Choice, PROCESSOR};
 use tequila_render_core::aov::AovSet;
+use tequila_render_core::camera::Camera;
 use tequila_render_core::framebuffer::{AovBuffers, Framebuffer};
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::scheduler::Tile;
@@ -143,7 +144,9 @@ fn checked(renderer: &GpuRenderer, cache: &KernelCache, scene: &SceneSnapshot, c
         return Ok(());
     }
     let begun = Instant::now();
-    tequila_core::guard::catching(|| check::agrees(renderer, cache, &settings, &|framebuffer, samples| on_processor(scene, context, framebuffer, samples)))
+    tequila_core::guard::catching(|| check::agrees(renderer, cache, &settings, &|camera, framebuffer, samples| {
+        on_processor(scene, &RenderContext { camera: *camera, ..context.clone() }, framebuffer, samples)
+    }))
         .map_err(|why| failure("drawing its first small picture", why))??;
     eprintln!("Tequila: {} drew a small picture as the processor does, looked at in {:.2} s", renderer.gpu.info.name.trim(), begun.elapsed().as_secs_f64());
     Ok(())
@@ -158,7 +161,9 @@ fn checked_with_passes(renderer: &GpuRenderer, cache: &KernelCache, scene: &Scen
     }
     let begun = Instant::now();
     let empty = |width, height| AovBuffers::new(width, height, set);
-    let draw = |framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples| on_processor_with(scene, context, framebuffer, Some((passes, set)), samples);
+    let draw = |camera: &Camera, framebuffer: &mut Framebuffer, passes: &mut AovBuffers, samples| {
+        on_processor_with(scene, &RenderContext { camera: *camera, ..context.clone() }, framebuffer, Some((passes, set)), samples)
+    };
     tequila_core::guard::catching(|| check::agrees_with_passes(renderer, cache, &settings, asked, &empty, &draw)).map_err(|why| failure("drawing its first small passes", why))??;
     eprintln!("Tequila: {} drew a small picture's passes as the processor does, looked at in {:.2} s", renderer.gpu.info.name.trim(), begun.elapsed().as_secs_f64());
     Ok(())

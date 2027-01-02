@@ -9,7 +9,9 @@
 //! Once for each kernel, card and driver: what came of it is kept beside
 //! what the driver built ([`KernelCache`]).
 
+use tequila_core::math::{Mat4, Vec3};
 use tequila_core::spectrum::Spectrum;
+use tequila_render_core::camera::Camera;
 use tequila_render_core::framebuffer::{AovBuffers, Framebuffer};
 
 use crate::device::{GpuDevice, Rays};
@@ -33,6 +35,27 @@ pub const SAMPLES: u32 = 32;
 /// 6 and 2% apart. (`tests/check.rs`.)
 pub const MOST_APART: f64 = 0.005;
 pub const MOST_BRIGHTER: f64 = 0.005;
+
+/// Light that goes through cut glass or a bottle's facets comes out far
+/// aside for a start a hair aside: there rounding alone parts a right
+/// kernel's paths from the processor's, past [`MOST_APART`], and where the
+/// glass throws light patterns past [`MOST_BRIGHTER`] too. So where the two
+/// pictures are not one, the processor draws its own again from [`A_HAIR`]
+/// to each side, and the card's may be this many times as far from the
+/// processor's as the furthest of those is. Of a scene that stays as it is
+/// when the camera moves by so little, that is nothing, and nothing is let
+/// by.
+pub const MOST_OF_ITS_OWN: f64 = 2.0;
+
+/// How much brighter or darker the whole may be whatever the scene's own
+/// comes to: a kernel found right on one scene draws every other.
+pub const MOST_BRIGHTER_EVER: f64 = 0.05;
+
+/// How far the camera goes for it, of the way to what it is focused on:
+/// eight or so of the smallest steps a place in a scene can be told by,
+/// which is what rounding comes to over a path, and a ten-thousandth of a
+/// pixel of the small picture, which shows nowhere by itself.
+const A_HAIR: f32 = 1e-6;
 
 /// How many times a kernel may be tried that never came back, the card lost
 /// or the program gone with it: the second may have been closed by hand.
@@ -92,19 +115,33 @@ pub fn wanted_with_passes(renderer: &GpuRenderer, cache: &KernelCache, settings:
 
 /// Whether the kernel a frame of `settings` renders with draws the
 /// processor's picture, or why the processor is to draw instead. `draw`
-/// draws a frame of the same scene, camera, configuration and seed on the
-/// processor, so many samples a pixel: every pixel, settled or not
-/// (`adaptive_sampling_threshold` at nought), as the card does here.
+/// draws a frame of the same scene, configuration and seed on the processor,
+/// seen from the camera it is given, so many samples a pixel: every pixel,
+/// settled or not (`adaptive_sampling_threshold` at nought), as the card
+/// does here.
 ///
 /// The card may be lost on the way, which panics as any render's does; the
 /// next time knows it was tried.
-pub fn agrees(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings, draw: &dyn Fn(&mut Framebuffer, u32)) -> Result<(), String> {
+pub fn agrees(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings, draw: &dyn Fn(&Camera, &mut Framebuffer, u32)) -> Result<(), String> {
     settled(renderer, cache, settings, false, &|| {
         let mut by_card = Framebuffer::new(WIDTH, HEIGHT);
         renderer.render_pass(&mut by_card, settings, SAMPLES);
-        let mut by_processor = Framebuffer::new(WIDTH, HEIGHT);
-        draw(&mut by_processor, SAMPLES);
-        (apart(&by_card, &by_processor), brighter(&by_card, &by_processor))
+        let on_processor = move |camera: &Camera| {
+            let mut picture = Framebuffer::new(WIDTH, HEIGHT);
+            draw(camera, &mut picture, SAMPLES);
+            picture
+        };
+        let by_processor = on_processor(&settings.camera);
+        Found {
+            apart: apart(&by_card, &by_processor),
+            brighter: brighter(&by_card, &by_processor),
+            own: Box::new(move || {
+                furthest_of(asides(&settings.camera).map(|camera| {
+                    let picture = on_processor(&camera);
+                    (apart(&picture, &by_processor), brighter(&picture, &by_processor))
+                }))
+            }),
+        }
     })
 }
 
@@ -118,23 +155,42 @@ pub fn agrees_with_passes(
     settings: &FrameSettings,
     asked: &Asked,
     empty: &dyn Fn(usize, usize) -> AovBuffers,
-    draw: &dyn Fn(&mut Framebuffer, &mut AovBuffers, u32),
+    draw: &dyn Fn(&Camera, &mut Framebuffer, &mut AovBuffers, u32),
 ) -> Result<(), String> {
     settled(renderer, cache, settings, true, &|| {
         let (mut by_card, mut cards) = (Framebuffer::new(WIDTH, HEIGHT), empty(WIDTH, HEIGHT));
         let mut kept = KeptPixels::new().with_passes(asked.clone());
         renderer.render_pass_kept(&mut kept, &mut by_card, settings, SAMPLES, true, false);
         renderer.bring_passes(&kept, &mut by_card, &mut cards);
-        let (mut by_processor, mut processors) = (Framebuffer::new(WIDTH, HEIGHT), empty(WIDTH, HEIGHT));
-        draw(&mut by_processor, &mut processors, SAMPLES);
+        let on_processor = move |camera: &Camera| {
+            let (mut picture, mut passes) = (Framebuffer::new(WIDTH, HEIGHT), empty(WIDTH, HEIGHT));
+            draw(camera, &mut picture, &mut passes, SAMPLES);
+            let passes = passes_of(&passes, asked);
+            (picture, passes)
+        };
+        let furthest = |(one, ones): (&Framebuffer, &[Vec<Spectrum>]), (other, others): (&Framebuffer, &[Vec<Spectrum>])| {
+            ones.iter().zip(others).fold(apart(one, other), |far, (one, other)| far.max(pictures_apart(one, other)))
+        };
+        let cards = passes_of(&cards, asked);
+        let (by_processor, processors) = on_processor(&settings.camera);
         let whole = light(by_processor.pixels().iter().map(|p| p.mean()));
-        let (mut far, mut off) = (apart(&by_card, &by_processor), brighter(&by_card, &by_processor));
-        for (card, processor) in passes_of(&cards, asked).iter().zip(passes_of(&processors, asked)) {
-            far = far.max(pictures_apart(card, &processor));
-            // Of the whole picture's light: a pass may hold next to none.
-            off = off.max((light(card.iter().copied()) - light(processor.iter().copied())).abs() / whole.max(1e-9));
+        let off = move |(one, ones): (&Framebuffer, &[Vec<Spectrum>]), (other, others): (&Framebuffer, &[Vec<Spectrum>])| {
+            ones.iter().zip(others).fold(brighter(one, other), |off, (one, other)| {
+                // Of the whole picture's light: a pass may hold next to none.
+                off.max((light(one.iter().copied()) - light(other.iter().copied())).abs() / whole.max(1e-9))
+            })
+        };
+        Found {
+            apart: furthest((&by_card, &cards), (&by_processor, &processors)),
+            brighter: off((&by_card, &cards), (&by_processor, &processors)),
+            own: Box::new(move || {
+                furthest_of(asides(&settings.camera).map(|camera| {
+                    let (picture, passes) = on_processor(&camera);
+                    let (this, that) = ((&picture, &passes[..]), (&by_processor, &processors[..]));
+                    (furthest(this, that), off(this, that))
+                }))
+            }),
         }
-        (far, off)
     })
 }
 
@@ -156,9 +212,33 @@ fn passes_of(passes: &AovBuffers, asked: &Asked) -> Vec<Vec<Spectrum>> {
     out
 }
 
+/// `camera` a hair to its right, its left, up and down ([`A_HAIR`]), looking
+/// the same way.
+fn asides(camera: &Camera) -> [Camera; 4] {
+    let hair = A_HAIR * camera.focus_distance.max(camera.position().length());
+    [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y].map(|way| {
+        let step = camera.camera_to_world.transform_vector(way) * hair;
+        Camera { camera_to_world: Mat4::translation(step) * camera.camera_to_world, ..*camera }
+    })
+}
+
+/// The furthest apart and the furthest off of `found`.
+fn furthest_of(found: [(f64, f64); 4]) -> (f64, f64) {
+    found.into_iter().fold((0.0, 0.0), |far, one| (far.0.max(one.0), far.1.max(one.1)))
+}
+
+/// What the two small pictures came to.
+struct Found<'a> {
+    apart: f64,
+    brighter: f64,
+    /// As much of the processor's and its own, seen from a hair aside: drawn
+    /// only where it is asked for.
+    own: Box<dyn Fn() -> (f64, f64) + 'a>,
+}
+
 /// What came of the kernel a frame of `settings` renders with, as `look`
-/// finds it (how much is apart, how much brighter) where it is not known.
-fn settled(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings, passes: bool, look: &dyn Fn() -> (f64, f64)) -> Result<(), String> {
+/// finds it where it is not known.
+fn settled<'a>(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings, passes: bool, look: &dyn Fn() -> Found<'a>) -> Result<(), String> {
     let Some((kernel, stage)) = unchecked(renderer, cache, settings, passes) else { return Ok(()) };
     let card = renderer.gpu.info.name.trim();
     match cache.known_of(kernel, stage) {
@@ -167,22 +247,41 @@ fn settled(renderer: &GpuRenderer, cache: &KernelCache, settings: &FrameSettings
         Known::Untold(tries) if tries >= TRIES => return Err(format!("{card} failed on this scene before, and its driver is still the same")),
         Known::Untold(tries) => cache.keep_known_of(kernel, stage, Known::Untold(tries + 1)),
     }
-    let (apart, brighter) = look();
-    // No number is no answer either.
-    if !(apart <= MOST_APART && brighter <= MOST_BRIGHTER) {
+    let Found { apart, brighter, own } = look();
+    let mut of_its_own = None;
+    let right = right(apart, brighter, || *of_its_own.insert(own()));
+    if apart > MOST_APART || brighter > MOST_BRIGHTER || !right {
         eprintln!(
-            "Tequila: {card} drew {:.1}% of a small picture{} otherwise than the processor, its light {:.1}% apart, by the kernel {}",
+            "Tequila: {card} drew {:.1}% of a small picture{} otherwise than the processor, its light {:.1}% apart, by the kernel {}{}",
             100.0 * apart,
             if passes { " or its passes" } else { "" },
             100.0 * brighter,
-            kernel.names()
+            kernel.names(),
+            of_its_own.map_or(String::new(), |(far, off)| format!(": the processor's own are {:.1}% and {:.1}% apart from a hair aside", 100.0 * far, 100.0 * off))
         );
+    }
+    if !right {
         cache.keep_known_of(kernel, stage, Known::Wrong);
         return Err(wrong(card));
     }
     cache.keep_known_of(kernel, stage, Known::Right);
     renderer.gpu.kept.keep_right(kernel, stage);
     Ok(())
+}
+
+/// Whether a small picture so far from the processor's is a right kernel's,
+/// `own` telling how far the processor's own are from each other where that
+/// has to be known.
+fn right(apart: f64, brighter: f64, own: impl FnOnce() -> (f64, f64)) -> bool {
+    if apart <= MOST_APART && brighter <= MOST_BRIGHTER {
+        return true;
+    }
+    // Nothing of a scene's own explains so much; no number is no answer either.
+    if !(apart <= 1.0 && brighter <= MOST_BRIGHTER_EVER) {
+        return false;
+    }
+    let (far, off) = own();
+    apart <= MOST_APART.max(MOST_OF_ITS_OWN * far) && brighter <= MOST_BRIGHTER.max(MOST_OF_ITS_OWN * off)
 }
 
 fn wrong(card: &str) -> String {
@@ -223,4 +322,28 @@ pub fn apart(card: &Framebuffer, processor: &Framebuffer) -> f64 {
         })
         .count();
     far as f64 / processor.pixels().len().max(1) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cut glass lets a right kernel by, as far as the processor's own
+    /// pictures of it are from each other, and a calm scene lets nothing by.
+    #[test]
+    fn a_picture_is_held_to_what_the_scene_does_by_itself() {
+        let never = || -> (f64, f64) { panic!("the processor was asked for nothing") };
+        assert!(right(0.0004, 0.0002, never));
+        assert!(right(0.039, 0.018, || (0.05, 0.013)));
+        // As far on a scene that stays as it is: a wrong kernel's.
+        assert!(!right(0.039, 0.0, || (0.0004, 0.0001)));
+        assert!(!right(0.0, 0.018, || (0.0004, 0.0001)));
+        // One of the two is not enough.
+        assert!(!right(0.039, 0.018, || (0.05, 0.001)));
+        assert!(!right(0.15, 0.001, || (0.05, 0.013)));
+        // Three times too bright is wrong whatever the scene, and so is none.
+        assert!(!right(0.19, 2.0, never));
+        assert!(!right(0.0, f64::NAN, never));
+        assert!(!right(f64::NAN, 0.0, never));
+    }
 }
