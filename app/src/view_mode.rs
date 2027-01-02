@@ -54,7 +54,7 @@ impl ViewMode {
         match self {
             ViewMode::Wireframe => "Every edge of the model, the hidden ones faint · Z steps through the views",
             ViewMode::Solid => "Form and colour under a flat studio light, instantly · Z steps through the views",
-            ViewMode::MaterialPreview => "Materials lit by the scene's environment on the graphics card: reflections, gloss and glass, instantly - a close guess at the render",
+            ViewMode::MaterialPreview => "Materials lit by the scene's environment and lights on the graphics card: reflections, gloss and glass, instantly and without shadows - a close guess at the render",
             ViewMode::Rendered => "Path traced: the image the render will produce · D",
         }
     }

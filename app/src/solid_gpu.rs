@@ -475,9 +475,9 @@ pub enum GpuMode {
     /// Flat studio shading: form and colour, at once.
     #[default]
     Solid,
-    /// Materials as they are, lit by the scene's own environment: metals
-    /// reflect it, glass lets it through, roughness blurs it - fast, and a
-    /// close guess at the render.
+    /// Materials as they are, lit by the scene's own environment and its
+    /// lights: metals reflect them, glass lets the environment through,
+    /// roughness blurs it - fast, and a close guess at the render.
     MaterialPreview,
 }
 
@@ -515,6 +515,8 @@ struct Programs {
     backdrop: glow::Program,
     backdrop_vao: glow::VertexArray,
     lines: glow::Program,
+    /// The parts' depth alone, before Material Preview shades them.
+    depth: glow::Program,
     /// The ground shadow's three passes: the model from above, a blur, and
     /// the shadow laid on the ground.
     shadow_caster: glow::Program,
@@ -581,6 +583,160 @@ struct GpuEnvironment {
     source: u64,
 }
 
+/// The most lights Material Preview lights with: those that bring the most
+/// to the model, where a scene has more.
+const MAX_LIGHTS: usize = 16;
+/// What the shader reads of each ([`PreviewLights::of`]).
+const LIGHT_FLOATS: usize = 20;
+/// The most measured fittings that keep their own beam.
+const MAX_WEBS: usize = 4;
+/// The angles off a fitting's axis its beam is told at, closer together
+/// near the axis: the first at it, the last straight behind.
+const WEB_ANGLES: usize = 16;
+
+/// The scene's lights as Material Preview draws with them: the panels,
+/// bulbs, spots, suns and fittings the renderers sample
+/// (`tequila_render_core::light`), as numbers for the surface shader, which
+/// works each one's light out at once, without samples and without shadows.
+#[derive(Debug, Default, PartialEq)]
+struct PreviewLights {
+    /// [`LIGHT_FLOATS`] for each, as the shader's `u_light` says.
+    lights: Vec<f32>,
+    /// [`WEB_ANGLES`] for each fitting: how bright it is there, against its
+    /// intensity.
+    webs: Vec<f32>,
+    /// Which of them light each instance, a bit for each light.
+    masks: Vec<u32>,
+}
+
+impl PreviewLights {
+    fn of(scene: &SceneSnapshot) -> PreviewLights {
+        use tequila_render_core::light::LightKind;
+        let mut lit: Vec<&tequila_render_core::light::Light> = scene.lights.lights().iter().filter(|light| light.power() > 0.0).collect();
+        if lit.len() > MAX_LIGHTS {
+            let places = places_on_the_product(scene);
+            let brings = |light: &tequila_render_core::light::Light| places.iter().map(|&place| light_at(light, place)).fold(0.0f32, f32::max);
+            let mut order: Vec<(usize, f32)> = lit.iter().map(|light| brings(light)).enumerate().collect();
+            order.sort_by(|a, b| b.1.total_cmp(&a.1));
+            order.truncate(MAX_LIGHTS);
+            order.sort_by_key(|(index, _)| *index);
+            lit = order.iter().map(|(index, _)| lit[*index]).collect();
+        }
+
+        let mut out = PreviewLights::default();
+        let mut profiles: Vec<&Arc<tequila_render_core::ies::IesProfile>> = Vec::new();
+        for light in &lit {
+            let shows = light.visibility.diffuse as i32 as f32 + 2.0 * light.visibility.specular as i32 as f32;
+            let mut put = |place: Vec3, kind: f32, first: Vec3, w1: f32, second: Vec3, w2: f32, bright: Spectrum, shows: f32, shape: [f32; 4]| {
+                let bright = rgb(bright);
+                out.lights.extend_from_slice(&[place.x, place.y, place.z, kind, first.x, first.y, first.z, w1, second.x, second.y, second.z, w2, bright[0], bright[1], bright[2], shows]);
+                out.lights.extend_from_slice(&shape);
+            };
+            match &light.kind {
+                LightKind::Area(panel) => {
+                    // A grid's spread, as `AreaLight::spread_attenuation`
+                    // has it: straight out it lets its gain times this
+                    // tangent through, and nothing past the angle.
+                    let (half, plain) = (0.5 * panel.spread.max(1e-3), panel.spread >= std::f32::consts::PI - 1e-4);
+                    let (tangent, gain) = if plain { (0.0, 1.0) } else { (half.tan(), panel.spread_attenuation(1.0) / half.tan()) };
+                    let shows = shows + 4.0 * panel.two_sided as i32 as f32;
+                    put(panel.position, panel.disc as i32 as f32, panel.half_u, 0.0, panel.half_v, tangent, panel.radiance, shows, [panel.falloff.clamp(0.0, 1.0), panel.fade.clamp(-1.0, 1.0), gain, 0.0]);
+                }
+                LightKind::Point(bulb) => put(bulb.position, 2.0, Vec3::ZERO, bulb.radius, Vec3::ZERO, 0.0, bulb.intensity, shows, [0.0; 4]),
+                LightKind::Spot(spot) => put(
+                    spot.position,
+                    3.0,
+                    spot.direction,
+                    spot.outer_angle.cos(),
+                    Vec3::ZERO,
+                    spot.inner_angle.cos(),
+                    spot.intensity,
+                    shows,
+                    [spot.falloff.max(0.0), 0.0, 0.0, 0.0],
+                ),
+                LightKind::Distant(sun) => put(sun.direction, 4.0, Vec3::ZERO, sun.half_angle.sin(), Vec3::ZERO, 0.0, sun.irradiance, shows, [0.0; 4]),
+                LightKind::Ies(fitting) => {
+                    let table = profiles.iter().position(|profile| Arc::ptr_eq(profile, &fitting.profile)).or_else(|| {
+                        (profiles.len() < MAX_WEBS).then(|| {
+                            profiles.push(&fitting.profile);
+                            profiles.len() - 1
+                        })
+                    });
+                    match table {
+                        Some(table) => put(fitting.position, 5.0, fitting.direction, 0.0, Vec3::ZERO, table as f32, fitting.intensity, shows, [0.0; 4]),
+                        // One fitting too many shines every way alike.
+                        None => put(fitting.position, 2.0, Vec3::ZERO, 0.0, Vec3::ZERO, 0.0, fitting.intensity * fitting.profile.mean(), shows, [0.0; 4]),
+                    }
+                }
+            }
+        }
+        out.webs = profiles.iter().flat_map(|profile| web_of(profile)).collect();
+        out.masks = scene
+            .instances
+            .iter()
+            .enumerate()
+            .map(|(instance, part)| {
+                // A lamp's own stand-in only glows.
+                let lights = |light: &tequila_render_core::light::Light| !part.light_proxy && light.links.lights(instance as u32);
+                lit.iter().enumerate().fold(0, |mask, (bit, light)| mask | (lights(light) as u32) << bit)
+            })
+            .collect();
+        out
+    }
+
+    fn count(&self) -> usize {
+        self.lights.len() / LIGHT_FLOATS
+    }
+}
+
+/// What a measured fitting sends at each of [`WEB_ANGLES`] off its axis,
+/// all round it alike: the average about it, for one that is not.
+fn web_of(profile: &tequila_render_core::ies::IesProfile) -> [f32; WEB_ANGLES] {
+    const ROUND: usize = 24;
+    std::array::from_fn(|i| {
+        let along = i as f32 / (WEB_ANGLES - 1) as f32;
+        let angle = 180.0 * along * along;
+        (0..ROUND).map(|k| profile.candela_at(angle, 360.0 * k as f32 / ROUND as f32)).sum::<f32>() / ROUND as f32
+    })
+}
+
+/// How many parts' depth Material Preview draws before it shades any. Of a
+/// sneaker's 1,621 parts and a car's 921 the hundred largest hid as much as
+/// all of them, and the rest only took the processor's time.
+const DEPTH_FIRST: usize = 128;
+
+/// The parts that hide the most, by the boxes they fill: the largest first.
+fn largest_parts(scene: &SceneSnapshot) -> Vec<usize> {
+    let size = |part: &tequila_render_core::scene::Instance| {
+        let bounds = scene.mesh(part.mesh).bounds().transformed(&part.transform);
+        let sides = bounds.max - bounds.min;
+        sides.x * sides.y + sides.y * sides.z + sides.z * sides.x
+    };
+    let mut parts: Vec<(usize, f32)> = scene.instances.iter().map(size).enumerate().collect();
+    parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+    parts.truncate(DEPTH_FIRST);
+    parts.into_iter().map(|(part, _)| part).collect()
+}
+
+/// The middle and the corners of the box the product fills.
+fn places_on_the_product(scene: &SceneSnapshot) -> Vec<Vec3> {
+    let product = product_bounds(scene);
+    if product.is_empty() {
+        return vec![Vec3::ZERO];
+    }
+    let (low, high) = (product.min, product.max);
+    let corner = |i: usize| tequila_core::math::vec3(if i & 1 == 0 { low.x } else { high.x }, if i & 2 == 0 { low.y } else { high.y }, if i & 4 == 0 { low.z } else { high.z });
+    (0..8).map(corner).chain([(low + high) * 0.5]).collect()
+}
+
+/// How much light `light` brings onto a surface at `place` that faces it,
+/// by its middle.
+fn light_at(light: &tequila_render_core::light::Light, place: Vec3) -> f32 {
+    let Some(sample) = light.sample(place, tequila_core::math::Vec2 { x: 0.5, y: 0.5 }) else { return 0.0 };
+    let density = if sample.is_delta { 1.0 } else { sample.pdf };
+    if density > 0.0 { sample.radiance.luminance() / density } else { 0.0 }
+}
+
 #[derive(Default)]
 struct Gpu {
     programs: Option<Programs>,
@@ -593,6 +749,10 @@ struct Gpu {
     /// The scene the materials were analysed for, and the result.
     materials_for: Option<Arc<SceneSnapshot>>,
     materials: Vec<SolidMaterial>,
+    /// The same scene's lights, for Material Preview.
+    lights: PreviewLights,
+    /// And its largest parts, by their place among its instances.
+    largest: Vec<usize>,
     frame: Option<Frame>,
     environment: Option<GpuEnvironment>,
     shadow: Option<GpuShadow>,
@@ -632,6 +792,7 @@ struct Gpu {
 /// picture.
 #[derive(Clone)]
 struct Shown {
+    /// Its parts, materials, environment and lights.
     scene: Arc<SceneSnapshot>,
     camera: Camera,
     selected: Vec<u32>,
@@ -1149,6 +1310,7 @@ uniform int u_checker;
 uniform sampler2D t_checker;
 
 // Material Preview: the scene's environment, and the display's exposure.
+// Its lights are further down.
 uniform int u_mode;
 uniform sampler2D t_environment;
 uniform float u_environment_levels;
@@ -1249,6 +1411,281 @@ vec2 environment_brdf(float roughness, float n_dot_v) {
     vec4 r = roughness * c0 + c1;
     float a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
     return vec2(-1.04, 1.04) * a004 + r.zw;
+}
+
+// The scene's lights, as `PreviewLights` packs them: five to a light.
+//   0  where it is, or the way a sun's light travels; its kind: a panel,
+//      a round panel, a bulb, a spot, a sun, a measured fitting
+//   1  a panel's half width, or the way a spot or a fitting points; a
+//      bulb's radius, the sine a sun's disc spans, a spot's outer cosine
+//   2  a panel's half height; the tangent of half the angle its grid
+//      spreads light over, nought without one, or a spot's inner cosine,
+//      or which table is a fitting's
+//   3  how bright: radiance, intensity, or a sun's illuminance; 1 where it
+//      lights matte surfaces, 2 where gloss shows it, 4 where both of its
+//      sides shine
+//   4  a panel's falloff, its fade and its grid's gain, or how a spot's
+//      edge falls
+// Nothing is in their way: they cast no shadows here.
+const int MAX_LIGHTS = 16;
+uniform int u_light_count;
+// Which of them light this part, a bit each.
+uniform int u_light_mask;
+uniform vec4 u_light[5 * MAX_LIGHTS];
+// What measured fittings send at sixteen angles off their axis, four
+// tables of them.
+uniform vec4 u_light_web[16];
+
+// What one edge of a shape adds to the light it sends to the origin, its
+// ends given as directions (Heitz, Dupuy, Hill and Neubelt 2016, with
+// Hill's fit for the angle between them).
+vec3 edge_light(vec3 a, vec3 b) {
+    float x = dot(a, b);
+    float y = abs(x);
+    float v = (0.8543985 + (0.4965155 + 0.0145206 * y) * y) / (3.4175940 + (4.1616724 + y) * y);
+    return cross(a, b) * (x > 0.0 ? v : 0.5 * inversesqrt(max(1.0 - x * x, 1e-7)) - v);
+}
+
+// The light a panel, `c` away and `u` and `v` from its middle to its sides,
+// sends onto a surface at the origin that faces `up`, as a share of what a
+// whole sky as bright would: what is below the surface is cut off. A round
+// one is drawn with twelve sides and the same area.
+float panel_light(vec3 c, vec3 u, vec3 v, bool is_round, vec3 up) {
+    vec2 at = is_round ? vec2(1.0233, 0.0) : vec2(1.0);
+    vec2 turn = is_round ? vec2(0.8660254, 0.5) : vec2(0.0, 1.0);
+    vec3 last = normalize(c + u * at.x + v * at.y);
+    float last_high = dot(last, up);
+    vec3 goes_under = vec3(0.0);
+    vec3 comes_up = vec3(0.0);
+    float sum = 0.0;
+    for (int i = is_round ? 12 : 4; i > 0; i--) {
+        at = vec2(at.x * turn.x - at.y * turn.y, at.x * turn.y + at.y * turn.x);
+        vec3 next = normalize(c + u * at.x + v * at.y);
+        float high = dot(next, up);
+        if (last_high > 0.0 || high > 0.0) {
+            vec3 a = last;
+            vec3 b = next;
+            if (last_high <= 0.0) {
+                a = normalize(mix(last, next, last_high / (last_high - high)));
+                comes_up = a;
+            }
+            if (high <= 0.0) {
+                b = normalize(mix(last, next, last_high / (last_high - high)));
+                goes_under = b;
+            }
+            sum += dot(edge_light(a, b), up);
+        }
+        last = next;
+        last_high = high;
+    }
+    // Along the surface, from where it goes under to where it comes up.
+    sum += dot(edge_light(goes_under, comes_up), up);
+    return abs(sum);
+}
+
+// The gloss lobe: GGX about the reflected view, as a cosine lobe pressed
+// narrow, `wide` across in and out of the plane the view and the normal
+// lie in. `frame` has the two ways across and the reflected view.
+vec3 in_lobe(vec3 d, mat3 frame, vec2 wide) {
+    vec3 q = d * frame;
+    return vec3(q.xy / wide, q.z);
+}
+
+float lobe_at(vec3 d, mat3 frame, vec2 wide) {
+    vec3 q = in_lobe(d, frame, wide);
+    float l = dot(q, q);
+    return max(q.z, 0.0) / (PI * wide.x * wide.y * l * l);
+}
+
+// The share of it that a panel fills.
+float lobe_over(vec3 c, vec3 u, vec3 v, bool is_round, mat3 frame, vec2 wide) {
+    return panel_light(in_lobe(c, frame, wide), in_lobe(u, frame, wide), in_lobe(v, frame, wide), is_round, vec3(0.0, 0.0, 1.0));
+}
+
+// GGX itself, which the renderers' gloss is: what a light along `way` shows
+// for each unit of it that falls on the surface, as a share of `all` that
+// the lobe sends back.
+float ggx(vec3 way, vec3 normal, vec3 view, float alpha, float all_) {
+    float n_dot_l = clamp(dot(normal, way), 1e-3, 1.0);
+    float n_dot_v = clamp(dot(normal, view), 1e-3, 1.0);
+    float n_dot_h = clamp(dot(normal, normalize(way + view)), 0.0, 1.0);
+    float square = alpha * alpha;
+    float d = 1.0 - n_dot_h * n_dot_h * (1.0 - square);
+    float masked = 0.5 / (n_dot_l * mix(n_dot_v, 1.0, alpha) + n_dot_v * mix(n_dot_l, 1.0, alpha));
+    return square * masked / (PI * d * d * all_);
+}
+
+// What the pressed lobe is short of GGX far from the highlight, where GGX
+// goes on faintly to the surface's edge: seen where a light is strong.
+float ggx_past(vec3 way, vec3 normal, vec3 view, float alpha, float all_, mat3 frame, vec2 wide) {
+    return max(ggx(way, normal, view, alpha, all_) - lobe_at(way, frame, wide) / max(dot(normal, way), 0.05), 0.0);
+}
+
+// How bright a panel's face is at `at`, -1 to 1 across it each way, against
+// its average (`AreaLight::face`).
+float panel_face(vec2 at, vec4 shape, bool is_round) {
+    vec2 square = at * at;
+    float mean = 1.0 - shape.x / 3.0;
+    float edge = is_round
+        ? (1.0 - shape.x * min(square.x + square.y, 1.0)) / (1.0 - 0.5 * shape.x)
+        : (1.0 - shape.x * square.x) * (1.0 - shape.x * square.y) / (mean * mean);
+    float along = 0.5 * (1.0 - at.y * sign(shape.y));
+    return edge * (1.0 - abs(shape.y) * along) / (1.0 - 0.5 * abs(shape.y));
+}
+
+// What the lights bring to the surface here. `matte` is the light falling
+// on it, as `irradiance` gives the environment's, and `gloss` and `coat`
+// what shows in its gloss and its coat's, as `environment` does.
+void lights_here(vec3 normal, vec3 view, float rough, float coat_rough, bool coated, out vec3 matte, out vec3 gloss, out vec3 coat) {
+    matte = vec3(0.0);
+    gloss = vec3(0.0);
+    coat = vec3(0.0);
+    vec3 reflected = reflect(-view, normal);
+    vec3 sideways = cross(reflected, normal);
+    if (dot(sideways, sideways) < 1e-8) sideways = cross(reflected, abs(reflected.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0));
+    sideways = normalize(sideways);
+    mat3 frame = mat3(cross(sideways, reflected), sideways, reflected);
+    // Near the mirror direction GGX of this alpha is the pressed lobe twice
+    // as wide, and with an alpha of one about the cosine lobe itself; seen
+    // at a slant it narrows across, which draws highlights out.
+    float alpha = rough * rough;
+    float coat_alpha = coat_rough * coat_rough;
+    vec2 slant = vec2(1.0, clamp(dot(normal, view), 0.05, 1.0));
+    vec2 wide = max(2.0 * alpha / (1.0 + alpha * alpha), 2e-3) * slant;
+    vec2 coat_wide = max(2.0 * coat_alpha / (1.0 + coat_alpha * coat_alpha), 2e-3) * slant;
+    float n_dot_v = clamp(dot(normal, view), 1e-4, 1.0);
+    vec2 back = environment_brdf(rough, n_dot_v);
+    float all_ = max(back.x + back.y, 0.05);
+    back = environment_brdf(coat_rough, n_dot_v);
+    float coat_all = max(back.x + back.y, 0.05);
+
+    for (int i = 0; i < u_light_count; i++) {
+        if ((u_light_mask & (1 << i)) == 0) continue;
+        vec4 place = u_light[5 * i];
+        vec4 first = u_light[5 * i + 1];
+        vec4 second = u_light[5 * i + 2];
+        vec4 bright = u_light[5 * i + 3];
+        vec4 shape = u_light[5 * i + 4];
+        int kind = int(place.w + 0.5);
+        int shows = int(bright.w + 0.5);
+        if (kind <= 1) {
+            bool is_round = kind == 1;
+            vec3 c = place.xyz - v_world;
+            vec2 half_ = vec2(length(first.xyz), length(second.xyz));
+            vec3 u = first.xyz / half_.x;
+            vec3 v = second.xyz / half_.y;
+            vec3 face = cross(u, v);
+            // How far in front of it the surface is.
+            float off = -dot(c, face);
+            if (off <= 0.0 && (shows & 4) == 0) continue;
+            float side = off > 0.0 ? -1.0 : 1.0;
+            off = max(abs(off), 1e-4 * (half_.x + half_.y));
+            float high = dot(normal, c);
+            float reach = abs(dot(normal, first.xyz)) + abs(dot(normal, second.xyz));
+            if (high + reach <= 0.0) continue;
+            // Of a panel behind a grid, only the part across from here sends
+            // light this way, and the further aside the less of it.
+            vec2 size = half_;
+            vec2 middle = vec2(0.0);
+            float through = 1.0;
+            if (second.w > 0.0) {
+                vec2 facing = -vec2(dot(c, u), dot(c, v));
+                vec2 low = max(-half_, facing - second.w * off);
+                vec2 top = min(half_, facing + second.w * off);
+                size = 0.5 * (top - low);
+                if (size.x <= 0.0 || size.y <= 0.0) continue;
+                middle = 0.5 * (top + low);
+                vec2 aside = (middle - facing) / off;
+                float spread = 0.2725 * dot(size, size) / (off * off);
+                through = max(second.w - sqrt(dot(aside, aside) + spread / (1.0 + 0.734 * spread)), 0.0) * shape.z;
+            }
+            bool whole = is_round && size == half_;
+            vec3 to = c + u * middle.x + v * middle.y;
+            // A disc as the square as large.
+            float square = whole ? 0.8862269 : 1.0;
+            vec3 falls = bright.rgb * (PI * through * panel_light(to, u * (size.x * square), v * (size.y * square), false, normal));
+            if ((shows & 1) != 0) matte += falls;
+            if ((shows & 2) != 0) {
+                // Where on it the reflected view lands, or the nearest edge.
+                float towards = dot(reflected, face) * side;
+                vec2 met = middle / half_;
+                if (towards > 1e-4) {
+                    vec3 landed = reflected * (off / towards) - to;
+                    met = (middle + clamp(vec2(dot(landed, u), dot(landed, v)), -size, size)) / half_;
+                    if (is_round) met /= max(length(met), 1.0);
+                }
+                // Gloss shows how bright the panel is there; the wider its
+                // lobe, the more it is the panel's average.
+                float there = panel_face(met, shape, is_round);
+                float ahead = 1.0;
+                if (second.w > 0.0) {
+                    vec3 way = normalize(c + first.xyz * met.x + second.xyz * met.y);
+                    float cosine = max(abs(dot(way, face)), 1e-4);
+                    ahead = max(second.w - sqrt(max(1.0 - cosine * cosine, 0.0)) / cosine, 0.0) * shape.z;
+                }
+                float over = length(to) / min(size.x, size.y);
+                float above = clamp((high + reach) / max(2.0 * reach, 1e-6), 0.0, 1.0);
+                float blur = min(wide.x * over, 1.0);
+                gloss += bright.rgb * (mix(there, 1.0, blur) * mix(ahead, through, blur) * mix(1.0, above, wide.x) * lobe_over(to, u * size.x, v * size.y, whole, frame, wide));
+                gloss += falls * ggx_past(normalize(to), normal, view, alpha, all_, frame, wide);
+                if (coated) {
+                    blur = min(coat_wide.x * over, 1.0);
+                    coat += bright.rgb * (mix(there, 1.0, blur) * mix(ahead, through, blur) * mix(1.0, above, coat_wide.x) * lobe_over(to, u * size.x, v * size.y, whole, frame, coat_wide));
+                    coat += falls * ggx_past(normalize(to), normal, view, coat_alpha, coat_all, frame, coat_wide);
+                }
+            }
+        } else {
+            vec3 way = -place.xyz;
+            vec3 light = bright.rgb;
+            // The square of the sine of half the angle it spans.
+            float span = first.w * first.w;
+            if (kind != 4) {
+                vec3 c = place.xyz - v_world;
+                float square = max(dot(c, c), 1e-12);
+                way = c * inversesqrt(square);
+                light /= square;
+                span = kind == 2 ? min(span / square, 0.96) : 0.0;
+                float cosine = -dot(way, first.xyz);
+                if (kind == 3) {
+                    float t = clamp((cosine - first.w) / max(second.w - first.w, 1e-6), 0.0, 1.0);
+                    light *= t > 0.0 ? pow(t * t * (3.0 - 2.0 * t), shape.x) : 0.0;
+                } else if (kind == 5) {
+                    float step_ = sqrt(acos(clamp(cosine, -1.0, 1.0)) / PI) * 15.0;
+                    int below = min(int(step_), 14);
+                    int table = 16 * int(second.w + 0.5) + below;
+                    light *= mix(u_light_web[table >> 2][table & 3], u_light_web[(table + 1) >> 2][(table + 1) & 3], step_ - float(below));
+                }
+            }
+            float high = dot(normal, way);
+            float sine = sqrt(span);
+            if (high + sine <= 0.0) continue;
+            vec3 falls = light * max(high, 0.0);
+            if ((shows & 1) != 0) matte += falls;
+            if ((shows & 2) == 0) continue;
+            if (sine > 0.04) {
+                // Large enough to see the shape of: a round panel, its face
+                // this way, as bright as its disc.
+                float above = clamp((high + sine) / max(2.0 * sine, 0.1), 0.0, 1.0);
+                vec3 u = normalize(cross(way, abs(way.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+                vec3 v = cross(u, way);
+                float size = sqrt(span / (1.0 - span));
+                vec3 radiance = light * (above / (PI * span));
+                gloss += radiance * lobe_over(way, u * size, v * size, true, frame, wide);
+                gloss += falls * ggx_past(way, normal, view, alpha, all_, frame, wide);
+                if (coated) {
+                    coat += radiance * lobe_over(way, u * size, v * size, true, frame, coat_wide);
+                    coat += falls * ggx_past(way, normal, view, coat_alpha, coat_all, frame, coat_wide);
+                }
+            } else {
+                // A point, its highlight no finer than the picture can show.
+                // A mirror shows none of one without a size, as in the
+                // render.
+                float least = 0.25 * max(span, 1e-4);
+                if (span > 0.0 || alpha >= 1e-3) gloss += falls * ggx(way, normal, view, sqrt(alpha * alpha + least), all_);
+                if (coated && (span > 0.0 || coat_alpha >= 1e-3)) coat += falls * ggx(way, normal, view, sqrt(coat_alpha * coat_alpha + least), coat_all);
+            }
+        }
+    }
 }
 
 // Khronos PBR Neutral on linear sRGB: Camera's too, a new project's, for
@@ -1518,7 +1955,8 @@ void main() {
     vec3 base = base_colour * clamp(u_base_weight, 0.0, 1.0);
 
     if (u_mode == 2) {
-        // Material Preview: the environment's light by the split sum.
+        // Material Preview: the environment's light by the split sum, and
+        // the lights' as more of the same.
         float metal = clamp(metalness, 0.0, 1.0);
         float rough = clamp(roughness_in, 0.02, 1.0);
         float n_dot_v = clamp(dot(normal, view), 1e-4, 1.0);
@@ -1526,33 +1964,56 @@ void main() {
         float f0_dielectric = pow((u_ior - 1.0) / (u_ior + 1.0), 2.0) * clamp(u_specular_weight, 0.0, 1.0);
         vec3 f0 = mix(vec3(f0_dielectric), base, metal);
         vec2 ab = environment_brdf(rough, n_dot_v);
-        vec3 specular = environment(reflected, rough) * (f0 * ab.x + ab.y * (metal > 0.5 ? 1.0 : clamp(u_specular_weight, 0.0, 1.0)));
+        float coat = clamp(u_coat_weight, 0.0, 1.0);
+        float coat_rough = clamp(u_coat_roughness, 0.02, 1.0);
+        vec3 light = irradiance(normal);
+        vec3 shine = environment(reflected, rough);
+        vec3 coat_shine = vec3(0.0);
+        if (coat > 0.0) coat_shine = environment(reflected, coat_rough);
+        vec3 matte = vec3(0.0), gloss = vec3(0.0), coat_gloss = vec3(0.0);
+        if (u_light_count > 0) {
+            lights_here(normal, view, rough, coat_rough, coat > 0.0, matte, gloss, coat_gloss);
+            light += matte;
+            shine += gloss;
+            coat_shine += coat_gloss;
+        }
+        vec3 mirror = f0 * ab.x + ab.y * (metal > 0.5 ? 1.0 : clamp(u_specular_weight, 0.0, 1.0));
+        vec3 specular = shine * mirror;
         vec3 kept = 1.0 - (f0 * ab.x + ab.y);
-        vec3 diffuse = base * (1.0 - metal) * irradiance(normal) / PI * kept;
+        vec3 diffuse = base * (1.0 - metal) * light / PI * kept;
         vec3 colour = diffuse + specular;
         float transmission = clamp(transmission_in, 0.0, 1.0) * (1.0 - metal);
         if (transmission > 0.0 && u_see_through == 1) {
             // Drawn over what is behind it: the parts inside a clear housing
             // and the backdrop past it come through, tinted, by the blend.
-            colour = mix(colour, u_cloud * irradiance(normal) / PI * kept + specular, transmission);
+            colour = mix(colour, u_cloud * light / PI * kept + specular, transmission);
             out_through = vec4(pow(max(u_transmission_colour * kept, vec3(0.0)), vec3(1.0 / 2.2)) * transmission, 1.0);
         } else if (transmission > 0.0) {
             // Through the part: the environment along the refracted view,
             // once, tinted - not a path through glass, but what it shows.
             vec3 through = refract(-view, normal, 1.0 / max(u_ior, 1.0001));
             if (dot(through, through) < 1e-6) through = reflected;
-            vec3 behind = environment(through, rough) * u_transmission_colour + u_cloud * irradiance(normal) / PI;
+            vec3 behind = environment(through, rough) * u_transmission_colour + u_cloud * light / PI;
             colour = mix(colour, behind * kept + specular, transmission);
         }
-        float coat = clamp(u_coat_weight, 0.0, 1.0);
+        float coated = 0.0;
         if (coat > 0.0) {
-            float coat_rough = clamp(u_coat_roughness, 0.02, 1.0);
             vec2 cab = environment_brdf(coat_rough, n_dot_v);
-            float coat_f = 0.04 * cab.x + cab.y;
-            colour = colour * (1.0 - coat * coat_f) + environment(reflected, coat_rough) * (coat * coat_f);
+            coated = coat * (0.04 * cab.x + cab.y);
+            colour = colour * (1.0 - coated) + coat_shine * coated;
         }
         colour += emission;
         out_colour = vec4(display(colour), 1.0);
+        if (transmission > 0.0 && u_see_through == 1 && u_light_count > 0) {
+            // A softbox in both faces of a pane, over what is behind it: the
+            // blend adds colours already made for the screen, and would be
+            // white long before their light is. What the lights bring here
+            // takes its share of what comes through, which is close to
+            // adding the light itself.
+            vec3 lamps = mix(base * (1.0 - metal), u_cloud, transmission) * matte / PI * kept + gloss * mirror;
+            lamps = lamps * (1.0 - coated) + coat_gloss * coated;
+            out_through.rgb *= 1.0 - clamp(out_colour.rgb - display(max(colour - lamps, vec3(0.0))), 0.0, 1.0);
+        }
         return;
     }
 
@@ -1654,6 +2115,27 @@ void main() {
     }
     vec3 colour = mix(u_backdrop_top, u_backdrop_bottom, clamp(v_film_y, 0.0, 1.0));
     out_colour = vec4(encode_srgb(u_ap1_to_srgb * colour), 1.0);
+}
+"#;
+
+/// The parts into the depth buffer, before they are shaded.
+const DEPTH_VERTEX: &str = r#"
+layout(location = 0) in vec3 a_position;
+uniform mat4 u_model;
+uniform mat4 u_view_projection;
+void main() {
+    vec4 clip = u_view_projection * (u_model * vec4(a_position, 1.0));
+    // Pushed a hair away from the eye, so that what is in front still wins
+    // the depth test when it is drawn for the eye.
+    clip.z += 2e-5 * clip.w;
+    gl_Position = clip;
+}
+"#;
+
+const DEPTH_FRAGMENT: &str = r#"
+out vec4 out_colour;
+void main() {
+    out_colour = vec4(0.0);
 }
 "#;
 
@@ -2001,10 +2483,11 @@ impl Gpu {
             let backdrop = compile(gl, BACKDROP_VERTEX, BACKDROP_FRAGMENT)?;
             let backdrop_vao = gl.create_vertex_array()?;
             let lines = compile(gl, LINES_VERTEX, LINES_FRAGMENT)?;
+            let depth = compile(gl, DEPTH_VERTEX, DEPTH_FRAGMENT)?;
             let shadow_caster = compile(gl, SHADOW_CASTER_VERTEX, SHADOW_CASTER_FRAGMENT)?;
             let shadow_blur = compile(gl, SHADOW_BLUR_VERTEX, SHADOW_BLUR_FRAGMENT)?;
             let shadow_ground = compile(gl, SHADOW_GROUND_VERTEX, SHADOW_GROUND_FRAGMENT)?;
-            self.programs = Some(Programs { surface, backdrop, backdrop_vao, lines, shadow_caster, shadow_blur, shadow_ground });
+            self.programs = Some(Programs { surface, backdrop, backdrop_vao, lines, depth, shadow_caster, shadow_blur, shadow_ground });
         }
         let viewport = info.viewport_in_pixels();
         let (width, height) = (viewport.width_px.max(1), viewport.height_px.max(1));
@@ -2193,6 +2676,13 @@ impl Gpu {
                 gl.active_texture(glow::TEXTURE5);
                 gl.bind_texture(glow::TEXTURE_2D, Some(environment.texture));
                 gl.active_texture(glow::TEXTURE0);
+                gl.uniform_1_i32(location("u_light_count").as_ref(), self.lights.count() as i32);
+                if self.lights.count() > 0 {
+                    gl.uniform_4_f32_slice(location("u_light").as_ref(), &self.lights.lights);
+                }
+                if !self.lights.webs.is_empty() {
+                    gl.uniform_4_f32_slice(location("u_light_web").as_ref(), &self.lights.webs);
+                }
             }
             self.set_cutters(gl, program, &scene);
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_outline_pass").as_ref(), 0);
@@ -2292,6 +2782,16 @@ impl Gpu {
         }
         gl.uniform_1_i32(location("u_outline_pass").as_ref(), 0);
         gl.uniform_1_f32(location("u_outline").as_ref(), 0.0);
+        // Light passes through it: drawn last, over what is behind it.
+        let see_through = |instance: &tequila_render_core::scene::Instance| {
+            !checked.contains(&instance.id.0) && self.materials.get(instance.material.index()).is_some_and(|m| m.transmission > 0.01 && m.metalness < 0.5)
+        };
+        if frame.mode == GpuMode::MaterialPreview && scene.cutters().is_empty() {
+            // (What a cutter opens shows what is behind it.)
+            let largest = self.largest.iter().map(|&part| &scene.instances[part]);
+            self.draw_depth(gl, programs.depth, &view_projection, &scene, largest.filter(drawable).filter(|i| !see_through(i)));
+            gl.use_program(Some(program));
+        }
         let mut current = program;
         let mut configured = vec![program];
         // The programs macOS would draw on the processor (`leave_out`),
@@ -2302,12 +2802,21 @@ impl Gpu {
         // come together, and sending it again for each was a fifth of what
         // issuing the 1,621 parts of a shoe cost, for 22 changes of it.
         let mut sent: Option<(glow::Program, usize)> = None;
+        // And which lights light the part, which is the same for most.
+        let lit_by = std::cell::Cell::new(None);
+        let light_part = |program: glow::Program, instance: &tequila_render_core::scene::Instance| {
+            if frame.mode != GpuMode::MaterialPreview || self.lights.count() == 0 {
+                return;
+            }
+            let mask = self.lights.masks.get(instance.id.index()).copied().unwrap_or(0);
+            if lit_by.get() != Some((program, mask)) {
+                gl.uniform_1_i32(self.uniform(gl, program, "u_light_mask").as_ref(), mask as i32);
+                lit_by.set(Some((program, mask)));
+            }
+        };
         // Parts light passes through are drawn after everything else, over
         // what is behind them: a clear housing showed only the environment
         // where the parts inside it are. A checked part is not see-through.
-        let see_through = |instance: &tequila_render_core::scene::Instance| {
-            !checked.contains(&instance.id.0) && self.materials.get(instance.material.index()).is_some_and(|m| m.transmission > 0.01 && m.metalness < 0.5)
-        };
         let mut through: Vec<(f32, &tequila_render_core::scene::Instance)> = Vec::new();
         for instance in scene.instances.iter().filter(drawable) {
             if see_through(instance) {
@@ -2329,6 +2838,7 @@ impl Gpu {
                 self.set_material(gl, current, index, frame.mode);
                 sent = Some((current, index));
             }
+            light_part(current, instance);
             self.set_volume(gl, current, instance, &scene);
             if current != program {
                 self.set_object(gl, current, instance, &scene);
@@ -2368,6 +2878,7 @@ impl Gpu {
                 }
                 gl.uniform_1_i32(gl.get_uniform_location(current, "u_see_through").as_ref(), 1);
                 self.set_material(gl, current, index, frame.mode);
+                light_part(current, instance);
                 self.set_volume(gl, current, instance, &scene);
                 if current != program {
                     self.set_object(gl, current, instance, &scene);
@@ -2588,6 +3099,36 @@ impl Gpu {
             self.checker_mesh = Some((key, gpu));
         }
         Ok(())
+    }
+
+    /// `parts` into the depth buffer alone, before any is shaded: a pixel is
+    /// then not shaded for what they hide, whatever the order the parts come
+    /// in. With the lights to work out, a model of many parts took twice as
+    /// long without.
+    unsafe fn draw_depth<'a>(
+        &self,
+        gl: &glow::Context,
+        program: glow::Program,
+        view_projection: &Mat4,
+        scene: &SceneSnapshot,
+        parts: impl Iterator<Item = &'a tequila_render_core::scene::Instance>,
+    ) {
+        gl.use_program(Some(program));
+        gl.uniform_matrix_4_f32_slice(self.uniform(gl, program, "u_view_projection").as_ref(), false, &column_major(view_projection));
+        gl.color_mask(false, false, false, false);
+        let model = self.uniform(gl, program, "u_model");
+        for part in parts {
+            let Some(mesh) = self.meshes.get(&(Arc::as_ptr(&scene.meshes[part.mesh.index()]) as usize)) else { continue };
+            gl.uniform_matrix_4_f32_slice(model.as_ref(), false, &column_major(&part.transform.matrix));
+            gl.bind_vertex_array(Some(mesh.vao));
+            if mesh.indexed {
+                gl.draw_elements(glow::TRIANGLES, mesh.count, glow::UNSIGNED_INT, 0);
+            } else {
+                gl.draw_arrays(glow::TRIANGLES, 0, mesh.count);
+            }
+        }
+        gl.bind_vertex_array(None);
+        gl.color_mask(true, true, true, true);
     }
 
     unsafe fn draw_mesh(&self, gl: &glow::Context, program: glow::Program, instance: &tequila_render_core::scene::Instance, gpu: &GpuMesh) {
@@ -2947,6 +3488,8 @@ impl Gpu {
         }
 
         self.materials = (0..scene.materials.len()).map(|i| SolidMaterial::of(scene, i)).collect();
+        self.lights = PreviewLights::of(scene);
+        self.largest = largest_parts(scene);
         self.material_programs = None;
         let mut live_textures = std::collections::HashSet::new();
         for material in &self.materials {
@@ -3335,16 +3878,22 @@ fn casts_ground_shadow(instance: &tequila_render_core::scene::Instance) -> bool 
     instance.visible_to_camera && instance.casts_shadows && instance.shadow_catcher.is_none_or(|c| c.part) && !instance.light_proxy
 }
 
+/// The box that holds the parts [`casts_ground_shadow`] takes for the model.
+fn product_bounds(scene: &SceneSnapshot) -> tequila_core::math::Aabb {
+    let mut model = tequila_core::math::Aabb::EMPTY;
+    for instance in scene.instances.iter().filter(|i| casts_ground_shadow(i)) {
+        model.extend(&scene.mesh(instance.mesh).bounds().transformed(&instance.transform));
+    }
+    model
+}
+
 /// Where the ground shadow lies for `scene`: under the parts that cast one,
 /// on the floor the render catches shadows on. None without a floor, with a
 /// floor that catches none, or with nothing near enough to it to darken it.
 fn shadow_footprint(scene: &SceneSnapshot) -> Option<ShadowFootprint> {
     let floor = scene.instances.iter().find(|i| i.shadow_catcher.is_some_and(|c| c.shadows && !c.part))?;
     let plane = scene.mesh(floor.mesh).bounds().transformed(&floor.transform).max.y;
-    let mut model = tequila_core::math::Aabb::EMPTY;
-    for instance in scene.instances.iter().filter(|i| casts_ground_shadow(i)) {
-        model.extend(&scene.mesh(instance.mesh).bounds().transformed(&instance.transform));
-    }
+    let model = product_bounds(scene);
     if model.is_empty() {
         return None;
     }
@@ -3778,6 +4327,83 @@ mod tests {
         )
     }
 
+    /// One part with `lights` on it.
+    fn lit_by(lights: Vec<tequila_render_core::light::Light>) -> SceneSnapshot {
+        standing(Vec3::ONE, 0.0, 0.0).with_lights(Arc::new(tequila_render_core::light::LightSet::new(lights)))
+    }
+
+    fn bulb(at: Vec3, intensity: f32) -> tequila_render_core::light::Light {
+        use tequila_render_core::light::{Light, LightKind, PointLight};
+        Light::new(LightKind::Point(PointLight { position: at, intensity: Spectrum::splat(intensity), radius: 0.0 }))
+    }
+
+    /// Material Preview has the lights that light something, and each part
+    /// those that light it: none turned off or at zero, none kept from the
+    /// part, and none for a lamp's stand-in, which only glows.
+    #[test]
+    fn the_material_preview_has_the_lights_that_are_on() {
+        use tequila_render_core::light::{Light, LightLinks, Visibility};
+        let at = tequila_core::math::vec3(0.0, 3.0, 2.0);
+        let on = bulb(at, 10.0);
+        let matte_only = on.clone().with_visibility(Visibility { specular: false, ..Visibility::default() });
+        let mut scene = lit_by(vec![
+            Light { enabled: false, ..on.clone() },
+            on.clone(),
+            bulb(at, 0.0),
+            on.clone().with_visibility(Visibility { diffuse: false, specular: false, ..Visibility::default() }),
+            Light { links: LightLinks::AllBut(Arc::new([1])), ..matte_only },
+        ]);
+        let lights = PreviewLights::of(&scene);
+        assert_eq!(lights.count(), 2);
+        assert_eq!(lights.masks, [0b11, 0b01], "the floor is kept from the second");
+        // What each shows in: matte and gloss, then matte alone.
+        assert_eq!((lights.lights[15], lights.lights[LIGHT_FLOATS + 15]), (3.0, 1.0));
+        assert_eq!(lights.lights[..3], [at.x, at.y, at.z]);
+
+        scene.instances[0].light_proxy = true;
+        assert_eq!(PreviewLights::of(&scene).masks, [0, 0b01]);
+        assert_eq!(PreviewLights::of(&standing(Vec3::ONE, 0.0, 0.0)).count(), 0);
+    }
+
+    /// With more lights than the shader has room for, those that bring the
+    /// product the most light stay, in the scene's own order.
+    #[test]
+    fn the_material_preview_keeps_the_lights_that_matter_most() {
+        let far = tequila_core::math::vec3(0.0, 60.0, 0.0);
+        let near = tequila_core::math::vec3(0.0, 2.0, 1.0);
+        let mut lights = vec![bulb(far, 20.0); 2 * MAX_LIGHTS];
+        for (i, light) in lights.iter_mut().enumerate().skip(MAX_LIGHTS + 4) {
+            *light = bulb(near, 1.0 + i as f32);
+        }
+        let kept = PreviewLights::of(&lit_by(lights));
+        assert_eq!(kept.count(), MAX_LIGHTS);
+        let brightness: Vec<f32> = kept.lights.chunks(LIGHT_FLOATS).map(|light| light[12]).collect();
+        let near_ones: Vec<f32> = (MAX_LIGHTS + 4..2 * MAX_LIGHTS).map(|i| 1.0 + i as f32).collect();
+        assert!(brightness.ends_with(&near_ones), "{brightness:?}");
+        assert_eq!(kept.masks, [u32::MAX >> (32 - MAX_LIGHTS); 2]);
+    }
+
+    /// A measured fitting's beam reaches the shader as it was measured, and
+    /// one more than there is room for shines every way alike.
+    #[test]
+    fn a_measured_fitting_keeps_its_beam_in_the_material_preview() {
+        use tequila_render_core::{ies::IesProfile, light::{IesLight, Light, LightKind}};
+        let fitting = || {
+            let measured = "IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 100\n0 45 90\n0\n100 50 0\n";
+            let profile = Arc::new(IesProfile::parse(measured).unwrap());
+            Light::new(LightKind::Ies(IesLight { position: Vec3::Y * 3.0, direction: Vec3::Y * -1.0, right: Vec3::X, intensity: Spectrum::ONE, profile }))
+        };
+        let shared = fitting();
+        let mut lights = vec![shared.clone(), shared];
+        lights.extend((0..MAX_WEBS).map(|_| fitting()));
+        let lights = PreviewLights::of(&lit_by(lights));
+        let kinds: Vec<f32> = lights.lights.chunks(LIGHT_FLOATS).map(|light| light[3]).collect();
+        assert_eq!(kinds, [5.0, 5.0, 5.0, 5.0, 5.0, 2.0], "the two alike share a table, and the last has none");
+        assert_eq!(lights.webs.len(), MAX_WEBS * WEB_ANGLES);
+        let beam = &lights.webs[..WEB_ANGLES];
+        assert!(beam[0] > 0.0 && beam.windows(2).all(|pair| pair[1] <= pair[0]) && beam[WEB_ANGLES - 1] == 0.0, "{beam:?}");
+    }
+
     /// The shadow lies under the model, on the floor's surface, sized by the
     /// model and not by the floor.
     #[test]
@@ -4144,6 +4770,10 @@ mod mac_card_tests {
     impl Offscreen {
         /// On the graphics card, or on the renderer macOS falls back to.
         fn new(on_card: bool) -> Offscreen {
+            Offscreen::sized(on_card, SIDE)
+        }
+
+        fn sized(on_card: bool, side: u32) -> Offscreen {
             const PROFILE: [i32; 2] = [99, 0x3200];
             const COLOUR_AND_DEPTH: [i32; 4] = [8, 24, 12, 24];
             const ACCELERATED: i32 = 73;
@@ -4161,7 +4791,7 @@ mod mac_card_tests {
                 assert_eq!(CGLSetCurrentContext(context), 0);
                 let library = libloading::Library::new("/System/Library/Frameworks/OpenGL.framework/OpenGL").unwrap();
                 let gl = glow::Context::from_loader_function(|name| library.get::<*const c_void>(name.as_bytes()).map_or(std::ptr::null(), |f| *f));
-                let side = SIDE as i32;
+                let side = side as i32;
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(gl.create_framebuffer().unwrap()));
                 for (format, attachment) in [(glow::RGBA8, glow::COLOR_ATTACHMENT0), (glow::DEPTH_COMPONENT24, glow::DEPTH_ATTACHMENT)] {
                     let buffer = gl.create_renderbuffer().unwrap();
@@ -4379,6 +5009,259 @@ mod mac_card_tests {
             let other = Arc::new((*scene).clone());
             show(&mut gpu, &other, mode, 0.0);
             assert!(!gpu.kept.as_ref().unwrap().current, "an edited scene is drawn");
+        }
+    }
+
+    fn preview_frame(scene: &Arc<SceneSnapshot>, camera: Camera) -> Frame {
+        Frame {
+            scene: scene.clone(),
+            camera,
+            selected: Vec::new(),
+            pixels_per_point: 1.0,
+            mode: GpuMode::MaterialPreview,
+            exposure: 1.0,
+            model_edges: false,
+            checker: None,
+            capture: false,
+        }
+    }
+
+    /// `scene` in Material Preview from `camera`, drawn whatever was drawn
+    /// before it, `side` pixels square.
+    fn material_preview(gl: &glow::Context, gpu: &mut Gpu, scene: &Arc<SceneSnapshot>, camera: Camera, side: u32) -> egui::ColorImage {
+        let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(side as f32));
+        let info = egui::PaintCallbackInfo { viewport: whole, clip_rect: whole, pixels_per_point: 1.0, screen_size_px: [side; 2] };
+        gpu.frame = Some(preview_frame(scene, camera));
+        unsafe {
+            gpu.draw(gl, &info).unwrap();
+            let picture = read_back(gl, &info);
+            restore(gl);
+            picture
+        }
+    }
+
+    /// Balls in a row, a radius of one and three apart, one of each of
+    /// `materials`, in the dark but for `lights`.
+    fn balls(materials: &[tequila_render_core::material::Material], lights: Vec<tequila_render_core::light::Light>) -> SceneSnapshot {
+        use tequila_core::ids::{InstanceId, MaterialId, MeshId};
+        use tequila_core::math::{vec3, Transform};
+        use tequila_render_core::scene::Instance;
+        let middle = 1.5 * (materials.len() - 1) as f32;
+        let parts = (0..materials.len())
+            .map(|i| Instance::new(InstanceId(i as u32), MeshId(0), MaterialId(i as u32)).with_transform(Transform::translation(vec3(3.0 * i as f32 - middle, 0.0, 0.0))))
+            .collect();
+        let dark = Arc::new(tequila_render_core::environment::Environment::uniform(Spectrum::ZERO));
+        SceneSnapshot::new(vec![Arc::new(tequila_scene::demo::uv_sphere(1.0, 128, 64))], parts, materials.to_vec(), dark)
+            .with_lights(Arc::new(tequila_render_core::light::LightSet::new(lights)))
+    }
+
+    /// A panel two across at `at`, facing the origin.
+    fn panel(at: Vec3, radiance: f32) -> tequila_render_core::light::AreaLight {
+        let out = tequila_core::math::Onb::from_normal((-at).normalize());
+        let (u, v) = (out.to_world(Vec3::X), out.to_world(Vec3::Y));
+        tequila_render_core::light::AreaLight {
+            position: at,
+            half_u: u,
+            half_v: v,
+            radiance: Spectrum::splat(radiance),
+            disc: false,
+            two_sided: false,
+            spread: std::f32::consts::PI,
+            falloff: 0.0,
+            fade: 0.0,
+        }
+    }
+
+    /// One of each kind of light, up on the left of the origin and towards
+    /// the camera, without its shadow: Material Preview has none.
+    fn lamps() -> Vec<(&'static str, tequila_render_core::light::Light)> {
+        use tequila_core::math::vec3;
+        use tequila_render_core::light::*;
+        let at = vec3(-4.0, 3.5, 4.0);
+        let towards = (-at).normalize();
+        // A fitting measured every five degrees, its beam narrow and round.
+        let steps = (0..19).map(|i| 5.0 * i as f32);
+        let list = |values: Vec<f32>| values.iter().map(f32::to_string).collect::<Vec<_>>().join(" ");
+        let beam = steps.clone().map(|angle| angle.to_radians().cos().max(0.0).powi(8)).collect();
+        let measured = format!("IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 19 1 1 2 0 0 0\n1 1 100\n{}\n0\n{}\n", list(steps.collect()), list(beam));
+        let profile = Arc::new(tequila_render_core::ies::IesProfile::parse(&measured).unwrap());
+        let area = |change: &dyn Fn(&mut AreaLight)| {
+            let mut made = panel(at, 10.0);
+            change(&mut made);
+            LightKind::Area(made)
+        };
+        let intensity = Spectrum::splat(100.0);
+        let kinds = vec![
+            ("a panel", area(&|_| {})),
+            ("a round panel", area(&|panel| panel.disc = true)),
+            ("a softbox", area(&|panel| (panel.falloff, panel.fade) = (0.6, 0.4))),
+            ("a panel behind a grid", area(&|panel| panel.spread = 50f32.to_radians())),
+            ("a wide panel close by", area(&|panel| (panel.half_u, panel.half_v, panel.radiance) = (panel.half_u * 4.0, panel.half_v * 3.0, Spectrum::splat(1.0)))),
+            ("a point", LightKind::Point(PointLight { position: at, intensity, radius: 0.0 })),
+            ("a bulb", LightKind::Point(PointLight { position: at, intensity, radius: 0.8 })),
+            ("a spot", LightKind::Spot(SpotLight { position: at, direction: towards, intensity, inner_angle: 0.2, outer_angle: 0.6, falloff: 1.0 })),
+            (
+                "a measured fitting",
+                LightKind::Ies(IesLight { position: at, direction: towards, right: tequila_core::math::Onb::from_normal(towards).to_world(Vec3::X), intensity, profile }),
+            ),
+            ("a sun", LightKind::Distant(DistantLight { direction: towards, irradiance: Spectrum::splat(2.5), half_angle: 0.005 })),
+        ];
+        let unshadowed = Visibility { shadow: false, ..Visibility::default() };
+        kinds.into_iter().map(|(name, kind)| (name, Light::new(kind).with_visibility(unshadowed))).collect()
+    }
+
+    /// The mean level of a picture's pixels where `keep` has them, of 255.
+    fn level(picture: &egui::ColorImage, keep: impl Fn(usize, usize) -> bool) -> f32 {
+        let [wide, tall] = picture.size;
+        let kept: Vec<f32> = (0..tall).flat_map(|y| (0..wide).map(move |x| (x, y))).filter(|&(x, y)| keep(x, y)).map(|(x, y)| picture[(x, y)].g() as f32).collect();
+        kept.iter().sum::<f32>() / kept.len() as f32
+    }
+
+    /// A ball in the dark with one light: lit, more on the light's side, and
+    /// dark again with the light off or kept from it.
+    #[test]
+    #[ignore = "needs a graphics card OpenGL can use, which a Mac that builds Tequila on GitHub may not have"]
+    fn a_light_alone_lights_the_material_preview() {
+        use tequila_core::math::vec3;
+        use tequila_render_core::{light::LightLinks, material::Material};
+        let screen = Offscreen::new(true);
+        let mut gpu = Gpu::default();
+        let camera = Camera::look_at(vec3(0.0, 0.0, 6.5), Vec3::ZERO, Vec3::Y);
+        let side = SIDE as usize;
+        let on_the_ball = |x: usize, y: usize| (x as f32 - 31.5).hypot(y as f32 - 31.5) < 11.0;
+        for material in [Material::diffuse(Spectrum::splat(0.7)), Material::plastic(Spectrum::splat(0.7), 0.4)] {
+            for (name, light) in lamps() {
+                let mut draw = |light: &tequila_render_core::light::Light| {
+                    let scene = Arc::new(balls(std::slice::from_ref(&material), vec![light.clone()]));
+                    material_preview(&screen.gl, &mut gpu, &scene, camera, SIDE)
+                };
+                let picture = draw(&light);
+                let left = level(&picture, |x, y| x < side / 2 && on_the_ball(x, y));
+                let right = level(&picture, |x, y| x >= side / 2 && on_the_ball(x, y));
+                assert!(left > 60.0 && left > 1.5 * right, "{name}: {left} on its side, {right} on the other");
+
+                let off = draw(&tequila_render_core::light::Light { enabled: false, ..light.clone() });
+                let kept_from_it = draw(&tequila_render_core::light::Light { links: LightLinks::AllBut(Arc::new([0])), ..light.clone() });
+                assert!(level(&off, on_the_ball) < 1.0, "{name} turned off lights still");
+                assert!(off == kept_from_it, "{name} lights a part it is kept from");
+            }
+        }
+    }
+
+    /// As bright as the render, whichever the light, on what is matte, what
+    /// is glossy and what is metal. The render has its shadows left out, as
+    /// the preview has.
+    #[test]
+    #[ignore = "needs a graphics card OpenGL can use, which a Mac that builds Tequila on GitHub may not have"]
+    fn lights_are_as_bright_in_material_preview_as_in_the_render() {
+        use tequila_core::math::vec3;
+        use tequila_render_core::material::Material;
+        let screen = Offscreen::new(true);
+        let mut gpu = Gpu::default();
+        let camera = Camera::look_at(vec3(0.0, 0.0, 6.5), Vec3::ZERO, Vec3::Y);
+        let device = tequila_render_cpu::Device::shared().unwrap();
+        // The shader's own tone curve, over the render.
+        let display = |light: f32| {
+            let toe = if light < 0.08 { light - 6.25 * light * light } else { 0.04 };
+            let level = light - toe;
+            encode_srgb8(if level < 0.76 { level } else { 1.0 - 0.24 * 0.24 / (level - 0.52) }) as f32
+        };
+        let metal = Material { base_metalness: 1.0, ..Material::plastic(Spectrum::splat(0.9), 0.4) };
+        for (what, material) in [("matte", Material::diffuse(Spectrum::splat(0.7))), ("glossy", Material::plastic(Spectrum::splat(0.4), 0.3)), ("metal", metal)] {
+            for (name, light) in lamps() {
+                let scene = balls(std::slice::from_ref(&material), vec![light]);
+                let preview = level(&material_preview(&screen.gl, &mut gpu, &Arc::new(scene.clone()), camera, SIDE), |_, _| true);
+                let intersector = tequila_render_cpu::EmbreeIntersector::build(&device, scene).unwrap();
+                let mut film = tequila_render_core::framebuffer::Framebuffer::new(SIDE as usize, SIDE as usize);
+                let context = tequila_render_cpu::RenderContext { camera, config: tequila_render_core::settings::IntegratorConfig::product(), reject_fireflies: false, ..Default::default() };
+                tequila_render_cpu::render_pass(&intersector, &mut film, &context, &tequila_render_core::scheduler::ProgressiveSchedule::default(), 64);
+                let pixels = (0..film.height).flat_map(|y| (0..film.width).map(move |x| (x, y)));
+                let render = pixels.map(|(x, y)| display(film.pixel(x, y).mean().luminance())).sum::<f32>() / (SIDE * SIDE) as f32;
+                println!("{name} on {what}: {:.2}", preview / render);
+                assert!((0.7..1.2).contains(&(preview / render)), "{name} on {what}: {preview} for the render's {render}");
+            }
+        }
+    }
+
+    /// The largest parts' depth goes down before any is shaded, and the
+    /// picture is the one without that, to the pixel.
+    #[test]
+    #[ignore = "needs a graphics card OpenGL can use, which a Mac that builds Tequila on GitHub may not have"]
+    fn depth_drawn_first_leaves_the_picture_as_it_was() {
+        use tequila_core::math::{vec3, Transform};
+        use tequila_render_core::material::Material;
+        let screen = Offscreen::new(true);
+        let [mut gpu, mut without] = [Gpu::default(), Gpu::default()];
+        // Glass among them, one behind another, touching and overlapping.
+        let glass = Material { transmission_weight: 1.0, ..Material::plastic(Spectrum::splat(0.9), 0.05) };
+        let materials = [Material::diffuse(Spectrum::splat(0.7)), glass, Material::plastic(Spectrum::splat(0.3), 0.2), Material::diffuse(Spectrum::splat(0.2))];
+        for (name, light) in lamps() {
+            let mut scene = balls(&materials, vec![light]);
+            for (part, place) in scene.instances.iter_mut().zip([vec3(0.0, 0.0, -2.0), vec3(0.4, 0.3, 1.0), vec3(0.9, 0.2, -1.2), vec3(-0.9, 0.0, -2.3)]) {
+                part.transform = Transform::translation(place);
+            }
+            let scene = Arc::new(scene);
+            for from in [vec3(0.0, 0.5, 6.0), vec3(5.0, 1.0, 2.0), vec3(-2.0, 40.0, 60.0)] {
+                let camera = Camera::look_at(from, Vec3::ZERO, Vec3::Y);
+                let first = material_preview(&screen.gl, &mut gpu, &scene, camera, SIDE);
+                if without.programs.is_none() {
+                    material_preview(&screen.gl, &mut without, &scene, camera, SIDE);
+                    // Every part out of the view while its depth is drawn.
+                    let nowhere = "void main() { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }";
+                    without.programs.as_mut().unwrap().depth = unsafe { compile(&screen.gl, nowhere, DEPTH_FRAGMENT).unwrap() };
+                }
+                assert!(level(&first, |_, _| true) > 0.0, "nothing is drawn by {name}");
+                assert!(first == material_preview(&screen.gl, &mut without, &scene, camera, SIDE), "{name} from {from:?}: another picture");
+            }
+        }
+    }
+
+    /// A light moved, dimmed, turned off or kept from a part shows at once:
+    /// the picture kept is not put up again, and what is drawn is what a
+    /// view opened afresh draws.
+    #[test]
+    #[ignore = "needs a graphics card OpenGL can use, which a Mac that builds Tequila on GitHub may not have"]
+    fn a_light_edited_shows_in_the_picture_kept() {
+        use tequila_core::math::vec3;
+        use tequila_render_core::light::{AreaLight, Light, LightKind, LightLinks};
+        let screen = Offscreen::new(true);
+        let gl = &screen.gl;
+        let camera = Camera::look_at(vec3(0.0, 0.0, 6.5), Vec3::ZERO, Vec3::Y);
+        let material = tequila_render_core::material::Material::plastic(Spectrum::splat(0.4), 0.3);
+        let scene = |light: &Light| Arc::new(balls(std::slice::from_ref(&material), vec![light.clone()]));
+        let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(SIDE as f32));
+        let info = egui::PaintCallbackInfo { viewport: whole, clip_rect: whole, pixels_per_point: 1.0, screen_size_px: [SIDE; 2] };
+        let show = |gpu: &mut Gpu, scene: &Arc<SceneSnapshot>| {
+            gpu.frame = Some(preview_frame(scene, camera));
+            unsafe {
+                gl.viewport(0, 0, SIDE as i32, SIDE as i32);
+                gpu.show(gl, &info).unwrap();
+                restore(gl);
+                read_back(gl, &info)
+            }
+        };
+
+        let lit = Light::new(LightKind::Area(panel(vec3(-4.0, 3.5, 4.0), 6.0)));
+        let with = |change: &dyn Fn(&mut AreaLight)| {
+            let mut panel = panel(vec3(-4.0, 3.5, 4.0), 6.0);
+            change(&mut panel);
+            Light::new(LightKind::Area(panel))
+        };
+        let edits = [
+            ("moved", with(&|panel| panel.position.x = 4.0)),
+            ("dimmed", with(&|panel| panel.radiance = panel.radiance * 0.3)),
+            ("turned off", Light { enabled: false, ..lit.clone() }),
+            ("kept from the part", Light { links: LightLinks::AllBut(Arc::new([0])), ..lit.clone() }),
+        ];
+        let mut gpu = Gpu::default();
+        for (what, edited) in edits {
+            let first = scene(&lit);
+            let before = show(&mut gpu, &first);
+            assert!(before == show(&mut gpu, &first) && gpu.kept.as_ref().is_some_and(|kept| kept.current), "nothing is kept to go stale");
+            let second = scene(&edited);
+            let after = show(&mut gpu, &second);
+            assert!(after != before, "a light {what} shows as it was");
+            assert!(after == show(&mut Gpu::default(), &second), "a light {what} is not drawn as a view opened on it draws it");
         }
     }
 }
