@@ -4,9 +4,10 @@
 //! order, changed, or taken off. Each goes at the first chance: with the
 //! results of the step being carried out, in Tequila's own loop and with an
 //! agent that takes more in ([`Agent::takes_more`]); as the next request,
-//! when this one is done, with any other. After Stop, or a request that
-//! failed, they wait for the person: what comes next was thought of when all
-//! was going well.
+//! when this one is done, with any other. A request that is being stopped
+//! takes nothing more in, and what was on its way to it is back in the line
+//! ([`Assistant::halt`]). After Stop, or a request that failed, they wait for
+//! the person: what comes next was thought of when all was going well.
 //!
 //! [`Agent::takes_more`]: tequila_ai::acp::Agent::takes_more
 
@@ -238,16 +239,19 @@ impl Assistant {
     /// is stopped where it is, with what it has done so far kept.
     pub(crate) fn send_now(&mut self, id: u64) -> bool {
         let Some(backend) = self.backend() else { return false };
-        if !self.later.move_to(id, 0) {
+        if self.later.place(id).is_none() {
             return false;
         }
+        // First, for one on its way to that request to be back in the line,
+        // and this to go before it.
+        if self.is_working() {
+            self.halt();
+        }
+        self.later.move_to(id, 0);
         if let Some(later) = self.later.items.iter_mut().find(|later| later.id == id) {
             later.to = backend.id();
         }
         self.later.held = None;
-        if self.is_working() {
-            self.halt();
-        }
         true
     }
 

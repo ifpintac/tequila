@@ -767,6 +767,16 @@ it is to be taken in and what was asked before still finished. The chat
 shows it from the moment it is taken in, and **Undo** goes back to before
 the first of the messages that made up the request (`Lineup::joined`).
 
+A request that has been told to stop takes nothing more in, though it can
+be a moment before the agent has come to a halt, with a step ending in
+between (`Agent::cancel`, corrected January 2). Claude's adapter answers
+`injected` even then, for a request that ends as cancelled, and drops what
+it had queued for it a moment before; ChatGPT's hands a late one back, and
+drops the other just the same (both read, not tried). So what is sent at
+once or written after Stop waits for the request to end and is asked next,
+and one that was handed over but not yet answered for when the person
+stopped is back in the line.
+
 Stop, a request that fails, and choosing somebody else to answer hold the
 line until the person sends something: a message and its files go only to
 the one it was written to, unless the person sends it to another.

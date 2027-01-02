@@ -248,6 +248,9 @@ pub struct Agent {
     permissions: BTreeMap<u64, (Value, Vec<(String, String)>)>,
     next_permission: u64,
     phase: Phase,
+    /// The request being worked on has been cancelled, and has yet to end:
+    /// nothing more is said of it.
+    stopping: bool,
     abilities: Abilities,
     sign_ins: Vec<SignIn>,
     session: Option<String>,
@@ -363,6 +366,7 @@ impl Agent {
             permissions: BTreeMap::new(),
             next_permission: 1,
             phase: Phase::Starting,
+            stopping: false,
             abilities: Abilities::default(),
             sign_ins: Vec::new(),
             session: None,
@@ -541,17 +545,19 @@ impl Agent {
         Value::Array(blocks.iter().map(block).collect())
     }
 
-    /// Whether something more can be said while a request is worked on.
+    /// Whether something more can be said while a request is worked on. Not
+    /// of one that has been cancelled, until it has ended.
     pub fn takes_more(&self) -> bool {
-        self.abilities.more
+        self.abilities.more && !self.stopping
     }
 
     /// Say something more of the request being worked on: an extension of
     /// the protocol ([`Agent::takes_more`]). [`Event::More`] says whether it
     /// was taken in. It interrupts what is being written, so it is best said
-    /// between two steps. False when there is no request to add to.
+    /// between two steps. False when there is no request to add to, or it
+    /// is being stopped.
     pub fn say_more(&mut self, blocks: &[Block]) -> bool {
-        let Some(session) = self.session.clone().filter(|_| self.phase == Phase::Working && self.abilities.more) else { return false };
+        let Some(session) = self.session.clone().filter(|_| self.phase == Phase::Working && self.takes_more()) else { return false };
         // Should the request end first, the message comes back to be sent
         // as one of its own, rather than start one nobody is told of.
         let mut steering = Object::new();
@@ -565,7 +571,9 @@ impl Agent {
     }
 
     /// Stop the request being worked on. The turn is over when the agent
-    /// says so, with [`Event::Finished`].
+    /// says so, with [`Event::Finished`]; until then nothing more can be said
+    /// of it. Of what was said and not yet answered for no [`Event::More`]
+    /// comes: an agent says it took that in, and drops it with the request.
     pub fn cancel(&mut self) {
         // Every question still open is answered "cancelled", as the
         // protocol requires, or the agent goes on waiting for it.
@@ -580,7 +588,9 @@ impl Agent {
             let mut params = Object::new();
             params.set("sessionId", session);
             self.notify("session/cancel", params.build());
+            self.stopping = true;
         }
+        self.asked.retain(|_, asked| !matches!(asked, Asked::More));
     }
 
     /// Answer one of the agent's questions. It offers its own choices: this
@@ -676,6 +686,10 @@ impl Agent {
             (Some(_), None) => {}
             (None, Some(id)) => {
                 let Some(asked) = id.as_index().and_then(|id| self.asked.remove(&(id as u64))) else { return };
+                // However it went, the request has ended.
+                if matches!(asked, Asked::Prompt) {
+                    self.stopping = false;
+                }
                 match message.get("error") {
                     Some(error) => self.failed(asked, error, events),
                     None => self.answered(asked, message.get("result").unwrap_or(&empty), events),
@@ -1143,6 +1157,47 @@ mod tests {
         assert_eq!(seen[0].get("sessionId").and_then(Value::as_str), Some("s-1"));
         assert_eq!(seen[0].get("prompt").unwrap().as_array()[0].get("text").and_then(Value::as_str), Some("Matte"));
         assert_eq!(seen[0].get("_meta").and_then(|m| m.get("steering")).and_then(|s| s.get("idleBehavior")).and_then(Value::as_str), Some("promptRequired"));
+    }
+
+    /// Nothing more is said of a request that is being stopped until it has
+    /// ended, however it ends, and what an agent then says of something it
+    /// was handed before is not passed on; the next request takes more again.
+    #[test]
+    fn nothing_more_is_said_of_a_request_being_stopped() {
+        let (halt, told) = channel::<&str>();
+        let steered = Arc::new(Mutex::new(0));
+        let count = steered.clone();
+        let (mut prompt, mut adding) = (String::new(), String::new());
+        let mut agent = stand_in(launch(), move |message, write| match message.get("method").and_then(Value::as_str) {
+            Some("initialize") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1,"_meta":{{"steering":{{"supported":true}}}}}}}}"#, id(message))),
+            Some("session/new") => write(&format!(r#"{{"jsonrpc":"2.0","id":{},{OPENED}}}"#, id(message))),
+            Some("session/prompt") => prompt = id(message),
+            Some("_session/steering") => {
+                adding = id(message);
+                *count.lock().unwrap() += 1;
+            }
+            Some("session/cancel") => {
+                let ended = told.recv().unwrap();
+                write(&format!(r#"{{"jsonrpc":"2.0","id":{adding},"result":{{"outcome":"injected"}}}}"#));
+                write(&format!(r#"{{"jsonrpc":"2.0","id":{prompt},{ended}}}"#));
+            }
+            _ => {}
+        });
+        until(&mut agent, |e| e.iter().any(|e| matches!(e, Event::Ready { .. })));
+        let more = [Block::Text("Matte".into())];
+        for (ended, event) in [
+            (r#""result":{"stopReason":"cancelled"}"#, Event::Finished(Stop::Stopped)),
+            (r#""error":{"code":-32603,"message":"Interrupted"}"#, Event::Failed("Interrupted".into())),
+        ] {
+            agent.prompt(&[Block::Text("Make it tan".into())]).unwrap();
+            assert!(agent.takes_more() && agent.say_more(&more));
+            agent.cancel();
+            assert!(!agent.takes_more() && !agent.say_more(&more) && agent.phase() == Phase::Working);
+            halt.send(ended).unwrap();
+            assert_eq!(until(&mut agent, |e| !e.is_empty() && e.last() == Some(&event)), [event.clone()]);
+            assert!(agent.takes_more());
+        }
+        assert_eq!(*steered.lock().unwrap(), 2);
     }
 
     /// The whole of a turn: the conversation opened with Tequila's bridge

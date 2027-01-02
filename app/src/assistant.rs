@@ -795,6 +795,8 @@ impl Assistant {
         if let Some((_, agent)) = &mut self.agent {
             agent.cancel();
         }
+        // What was on its way to it goes no further than that: back in line.
+        self.said_more(false);
         self.refuse_held("The person stopped the request.");
         self.waiting.clear();
         self.call_waiting = None;
@@ -3451,14 +3453,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// What an agent was sent, each with the way it came first.
+    type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// How the stand-in below comes to a halt once it is told to stop.
+    enum Halts {
+        AtOnce,
+        /// When the test says so: what it did meanwhile comes first.
+        WhenTold(std::sync::mpsc::Receiver<()>),
+        /// At once, and only then does it say that it took in what was
+        /// added: before it says the request has ended, or after.
+        Adding { before: bool },
+    }
+
     /// An agent that asks once, in the middle of a step, before it answers
     /// its first message; and what it was sent, the way it came first.
     /// `outcome` is what it says of a message added to a request, where it
     /// takes any.
-    fn asking_once(outcome: Option<&'static str>) -> (Agent, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    fn asking_once(outcome: Option<&'static str>) -> (Agent, Heard) {
+        asking_once_and_halting(outcome, Halts::AtOnce)
+    }
+
+    fn asking_once_and_halting(outcome: Option<&'static str>, halts: Halts) -> (Agent, Heard) {
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let heard = sent.clone();
         let mut prompt = String::new();
+        let mut adding = String::new();
         let mut first = true;
         let agent = stand_in(move |message, write| {
             let update = |body: &str| format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{body}}}}}"#);
@@ -3479,6 +3499,10 @@ mod tests {
                 }
                 Some("_session/steering") => {
                     heard.lock().unwrap().push(("added".into(), words()));
+                    if matches!(halts, Halts::Adding { .. }) {
+                        adding = id_of(message);
+                        return;
+                    }
                     if outcome == Some("promptRequired") {
                         write(&done(&prompt));
                     }
@@ -3488,7 +3512,15 @@ mod tests {
                         write(&done(&prompt));
                     }
                 }
-                Some("session/cancel") => write(&format!(r#"{{"jsonrpc":"2.0","id":{prompt},"result":{{"stopReason":"cancelled"}}}}"#)),
+                Some("session/cancel") => {
+                    let mut lines = vec![format!(r#"{{"jsonrpc":"2.0","id":{prompt},"result":{{"stopReason":"cancelled"}}}}"#)];
+                    match &halts {
+                        Halts::AtOnce => {}
+                        Halts::WhenTold(told) => drop(told.recv()),
+                        Halts::Adding { before } => lines.insert(usize::from(!before), format!(r#"{{"jsonrpc":"2.0","id":{adding},"result":{{"outcome":"injected"}}}}"#)),
+                    }
+                    lines.iter().for_each(|line| write(line));
+                }
                 None => {
                     write(&update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}"#));
                     if outcome.is_none() {
@@ -3617,6 +3649,70 @@ mod tests {
         pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
         assert_eq!(sent.lock().unwrap().last().unwrap(), &("asked".into(), "At once".into()));
         assert!(!kinds(&assistant).contains(&"note".to_string()), "nobody pressed Stop");
+    }
+
+    /// A step that ends while the agent is coming to a halt takes nothing
+    /// with it into the request being stopped: what was sent at once, or
+    /// written after Stop, is asked when that has ended.
+    #[test]
+    fn nothing_is_added_to_a_request_that_is_being_stopped() {
+        let mut app = TequilaApp::for_tests();
+        for after_stop in [false, true] {
+            let (halt, told) = std::sync::mpsc::channel();
+            let (agent, sent) = asking_once_and_halting(Some("injected"), Halts::WhenTold(told));
+            let mut assistant = busy_with(&mut app, agent, &["At once"]);
+            if after_stop {
+                assistant.stop();
+                assistant.input = "Something else".into();
+                assistant.send(&app.around());
+            } else {
+                let id = assistant.later.items[0].id;
+                assert!(assistant.send_now(id));
+            }
+            pump_until(&mut assistant, &mut app, |a| a.chat.items.iter().any(|item| matches!(item, Item::Step(step) if step.status == Status::Done)));
+            let (when, working) = (assistant.when(), assistant.is_working());
+            halt.send(()).unwrap();
+            pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+            let asked = |words: &str| ("asked".to_string(), words.to_string());
+            let first = after_stop.then(|| asked("Something else"));
+            let wanted: Vec<_> = [asked("Make it tan")].into_iter().chain(first).chain([asked("At once")]).collect();
+            assert_eq!(*sent.lock().unwrap(), wanted);
+            assert_eq!((when.as_str(), working), ("Goes when Claude is done", true));
+            assert_eq!(kinds(&assistant).iter().filter(|kind| *kind == "said").count(), wanted.len() - 1, "each is answered: {:?}", kinds(&assistant));
+        }
+    }
+
+    /// What was handed to a request that is then stopped went no further
+    /// than that: an agent says it took it in, and drops it with the rest.
+    /// It stays in the line, behind one sent at once and held by Stop.
+    #[test]
+    fn what_was_on_its_way_to_a_stopped_request_is_still_in_the_line() {
+        let mut app = TequilaApp::for_tests();
+        for (before, stop) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (agent, sent) = asking_once_and_halting(Some("injected"), Halts::Adding { before });
+            let mut assistant = busy_with(&mut app, agent, &["One"]);
+            allow(&mut assistant, &mut app);
+            pump_until(&mut assistant, &mut app, |_| sent.lock().unwrap().len() == 2);
+            assert!(sent.lock().unwrap()[1].0 == "added" && assistant.is_working());
+            assistant.input = "Two".into();
+            assistant.send(&app.around());
+            if stop {
+                assistant.stop();
+                pump_until(&mut assistant, &mut app, |a| !a.is_working());
+                for _ in 0..5 {
+                    assistant.pump(&mut app, &egui::Context::default());
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert_eq!((lined_up(&assistant), sent.lock().unwrap().len()), (vec!["One".to_string(), "Two".into()], 2));
+                assert_eq!(assistant.when(), "Waiting for you, since you stopped");
+            }
+            let id = assistant.later.items[1].id;
+            assert!(assistant.send_now(id));
+            pump_until(&mut assistant, &mut app, |a| !a.is_working() && a.later.items.is_empty());
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent[2..], [("asked".to_string(), "Two".to_string()), ("asked".into(), "One".into())], "before {before}, stop {stop}");
+            assert_eq!(assistant.chat.items.iter().filter(|item| matches!(item, Item::You { text, .. } if text == "One")).count(), 1);
+        }
     }
 
     /// Leaving the chat puts what was lined up back in the message box,
