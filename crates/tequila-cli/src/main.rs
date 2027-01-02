@@ -1598,8 +1598,8 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
         // On a kind of card Tequila has not been tried on, a small picture
         // first, drawn by the processor too: of a scene the two draw alike
         // (`card_draws`), since what comes of it is kept.
-        let agrees = tequila_render_gpu::check::agrees(&renderer, &kernels, &settings, &|small, samples| {
-            let context = RenderContext { region: None, ..context.clone() };
+        let agrees = tequila_render_gpu::check::agrees(&renderer, &kernels, &settings, &|camera, small, samples| {
+            let context = RenderContext { camera: *camera, region: None, ..context.clone() };
             render_pass(&intersector, small, &context, &schedule, samples);
         });
         match agrees {

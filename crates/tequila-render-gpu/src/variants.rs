@@ -517,6 +517,12 @@ pub(crate) fn cold_salt() -> Option<u32> {
     *SALT.get_or_init(|| std::env::var("TEQUILA_GPU_COLD").ok().and_then(|n| n.trim().parse().ok()))
 }
 
+/// A wrong kernel's file, and the rule it was found wrong by. One that says
+/// "wrong" alone is from before 2027-01-03, when the check held crystal to
+/// more than the processor can keep to itself ([`crate::check::MOST_OF_ITS_OWN`]):
+/// it gets another look, and one that says "right" none.
+const WRONG: &str = "wrong 2";
+
 impl KernelCache {
     /// The cache in `dir` (made when first written) for the kernels the
     /// device `info` describes builds from this crate's source.
@@ -612,7 +618,7 @@ impl KernelCache {
         let said = std::fs::read_to_string(self.path_of(kernel, stage).with_extension("known")).unwrap_or_default();
         match said.trim() {
             "right" => Known::Right,
-            "wrong" => Known::Wrong,
+            WRONG => Known::Wrong,
             tries => Known::Untold(tries.parse().unwrap_or(0)),
         }
     }
@@ -626,7 +632,7 @@ impl KernelCache {
     pub fn keep_known_of(&self, kernel: KernelFeatures, stage: u32, known: Known) {
         let said = match known {
             Known::Right => "right".to_string(),
-            Known::Wrong => "wrong".to_string(),
+            Known::Wrong => WRONG.to_string(),
             Known::Untold(tries) => tries.to_string(),
         };
         self.write(&self.path_of(kernel, stage).with_extension("known"), said.as_bytes());
@@ -831,6 +837,25 @@ mod tests {
         let updated = KernelCache::for_card(&dir, "A card / driver 615.00");
         assert!(!updated.knows(KernelFeatures::NONE));
         assert!(KernelCache::for_card(&dir, card).knows(KernelFeatures::NONE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kernel turned away by the check as it first was is looked at again;
+    /// what it let by stays let by, and what it turns away now stays away.
+    #[test]
+    fn an_old_wrong_gets_another_look() {
+        let dir = std::env::temp_dir().join(format!("tequila-old-verdict-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = KernelCache::for_card(&dir, "A card / driver 610.88");
+        let file = cache.path(KernelFeatures::NONE).with_extension("known");
+        for (said, known) in [(Known::Wrong, Known::Wrong), (Known::Right, Known::Right), (Known::Untold(1), Known::Untold(1))] {
+            cache.keep_known(KernelFeatures::NONE, said);
+            assert_eq!(cache.known(KernelFeatures::NONE), known);
+        }
+        for (written, known) in [("wrong", Known::Untold(0)), ("right", Known::Right)] {
+            std::fs::write(&file, written).expect("writes");
+            assert_eq!(cache.known(KernelFeatures::NONE), known, "{written}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
