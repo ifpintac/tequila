@@ -124,115 +124,66 @@ def headphones(c, s, models):
 
 
 def bottle(c, s, models):
+    """OREN Ambre Nuit, in a beam of light: the 72 facets cut into the back of
+    a block of flint and the lens on its front throw a ring on the table, a
+    dash for every facet and a rainbow at its far end, and the facets throw
+    a fan behind it."""
     c.import_model(str(models / 'bottle.glb'))
     m = s.materials()
-    gold = {'n': [0.15, 0.30, 1.0], 'k': [4.32, 2.746, 2.555]}
-
-    def set_(name, parameter, value):
-        c.apply('material.set_parameter', material=m[name], parameter=parameter, value=value)
-
-    c.apply('material.set_type', material=m['Glass'], type='glass_solid')
-    # A type keeps what carries over, the model's roughness with it: clear,
-    # polished glass and a still liquid are smooth.
-    set_('Glass', 'specular_roughness', 0.0)
-    set_('Glass', 'specular_ior', 1.52)
-    set_('Glass', 'medium_priority', 2.0)
-    # Extra-clear flint: the faintest green, seen only through the thick base.
-    set_('Glass', 'transmission_color', [0.94, 0.985, 0.97])
-    set_('Glass', 'transmission_depth', 0.25)
-    c.apply('material.set_type', material=m['Liquid'], type='liquid')
-    set_('Liquid', 'specular_roughness', 0.0)
-    set_('Liquid', 'specular_ior', 1.36)
-    set_('Liquid', 'medium_priority', 1.0)
-    set_('Liquid', 'transmission_color', [0.86, 0.47, 0.13])
-    set_('Liquid', 'transmission_depth', 0.035)
-    for part, rough in (('Collar', 0.07), ('Actuator', 0.09), ('Cap', 0.06)):
-        c.apply('material.set_type', material=m[part], type='metal')
-        set_(part, 'metal_ior', gold)
-        set_(part, 'specular_roughness', rough)
-    c.apply('material.set_type', material=m['Print'], type='metal')
-    set_('Print', 'metal_ior', gold)
-    set_('Print', 'specular_roughness', 0.32)
-    c.apply('material.set_type', material=m['Dip tube'], type='plastic_transparent')
-    set_('Dip tube', 'specular_ior', 1.5)
-    set_('Dip tube', 'specular_roughness', 0.12)
-    c.apply('lighting.set_preset', preset='Product')
-
-    target = [0.0, 0.052, 0.0]
-    eye, view = orbit(target, 18, 4, 0.44)
-    amber = (1.0, 0.62, 0.25)
-    pins = [black(view, (0.06, 0.03, 0.012), 0.25),
-            # The glow, hard behind: the parfum lights up from inside.
-            light('Glow', (-view[0], -view[1] + 0.03, -view[2]), (0.09, 0.15), 9.0, softness=1.0, background=True,
-                  color=amber, shape='ellipse'),
-            light('Rim left', (-0.95, 0.12, -0.45), (0.1, 1.2), 45.0, softness=0.3),
-            light('Rim right', (0.95, 0.12, -0.4), (0.1, 1.2), 38.0, softness=0.3, color=amber),
-            light('Cap', (-0.3, 0.9, 0.35), (0.25, 0.2), 10.0, softness=0.5, color=(1.0, 0.93, 0.82)),
-            light('Edge', (0.8, 0.25, 0.55), (0.06, 0.9), 14.0, softness=0.3)]
-    # Glass with liquid inside needs Tequila's own renderer.
-    return dict(engine='tequila', target=target, eye=eye, focal=58, pins=pins, reflections=0.55, exposure=-0.15)
-
-
-def lantern(c, s, models):
-    """The ORVEL scent lantern: a little of everything a renderer has to get
-    right, in low sun, which its glass and metal throw about the floor."""
-    c.import_model(str(models / 'lantern.glb'))
-    m = s.materials()
-    made_of = {name: [p.id for p in c.parts() if p.material == i] for name, i in m.items()}
-
-    def set_(material, **params):
-        for k, v in params.items():
-            c.apply('material.set_parameter', material=material, parameter=k, value=v)
-
-    def library(preset, *names, **params):
-        for name in names:
-            c.library.apply(preset, *made_of[name])
-        material = next(x for x in c.query('materials')['materials'] if x['name'] == preset)
-        set_(material['id'], **params)
-        return material
+    gold = {'n': [0.18, 0.42, 1.37], 'k': [3.42, 2.35, 1.77]}
 
     def kind(name, type_, **params):
+        # A type keeps what carries over, the model's roughness with it.
         c.apply('material.set_type', material=m[name], type=type_)
-        set_(m[name], **params)
+        for k, v in params.items():
+            c.apply('material.set_parameter', material=m[name], parameter=k, value=v)
 
-    library('Glass Crystal', 'Crystal', medium_priority=2.0)
-    library('Glass Amber Bottle', 'Amber glass', medium_priority=2.0, specular_roughness=0.0, transmission_color=[0.88, 0.58, 0.20], transmission_depth=0.010)
-    kind('Oil', 'liquid', specular_roughness=0.0, specular_ior=1.46, medium_priority=1.0, transmission_color=[0.93, 0.74, 0.36], transmission_depth=0.03)
-    library('Glass Frosted', 'Frosted glass')
-    kind('Light', 'emissive', emission_color=[1.0, 0.62, 0.30], emission_luminance=5.0)
-    library('Silicone Translucent', 'Silicone')
-    library('Aluminium Spun', 'Aluminium', 'Deck')
-    library('Stainless Polished', 'Polished', 'Steel')
-    library('Stainless Brushed', 'Badge')
-    library('Nickel Satin', 'Knurled')
-    library('Speaker Fabric Grey Melange', 'Fabric')
-    library('Rubber Black', 'Rubber', 'Washer')
-    library('Plastic Satin Black', 'Plate', 'Port plastic')
-    library('Leather Cognac', 'Leather')
-    library('Gold Polished', 'Contacts')
-    library('Nickel Plated Satin', 'Port metal')
-    kind('Wick', 'diffuse', base_color=[0.78, 0.74, 0.64])
-    kind('Thread', 'plastic', base_color=[0.72, 0.60, 0.40], specular_roughness=0.6)
-    kind('Edge paint', 'plastic', base_color=[0.06, 0.022, 0.012], specular_roughness=0.35)
-    kind('Print white', 'plastic', base_color=[0.86, 0.86, 0.84], specular_roughness=0.45)
-    kind('Print dark', 'plastic', base_color=[0.02, 0.02, 0.022], specular_roughness=0.5)
-    kind('Indicator', 'emissive', emission_color=[0.55, 1.0, 0.62], emission_luminance=6.0)
-    c.apply('lighting.set_preset', preset='Jewelry')         # with what glass and metal throw on the floor
+    # Dense flint, the glass of prisms (Glass Optical Flint's numbers, clear).
+    kind('Glass', 'glass_solid', specular_roughness=0.0, specular_ior=1.785, transmission_dispersion_abbe=25.7, medium_priority=2.0,
+         transmission_color=[0.97, 0.98, 0.97], transmission_depth=0.25)
+    kind('Liquid', 'liquid', specular_roughness=0.0, specular_ior=1.36, medium_priority=1.0,
+         transmission_color=[0.95, 0.58, 0.18], transmission_depth=0.030)
+    for part, rough in (('Ring', 0.05), ('Collar', 0.07), ('Actuator', 0.09), ('Cap', 0.06), ('Plate', 0.45)):
+        kind(part, 'metal', metal_ior=gold, specular_roughness=rough)
+    kind('Print', 'plastic', base_color=[0.012, 0.009, 0.008], specular_roughness=0.4)
+    kind('Onyx', 'plastic', base_color=[0.0003, 0.0003, 0.0004], specular_roughness=0.02, specular_ior=1.54)
+    kind('Pump', 'plastic', base_color=[0.82, 0.82, 0.80], specular_roughness=0.25)
+    # Of a fluoropolymer whose index is the perfume's own, as the good ones
+    # have it: in the perfume it all but goes.
+    kind('Dip tube', 'plastic_transparent', specular_ior=1.36, specular_roughness=0.0)
+    c.apply('lighting.set_preset', preset='Product')
+    # Through the crystal, the hollow and the dip tube's four walls.
+    lighting = c.context()['document']['lighting']['custom']
+    lighting.update(max_bounces=16, max_transmission_bounces=24, caustics=True)
+    c.apply('lighting.set_custom', config=lighting)
 
-    # Late sun from behind, low enough that what the glass throws lies out in
-    # front, on a floor dark enough to show it.
-    target = [-0.070, 0.062, 0.070]
-    eye, view = orbit(target, 24, 20, 1.37)
-    pins = [seamless(view, 1.0, [(0.0, (0.270, 0.300, 0.318)), (0.025, (0.235, 0.262, 0.279)), (0.055, (0.125, 0.141, 0.152)), (0.10, (0.045, 0.052, 0.057)), (1.0, (0.008, 0.009, 0.010))]),
-            light('Key', around(-52, 36), (0.45, 1.2), 3.0, softness=0.6),
-            light('Edge', around(112, 14), (0.12, 1.4), 9.0, softness=0.3),
-            light('Back', around(200, 30), (1.0, 0.5), 2.2, softness=0.7),
-            light('Fill', around(30, 30), (2.0, 1.2), 0.15, softness=1.0)]
-    lamps = [dict(name='Sun', shape='Sun', at=orbit([0, 0, 0], 176, 34, 1.0)[0], towards=[0, 0, 0], amount=20.0, unit='lx', angle_degrees=0.5, color=[1.0, 0.93, 0.83])]
-    cameras = {'Crystal': ([0.0, 0.150, 0.0], -20, 10, 0.50, 100), 'Base': ([0.0, 0.040, 0.02], -20, 14, 0.42, 90),
-               'Grip': ([0.0, 0.222, 0.0], -30, 12, 0.30, 90), 'Port': ([0.0, 0.028, -0.03], 172, 10, 0.32, 90)}
-    return dict(engine='cycles-gpu', target=target, eye=eye, focal=70, pins=pins, lamps=lamps, reflections=0.05, exposure=0.0,
-                style=dict(display_transform='Camera', glare=0.25), cameras=cameras, floor=dict(ground_reflection_blur=0.45, ground_reflection_fade_distance=0.10))
+    target = [0.020, 0.033, 0.026]
+    eye, view = orbit(target, -24, 21, 0.83)
+    # The table, by how far down one looks: the same from every side, and
+    # black where it would meet the horizon.
+    table = [((59 + 19 * i / 12) / 180, (0.10 * (1 + math.cos(math.pi * i / 12)),) * 3) for i in range(13)]
+    table = dict(seamless(view, 1.0, [(0.0, (0.2, 0.2, 0.2)), *table, (1.0, (0.0, 0.0, 0.0))]), name='Table', direction=[0.0, -1.0, 0.0])
+    # The room itself is dark: what is not one of these lights is black, so
+    # the gold is drawn by its highlights and the crystal by its edges.
+    dark = dict(seamless(view, 1.0, [(0.0, (0.030, 0.029, 0.028)), (1.0, (0.030, 0.029, 0.028))]),
+                name='Dark room', lighting=True, show_in_background=False)
+    warm = (1.0, 0.95, 0.87)
+    pins = [dark, table,
+            light('Glow', around(156, 0), (0.9, 0.36), 6.5, softness=1.0, color=(1.0, 0.72, 0.38), shape='ellipse'),
+            light('Rim left', around(-122, -4), (0.16, 1.6), 10.0, softness=0.6),
+            light('Rim right', around(96, -4), (0.20, 1.6), 10.0, softness=0.6),
+            light('Strip', around(-76, -4), (0.16, 1.6), 11.0, softness=0.8, color=warm),
+            light('Edge', around(38, -4), (0.12, 1.6), 8.0, softness=0.6),
+            light('Key', around(-4, 46), (0.9, 0.5), 7.0, softness=0.8, color=warm)]
+    # The beam, from behind and above, square to the facets.
+    at = [0.005, 0.020, 0.050]
+    beam = dict(name='Beam', shape='Spot', at=orbit(at, 186, 36, 1.5)[0], towards=at, amount=450.0, unit='cd',
+                inner_degrees=3.0, outer_degrees=7.0, falloff=1.0, color=[1.0, 0.96, 0.90])
+    # Close-ups to look round by: the light on the table, the crystal, the cap.
+    cameras = {'Light': ([0.014, 0.0, 0.072], -24, 42, 0.46, 85), 'Crystal': ([0.0, 0.048, 0.018], -32, 12, 0.30, 85),
+               'Cap': ([0.0, 0.086, 0.0], -24, 24, 0.28, 85)}
+    return dict(engine='tequila', target=target, eye=eye, focal=85, pins=pins, lamps=[beam], reflections=0.03, exposure=0.0,
+                style=dict(display_transform='Camera', glare=0.25, vignette=0.9), cameras=cameras, floor=dict(ground_reflection_blur=0.15))
 
 
 def palma(c, s, models):
@@ -299,8 +250,8 @@ def main():
     samples = int(sys.argv[3]) if len(sys.argv) > 3 else 512
     only = set(sys.argv[4].split(',')) if len(sys.argv) > 4 else None
     out.mkdir(parents=True, exist_ok=True)
-    for name, build, engine in (('Headphones', headphones, 'cycles'), ('Scent lantern', lantern, 'cycles'),
-                                ('Perfume bottle', bottle, 'tequila'), ('palma P10', palma, 'cycles')):
+    for name, build, engine in (('Headphones', headphones, 'cycles'), ('Perfume bottle', bottle, 'tequila'),
+                                ('palma P10', palma, 'cycles')):
         if only and name not in only:
             continue
         with session(CLI, engine) as c:

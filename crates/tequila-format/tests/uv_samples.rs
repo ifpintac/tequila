@@ -25,6 +25,12 @@ fn first_headphones() -> tequila_scene::SceneDocument {
     tequila_format::load(&path).expect("the first headphones").document
 }
 
+/// The perfume bottle as it shipped until 2027-01-03, kept for the same.
+fn first_perfume_bottle() -> tequila_scene::SceneDocument {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/first_perfume_bottle.tequila");
+    tequila_format::load(&path).expect("the first perfume bottle").document
+}
+
 /// The sample's parts by mesh, largest first: each mesh once, with the
 /// name of a part that wears it.
 fn parts(document: &tequila_scene::SceneDocument) -> Vec<(String, Mesh)> {
@@ -513,7 +519,7 @@ fn as_on_part_off(mesh: &Mesh, plan: &Plan, density: f32) -> (f32, f32, f32, f32
 #[test]
 fn line_up_and_as_on_the_part_keep_their_promises() {
     let headphones = first_headphones();
-    let bottle = sample("Perfume bottle.tequila");
+    let bottle = first_perfume_bottle();
     let mut meshes: Vec<(String, Mesh)> = ["Knuckle L", "Shell R", "Pad", "Marks L"].iter().map(|n| (n.to_string(), laid_out(&headphones, n))).collect();
     for (name, mesh) in parts(&bottle).into_iter().take(3) {
         let mesh = if mesh.uv_sets.is_empty() { unwrap(&mesh, &UnwrapOptions::default()).0 } else { mesh };
