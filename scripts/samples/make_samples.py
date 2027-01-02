@@ -175,14 +175,19 @@ def bottle(c, s, models):
             light('Strip', around(-76, -4), (0.16, 1.6), 11.0, softness=0.8, color=warm),
             light('Edge', around(38, -4), (0.12, 1.6), 8.0, softness=0.6),
             light('Key', around(-4, 46), (0.9, 0.5), 7.0, softness=0.8, color=warm)]
-    # The beam, from behind and above, square to the facets.
-    at = [0.005, 0.020, 0.050]
-    beam = dict(name='Beam', shape='Spot', at=orbit(at, 186, 36, 1.5)[0], towards=at, amount=450.0, unit='cd',
-                inner_degrees=3.0, outer_degrees=7.0, falloff=1.0, color=[1.0, 0.96, 0.90])
+    # The beam, from behind and above, square to the facets: a 4 mm lamp
+    # behind a grid, which keeps it off the table further out, where the
+    # facets throw their fan. Not a spotlight, whose outline in the view is
+    # its cone, across the picture; this one's is where it stands, outside.
+    # An area light shines the way a spotlight has its back to.
+    aim = [0.005, 0.020, 0.050]
+    at = orbit(aim, 186, 36, 1.5)[0]
+    beam = dict(name='Beam', shape='Disc', at=at, towards=[2 * p - q for p, q in zip(at, aim)], amount=205000.0, unit='nits',
+                width=0.004, height=0.004, spread_degrees=15.0, color=[1.0, 0.96, 0.90])
     # Close-ups to look round by: the light on the table, the crystal, the cap.
     cameras = {'Light': ([0.014, 0.0, 0.072], -24, 42, 0.46, 85), 'Crystal': ([0.0, 0.048, 0.018], -32, 12, 0.30, 85),
                'Cap': ([0.0, 0.086, 0.0], -24, 24, 0.28, 85)}
-    return dict(engine='tequila', target=target, eye=eye, focal=85, pins=pins, lamps=[beam], reflections=0.03, exposure=0.0,
+    return dict(engine='tequila-gpu', target=target, eye=eye, focal=85, pins=pins, lamps=[beam], reflections=0.03, exposure=0.0,
                 style=dict(display_transform='Camera', glare=0.25, vignette=0.9), cameras=cameras, floor=dict(ground_reflection_blur=0.15))
 
 

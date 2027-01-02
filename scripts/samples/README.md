@@ -51,13 +51,14 @@ They are built in three steps:
    it: `bottle.py` says how its facets and its lens throw a ring of light on
    the table, a dash for every facet. Its glass is the library's Glass Optical
    Flint (index 1.785, Abbe number 25.7), the glass of prisms, hence the
-   rainbows. A spotlight behind it throws the pattern; the room itself is black
-   (its first pin), so the gold is drawn by its highlights and the glass by its
-   edges. What shows on the floor is the backdrop there times how much brighter
-   or darker the lights make it: a pattern wants a floor that is not black, and
-   a lamp much stronger than the pins. It carries three close-up cameras:
-   Light, Crystal and Cap. The tests and speed figures that were measured on
-   the first design use `crates/tequila-format/tests/data/first_perfume_bottle.tequila`.
+   rainbows. A lamp 4 mm across behind it throws the pattern, with a grid's
+   narrow spread (`spread_degrees`); the room itself is black (its first pin),
+   so the gold is drawn by its highlights and the glass by its edges. What
+   shows on the floor is the backdrop there times how much brighter or darker
+   the lights make it: a pattern wants a floor that is not black, and a lamp
+   much stronger than the pins. It carries three close-up cameras: Light,
+   Crystal and Cap. The tests and speed figures that were measured on the first
+   design use `crates/tequila-format/tests/data/first_perfume_bottle.tequila`.
 
    A project saves its textures where they were found, so the palma's go into
    `out/palma P10.textures`, named relative to the project, which Tequila finds
