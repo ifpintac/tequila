@@ -619,6 +619,80 @@ struct Gpu {
     /// by the scene's mesh and the set sent: drawn in place of the mesh for
     /// the checked parts.
     checker_mesh: Option<((usize, u64), GpuMesh)>,
+    /// What the last frame showed, and its picture once it has been shown
+    /// twice. See [`Gpu::show`].
+    shown: Option<Shown>,
+    kept: Option<Kept>,
+    /// Set when a picture could not be kept on this machine: every frame is
+    /// drawn, as they were.
+    keep_failed: bool,
+}
+
+/// Everything a frame's picture is drawn from: two the same are the same
+/// picture.
+#[derive(Clone)]
+struct Shown {
+    scene: Arc<SceneSnapshot>,
+    camera: Camera,
+    selected: Vec<u32>,
+    pixels_per_point: f32,
+    mode: GpuMode,
+    exposure: f32,
+    model_edges: bool,
+    /// The checked parts, the checker's picture and its UV set.
+    checker: Option<(Vec<u32>, u64, Option<u64>)>,
+    /// The ring's colour, which is the interface's.
+    accent: egui::Color32,
+    /// Where it is in the window, in pixels, and what of it is not cut off.
+    place: [i32; 4],
+    clip: [i32; 4],
+}
+
+impl Shown {
+    fn of(frame: &Frame, info: &egui::PaintCallbackInfo) -> Shown {
+        let (place, clip) = (info.viewport_in_pixels(), info.clip_rect_in_pixels());
+        Shown {
+            scene: frame.scene.clone(),
+            camera: frame.camera,
+            selected: frame.selected.clone(),
+            pixels_per_point: frame.pixels_per_point,
+            mode: frame.mode,
+            exposure: frame.exposure,
+            model_edges: frame.model_edges,
+            checker: frame.checker.as_ref().map(|c| (c.instances.clone(), c.key, c.uvs.as_ref().map(|(key, _)| *key))),
+            accent: crate::theme::p().accent,
+            place: [place.left_px, place.from_bottom_px, place.width_px, place.height_px],
+            clip: [clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px],
+        }
+    }
+}
+
+impl PartialEq for Shown {
+    fn eq(&self, other: &Shown) -> bool {
+        // Every field named, so that one added is one compared.
+        let Shown { scene, camera, selected, pixels_per_point, mode, exposure, model_edges, checker, accent, place, clip } = self;
+        Arc::ptr_eq(scene, &other.scene)
+            && *camera == other.camera
+            && *selected == other.selected
+            && *pixels_per_point == other.pixels_per_point
+            && *mode == other.mode
+            && *exposure == other.exposure
+            && *model_edges == other.model_edges
+            && *checker == other.checker
+            && *accent == other.accent
+            && *place == other.place
+            && *clip == other.clip
+    }
+}
+
+/// A frame's picture, kept to be put up again.
+struct Kept {
+    texture: glow::Texture,
+    size: (i32, i32),
+    program: glow::Program,
+    vertices: glow::VertexArray,
+    /// Whether it is the picture of what was last shown.
+    current: bool,
 }
 
 /// The GPU Solid view. Cheap to clone into a paint callback.
@@ -688,7 +762,7 @@ impl SolidView {
         }
         let started = std::time::Instant::now();
         let capture = gpu.frame.as_ref().is_some_and(|frame| frame.capture);
-        match unsafe { gpu.draw(gl, info) } {
+        match unsafe { gpu.show(gl, info) } {
             Err(error) => {
                 *self.error.lock().unwrap() = Some(error);
                 self.failed.store(true, Ordering::Release);
@@ -890,6 +964,21 @@ unsafe fn read_back(gl: &glow::Context, info: &egui::PaintCallbackInfo) -> egui:
     egui::ColorImage::from_rgb([width, height], &rows.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>())
 }
 
+/// Put up a kept picture where it was drawn, pixel for pixel.
+unsafe fn put_up(gl: &glow::Context, kept: &Kept, place: [i32; 4]) {
+    gl.disable(glow::DEPTH_TEST);
+    gl.disable(glow::CULL_FACE);
+    gl.disable(glow::BLEND);
+    gl.use_program(Some(kept.program));
+    gl.uniform_1_i32(gl.get_uniform_location(kept.program, "t_kept").as_ref(), 0);
+    gl.uniform_2_i32(gl.get_uniform_location(kept.program, "u_corner").as_ref(), place[0], place[1]);
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_texture(glow::TEXTURE_2D, Some(kept.texture));
+    gl.bind_vertex_array(Some(kept.vertices));
+    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+}
+
 unsafe fn restore(gl: &glow::Context) {
     gl.disable(glow::DEPTH_TEST);
     gl.disable(glow::CULL_FACE);
@@ -898,6 +987,16 @@ unsafe fn restore(gl: &glow::Context) {
     gl.active_texture(glow::TEXTURE0);
     gl.use_program(None);
 }
+
+/// The Solid view's picture kept from an earlier frame.
+const KEPT_FRAGMENT: &str = r#"
+uniform sampler2D t_kept;
+uniform ivec2 u_corner;
+out vec4 out_colour;
+void main() {
+    out_colour = vec4(texelFetch(t_kept, ivec2(gl_FragCoord.xy) - u_corner, 0).rgb, 1.0);
+}
+"#;
 
 const SURFACE_VERTEX: &str = r#"
 layout(location = 0) in vec3 a_position;
@@ -1820,6 +1919,81 @@ impl Gpu {
         Ok(gained)
     }
 
+    /// The frame asked for: drawn, or the last one's picture put up again
+    /// where nothing it is drawn from has changed.
+    ///
+    /// The window is drawn again for anything that changes in it - the
+    /// pointer over a panel, a letter typed, a clock five times a second -
+    /// and the model with it, all of it: a shoe of 1,600 parts and seven
+    /// million triangles took 30 to 40 ms each time, so that every panel was
+    /// slow in Solid and Material Preview and quick in the Rendered view,
+    /// which puts up a picture it has. A frame is kept the second time it is
+    /// asked for, so that a view being turned, where no two are the same,
+    /// pays nothing for it.
+    unsafe fn show(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo) -> Result<(), String> {
+        let Some(frame) = self.frame.as_ref() else { return Ok(()) };
+        let shown = Shown::of(frame, info);
+        let again = self.shown.as_ref() == Some(&shown);
+        if let Some(kept) = self.kept.as_ref().filter(|kept| again && kept.current) {
+            put_up(gl, kept, shown.place);
+            self.frame = None;
+            return Ok(());
+        }
+        if let Some(kept) = &mut self.kept {
+            kept.current = false;
+        }
+        let drawn = self.draw(gl, info);
+        if drawn.is_ok() && again && !self.keep_failed {
+            if let Err(error) = self.keep(gl, shown.place) {
+                eprintln!("the Solid view is drawn again each time the window is: {error}");
+                self.keep_failed = true;
+            }
+        }
+        self.shown = Some(shown);
+        drawn
+    }
+
+    /// Keep what is at `place` in the window, which has just been drawn.
+    unsafe fn keep(&mut self, gl: &glow::Context, place: [i32; 4]) -> Result<(), String> {
+        let [left, bottom, width, height] = place;
+        if width < 1 || height < 1 {
+            return Ok(());
+        }
+        // Errors from before are not this one's. Bounded: a lost context
+        // answers with one for ever.
+        for _ in 0..16 {
+            if gl.get_error() == glow::NO_ERROR {
+                break;
+            }
+        }
+        if self.kept.is_none() {
+            let program = compile(gl, BACKDROP_VERTEX, KEPT_FRAGMENT)?;
+            let texture = gl.create_texture()?;
+            self.kept = Some(Kept { texture, size: (0, 0), program, vertices: gl.create_vertex_array()?, current: false });
+        }
+        let kept = self.kept.as_mut().expect("made above");
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(kept.texture));
+        if kept.size != (width, height) {
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, width, height, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            kept.size = (width, height);
+        }
+        // From the window itself, its samples resolved, as `read_back` has
+        // it: no second set of multisampled buffers the size of the view.
+        gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, left, bottom, width, height);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        match gl.get_error() {
+            glow::NO_ERROR => {
+                kept.current = true;
+                Ok(())
+            }
+            error => Err(format!("its picture could not be kept (OpenGL error {error:#x})")),
+        }
+    }
+
     unsafe fn draw(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo) -> Result<(), String> {
         let Some(frame) = self.frame.take() else { return Ok(()) };
         if self.programs.is_none() {
@@ -2124,6 +2298,10 @@ impl Gpu {
         // found by asking after the first draw with each, in each pass.
         let mut left_out: Vec<glow::Program> = Vec::new();
         let mut asked: Vec<glow::Program> = Vec::new();
+        // The program and material last sent: parts that share one mostly
+        // come together, and sending it again for each was a fifth of what
+        // issuing the 1,621 parts of a shoe cost, for 22 changes of it.
+        let mut sent: Option<(glow::Program, usize)> = None;
         // Parts light passes through are drawn after everything else, over
         // what is behind them: a clear housing showed only the environment
         // where the parts inside it are. A checked part is not see-through.
@@ -2147,7 +2325,10 @@ impl Gpu {
                 }
                 current = wanted;
             }
-            self.set_material(gl, current, index, frame.mode);
+            if sent != Some((current, index)) {
+                self.set_material(gl, current, index, frame.mode);
+                sent = Some((current, index));
+            }
             self.set_volume(gl, current, instance, &scene);
             if current != program {
                 self.set_object(gl, current, instance, &scene);
@@ -2159,6 +2340,8 @@ impl Gpu {
             }
             if !asked.contains(&current) {
                 asked.push(current);
+                // Asking may draw with another program.
+                sent = None;
                 if self.leave_out(gl, current, Pass::Parts)? {
                     material_programs.iter_mut().filter(|p| **p == Some(current)).for_each(|p| *p = None);
                     left_out.push(current);
@@ -3373,6 +3556,54 @@ unsafe fn upload_volume(gl: &glow::Context, grid: &Arc<tequila_texture::volume::
 mod tests {
     use super::*;
 
+    /// The kept picture is put up only for the very frame it is of: a change
+    /// to anything a frame is drawn from is another frame.
+    #[test]
+    fn a_frame_that_differs_in_anything_is_another() {
+        let demo = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.5);
+        let scene = Arc::new(SceneSnapshot::new(demo.meshes.clone(), demo.instances.clone(), demo.materials.clone(), demo.environment.clone()));
+        let checker = |key, uvs| CheckerFrame { instances: vec![1], image: Arc::new((1, vec![0; 4])), key, uvs };
+        let frame = || Frame {
+            scene: scene.clone(),
+            camera: Camera::look_at(tequila_core::math::vec3(0.0, 2.0, 5.0), Vec3::Y, Vec3::Y),
+            selected: vec![3],
+            pixels_per_point: 2.0,
+            mode: GpuMode::Solid,
+            exposure: 1.0,
+            model_edges: false,
+            checker: Some(checker(7, None)),
+            capture: false,
+        };
+        let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+        let info = |viewport, clip_rect| egui::PaintCallbackInfo { viewport, clip_rect, pixels_per_point: 2.0, screen_size_px: [600, 400] };
+        let first = Shown::of(&frame(), &info(whole, whole));
+        assert!(first == Shown::of(&frame(), &info(whole, whole)));
+        // The picture P takes is the one on screen, where nothing is ringed.
+        assert!(first == Shown::of(&Frame { capture: true, ..frame() }, &info(whole, whole)));
+
+        let others = [
+            ("scene", Frame { scene: Arc::new((*scene).clone()), ..frame() }),
+            ("camera", Frame { camera: Camera::look_at(tequila_core::math::vec3(0.0, 2.0, 5.001), Vec3::Y, Vec3::Y), ..frame() }),
+            ("selection", Frame { selected: Vec::new(), ..frame() }),
+            ("screen's scale", Frame { pixels_per_point: 1.0, ..frame() }),
+            ("shading", Frame { mode: GpuMode::MaterialPreview, ..frame() }),
+            ("exposure", Frame { exposure: 1.1, ..frame() }),
+            ("edges", Frame { model_edges: true, ..frame() }),
+            ("checker", Frame { checker: None, ..frame() }),
+            ("checker's picture", Frame { checker: Some(checker(8, None)), ..frame() }),
+            ("checker's UV set", Frame { checker: Some(checker(7, Some((1, Arc::new(Vec::new()))))), ..frame() }),
+        ];
+        for (what, other) in others {
+            assert!(first != Shown::of(&other, &info(whole, whole)), "another {what} is the same frame");
+        }
+        let smaller = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 180.0));
+        assert!(first != Shown::of(&frame(), &info(smaller, whole)), "another size is the same frame");
+        assert!(first != Shown::of(&frame(), &info(whole, smaller)), "another cut is the same frame");
+        let mut accent = first.clone();
+        accent.accent = egui::Color32::from_rgb(1, 2, 3);
+        assert!(first != accent, "another accent is the same frame");
+    }
+
     /// The Solid view places a material as the renderers do: the matrix it
     /// hands the shader, read column by column as GLSL reads a mat3, takes a
     /// point of the part where `Placement::to_material` takes it, and a
@@ -4081,5 +4312,73 @@ mod mac_card_tests {
         let after = picture(&mut gpu);
         assert!(fell_back == after, "the frame it fell back in is the plain shader's already");
         assert!(after != with_pattern, "the pattern is no longer drawn");
+    }
+
+    /// A frame asked for again is its picture put up, the same to the pixel
+    /// as it was drawn; one that differs in anything is drawn.
+    #[test]
+    #[ignore = "needs a graphics card OpenGL can use, which a Mac that builds Tequila on GitHub may not have"]
+    fn a_frame_asked_for_again_is_put_up_and_not_drawn() {
+        let screen = Offscreen::new(true);
+        let gl = &screen.gl;
+        let demo = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.5);
+        let scene = Arc::new(SceneSnapshot::new(demo.meshes.clone(), demo.instances.clone(), demo.materials.clone(), demo.environment.clone()));
+        let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(SIDE as f32));
+        // The view off the corner of the window, as the panels have it.
+        let view = egui::Rect::from_min_max(egui::pos2(9.0, 4.0), egui::pos2(60.0, 51.0));
+        let info = egui::PaintCallbackInfo { viewport: view, clip_rect: view, pixels_per_point: 1.0, screen_size_px: [SIDE; 2] };
+        let mut gpu = Gpu::default();
+        let show = |gpu: &mut Gpu, scene: &Arc<SceneSnapshot>, mode: GpuMode, from: f32| {
+            gpu.frame = Some(Frame {
+                scene: scene.clone(),
+                camera: Camera::look_at(tequila_core::math::vec3(from, 2.0, 5.0), Vec3::Y, Vec3::Y),
+                selected: Vec::new(),
+                pixels_per_point: 1.0,
+                mode,
+                exposure: 1.0,
+                model_edges: true,
+                checker: None,
+                capture: false,
+            });
+            unsafe {
+                // As egui leaves it for a callback, over a cleared window.
+                gl.viewport(0, 0, SIDE as i32, SIDE as i32);
+                gl.clear_color(1.0, 0.0, 1.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+                let place = info.viewport_in_pixels();
+                gl.viewport(place.left_px, place.from_bottom_px, place.width_px, place.height_px);
+                gpu.show(gl, &info).unwrap();
+                restore(gl);
+                read_back(gl, &egui::PaintCallbackInfo { viewport: whole, clip_rect: whole, pixels_per_point: 1.0, screen_size_px: [SIDE; 2] })
+            }
+        };
+        for mode in [GpuMode::Solid, GpuMode::MaterialPreview] {
+            let drawn = show(&mut gpu, &scene, mode, 0.0);
+            assert!(!gpu.kept.as_ref().is_some_and(|k| k.current), "a frame drawn once is not kept");
+            assert!(drawn == show(&mut gpu, &scene, mode, 0.0), "the same frame drawn twice differs");
+            assert!(gpu.kept.as_ref().is_some_and(|k| k.current) && !gpu.keep_failed, "the second is kept");
+            assert!(drawn == show(&mut gpu, &scene, mode, 0.0), "the kept picture is not the one drawn");
+
+            // Green in its place, to tell which of the two is on screen.
+            let [width, height] = [view.width() as i32, view.height() as i32];
+            let green = [0u8, 255, 0, 255].repeat((width * height) as usize);
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(gpu.kept.as_ref().unwrap().texture));
+                gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width, height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(&green));
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+            let put_up = show(&mut gpu, &scene, mode, 0.0);
+            let is_green = |x: usize, y: usize| put_up[(x, y)] == egui::Color32::from_rgb(0, 255, 0);
+            assert!(is_green(9, 4) && is_green(59, 50) && !is_green(8, 4) && !is_green(60, 50), "put up in its place, and nowhere else");
+
+            let turned = show(&mut gpu, &scene, mode, 1.0);
+            assert!(turned != put_up && turned != drawn, "a turned view is drawn");
+            let again = show(&mut gpu, &scene, mode, 0.0);
+            assert!(again == drawn, "the picture kept is not put up for another view since");
+            show(&mut gpu, &scene, mode, 0.0);
+            let other = Arc::new((*scene).clone());
+            show(&mut gpu, &other, mode, 0.0);
+            assert!(!gpu.kept.as_ref().unwrap().current, "an edited scene is drawn");
+        }
     }
 }
