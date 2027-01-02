@@ -209,6 +209,11 @@ a Mac.
 2. Make it run from `cargo run`: rpath (4), output folder (10).
 3. Build Cycles for Metal (9, 8, 7) and check that Cycles renders match
    Tequila's, as the Windows tests do (`TEQUILA_CYCLES=... cargo test`).
+   The pictures are drawn on the processor unless
+   `TEQUILA_TEST_CYCLES_DEVICE=METAL` and `TEQUILA_TEST_CYCLES_GPU=METAL` put
+   them on the Mac's card: `cargo test -p tequila-render-cycles --
+   --test-threads=1` with both. GitHub's Macs have no Cycles, so what Metal
+   makes of a change to it is seen only there.
 4. Package `Tequila.app` (12, 11), ad-hoc signed.
 5. Polish: Retina viewport, trackpad navigation, Cmd labels, menus, Metal
    denoiser.

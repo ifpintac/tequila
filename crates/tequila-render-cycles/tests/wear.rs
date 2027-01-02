@@ -10,6 +10,8 @@
 //! node, without any of the rest of either renderer in the way. Skipped
 //! where Cycles is not installed.
 
+mod device;
+
 use std::sync::Arc;
 use tequila_core::ids::{InstanceId, MaterialId, MeshId};
 use tequila_core::math::{vec2, vec3, Vec3};
@@ -76,7 +78,7 @@ fn cycles(procedural: Procedural) -> Vec<f64> {
         manifold_caustics: false,
         bounces: Default::default(),
     };
-    let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
+    let mut session = Session::new(&device::device(), 0, None).expect("a Cycles session");
     let translation = translate::build(&mut session, &scene(procedural), &view).expect("translates");
     // Nothing of the pattern left out.
     assert!(!translation.warnings.iter().any(|w| w.contains("not translated") || w.contains("procedural")), "{:?}", translation.warnings);
@@ -253,7 +255,7 @@ fn heavy_wear_materials_fit_cycles_stack() {
             manifold_caustics: false,
             bounces: Default::default(),
         };
-        let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
+        let mut session = Session::new(&device::device(), 0, None).expect("a Cycles session");
         translate::build(&mut session, &scene, &view).expect("translates");
         translate::configure(&mut session, &translate::Quality::with_lighting(false, false, None, &lighting)).expect("configures");
         let rgba = session.render(32, 32, 4, |_, _| {}).expect("renders");
