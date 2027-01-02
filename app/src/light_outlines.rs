@@ -401,8 +401,8 @@ fn paint(painter: &egui::Painter, camera: &Camera, rect: egui::Rect, shape: &Out
     let line = |points: &[Vec3], stroke: egui::Stroke| {
         for run in on_screen(points, camera, rect) {
             if look.dashed {
-                painter.extend(egui::Shape::dashed_line(&run, edge(stroke.width), 6.0, 4.0));
-                painter.extend(egui::Shape::dashed_line(&run, stroke, 6.0, 4.0));
+                painter.extend(crate::dashes::within(&run, edge(stroke.width), 6.0, 4.0, rect));
+                painter.extend(crate::dashes::within(&run, stroke, 6.0, 4.0, rect));
             } else {
                 painter.add(egui::Shape::line(run.clone(), edge(stroke.width)));
                 painter.add(egui::Shape::line(run, stroke));
@@ -1155,5 +1155,33 @@ mod tests {
         )
         .shapes
         .len()
+    }
+
+    /// A panel whose edge passes beside the camera is millions of points
+    /// long on screen, nearly all of it out of view: its dashes are the few
+    /// the view shows. They took 66 ms of every frame on a car with five
+    /// lights.
+    #[test]
+    fn a_dashed_panel_beside_the_camera_lays_few_dashes() {
+        let camera = Camera::look_at(vec3(0.0, 0.5, 3.0), vec3(0.0, 0.2, 0.0), Vec3::Y);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        // Along the way it looks, a hand to its side, from behind it on.
+        let beside = camera.position() + vec3(0.2, -0.1, 0.0);
+        let way = camera.forward();
+        let edge = vec![beside - way * 2.0, beside + way * 4.0];
+        let runs = on_screen(&edge, &camera, rect);
+        let long: f32 = runs.iter().flat_map(|r| r.windows(2)).map(|p| p[0].distance(p[1])).sum();
+        assert!(long > 20.0 * rect.width(), "only {long} points: not the line this is about");
+
+        let shape = Outline { lines: vec![edge], faint: Vec::new(), markers: Vec::new() };
+        let look = Look { colour: egui::Color32::WHITE, width: 1.5, dashed: true };
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| paint(&ui.painter_at(rect), &camera, rect, &shape, look));
+        });
+        let laid = output.shapes.len();
+        // Twice, for the dark edge, a dash every ten points of the view's
+        // diagonal.
+        assert!(laid > 20 && laid < 340, "{laid} shapes for a line across a view 1,500 points corner to corner");
     }
 }

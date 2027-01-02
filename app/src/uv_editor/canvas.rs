@@ -1523,7 +1523,8 @@ fn guide_line(painter: &egui::Painter, canvas: egui::Rect, xform: &Xform, across
 }
 
 fn dashed(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, stroke: egui::Stroke) {
-    painter.extend(egui::Shape::dashed_line(&[a, b], stroke, 5.0, 3.0));
+    // Zoomed in, its ends are far out of the canvas.
+    painter.extend(crate::dashes::within(&[a, b], stroke, 5.0, 3.0, painter.clip_rect()));
 }
 
 /// A small note on a plate, as the snap's and a guide's place are shown.

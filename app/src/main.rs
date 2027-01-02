@@ -76,6 +76,7 @@ mod lighting_offer;
 mod model_units;
 mod metadata_panel;
 mod network_panel;
+mod dashes;
 mod decal_tab;
 mod numeric;
 mod orbit;
