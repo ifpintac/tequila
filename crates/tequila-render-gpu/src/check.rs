@@ -128,7 +128,7 @@ pub fn agrees_with_passes(
         draw(&mut by_processor, &mut processors, SAMPLES);
         let whole = light(by_processor.pixels().iter().map(|p| p.mean()));
         let (mut far, mut off) = (apart(&by_card, &by_processor), brighter(&by_card, &by_processor));
-        for (card, processor) in passes_of(&cards).iter().zip(passes_of(&processors)) {
+        for (card, processor) in passes_of(&cards, asked).iter().zip(passes_of(&processors, asked)) {
             far = far.max(pictures_apart(card, &processor));
             // Of the whole picture's light: a pass may hold next to none.
             off = off.max((light(card.iter().copied()) - light(processor.iter().copied())).abs() / whole.max(1e-9));
@@ -137,15 +137,21 @@ pub fn agrees_with_passes(
     })
 }
 
-/// Each pass that is a picture: the light's, the direct light with nothing
-/// in its way and as it came, and the occlusion.
-fn passes_of(passes: &AovBuffers) -> Vec<Vec<Spectrum>> {
+/// Each pass of `asked` that is a picture: the light's, the direct light with
+/// nothing in its way and as it came, and the occlusion. The processor adds
+/// the last three up whoever asks, and the card only where they are asked
+/// for: a render kept for relighting asks for its light groups alone.
+fn passes_of(passes: &AovBuffers, asked: &Asked) -> Vec<Vec<Spectrum>> {
     let each = |of: &dyn Fn(usize, usize) -> Spectrum| (0..passes.height).flat_map(|y| (0..passes.width).map(move |x| (x, y))).map(|(x, y)| of(x, y)).collect::<Vec<_>>();
     let over = |sums: &[Spectrum], x: usize, y: usize| sums[y * passes.width + x] * (1.0 / passes.samples[y * passes.width + x].max(1) as f32);
     let mut out: Vec<_> = (0..passes.passes.passes()).map(|i| each(&|x, y| passes.mean(i, x, y))).collect();
-    out.push(each(&|x, y| over(&passes.direct_unshadowed, x, y)));
-    out.push(each(&|x, y| over(&passes.direct_visible, x, y)));
-    out.push(each(&|x, y| Spectrum::splat(passes.mean_occlusion(x, y))));
+    if asked.keeps_data() {
+        out.push(each(&|x, y| over(&passes.direct_unshadowed, x, y)));
+        out.push(each(&|x, y| over(&passes.direct_visible, x, y)));
+    }
+    if asked.keeps_occlusion() {
+        out.push(each(&|x, y| Spectrum::splat(passes.mean_occlusion(x, y))));
+    }
     out
 }
 

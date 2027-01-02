@@ -51,6 +51,16 @@ pub struct Asked {
 }
 
 impl Asked {
+    /// Whether the first hits' own are kept, the direct light among them.
+    pub(crate) fn keeps_data(&self) -> bool {
+        self.data
+    }
+
+    /// Whether the occlusion is.
+    pub(crate) fn keeps_occlusion(&self) -> bool {
+        self.occlusion
+    }
+
     /// What `set` asks of `scene`, occlusion looked for within `radius`; or
     /// why the card cannot keep it.
     pub fn of(set: &AovSet, scene: &SceneSnapshot, radius: f32) -> Result<Asked, String> {
