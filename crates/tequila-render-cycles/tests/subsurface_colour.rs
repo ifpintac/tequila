@@ -6,6 +6,8 @@
 //!
 //! Skipped where Cycles is not installed.
 
+mod device;
+
 #[test]
 fn a_translucent_part_scatters_its_own_colour() {
     use tequila_core::math::Vec3;
@@ -42,7 +44,7 @@ fn a_translucent_part_scatters_its_own_colour() {
         manifold_caustics: false,
         bounces: Default::default(),
     };
-    let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
+    let mut session = Session::new(&device::device(), 0, None).expect("a Cycles session");
     translate::build(&mut session, &scene, &view).expect("the scene translates");
     translate::configure(&mut session, &translate::Quality::with_lighting(false, false, None, &lighting)).expect("the settings take");
     let rgba = session.render(width, height, 32, |_, _| {}).expect("Cycles renders");

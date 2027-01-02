@@ -244,7 +244,7 @@ impl Held {
             ground: scene.instances.iter().find(|i| is_ground(i)).and_then(|i| scene.meshes.get(i.mesh.index())).cloned(),
             lamps: made.lamps.clone(),
             world: made.world,
-            floor: made.floor,
+            floor: made.floor.clone(),
             backdrop: made.backdrop,
             floor_line: made.floor_line,
             told: made.told,
@@ -578,9 +578,9 @@ impl Held {
         let mut out = Translation::default();
         let mut builder = Builder::changing(session, scene, view, images, &mut out);
         let ground = scene.instances.iter().position(floor::mirrored).filter(|_| self.backdrop.of_another_lens(scene, view));
-        if let (Some(ground), Some(floor)) = (ground, self.floor) {
+        if let (Some(ground), Some(floor)) = (ground, self.floor.clone()) {
             builder.floor_shader(ground, view, Some(floor))?;
-            self.floor = builder.out.floor;
+            self.floor = builder.out.floor.take();
         }
         // What is behind the floor goes by the lens, as what is past glass.
         if self.backdrop.of_another_lens(scene, view) {
@@ -643,8 +643,8 @@ impl Held {
         // Before the pictures of an old environment go, for the ground shows
         // reflections the environment too.
         if let Some(ground) = plan.relit {
-            builder.floor_shader(ground, view, self.floor)?;
-            self.floor = builder.out.floor;
+            builder.floor_shader(ground, view, self.floor.clone())?;
+            self.floor = builder.out.floor.take();
         }
         if plan.world {
             // An environment's pictures are its own: each step of its contrast

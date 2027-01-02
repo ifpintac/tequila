@@ -9,6 +9,8 @@
 //!
 //! Skipped where Cycles is not installed.
 
+mod device;
+
 use std::sync::Arc;
 use tequila_core::ids::{InstanceId, MaterialId, MeshId};
 use tequila_core::math::{vec2, vec3, Transform, Vec3};
@@ -16,7 +18,7 @@ use tequila_core::spectrum::Spectrum;
 use tequila_materials::openpbr::Material;
 use tequila_render_core::camera::Camera;
 use tequila_render_core::environment::Environment;
-use tequila_render_core::light::{DistantLight, Light, LightKind, LightSet, PointLight};
+use tequila_render_core::light::{AreaLight, DistantLight, Light, LightKind, LightSet, PointLight, SpotLight};
 use tequila_render_core::integrator::floor_light::{FloorLight, Patch};
 use tequila_render_core::scene::{Instance, Mesh, SceneSnapshot, ShadowCatcher};
 use tequila_render_core::settings::IntegratorConfig;
@@ -166,7 +168,7 @@ impl Test {
             manifold_caustics: false,
             bounces: translate::BounceLimits::of(&lighting),
         };
-        let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
+        let mut session = Session::new(&device::device(), 0, None).expect("a Cycles session");
         let mut images = Default::default();
         let told = self.told.then(told);
         let scene = self.scene();
@@ -303,13 +305,54 @@ fn an_open_floor_is_not_in_the_mirror() {
     };
     let lamp = |x: f32, z: f32, colour: Spectrum| Light::new(LightKind::Point(PointLight { position: vec3(x, 1.5, z), intensity: colour, radius: 0.1 }));
     let lamps = || vec![lamp(-3.0, 4.0, Spectrum { r: 30.0, g: 12.0, b: 4.0 }), lamp(4.0, 7.0, Spectrum { r: 2.0, g: 6.0, b: 20.0 })];
-    for (what, lamps) in [("the sky alone", Vec::new()), ("the sky and lamps", lamps())] {
+    // Lamps three metres up whose pool of light, at most a metre across, ends
+    // in what the mirror shows.
+    let (at, aim) = (vec3(1.0, 3.0, 1.0), ball_at() - Vec3::Y * HEIGHT);
+    let warm = Spectrum { r: 60.0, g: 50.0, b: 40.0 };
+    // At its full brightness for `inner` of the way out. Cycles fades a spot by
+    // another curve than Tequila's at any `falloff` but one, and the edge can
+    // be sharp.
+    let spot = |inner: f32, falloff: f32| {
+        let spot = SpotLight { position: at, direction: (aim - at).normalize(), intensity: warm, inner_angle: inner * 0.1, outer_angle: 0.1, falloff };
+        vec![Light::new(LightKind::Spot(spot))]
+    };
+    let spots = (0..20).map(|i| {
+        let position = at + Vec3::X * (0.1 * i as f32);
+        let direction = (aim - at).normalize();
+        Light::new(LightKind::Spot(SpotLight { position, direction, intensity: warm * 0.05, inner_angle: 0.05, outer_angle: 0.1, falloff: 2.0 }))
+    });
+    // `size` across, and its light spread over so many degrees.
+    let panel = |size: f32, degrees: f32, disc: bool| {
+        let facing = (aim - at).normalize();
+        let half_u = Vec3::X.cross(facing).normalize() * (0.5 * size);
+        let half_v = facing.cross(half_u).normalize() * (0.5 * size);
+        let radiance = warm * (0.4 / (size * size));
+        vec![Light::new(LightKind::Area(AreaLight { position: at, half_u, half_v, radiance, disc, two_sided: false, spread: degrees.to_radians(), falloff: 0.5, fade: 0.3 }))]
+    };
+    let all = [
+        ("the sky alone", Vec::new()),
+        ("the sky and lamps", lamps()),
+        ("a soft spot", spot(0.5, 1.0)),
+        ("a spot that fades by its square", spot(0.5, 2.0)),
+        ("a spot with a sharp edge", spot(1.0, 1.0)),
+        ("more spots than the floor works out by themselves", spots.collect()),
+        ("a softbox", panel(0.8, 180.0, false)),
+        ("a softbox behind a grid", panel(0.8, 20.0, false)),
+        ("a small softbox behind a grid", panel(0.1, 20.0, false)),
+        ("a softbox that hardly spreads", panel(0.8, 1.0, false)),
+        ("a round one that hardly spreads", panel(0.8, 5.0, true)),
+    ];
+    let mut wrong = Vec::new();
+    for (what, lamps) in all {
         let without = Test { environment: sky(), lamps: lamps.clone(), ..Test::mirror(false, Floor::None) }.render();
         let with = Test { environment: sky(), lamps, ..Test::mirror(false, Floor::Catcher(Default::default())) }.render();
         let (mean, most, darkest) = off(&with, |x, y, c| Some(without[(y * SIZE + x) * 4 + c]));
         println!("{what}: {mean:.4} off on the whole, {most:.4} at most, the darkest place {darkest:.3}");
-        assert!(mean < 0.01 * darkest.max(0.1) && most < 0.04 * darkest.max(0.1), "{what}: the floor shows in the mirror, {mean:.4} off, {most:.4} at most");
+        if mean >= 0.01 * darkest.max(0.1) || most >= 0.04 * darkest.max(0.1) {
+            wrong.push(format!("{what}: the floor shows in the mirror, {mean:.4} off, {most:.4} at most"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A mirror whose light may bounce no further shows what is past the floor,
