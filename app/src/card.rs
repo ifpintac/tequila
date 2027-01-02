@@ -271,7 +271,9 @@ impl CardPass {
         // What was let go of for this render given back before it is asked.
         gpu.wait();
         let there = before.as_ref().map_or(0, GpuRenderer::held);
-        if let Some(short) = free(&gpu).and_then(|free| memory::no_room(&gpu, scene, width, height, beside, free + there)) {
+        let short = tequila_core::guard::catching(|| free(&gpu).and_then(|free| memory::no_room(&gpu, scene, width, height, beside, free + there)))
+            .map_err(|why| failure("working out the room the scene takes", why))?;
+        if let Some(short) = short {
             return Err(short.why);
         }
         let card = gpu.info.name.trim().to_string();
@@ -735,15 +737,23 @@ impl CardView {
                 // before it holds; else the processor's until there is.
                 let there = before.as_ref().filter(|before| before.gpu.device == gpu.device).map_or(0, |before| before.held()) + kept;
                 gpu.wait();
-                if let Some(short) = view_free(&gpu).and_then(|free| memory::no_room(&gpu, &scene, width, height, photon_bytes(&context, width, height), free + there)) {
+                let short = tequila_core::guard::catching(|| view_free(&gpu).and_then(|free| memory::no_room(&gpu, &scene, width, height, photon_bytes(&context, width, height), free + there)))
+                    .map_err(|why| failure("working out the room the scene takes", why))?;
+                if let Some(short) = short {
                     drop(before);
                     return Err(NotReady { why: short.why, room: Some(Room { gpu, needs: short.needs, looked: Instant::now() }) });
                 }
                 let card = gpu.info.name.trim().to_string();
                 let cache = KernelCache::new(kernels(), &gpu.info);
-                let renderer = tequila_core::guard::catching(|| match before {
-                    Some(before) => GpuRenderer::after(before, gpu, &scene, &cache),
-                    None => GpuRenderer::with_cache(gpu, &scene, &cache),
+                let renderer = tequila_core::guard::catching(|| {
+                    #[cfg(test)]
+                    if VIEW_SETUP_FAILS.load(std::sync::atomic::Ordering::Acquire) {
+                        panic!("the driver would not have it (a test's)");
+                    }
+                    match before {
+                        Some(before) => GpuRenderer::after(before, gpu, &scene, &cache),
+                        None => GpuRenderer::with_cache(gpu, &scene, &cache),
+                    }
                 })
                 .map_err(|why| failure("setting the scene up", why))?;
                 // Two samples of a small frame from the view's camera, so what
@@ -835,6 +845,11 @@ pub static VIEW_SETUP_DELAY: Mutex<Option<Duration>> = Mutex::new(None);
 #[cfg(test)]
 pub static VIEW_SETUP_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A test's: setting a scene up on the card for the view fails while this is
+/// set, as a driver that panics does.
+#[cfg(test)]
+pub static VIEW_SETUP_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A test's: how many times the card has been got ready while something else
 /// than the Rendered view showed.
 #[cfg(test)]
@@ -895,6 +910,7 @@ fn failure(doing: &str, why: Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tequila_core::math::{vec3, Vec3};
 
     /// A final render the card's memory has no room for is not started on
     /// it, and the reason is what the render says; with room, it is.
@@ -908,7 +924,15 @@ mod tests {
             return;
         }
         let scene = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.2);
-        let context = RenderContext { config: tequila_render_core::settings::IntegratorConfig::product(), ..Default::default() };
+        // From above the floor: the default camera lies in it, where the ball
+        // touches it, and what its rays meet at no distance at all is the
+        // ray tracer's own to say. A card not tried yet is then taken for one
+        // that draws wrongly (`check`).
+        let context = RenderContext {
+            camera: tequila_render_core::camera::Camera::look_at(vec3(2.0, 1.5, 3.0), vec3(0.0, 0.5, 0.0), Vec3::Y),
+            config: tequila_render_core::settings::IntegratorConfig::product(),
+            ..Default::default()
+        };
         let with = |free: Option<u64>| CardPass::start_with(&scene, &context, (3840, 2160), None, &Choice::default(), &|_| "a material".to_string(), &|_| free).map(|_| ());
         assert_eq!(with(Some(1 << 40)), Ok(()));
         assert_eq!(with(None), Ok(()), "a card that does not say what is free is tried");
@@ -921,6 +945,45 @@ mod tests {
         let why = with(Some(&set), 1 << 30).expect_err("a gigabyte for a picture and passes that need more");
         assert!(why.contains("graphics card's memory, and 1.0 GB is free"), "{why}");
         assert_eq!(with(Some(&set), 1 << 40), Ok(()));
+    }
+
+    /// A card says what a scene's structures take before any buffer of them is
+    /// made, as `memory` asks it: wgpu's Metal side unwrapped the buffers it
+    /// was not given, and no scene was set up on a Mac's card (2027-01-02).
+    #[test]
+    fn a_card_sizes_structures_there_are_no_buffers_of() {
+        if let Err(why) = card_here() {
+            if std::env::var("TEQUILA_REQUIRE_RAY_QUERIES").is_ok_and(|v| v == "1") {
+                panic!("TEQUILA_REQUIRE_RAY_QUERIES is set and {why}");
+            }
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let gpu = device(None).expect("the card opens");
+        // A cube, and a mesh of 60 000 triangles.
+        let (meshes, few) = memory::structures(&gpu.device, &[(24, 36), (30_000, 180_000)], 1);
+        let (_, many) = memory::structures(&gpu.device, &[], 1000);
+        eprintln!("{}: {meshes:?}, over 1 part {few:?}, over 1000 {many:?}", gpu.info.name);
+        assert!(meshes[0].structure > 0 && few.structure > 0);
+        assert!(meshes[1].structure > 100 * meshes[0].structure, "{meshes:?}");
+        assert!(many.structure > few.structure, "{few:?}, {many:?}");
+        // Ten to a thousand bytes a triangle: a size, not a number out of the air.
+        assert!((600_000..60_000_000).contains(&meshes[1].structure), "{meshes:?}");
+    }
+
+    /// A driver that fails as it is asked what a scene takes is a reason the
+    /// processor renders, as one that fails on the scene is, not the end of
+    /// the thread that renders.
+    #[test]
+    fn a_card_that_fails_over_the_room_is_a_reason_not_a_panic() {
+        if let Err(why) = card_here() {
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let scene = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.2);
+        let context = RenderContext { config: tequila_render_core::settings::IntegratorConfig::product(), ..Default::default() };
+        let why = CardPass::start_with(&scene, &context, (96, 64), None, &Choice::default(), &|_| "a material".to_string(), &|_| panic!("the driver would not say")).map(|_| ()).expect_err("the driver failed");
+        assert_eq!(why, "the graphics card failed working out the room the scene takes: the driver would not say");
     }
 
     /// A view's call takes about as long at every size it goes up through:

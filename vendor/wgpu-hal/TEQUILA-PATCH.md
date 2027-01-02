@@ -31,6 +31,17 @@ scene's trimmed kernel and the whole kernel could disagree by one sample
 later (Metal 3.2): afterwards all 100,000 rounded twice, and an `fma()` the
 shader writes itself is still fused.
 
+A second change, in `src/metal/conv.rs` (marked "TEQUILA PATCH"): the
+descriptor of an acceleration structure leaves a buffer it is not given unset,
+where upstream unwraps it and panics. Tequila asks the driver what a scene's
+structures take before it makes any buffer of them
+(`crates/tequila-render-gpu/src/memory.rs`), which Vulkan allows, and on Metal
+every scene failed to be set up on the card. Metal reads no buffer to give
+sizes: on an M3 Max (macOS 27) meshes of 1 to 2,000,000 triangles and scenes
+of 1 to 1,000 instances have the same sizes with their buffers and without,
+Metal's own API validation silent. Building is as it was: wgpu always gives
+the buffers there, and for its own size queries a stand-in.
+
 The example targets were dropped from `Cargo.toml` because their files are
 not vendored; the library is otherwise upstream's, unchanged. Licence: MIT OR
 Apache-2.0 (the texts in `LICENSE.MIT` and `LICENSE.APACHE`). Only wgpu 30,

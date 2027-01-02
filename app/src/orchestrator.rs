@@ -3081,7 +3081,7 @@ mod tests {
 
     /// The view's tests on the card one at a time: they set how its set-up
     /// and its calls behave (`crate::card::VIEW_SETUP_DELAY`,
-    /// `VIEW_SETUP_HELD`, `VIEW_FAILS`).
+    /// `VIEW_SETUP_HELD`, `VIEW_SETUP_FAILS`, `VIEW_FAILS`).
     static CARD_VIEW_TESTS: Mutex<()> = Mutex::new(());
 
     /// A view test's turn on the card, which puts how the card behaves back
@@ -3099,6 +3099,7 @@ mod tests {
             *crate::card::VIEW_SETUP_DELAY.lock().unwrap_or_else(|e| e.into_inner()) = None;
             crate::card::VIEW_SETUP_HELD.store(false, Ordering::Release);
             crate::card::VIEW_FAILS.store(false, Ordering::Release);
+            crate::card::VIEW_SETUP_FAILS.store(false, Ordering::Release);
             crate::card::VIEW_FREE.store(u64::MAX, Ordering::Release);
         }
     }
@@ -3360,6 +3361,30 @@ mod tests {
         println!("before the edits {before:.2}, after {a:.2}, opened on the edited scene {b:.2}");
         assert!((a - b).abs() < 0.3, "the edited view is not the picture of its scene: {a:.2} against {b:.2}");
         assert!((a - before).abs() > 1.0, "the edits did not change the picture, so this says nothing");
+    }
+
+    /// A scene the card fails to set up is the processor's: its picture goes
+    /// on gathering samples to the full size, and the view says why.
+    #[test]
+    fn a_view_the_card_fails_to_set_up_is_the_processors() {
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        crate::card::VIEW_SETUP_FAILS.store(true, Ordering::Release);
+        let renderer = Orchestrator::new();
+        renderer.submit(card_request());
+        let (first, _) = pictures_until(&renderer, 30, |i| i.width == 96 && i.samples >= 4 && matches!(renderer.engine_note(), Some(EngineNote::FellBack { .. })));
+        match renderer.engine_note() {
+            Some(EngineNote::FellBack { engine, why }) => {
+                assert_eq!(engine, tequila_scene::render::RenderEngine::TequilaGpu);
+                assert!(why.contains("failed setting the scene up"), "{why}");
+            }
+            other => panic!("the card failed, and the view says {other:?}"),
+        }
+        let (later, _) = pictures_until(&renderer, 30, |i| i.samples >= (first.samples * 2).max(64));
+        assert_eq!(later.engine, tequila_scene::render::RenderEngine::Tequila, "the processor draws the view");
+        assert!(matches!(renderer.engine_note(), Some(EngineNote::FellBack { .. })), "why went away while the processor draws");
     }
 
     /// A scene the card's memory has no room for is the processor's, and the
