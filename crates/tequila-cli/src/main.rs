@@ -1547,30 +1547,30 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
             }
         }
     };
-    // What of the picture the card would make otherwise: said, and for the
-    // project's own engine the processor's to make.
-    let opened = opened.and_then(|gpu| {
-        let differences = tequila_render_gpu::differences::differences(
-            tequila_render_core::intersect::Intersector::scene(&intersector),
-            &context.camera,
-            &context.config,
-            &gpu.device.limits(),
-            width,
-            height,
-        );
-        if project_card && !differences.is_empty() {
-            let said: Vec<String> = differences
-                .iter()
-                .map(|d| match d.material {
-                    Some(m) => format!("material {}: {}", m + 1, d.what),
-                    None => d.what.clone(),
-                })
-                .collect();
-            println!("  the graphics card can't make this picture as the processor does yet ({}), so the processor renders", said.join("; "));
-            return None;
+    // What of the picture the card would make otherwise: for the project's
+    // own engine the processor's to make, and with the card named an error
+    // where its kernels are still to be checked (`card_draws`).
+    let opened = match opened {
+        Some(gpu) => {
+            let differences = tequila_render_gpu::differences::differences(
+                tequila_render_core::intersect::Intersector::scene(&intersector),
+                &context.camera,
+                &context.config,
+                &gpu.device.limits(),
+                width,
+                height,
+            );
+            match card_draws(&differences, project_card, tequila_render_gpu::check::tried(&gpu)) {
+                Ok(()) => Some(gpu),
+                Err(why) if project_card => {
+                    println!("  {why}, so the processor renders");
+                    None
+                }
+                Err(why) => return Err(format!("{why}; --device cpu has the processor draw it")),
+            }
         }
-        Some(gpu)
-    });
+        None => None,
+    };
     let card = if let Some(gpu) = opened {
         println!(
             "  on the graphics card, {}: materials, glass among them, volumes that scatter, subsurface scattering, their patterns, pictures and bumps, rounded edges, glowing parts and cut-outs, the floor and the light the product sends onto it, the lamps, background colours and backplates, depth of field, shifted, orthographic and 360-degree cameras, pixel filters, a dome of a size, parts hidden from some rays and held out, shadow links, parts and lamps that cast no shadow, IES lamps, the floor's shadows from the lamps, direct lighting off, metallic flakes, thin films, dispersion, rendering by wavelength, cutaways, photon caustics; manifold caustics, fibres and Volume Maps are still to come (docs/07 R3)",
@@ -1596,16 +1596,12 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
             photons.build(&kernels);
         }
         // On a kind of card Tequila has not been tried on, a small picture
-        // first, drawn by the processor too; not from in a surface, where the
-        // two part however right the card is.
-        let eye = tequila_render_gpu::differences::of_the_eye(tequila_render_core::intersect::Intersector::scene(&intersector), &context.camera);
-        let agrees = match eye.filter(|_| !tequila_render_gpu::check::tried(&renderer.gpu)) {
-            Some(found) => Err(format!("the graphics card can't make this picture as the processor does ({})", found.what)),
-            None => tequila_render_gpu::check::agrees(&renderer, &kernels, &settings, &|small, samples| {
-                let context = RenderContext { region: None, ..context.clone() };
-                render_pass(&intersector, small, &context, &schedule, samples);
-            }),
-        };
+        // first, drawn by the processor too: of a scene the two draw alike
+        // (`card_draws`), since what comes of it is kept.
+        let agrees = tequila_render_gpu::check::agrees(&renderer, &kernels, &settings, &|small, samples| {
+            let context = RenderContext { region: None, ..context.clone() };
+            render_pass(&intersector, small, &context, &schedule, samples);
+        });
         match agrees {
             Ok(()) => Some((renderer, settings)),
             Err(why) if project_card => {
@@ -1776,6 +1772,29 @@ fn smooth_alpha(width: usize, height: usize, alpha: Vec<f32>, denoise: bool) -> 
         Ok(smooth) => smooth,
         Err(_) => alpha,
     }
+}
+
+/// Whether the card draws a picture it would make otherwise than the
+/// processor in each of `differences`, or why not. A project that chose the
+/// card itself (`project_card`) is to have the processor's picture, so never.
+/// A card named with `--device` draws it where Tequila has been `tried` on its
+/// kind, the renderer saying what it leaves out. Any other card draws a small
+/// picture first, which the processor draws too
+/// (`tequila_render_gpu::check`), and here the two would part however right
+/// the card is: it would be kept as wrong, and turned away from every later
+/// scene with the same kernel, in the application as well.
+fn card_draws(differences: &[tequila_render_gpu::differences::Difference], project_card: bool, tried: bool) -> Result<(), String> {
+    if differences.is_empty() || (tried && !project_card) {
+        return Ok(());
+    }
+    let said: Vec<String> = differences
+        .iter()
+        .map(|d| match d.material {
+            Some(m) => format!("material {}: {}", m + 1, d.what),
+            None => d.what.clone(),
+        })
+        .collect();
+    Err(format!("the graphics card can't make this picture as the processor does yet ({})", said.join("; ")))
 }
 
 /// Which engine renders here, the Cycles device, and why when it is not
@@ -2108,6 +2127,31 @@ fn write_png(path: &str, width: usize, height: usize, rgba: &[u8], depth: png::B
         .write_image_data(rgba)
         .map_err(|e| format!("{path}: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::card_draws;
+    use tequila_render_gpu::differences::Difference;
+
+    /// A picture the card makes otherwise than the processor is never drawn
+    /// on a card still to be checked, which would be judged by it, and says
+    /// what is in the way; a card already tried draws it for who named it,
+    /// and a project gets the processor's picture on any.
+    #[test]
+    fn a_card_is_not_judged_by_what_it_cannot_draw() {
+        let manifold = Difference { material: None, what: "no manifold caustics".into() };
+        let node = Difference { material: Some(1), what: "its Wave Texture node is not on the card yet".into() };
+        for (project_card, tried) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(card_draws(&[], project_card, tried), Ok(()), "the processor's picture, {project_card} {tried}");
+        }
+        let both = [manifold, node];
+        let why = "the graphics card can't make this picture as the processor does yet (no manifold caustics; material 2: its Wave Texture node is not on the card yet)";
+        assert_eq!(card_draws(&both, false, false), Err(why.into()), "named, and still to be checked");
+        assert_eq!(card_draws(&both, false, true), Ok(()), "named, and already tried");
+        assert_eq!(card_draws(&both, true, false), Err(why.into()), "a project's own choice");
+        assert_eq!(card_draws(&both, true, true), Err(why.into()), "a project's own choice, already tried");
+    }
 }
 
 #[cfg(test)]
