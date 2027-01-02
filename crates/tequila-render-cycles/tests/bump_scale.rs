@@ -7,6 +7,8 @@
 //! a filter width of a hundredth ([`translate::BUMP_FILTER_WIDTH`]), 0.36 and
 //! 0.32.
 
+mod device;
+
 use std::sync::Arc;
 use tequila_core::ids::{InstanceId, MaterialId, MeshId};
 use tequila_core::math::{vec2, vec3, Vec3};
@@ -107,7 +109,7 @@ fn brightness(elevation: f32, size: usize, samples: u32) -> f32 {
         manifold_caustics: false,
         bounces: Default::default(),
     };
-    let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
+    let mut session = Session::new(&device::device(), 0, None).expect("a Cycles session");
     translate::build(&mut session, &scene, &view).expect("translates");
     translate::configure(&mut session, &translate::Quality::with_lighting(false, false, None, &lighting)).expect("configures");
     let rgba = session.render(size, size, samples, |_, _| {}).expect("renders");

@@ -9,6 +9,8 @@
 //!
 //! Skipped where Cycles is not installed.
 
+mod device;
+
 use std::sync::Arc;
 use tequila_core::ids::{InstanceId, MaterialId, MeshId};
 use tequila_core::math::{vec2, vec3, Transform, Vec3};
@@ -101,7 +103,7 @@ fn render(scene: &SceneSnapshot, light: Option<&FloorLight>) -> Vec<Spectrum> {
         manifold_caustics: false,
         bounces: translate::BounceLimits::of(&lighting),
     };
-    let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
+    let mut session = Session::new(&device::device(), 0, None).expect("a Cycles session");
     let mut images = Default::default();
     let translation = translate::build_with(&mut session, scene, &view, &mut images).expect("the scene translates");
     if let Some(light) = light {

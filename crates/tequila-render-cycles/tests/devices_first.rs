@@ -20,9 +20,8 @@ fn listing_devices_first_leaves_the_card_usable() {
         return;
     }
     let devices = tequila_render_cycles::devices().expect("lists devices");
-    assert!(
-        devices.iter().any(|(kind, _, _)| kind == "CUDA" || kind == "OPTIX"),
-        "listed first, the devices left out the graphics card: {devices:?}"
-    );
-    tequila_render_cycles::Session::new("CUDA", 0, None).expect("a session on the graphics card");
+    // CUDA before OptiX, whose programs may have to be built first.
+    let card = ["CUDA", "HIP", "METAL", "OPTIX"].into_iter().find(|card| devices.iter().any(|(kind, _, _)| kind == card));
+    let card = card.unwrap_or_else(|| panic!("listed first, the devices left out the graphics card: {devices:?}"));
+    tequila_render_cycles::Session::new(card, 0, None).expect("a session on the graphics card");
 }

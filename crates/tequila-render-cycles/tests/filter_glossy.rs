@@ -11,6 +11,8 @@
 //!
 //! Skipped where Cycles is not installed.
 
+mod device;
+
 use std::sync::Arc;
 use tequila_core::ids::{InstanceId, MaterialId, MeshId};
 use tequila_core::math::{vec3, Transform, Vec3};
@@ -76,7 +78,7 @@ fn render(lighting: &IntegratorConfig) -> f64 {
         manifold_caustics: false,
         bounces: Default::default(),
     };
-    let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
+    let mut session = Session::new(&device::device(), 0, None).expect("a Cycles session");
     let translation = translate::build(&mut session, &scene(), &view).expect("the scene translates");
     for warning in &translation.warnings {
         eprintln!("translation: {warning}");

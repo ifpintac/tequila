@@ -5,6 +5,8 @@
 //! Skipped where Cycles is not installed, or is a build from before it could
 //! have an object move (`translate::rainbow`).
 
+mod device;
+
 use std::sync::Arc;
 use tequila_core::ids::{InstanceId, MaterialId, MeshId};
 use tequila_core::math::{vec2, vec3, Mat4, Transform, Vec3};
@@ -17,10 +19,6 @@ use tequila_render_core::environment::Environment;
 use tequila_render_core::scene::{Instance, Mesh, SceneSnapshot};
 use tequila_render_core::settings::IntegratorConfig;
 use tequila_render_cycles::{translate, Session};
-
-fn device() -> String {
-    std::env::var("TEQUILA_TEST_CYCLES_DEVICE").unwrap_or_else(|_| "CPU".to_string())
-}
 
 fn view(camera: Camera, size: usize, lighting: &IntegratorConfig) -> translate::View {
     translate::View {
@@ -40,7 +38,7 @@ fn view(camera: Camera, size: usize, lighting: &IntegratorConfig) -> translate::
 /// Cycles' picture of `scene`, unclamped, in the rendering space.
 fn cycles(scene: &SceneSnapshot, camera: Camera, size: usize, samples: u32) -> Vec<[f32; 3]> {
     let lighting = IntegratorConfig { max_bounces: 64, max_transmission_bounces: 64, ..IntegratorConfig::product() };
-    let mut session = Session::new(&device(), 0, None).expect("a Cycles session");
+    let mut session = Session::new(&device::device(), 0, None).expect("a Cycles session");
     let translation = translate::build(&mut session, scene, &view(camera, size, &lighting)).expect("the scene translates");
     for warning in &translation.warnings {
         eprintln!("translation: {warning}");

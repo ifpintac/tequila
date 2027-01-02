@@ -10,6 +10,8 @@
 //! unwired vector, the other one of Tequila's own patterns. Skipped where
 //! Cycles is not installed.
 
+mod device;
+
 use std::sync::Arc;
 use tequila_core::ids::{InstanceId, MaterialId, MeshId};
 use tequila_core::math::{vec2, vec3, Vec3};
@@ -95,7 +97,7 @@ fn cycles(graph: &MaterialGraph) -> Vec<f64> {
         manifold_caustics: false,
         bounces: Default::default(),
     };
-    let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
+    let mut session = Session::new(&device::device(), 0, None).expect("a Cycles session");
     let translation = translate::build(&mut session, &scene(graph), &view).expect("translates");
     assert!(!translation.warnings.iter().any(|w| w.contains("not translated") || w.contains("procedural")), "{:?}", translation.warnings);
     translate::configure(&mut session, &translate::Quality::with_lighting(false, false, None, &lighting)).expect("configures");
