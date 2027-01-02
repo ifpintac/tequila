@@ -450,7 +450,8 @@ fn the_files_lighting_lights_the_document_as_one_step() {
     assert!(!lights.iter().find(|n| n.name == "Off").unwrap().visible);
     assert_eq!(document.environment.pins.len(), 1);
     assert!(!document.environment.ground.enabled, "Tequila's ground would lie over the scene's own floor");
-    assert_eq!(document.image_style.display, tequila_color::DisplayTransform::Srgb);
+    let look = document.image_style;
+    assert_eq!(look, tequila_color::ImageStyle { exposure: look.exposure, ..tequila_color::ImageStyle::unadjusted(tequila_color::DisplayTransform::Srgb) }, "the file's look, without a new project's glare");
 
     // One step back is Tequila's lighting again, the model still in.
     bus.undo(&mut document).unwrap();

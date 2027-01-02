@@ -1,0 +1,33 @@
+{
+  "category": "Glass & Clear Plastic",
+  "description": "A brilliant, colourless cut crystal with a soft rainbow sparkle at its edges, for tumblers, decanters, stoppers and faceted ornaments.",
+  "name": "Glass Crystal",
+  "specular_ior": 1.545,
+  "tags": [
+    "glass",
+    "crystal",
+    "clear",
+    "cut",
+    "lead crystal",
+    "cut glass",
+    "colorless",
+    "colourless",
+    "transparent",
+    "faceted",
+    "sparkle",
+    "dispersion",
+    "caustics",
+    "tumbler",
+    "decanter",
+    "glossy",
+    "kitchenware",
+    "interior",
+    "lighting",
+    "cosmetics"
+  ],
+  "transmission_color": [0.99, 0.991, 0.99],
+  "transmission_depth": 0.05,
+  "transmission_dispersion_abbe": 47,
+  "type": "dielectric"
+}
+

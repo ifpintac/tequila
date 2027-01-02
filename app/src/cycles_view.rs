@@ -17,6 +17,7 @@ use crate::orchestrator::RenderRequest;
 use std::sync::Arc;
 use tequila_core::spectrum::Spectrum;
 use tequila_render_core::camera::Camera;
+use tequila_render_core::integrator::floor_light::FloorLight;
 use tequila_render_core::framebuffer::{Framebuffer, Pixel};
 use tequila_render_cycles::{translate, Session};
 use tequila_scene::render::RenderEngine;
@@ -185,10 +186,13 @@ pub struct CyclesView {
     /// move a dragged part, build a changed material again and hide and show
     /// parts without translating the scene again.
     held: translate::Held,
+    /// The light thrown on the floor to show, and what of it is laid there.
+    thrown: Option<Thrown>,
+    laid: Option<Arc<translate::Thrown>>,
     /// The lighting the scene was translated with: Ground illumination, the
     /// bounce limits, and the glass shadows pass (which follows from how
     /// caustics are found).
-    lighting: (bool, u32, u32, tequila_render_core::settings::ShadowGlass),
+    lighting: Option<(bool, translate::BounceLimits, tequila_render_core::settings::ShadowGlass)>,
     /// That background, at the size of the frame it last went under.
     under: Arc<Vec<Spectrum>>,
     under_size: (usize, usize),
@@ -208,6 +212,12 @@ pub struct CyclesView {
     /// The threads Cycles renders on the processor with: 0 for every one,
     /// fewer for a view standing in for a card (`standing_in`).
     threads: usize,
+}
+
+/// The light thrown on the floor, as traced and as Cycles takes it.
+struct Thrown {
+    traced: Arc<FloorLight>,
+    shown: Arc<translate::Thrown>,
 }
 
 /// Whether imported or deleted parts go into a session made afresh: on a
@@ -270,7 +280,9 @@ impl CyclesView {
             paused: false,
             images: translate::Images::default(),
             held: translate::Held::default(),
-            lighting: (false, 0, 0, tequila_render_core::settings::ShadowGlass::Clear),
+            thrown: None,
+            laid: None,
+            lighting: None,
             under: Arc::default(),
             under_size: (0, 0),
             floor_reflection: false,
@@ -289,8 +301,10 @@ impl CyclesView {
     /// to the old one - meshes, shaders, pictures - is sent again.
     fn renew(&mut self) -> Result<(), String> {
         let (engine, translations, renew, renewals) = (self.engine, self.translations, self.renew_on_new_parts, self.renewals);
+        let thrown = self.thrown.take();
         self.session.close();
         *self = CyclesView::with_threads(engine, self.plan.clone(), self.threads)?;
+        self.thrown = thrown;
         self.translations = translations;
         self.renew_on_new_parts = renew;
         self.renewals = renewals + 1;
@@ -329,6 +343,20 @@ impl CyclesView {
         self.floor_reflection
     }
 
+    /// Show `light` thrown on the floor, from the next [`sync`](Self::sync)
+    /// on: what glass and metal focus there, which Cycles is told of rather
+    /// than finds (`translate::lay_floor_light`).
+    pub fn throw(&mut self, light: Option<&Arc<FloorLight>>) {
+        if light.map(Arc::as_ptr) != self.thrown.as_ref().map(|thrown| Arc::as_ptr(&thrown.traced)) {
+            self.thrown = light.map(|light| Thrown { traced: light.clone(), shown: Arc::new(translate::Thrown::of(light)) });
+        }
+    }
+
+    /// Whether the floor shows other light than it is to.
+    fn throws_anew(&self) -> bool {
+        self.laid.as_ref().map(Arc::as_ptr) != self.thrown.as_ref().map(|thrown| Arc::as_ptr(&thrown.shown))
+    }
+
     /// Bring Cycles up to `request`, restarting its image if anything it
     /// shows has changed. `true` when it restarted.
     pub fn sync(&mut self, request: &RenderRequest) -> Result<bool, String> {
@@ -336,7 +364,9 @@ impl CyclesView {
         let same = self.scene.as_ref().is_some_and(|scene| std::sync::Arc::ptr_eq(scene, &request.scene));
         // A part dragged with the gizmo changes where instances are and
         // nothing else: Cycles' objects move, and nothing is translated.
-        let moved = !same && self.scene.as_ref().is_some_and(|scene| translate::only_moved(scene, &request.scene));
+        // Not where they carry the floor with them, whose height is in the
+        // shaders of what throws light on it.
+        let moved = !same && self.scene.as_ref().is_some_and(|scene| translate::only_moved(scene, &request.scene)) && self.held.keeps_floor_line(&request.scene);
         // An edit to materials alone builds their shaders again and leaves
         // the meshes on the device. Translating the whole scene for each step
         // of a label being resized sent a big model's every mesh to the
@@ -348,7 +378,7 @@ impl CyclesView {
         // bounce limits how far its paths go; how caustics are found, which
         // glass shadows pass and which parts cast and receive caustics.
         let config = &request.config;
-        let lighting = (config.ground_illumination, config.max_bounces, config.max_transmission_bounces, config.shadow_glass());
+        let lighting = Some((config.ground_illumination, translate::BounceLimits::of(config), config.shadow_glass()));
         let relit = lighting != self.lighting;
         // Parts hidden, shown, imported, deleted, in another material or
         // shape, a lamp or the environment changed, or any of it undone: what
@@ -357,7 +387,10 @@ impl CyclesView {
             .then(|| self.scene.as_ref().and_then(|scene| Some((scene.clone(), self.held.plan(scene, &request.scene)?))))
             .flatten()
             .filter(|(_, plan)| !plan.repaints() || self.session.can_reopen());
-        let mut rescene = (!same && !moved && repainted.is_none() && rearranged.is_none()) || relit;
+        // The light on the floor cannot be swapped where a shader cannot be
+        // built again.
+        let thrown = self.throws_anew();
+        let mut rescene = (!same && !moved && repainted.is_none() && rearranged.is_none()) || relit || (thrown && self.laid.is_some() && !self.session.can_reopen());
         let moved = moved && !relit;
         let repainted = repainted.filter(|_| !relit);
         // The camera moved (an orbit, a pan, a zoom, a 3D mouse) or the scene
@@ -383,7 +416,7 @@ impl CyclesView {
         // on from one sample to a still view's.
         let samples = if navigating { MOVING_SAMPLES } else { view_samples() };
         let recamera = self.camera != Some(request.camera) || self.size != size || self.samples != samples;
-        if !rescene && !moved && repainted.is_none() && rearranged.is_none() && !recamera {
+        if !rescene && !moved && repainted.is_none() && rearranged.is_none() && !recamera && !thrown {
             self.navigation.dragging_since = dragging_since;
             return Ok(false);
         }
@@ -431,13 +464,21 @@ impl CyclesView {
             light_groups: false,
             shadow_glass: request.config.shadow_glass(),
             manifold_caustics: request.config.manifold_caustics(),
+            bounces: translate::BounceLimits::of(&request.config),
         };
         self.session.begin_edit();
         if let Some(changed) = &repainted {
             // A library that cannot rebuild a shader in place, or a shader that
             // would not build, translates everything instead.
-            match translate::update_materials(&mut self.session, &request.scene, &self.held.shaders, changed, &mut self.images, request.config.light_source_materials, request.config.shadow_glass()) {
-                Ok(true) => {}
+            match translate::update_materials(&mut self.session, &request.scene, &self.held.shaders, changed, &mut self.images, &view) {
+                Ok(true) => {
+                    self.held.repainted(&request.scene);
+                    // A part come to be of glass, or no more.
+                    if let Err(error) = translate::follow_glass(&mut self.session, &request.scene, &self.held.objects) {
+                        eprintln!("Cycles: {error}; translating the scene again");
+                        rescene = true;
+                    }
+                }
                 Ok(false) => rescene = true,
                 Err(error) => {
                     eprintln!("Cycles: a material update failed ({error}); translating the scene again");
@@ -490,8 +531,24 @@ impl CyclesView {
             } else {
                 Ok(())
             };
-            placed.and_then(|()| translate::set_camera(&mut self.session, &request.scene, &view).map(|_| ()))
+            placed
+                .and_then(|()| translate::set_camera(&mut self.session, &request.scene, &view).map(|_| ()))
+                .and_then(|()| self.held.keep_backdrop(&mut self.session, &request.scene, &mut self.images, &view))
         };
+        // The light on the floor: over a scene translated afresh, whatever
+        // there is, and else what is new.
+        let result = result.and_then(|()| {
+            if rescene {
+                self.laid = None;
+            }
+            if !self.throws_anew() {
+                return Ok(());
+            }
+            let light = self.thrown.as_ref().map(|thrown| thrown.shown.clone());
+            self.held.lay_floor_light(&mut self.session, &request.scene, &mut self.images, &view, light.clone().unwrap_or_default())?;
+            self.laid = light;
+            Ok(())
+        });
         // The environment turned or dimmed is a slider at the speed of the
         // hand, so Cycles looks it over quickly until the hand is still.
         let environment_changed = rearranged.as_ref().is_some_and(|(_, plan)| plan.changes_the_environment());

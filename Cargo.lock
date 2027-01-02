@@ -4954,9 +4954,12 @@ dependencies = [
 name = "tequila-render-gpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
+ "libloading",
  "naga 30.0.1",
  "pollster 1.0.1",
+ "rayon",
  "tequila-core",
  "tequila-format",
  "tequila-materials",

@@ -27,12 +27,18 @@ pub struct Sample {
     banner: &'static [u8],
 }
 
-pub const SAMPLES: [Sample; 3] = [
+pub const SAMPLES: [Sample; 4] = [
     Sample {
         name: "Headphones",
-        about: "Soft-touch, protein leather and brushed steel, rim-lit in the dark",
+        about: "Soft-touch shells, sewn leather and brushed steel, rim-lit in the dark",
         file: "assets/samples/Headphones.tequila",
         banner: include_bytes!("../assets/start/headphones.png"),
+    },
+    Sample {
+        name: "Scent lantern",
+        about: "Cut crystal, amber oil and polished steel in low sun, light thrown on the floor",
+        file: "assets/samples/Scent lantern.tequila",
+        banner: include_bytes!("../assets/start/scent-lantern.png"),
     },
     Sample {
         name: "Perfume bottle",
@@ -93,11 +99,11 @@ const FOOTER: f32 = 54.0;
 /// A list's heading, a sample's smallest row and the space under it.
 const HEADING: f32 = 30.0;
 const SAMPLE_SMALLEST: f32 = 48.0;
-const SAMPLE_GAP: f32 = 10.0;
+const SAMPLE_GAP: f32 = 9.0;
 
 /// How deep the banner is on a card of `size`: as deep as the picture is
 /// for its width, so little of it is cut away, never most of the card -
-/// and never so deep that the three samples under it do not fit. On a
+/// and never so deep that the samples under it do not fit. On a
 /// 1024x640 window it was, and the last sample ran over the footer.
 fn hero_height(size: Vec2) -> f32 {
     let wanted = (size.x / 3.6).clamp(170.0, 300.0).min(size.y * 0.4);
@@ -737,7 +743,7 @@ mod tests {
     }
 
     /// Time in words, at each boundary.
-    /// The three samples fit under the banner on the smallest window the
+    /// The samples fit under the banner on the smallest window the
     /// card is drawn whole in, and the banner is as deep as ever on a
     /// large one.
     #[test]

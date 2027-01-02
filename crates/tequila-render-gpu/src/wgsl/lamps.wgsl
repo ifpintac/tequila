@@ -64,6 +64,18 @@ fn lamp_met_by_bounces(l: GpuLight, instance: u32) -> bool {
     return (l.flags & (LF_CAN_BE_MET | LF_SPECULAR)) == (LF_CAN_BE_MET | LF_SPECULAR) && lamp_lights(l, instance);
 }
 
+// integrator.rs's lights_cloud: the same of the light a cloudy part takes,
+// met through the clear parts round it.
+fn lamp_lights_cloud(l: GpuLight, instance: u32) -> bool {
+    return (l.flags & (LF_CAN_BE_MET | LF_DIFFUSE)) == (LF_CAN_BE_MET | LF_DIFFUSE) && lamp_lights(l, instance);
+}
+
+// integrator.rs's takes_from: which lamps' light a surface takes, where a
+// cloudy part's light comes out through it what that part takes.
+fn takes_from(takes: u32, cloud: bool) -> u32 {
+    return select(takes, (takes & TAKES_BOTH_SIDES) | TAKES_MATTE, cloud);
+}
+
 struct LampChoice {
     ok: bool,
     index: u32,
@@ -94,13 +106,13 @@ fn lamps_select(count: u32, u: f32) -> LampChoice {
 
 // LightSet::left_share: the left child's share of the importance, a coin
 // flip where neither has any (or it is not finite).
-fn lamps_left_share(node: GpuLightNode, point: vec3<f32>, normal: vec3<f32>, two_sided: bool) -> f32 {
+fn lamps_left_share(node: GpuLightNode, point: vec3<f32>, normal: vec3<f32>, takes: u32) -> f32 {
     // The two children by one call site, for the code's size.
     // An array, not a vector: a vector's lane written by a run-time index in
     // a loop has gone to the wrong lane on this driver.
     var importance: array<f32, 2>;
     for (var side = 0u; side < 2u; side++) {
-        importance[side] = light_node_importance(scene_light_nodes[select(node.left, node.right, side == 1u)], point, normal, two_sided);
+        importance[side] = light_node_importance(scene_light_nodes[select(node.left, node.right, side == 1u)], point, normal, takes);
     }
     let left = importance[0];
     let right = importance[1];
@@ -111,9 +123,49 @@ fn lamps_left_share(node: GpuLightNode, point: vec3<f32>, normal: vec3<f32>, two
     return 0.5;
 }
 
-// LightSet::select_at: with `hierarchy`, down the hierarchy from the root;
-// else the alias table.
-fn lamps_select_at(count: u32, hierarchy: bool, point: vec3<f32>, normal: vec3<f32>, two_sided: bool, u_in: f32) -> LampChoice {
+// LightSet::trees: how many hierarchies' lamps light the part, what they are
+// worth sampling from the point together, and what the one with this root is
+// (below nought if its lamps do not light the part).
+struct LampTrees {
+    count: u32,
+    total: f32,
+    own: f32,
+};
+
+fn lamps_trees(point: vec3<f32>, normal: vec3<f32>, takes: u32, instance: u32, own: u32) -> LampTrees {
+    var trees = LampTrees(0u, 0.0, -1.0);
+    var root = 0u;
+    while (root != LIGHT_LEAF) {
+        let node = scene_light_nodes[root];
+        if (node.links_of == LIGHT_LEAF || lamp_lights(scene_lights[node.links_of], instance)) {
+            let worth = light_node_importance(node, point, normal, takes);
+            trees.count++;
+            trees.total += worth;
+            if (root == own) {
+                trees.own = worth;
+            }
+        }
+        root = node.next;
+    }
+    return trees;
+}
+
+// LightSet::one_tree: the lamps light every part alike.
+fn lamps_one_tree() -> bool {
+    return scene_light_nodes[0].next == LIGHT_LEAF && scene_light_nodes[0].links_of == LIGHT_LEAF;
+}
+
+// LightSet::tree_share's share of one tree.
+fn lamps_tree_share(trees: LampTrees, worth: f32) -> f32 {
+    if (trees.total > 0.0 && lt_finite(trees.total)) {
+        return worth / trees.total;
+    }
+    return 1.0 / f32(trees.count);
+}
+
+// LightSet::select_at: with `hierarchy`, down the hierarchy from the root,
+// of those whose lamps light the part `instance`; else the alias table.
+fn lamps_select_at(count: u32, hierarchy: bool, point: vec3<f32>, normal: vec3<f32>, takes: u32, instance: u32, u_in: f32) -> LampChoice {
     if (!hierarchy) {
         return lamps_select(count, u_in);
     }
@@ -122,6 +174,34 @@ fn lamps_select_at(count: u32, hierarchy: bool, point: vec3<f32>, normal: vec3<f
     var index = 0u;
     var probability = 1.0;
     var u = clamp(u_in, 0.0, 1.0);
+    if (!lamps_one_tree()) {
+        // LightSet::tree_at.
+        let trees = lamps_trees(point, normal, takes, instance, LIGHT_LEAF);
+        var below = 0.0;
+        var rest = 0.0;
+        probability = 0.0;
+        var root = 0u;
+        while (root != LIGHT_LEAF) {
+            let node = scene_light_nodes[root];
+            if (node.links_of == LIGHT_LEAF || lamp_lights(scene_lights[node.links_of], instance)) {
+                let share = lamps_tree_share(trees, light_node_importance(node, point, normal, takes));
+                if (share > 0.0) {
+                    index = root;
+                    probability = share;
+                    rest = clamp((u - below) / share, 0.0, 1.0);
+                    below += share;
+                    if (u < below) {
+                        break;
+                    }
+                }
+            }
+            root = node.next;
+        }
+        if (probability <= 0.0) {
+            return choice;
+        }
+        u = rest;
+    }
     // Every descent ends at a leaf; the bound only keeps a broken table
     // from looping.
     for (var depth = 0u; depth < 64u; depth++) {
@@ -132,7 +212,7 @@ fn lamps_select_at(count: u32, hierarchy: bool, point: vec3<f32>, normal: vec3<f
             }
             return LampChoice(true, node.light, probability);
         }
-        let p_left = lamps_left_share(node, point, normal, two_sided);
+        let p_left = lamps_left_share(node, point, normal, takes);
         if (u < p_left) {
             u = select(0.0, u / p_left, p_left > 0.0);
             probability *= p_left;
@@ -153,7 +233,7 @@ fn lamps_select_at(count: u32, hierarchy: bool, point: vec3<f32>, normal: vec3<f
 
 // LightSet::selection_pdf_at: the chance lamp `id` is chosen from `point`,
 // from its leaf up; by power alone under the alias table.
-fn lamps_selection_pdf_at(hierarchy: bool, point: vec3<f32>, normal: vec3<f32>, two_sided: bool, id: u32) -> f32 {
+fn lamps_selection_pdf_at(hierarchy: bool, point: vec3<f32>, normal: vec3<f32>, takes: u32, instance: u32, id: u32) -> f32 {
     let lamp = scene_lights[id];
     if (!hierarchy) {
         return lamp.probability;
@@ -166,9 +246,16 @@ fn lamps_selection_pdf_at(hierarchy: bool, point: vec3<f32>, normal: vec3<f32>, 
             break;
         }
         let parent = scene_light_nodes[parent_index];
-        let left = lamps_left_share(parent, point, normal, two_sided);
+        let left = lamps_left_share(parent, point, normal, takes);
         probability *= select(1.0 - left, left, parent.left == node);
         node = parent_index;
+    }
+    if (!lamps_one_tree()) {
+        let trees = lamps_trees(point, normal, takes, instance, node);
+        if (trees.own < 0.0) {
+            return 0.0;
+        }
+        probability *= lamps_tree_share(trees, trees.own);
     }
     return probability;
 }
@@ -234,12 +321,9 @@ fn light_irradiance_bound(l: GpuLight, at: vec3<f32>, normal: vec3<f32>) -> f32 
     }
     let offset = l.position.xyz - at;
     if (l.kind == LIGHT_POINT && l.position.w > 0.0) {
-        let distance = sqrt(dot(offset, offset));
-        if (distance <= 0.0) {
-            return 0.0;
-        }
-        let nearest = max(distance - l.position.w, distance * 1e-3);
-        return max(lt_luminance(l.radiance.xyz), 0.0) * light_cone_cosine(normal, offset / distance, l.position.w / distance) / (nearest * nearest);
+        let cone = bulb_cone(l, at);
+        let sine = l.position.w / max(sqrt(dot(offset, offset)), 1e-15);
+        return max(lt_luminance(l.radiance.xyz * l.radiance.w), 0.0) * light_cone_cosine(normal, cone.xyz, sine) * (LT_TAU * cone.w);
     }
     // A point, a spot, an IES lamp: its one sample.
     let distance_squared = dot(offset, offset);

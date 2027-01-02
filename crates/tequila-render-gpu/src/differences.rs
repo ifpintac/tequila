@@ -29,7 +29,7 @@ pub struct Difference {
 /// for the card's buffers.
 pub fn differences(scene: &SceneSnapshot, camera: &Camera, config: &IntegratorConfig, limits: &wgpu::Limits, width: usize, height: usize) -> Vec<Difference> {
     let mut found = Vec::new();
-    let pictures = CardPictures::of(scene);
+    let pictures = CardPictures::measured(scene);
     for (index, lowered) in lower_programs_with(scene, pictures_on(&pictures, limits)).into_iter().enumerate() {
         if let Err(refusal) = lowered {
             found.push(Difference { material: Some(index), what: refusal.to_string() });
@@ -42,8 +42,25 @@ pub fn differences(scene: &SceneSnapshot, camera: &Camera, config: &IntegratorCo
         .chain(crate::textures::texture_limits(scene, config))
         .chain(part_limits(scene, config));
     found.extend(said.map(|what| Difference { material: None, what: what.to_string() }));
+    found.extend(trees_too_large(scene, limits).map(|what| Difference { material: None, what }));
     found.extend(of_the_frame(camera, config, limits, width, height));
     found
+}
+
+/// Why a device that walks trees (one that asked for no structures of the
+/// driver's: `limits` allow none) cannot hold `scene`'s: they are one buffer.
+fn trees_too_large(scene: &SceneSnapshot, limits: &wgpu::Limits) -> Option<String> {
+    if limits.max_tlas_instance_count > 0 {
+        return None;
+    }
+    let trees = scene.meshes.iter().map(|m| crate::tree::about(m.indices.len() / 3)).sum::<u64>() + crate::tree::room_for(scene.instances.len()) as u64 * 16;
+    let most = most_bound(limits);
+    (trees > most).then(|| format!("its shapes take about {} MB in one piece for the card's rays, more than the {} MB it binds", trees.div_ceil(1 << 20), most / (1 << 20)))
+}
+
+/// The largest buffer a program on the card may read.
+pub(crate) fn most_bound(limits: &wgpu::Limits) -> u64 {
+    limits.max_storage_buffer_binding_size.min(limits.max_buffer_size)
 }
 
 /// [`differences`] for a frame of the scene `renderer` is set up for, which
@@ -72,7 +89,7 @@ fn of_the_frame(camera: &Camera, config: &IntegratorConfig, limits: &wgpu::Limit
     // Each pixel's sums are on the card for the whole pass
     // (`GpuRenderer::render_pass`), in one buffer.
     let bytes = (width as u64) * (height as u64) * std::mem::size_of::<PixelSums>() as u64;
-    let most = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+    let most = most_bound(limits);
     if bytes > most {
         found.push(Difference {
             material: None,

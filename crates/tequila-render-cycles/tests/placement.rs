@@ -93,6 +93,7 @@ fn cycles(graph: &MaterialGraph) -> Vec<f64> {
         light_groups: false,
         shadow_glass: lighting.shadow_glass(),
         manifold_caustics: false,
+        bounces: Default::default(),
     };
     let mut session = Session::new("CPU", 0, None).expect("a Cycles session");
     let translation = translate::build(&mut session, &scene(graph), &view).expect("translates");

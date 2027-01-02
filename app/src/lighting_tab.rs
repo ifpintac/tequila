@@ -172,7 +172,8 @@ impl LightingTab {
                             .on_hover_text(
                                 "Photons from every light, the environment's included, through glass, \
                                  liquids and gems and off mirrors: soft at first, sharper the longer \
-                                 it renders. Jewelry uses these.",
+                                 it renders. Jewelry uses these. Cycles shows them on the ground, \
+                                 and not on other parts.",
                             );
                         ui.selectable_value(&mut caustics, Some(CausticsMethod::Manifold), CausticsMethod::Manifold.label())
                             .on_hover_text(

@@ -16,6 +16,7 @@
 
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::Path;
+use tequila_color::{DisplayTransform, ImageStyle};
 use tequila_core::math::{vec3, Mat4, Vec2, Vec3};
 use tequila_core::spectrum::Spectrum;
 use tequila_render_core::camera::{Camera, Projection};
@@ -217,7 +218,7 @@ fn preset(
         environment,
         lighting: Default::default(),
         render: render(alpha),
-        image_style: Default::default(),
+        image_style: ImageStyle::starting(),
         lights,
         cameras,
         studios,
@@ -347,8 +348,7 @@ fn catalogue_studio() -> StudioPreset {
     // A bright, saturated colour stays that colour, as a catalogue wants
     // it: the plain sRGB curve, a little under, where the default eases
     // highlights towards white.
-    preset.image_style.display = tequila_color::DisplayTransform::Srgb;
-    preset.image_style.exposure = 0.3;
+    preset.image_style = ImageStyle { exposure: 0.3, ..ImageStyle::unadjusted(DisplayTransform::Srgb) };
     preset
 }
 
@@ -530,7 +530,7 @@ fn white_studio() -> StudioPreset {
         ],
         AlphaMode::None,
     );
-    preset.image_style.display = tequila_color::DisplayTransform::Srgb;
+    preset.image_style = ImageStyle::unadjusted(DisplayTransform::Srgb);
     // A shop's picture fills its square.
     preset.framing.fill = 0.86;
     preset
@@ -629,7 +629,7 @@ fn flat_studio() -> StudioPreset {
         vec![view("Top", &top, 0.0), view("High", &high, 0.0)],
         AlphaMode::None,
     );
-    preset.image_style.display = tequila_color::DisplayTransform::Srgb;
+    preset.image_style = ImageStyle::unadjusted(DisplayTransform::Srgb);
     preset
 }
 

@@ -68,9 +68,25 @@ class Studio:
         self.c.apply('environment.set_parameter', parameter='ground_reflections', value=reflections)
         self.c.apply('environment.set_parameter', parameter='ground_size', value=ground_size)
 
-    def grade(self, exposure=0.0, display_transform='PBR Neutral', **more):
+    def lamp(self, name, shape, at, towards, amount, unit, **more):
+        """A lamp of the scene at `at`, shining `towards` a point."""
+        back = [a - b for a, b in zip(at, towards)]
+        z = [v / math.hypot(*back) for v in back]
+        x = [z[2], 0.0, -z[0]]
+        x = [v / math.hypot(*x) for v in x]
+        y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]]
+        lamp = {'shape': shape, 'intensity': amount, 'intensity_unit': unit, 'color': [1, 1, 1], 'enabled': True, 'layer': 0,
+                'casts_shadows': True, 'affects_diffuse': True, 'affects_specular': True, 'visible_to_camera': False, **more}
+        before = {n['id'] for n in self.c.query('nodes')['nodes']}
+        self.c.apply('scene.add_light', light=lamp, name=name)
+        node = next(n['id'] for n in self.c.query('nodes')['nodes'] if n['id'] not in before)
+        rows = [[x[i], y[i], z[i], at[i]] for i in range(3)]
+        self.c.apply('scene.set_transform', transforms=[{'node': node, 'matrix': [v for row in rows for v in row] + [0, 0, 0, 1]}])
+
+    def grade(self, exposure=0.0, display_transform='PBR Neutral', glare=0.0, **more):
         style = self.c.context()['document']['image_style']
-        style.update({'exposure': exposure, 'display_transform': display_transform, **more})
+        # The samples' own look, whatever a new project starts with.
+        style.update({'exposure': exposure, 'display_transform': display_transform, 'type': 'Photographic' if glare else 'Basic', 'glare': glare, **more})
         self.c.apply('image.set_style', style=style)
 
     def opaque(self):

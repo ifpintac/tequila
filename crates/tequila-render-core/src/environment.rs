@@ -27,7 +27,7 @@
 //!   matters because rotation is the primary tool for placing highlights.
 
 use tequila_core::math::{Mat4, Vec2, Vec3};
-use tequila_core::sampling::{direction_to_equirect, equirect_to_direction};
+use tequila_core::sampling::direction_to_equirect;
 use tequila_core::spectrum::Spectrum;
 use tequila_texture::Image;
 use std::f32::consts::{PI, TAU};
@@ -50,14 +50,68 @@ pub enum Background {
     /// not swim about when the camera turns. It is stretched to the frame, so
     /// the render's aspect ratio is expected to match the plate's — which in a
     /// backplate workflow it does, since the plate is what set the resolution.
+    /// Glass before it bends it ([`PictureView`](crate::camera::PictureView)).
     Backplate { image: Arc<Image> },
 }
 
+/// How much of what is seen through glass is the backdrop, by how far the
+/// glass turned the view.
+///
+/// A backdrop stands behind the product. What the camera sees through the
+/// product is that backdrop, and what the glass turns aside is whatever is
+/// beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassView {
+    /// 1 where the view goes on as it was, as through a pane, down to 0
+    /// where it has been turned 15 degrees.
+    pub straight: f32,
+    /// 1 where it meets the backdrop, up to 35 degrees from the view, down
+    /// to 0 where it passes the backdrop's edge, at 65.
+    pub backdrop: f32,
+}
+
+impl GlassView {
+    /// The cosines of 3 and 15 degrees, and of 35 and 65.
+    pub const STRAIGHT: (f32, f32) = (0.998_629_5, 0.965_925_8);
+    pub const BACKDROP: (f32, f32) = (0.819_152, 0.422_618_27);
+
+    /// Of a path the camera set out on along `view`, gone on along
+    /// `direction`: both of length 1.
+    pub fn of(view: Vec3, direction: Vec3) -> GlassView {
+        let turned = view.dot(direction);
+        let share = |(whole, none): (f32, f32)| {
+            let t = ((turned - none) / (whole - none)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        GlassView { straight: share(Self::STRAIGHT), backdrop: share(Self::BACKDROP) }
+    }
+}
+
 impl Background {
+    /// What the camera sees through glass in `direction`, of a path that set
+    /// out along `view`; `film` is the place on a backplate, where the glass
+    /// bends the view to ([`PictureView::past_glass`](crate::camera::PictureView::past_glass),
+    /// [`Environment::past_glass_from`]). A colour or a backplate is the
+    /// backdrop here, and past its edge is the environment that lights.
+    pub fn past_glass(&self, environment: &Environment, origin: Vec3, direction: Vec3, film: Vec2, view: Vec3) -> Spectrum {
+        if self.is_environment() {
+            return environment.past_glass_from(origin, direction, view);
+        }
+        let backdrop = GlassView::of(view, direction).backdrop;
+        let mut total = Spectrum::ZERO;
+        if backdrop > 0.0 {
+            total += self.radiance(environment, origin, direction, film) * backdrop;
+        }
+        if backdrop < 1.0 {
+            total += environment.radiance_from(origin, direction) * (1.0 - backdrop);
+        }
+        total
+    }
+
     /// What a camera ray that escaped the scene shows.
     ///
-    /// Only ever called for a path that reached here without a non-specular
-    /// bounce — directly, or through glass and mirrors. Everything else still
+    /// Only ever called for a path that has met nothing, and as the backdrop
+    /// seen through glass ([`Self::past_glass`]). Everything else still
     /// sees the lighting environment, which is the entire point of the
     /// control: §1.5's backplate is "decoupled from the lighting", so swapping
     /// it changes the picture behind the product and not one photon landing on
@@ -315,6 +369,10 @@ pub struct Environment {
     /// What the camera sees, when that differs from what is sampled. `None`
     /// means the two are the same, which is the usual case.
     camera_image: Option<Arc<Image>>,
+    /// The backdrop with the lamps in front of it, which is what is there
+    /// past clear glass (`past_glass_from`). `None` where nothing is only
+    /// backdrop, and the image that lights is that picture already.
+    glass_image: Option<Arc<Image>>,
     intensity: f32,
     /// Marginal CDF over rows, `height + 1` entries.
     marginal_cdf: Vec<f32>,
@@ -332,6 +390,12 @@ pub struct Environment {
     /// constant: the light onto a floor, which the shadow catcher draws from.
     upward_cdf: Vec<f32>,
     upward_sum: f32,
+    /// [`Environment::light_onto_a_floor`] at an intensity of one, once it
+    /// has been asked for.
+    onto_a_floor: std::sync::OnceLock<Spectrum>,
+    /// [`Environment::brightest_over`]'s tally: how much of the sky is how
+    /// bright, by [`Environment::STEPS`] of brightness, once asked for.
+    brightness: std::sync::OnceLock<Vec<f32>>,
     width: usize,
     height: usize,
     /// The surface the image is mapped onto. Not part of the CDF, so changing
@@ -348,6 +412,9 @@ pub struct EnvironmentTables<'a> {
     pub image: &'a Image,
     /// What the camera sees; `image` itself when the two are the same.
     pub camera_image: &'a Image,
+    /// What clear glass shows past it where it bends the view; `image`
+    /// itself when none.
+    pub glass_image: Option<&'a Image>,
     pub intensity: f32,
     pub rotation: Mat4,
     pub inverse_rotation: Mat4,
@@ -681,6 +748,7 @@ impl Environment {
             rotation: Mat4::IDENTITY,
             inverse_rotation: Mat4::IDENTITY,
             camera_image: None,
+            glass_image: None,
             intensity,
             marginal_cdf,
             conditional_cdf,
@@ -688,6 +756,8 @@ impl Environment {
             weighted_sum: total,
             upward_cdf,
             upward_sum,
+            onto_a_floor: std::sync::OnceLock::new(),
+            brightness: std::sync::OnceLock::new(),
             width,
             height,
             dome: Dome::default(),
@@ -754,6 +824,7 @@ impl Environment {
         EnvironmentTables {
             image: &self.image,
             camera_image: self.camera_image.as_deref().unwrap_or(&self.image),
+            glass_image: self.glass_image.as_deref(),
             intensity: self.intensity,
             rotation: self.rotation,
             inverse_rotation: self.inverse_rotation,
@@ -805,6 +876,55 @@ impl Environment {
         let uv = tequila_core::sampling::direction_to_equirect(local);
         let rgb = image.sample_bilinear_wrap_u(uv.x, uv.y);
         Spectrum::from_rendering_rgb(rgb) * self.intensity
+    }
+
+    /// What the camera sees in this direction through glass, of a path it
+    /// set out on along `view`.
+    ///
+    /// Straight through a pane it is what stands beside the pane: the
+    /// backdrop, without the lamps kept out of it, or a flat piece of glass
+    /// would show lights the picture round it does not have. Bent, it is the
+    /// backdrop with those lamps standing in front of it, since they are
+    /// there, and lit edges are most of what glass looks like. And bent far
+    /// to the side it leaves the backdrop, which stands behind the product
+    /// and not round it, for the room that lights the product
+    /// ([`GlassView`]).
+    ///
+    /// It was the room in every direction, so a bottle before a dark
+    /// backdrop was filled with a lit grey the picture round it had nowhere.
+    pub fn past_glass_from(&self, origin: Vec3, world_direction: Vec3, view: Vec3) -> Spectrum {
+        if self.camera_image.is_none() && self.glass_image.is_none() {
+            return self.radiance_from(origin, world_direction);
+        }
+        let seen = GlassView::of(view, world_direction);
+        let direction = if self.dome.is_infinite() {
+            world_direction
+        } else {
+            self.dome.lookup(origin, world_direction).0
+        };
+        let local = self.inverse_rotation.transform_vector(direction);
+        let uv = tequila_core::sampling::direction_to_equirect(local);
+        let read = |image: &Option<Arc<Image>>, share: f32| {
+            if share > 0.0 {
+                Spectrum::from_rendering_rgb(image.as_ref().unwrap_or(&self.image).sample_bilinear_wrap_u(uv.x, uv.y)) * share
+            } else {
+                Spectrum::ZERO
+            }
+        };
+        let bent = 1.0 - seen.straight;
+        let total = read(&self.camera_image, seen.straight) + read(&self.glass_image, bent * seen.backdrop) + read(&None, bent * (1.0 - seen.backdrop));
+        total * self.intensity
+    }
+
+    /// The backdrop with the lamps in front of it, when that is another
+    /// picture than the one that lights.
+    pub fn glass_image(&self) -> Option<&Arc<Image>> {
+        self.glass_image.as_ref()
+    }
+
+    /// Give clear glass a picture of its own for what is past it.
+    pub fn set_glass_image(&mut self, image: Option<Arc<Image>>) {
+        self.glass_image = image;
     }
 
     /// Give the camera a different image from the one that is sampled.
@@ -899,8 +1019,7 @@ impl Environment {
         let across = row[x0] + ux * (row[x1] - row[x0]);
         let x = find_interval(row, across).clamp(x0, x1 - 1);
         let dx = segment_offset(row, x, across);
-        let uv = Vec2 { x: (x as f32 + dx) / self.width as f32, y: (y as f32 + dy) / self.height as f32 };
-        let direction = self.rotation.transform_vector(equirect_to_direction(uv)).normalize();
+        let direction = self.direction_in(x, dx, y, dy);
         let pdf = self.pdf_facing(origin, direction, facing);
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(pdf > 0.0) {
@@ -983,6 +1102,72 @@ impl Environment {
     }
 
 
+    /// The light the sky brings onto a floor facing straight up with nothing
+    /// in the way, by colour, the dome infinitely far: its irradiance, and
+    /// what [`Self::irradiance_bound`] says in luminance.
+    pub fn light_onto_a_floor(&self) -> Spectrum {
+        let whole = self.onto_a_floor.get_or_init(|| {
+            let across = std::f64::consts::TAU / self.width as f64;
+            let light_of = |y: usize| {
+                let (top, bottom) = self.row_cosines(y);
+                let (top, bottom) = (f64::from(top), f64::from(bottom.max(0.0)));
+                let row = (0..self.width).fold([0.0f64; 3], |sum, x| {
+                    let t = self.image.texel(x, y);
+                    [sum[0] + f64::from(t.x), sum[1] + f64::from(t.y), sum[2] + f64::from(t.z)]
+                });
+                // The cosine over the row's solid angle, exactly.
+                row.map(|v| v * 0.5 * (top * top - bottom * bottom) * across)
+            };
+            // Plain threads rather than Rayon's, as `energy::table` has them
+            // and for its reason: asked first from inside a Rayon worker, this
+            // waited on the others, which waited on this.
+            let rows: Vec<usize> = (0..self.height.div_ceil(2)).collect();
+            let add = |a: [f64; 3], b: [f64; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+            let sum = std::thread::scope(|scope| {
+                let parts: Vec<_> = rows.chunks(rows.len().div_ceil(8).max(64)).map(|rows| scope.spawn(move || rows.iter().fold([0.0f64; 3], |sum, &y| add(sum, light_of(y))))).collect();
+                parts.into_iter().fold([0.0f64; 3], |sum, part| add(sum, part.join().expect("adds up")))
+            });
+            Spectrum::from_rendering_rgb(Vec3 { x: sum[0] as f32, y: sum[1] as f32, z: sum[2] as f32 })
+        });
+        *whole * self.intensity
+    }
+
+    /// Steps of brightness to each doubling, and the doublings each side of
+    /// one, that [`Self::brightest_over`] tells apart.
+    const STEPS: (f32, f32) = (8.0, 24.0);
+
+    /// How bright the brightest part of the sky is that takes up `solid_angle`
+    /// steradians in all, by its strongest colour, to a tenth: what only a
+    /// smaller part, the sun, is above.
+    pub fn brightest_over(&self, solid_angle: f32) -> f32 {
+        use rayon::prelude::*;
+        let (fine, doublings) = Self::STEPS;
+        let steps = (2.0 * fine * doublings) as usize;
+        let tally = self.brightness.get_or_init(|| {
+            let across = std::f32::consts::TAU / self.width as f32;
+            let rows = (0..self.height).into_par_iter().fold(
+                || vec![0.0f32; steps],
+                |mut tally, y| {
+                    let (top, bottom) = self.row_cosines(y);
+                    let each = (top - bottom).abs() * across;
+                    for x in 0..self.width {
+                        let t = self.image.texel(x, y);
+                        let step = (t.x.max(t.y).max(t.z).max(1e-30).log2() + doublings) * fine;
+                        tally[(step.max(0.0) as usize).min(steps - 1)] += each;
+                    }
+                    tally
+                },
+            );
+            rows.reduce(|| vec![0.0; steps], |a, b| a.iter().zip(&b).map(|(a, b)| a + b).collect())
+        });
+        let mut over = 0.0;
+        let step = (0..steps).rev().find(|&step| {
+            over += tally[step];
+            over >= solid_angle
+        });
+        step.map_or(0.0, |step| ((step + 1) as f32 / fine - doublings).exp2()) * self.intensity
+    }
+
     /// The most one direction drawn by [`Self::sample_irradiance`] can bring
     /// onto a surface at `origin` facing `normal`, in luminance.
     ///
@@ -1037,8 +1222,7 @@ impl Environment {
             });
         }
         let (x, y, dx, dy) = self.texel_at(&self.marginal_cdf, u);
-        let (top, bottom) = self.row_cosines(y);
-        let direction = self.direction_at(x, dx, top + dy * (bottom - top));
+        let direction = self.direction_in(x, dx, y, dy);
         if self.dome.is_infinite() {
             return Some(IrradianceSample {
                 direction,
@@ -1085,6 +1269,19 @@ impl Environment {
         self.rotation.transform_vector(local).normalize()
     }
 
+    /// The world direction `dx` across the texel in column `x` of row `y` and
+    /// `dy` down it, even over the solid angle the texel has, as the density
+    /// says ([`Self::pdf`]).
+    ///
+    /// Even over its angle, a row's directions crowd towards the pole: under
+    /// a sky of 16 by 8, an even one's, the light from right overhead was
+    /// counted several times, and a glass ball focused it into a spot on the
+    /// floor that is not there.
+    fn direction_in(&self, x: usize, dx: f32, y: usize, dy: f32) -> Vec3 {
+        let (top, bottom) = self.row_cosines(y);
+        self.direction_at(x, dx, top + dy * (bottom - top))
+    }
+
     /// The texel the CDFs put `u` in, with `marginal` choosing the row, and
     /// where in it.
     #[inline]
@@ -1109,12 +1306,7 @@ impl Environment {
 
         let (x, y, dx, dy) = self.texel_at(&self.marginal_cdf, u);
 
-        let uv = Vec2 {
-            x: (x as f32 + dx) / self.width as f32,
-            y: (y as f32 + dy) / self.height as f32,
-        };
-        let local = equirect_to_direction(uv);
-        let direction = self.rotation.transform_vector(local).normalize();
+        let direction = self.direction_in(x, dx, y, dy);
 
         let pdf = self.pdf(direction);
         // Negated deliberately, so that a NaN density is rejected too.
@@ -1251,6 +1443,30 @@ mod tests {
             Arc::new(Image::constant(64, 32, Vec3::splat(radiance))),
             1.0,
         )
+    }
+
+    /// The brightest thing of a size is found whatever is brighter and
+    /// smaller, by its strongest colour, and follows the intensity.
+    #[test]
+    fn the_brightest_part_of_a_size_leaves_out_the_sun() {
+        let mut image = Image::constant(512, 256, Vec3::splat(0.2));
+        // On the horizon a texel is (2 pi / 512)^2 of a steradian: 1.5e-4.
+        let mut paint = |left: usize, wide: usize, high: usize, colour: [f32; 3]| {
+            for y in 128..128 + high {
+                for x in left..left + wide {
+                    image.data[(y * 512 + x) * 3..][..3].copy_from_slice(&colour);
+                }
+            }
+        };
+        paint(100, 2, 2, [40_000.0, 30_000.0, 20_000.0]);
+        paint(300, 20, 30, [3.0, 12.0, 6.0]);
+        let mut env = Environment::new(Arc::new(image), 1.0);
+        let close = |is: f32, wanted: f32| assert!(is >= wanted && is < wanted * 1.1, "{is} for {wanted}");
+        close(env.brightest_over(2e-4), 40_000.0);
+        close(env.brightest_over(2e-3), 12.0);
+        close(env.brightest_over(1.0), 0.2);
+        env.set_intensity(3.0);
+        close(env.brightest_over(2e-3), 36.0);
     }
 
     /// An environment's pixels are in the rendering space already: a loaded
@@ -1782,6 +1998,32 @@ mod tests {
     /// every texel's total but not on where in it the light is, and with a
     /// one-texel sun six degrees across, that decides how much of it is above
     /// a horizon through it.
+    /// Light drawn from the sky, each draw over its density, adds up to the
+    /// light there is in every part of it: right overhead too, where a row of
+    /// a small picture is a wide cap.
+    #[test]
+    fn draws_from_the_sky_add_up_in_every_part_of_it() {
+        let sky = Environment::uniform(Spectrum::ONE);
+        // A row's share of the draws is what is to be told apart.
+        let (across, down) = (512, 1 << 13);
+        for facing in [None, Some(Vec3::Y), Some(vec3(1.0, 0.2, 0.0).normalize())] {
+            for (what, middle, reach) in [("overhead", Vec3::Y, 0.12f32), ("overhead, wider", Vec3::Y, 0.3), ("aslant", vec3(0.6, 0.8, 0.0), 0.3), ("aside", vec3(1.0, 0.02, 0.0).normalize(), 0.3)] {
+                let mut sum = 0.0f64;
+                for i in 0..across * down {
+                    let u = Vec2 { x: ((i % across) as f32 + 0.5) / across as f32, y: ((i / across) as f32 + 0.5) / down as f32 };
+                    if let Some(sample) = sky.sample_facing(Vec3::ZERO, facing, u) {
+                        if sample.direction.dot(middle) > reach.cos() {
+                            sum += f64::from(sample.radiance.g / sample.pdf);
+                        }
+                    }
+                }
+                let found = (sum / (across * down) as f64) as f32;
+                let whole = TAU * (1.0 - reach.cos());
+                assert!((found / whole - 1.0).abs() < 0.02, "{what}, facing {facing:?}: {found} of light, and there is {whole}");
+            }
+        }
+    }
+
     #[test]
     fn kept_irradiance_draws_add_up_to_the_irradiance() {
         let estimate = |env: &Environment, origin: Vec3, normal: Vec3| {

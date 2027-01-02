@@ -22,14 +22,23 @@
 //!   the card evaluates twice more a step along the surface
 //!   (`surface_bump.rs`).
 //!
-//! What the card cannot run yet - textures, Tequila's procedurals, surface
-//! readers, layered surfaces, labels, a node not ported, a parameter the
-//! card's stack does not read - it refuses, with the reason: the material
-//! then renders as its constants, and says so. Never silently wrong.
+//! Its labels are instructions after the graph's own, each printing over
+//! what the one before it left of the colour, the metalness, the
+//! transmission and the roughness.
+//!
+//! A material mixed with another by a Mix or Add Shader has its layers'
+//! programs, each a surface or a mix's factor, after the scene's materials'
+//! own ([`ProgramTable::layers`]): the kernel runs the factor and shades the
+//! one surface the path sees.
+//!
+//! What the card cannot run yet - a node not ported, a parameter the card's
+//! stack does not read - it refuses, with the reason: the material then
+//! renders as its constants, and says so. Never silently wrong.
 
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
-use tequila_materials::graph::{CompiledGraph, CurvatureMode, Instruction, NodeKind, Register, SocketType, Value};
+use tequila_materials::graph::{CompiledGraph, CompiledLayer, CurvatureMode, Instruction, NodeKind, Register, SocketType, Value};
+use tequila_materials::decal::{Decal, DecalSide};
 use tequila_materials::material_type::Param;
 use tequila_materials::nodes::{MixData, PointInput, ShaderNode};
 use tequila_texture::cycles::noise::FractalKind;
@@ -42,7 +51,7 @@ use tequila_texture::noise::{Basis, Fractal, Metric};
 use tequila_texture::procedural::{CellOutput, HoleShape, Procedural, WeavePattern};
 use tequila_texture::projection::{Axis, Mapping, Projection};
 use tequila_texture::wear;
-use crate::textures::{Pictures, MAX_PYRAMIDS};
+use crate::textures::{CardLabel, Pictures, MAX_PYRAMIDS};
 
 /// The registers the card has: `program.wgsl`'s `prog_regs`.
 pub const REGISTERS: usize = 48;
@@ -113,6 +122,63 @@ pub const OP_GABOR: u32 = 28;
 /// Math node's powers share), of operand 0 to operand 1: for the walk's
 /// albedo of a driven subsurface colour (`walk_albedo_of`).
 pub const OP_POWER: u32 = 29;
+/// A label printed over the surface (`shade.rs`'s decals): the settings
+/// word `OP_TEXTURE`'s with the side it prints on where the wraps are
+/// ([`LABEL_SIDE_SHIFT`]) and the pyramid its premultiplied one; its
+/// operands an unused place and the mapping's three constants as there,
+/// the ink with the opacity, the label's roughness with 1 for foil, then
+/// the colour, the metalness, the transmission and the roughness under it.
+/// The first register takes the colour with the metalness, the second the
+/// transmission and the roughness.
+pub const OP_LABEL: u32 = 30;
+/// A chain of sums on one number, each step taking the last one's result
+/// with a register or a constant: what the Math and Map Range nodes of a
+/// pattern come to ([`chained`]), run without putting each result away and
+/// taking it up again (`program.wgsl`'s `prog_chain`). The word where the
+/// settings are is the first operand; the count is of the steps, each a
+/// word: its operand, and what it does ([`STEPS`]) from bit 16.
+pub const OP_CHAIN: u32 = 31;
+
+/// A chain's steps on the number so far, `x`, and the step's operand, `y`,
+/// by their WGSL names, for the test that holds the two sides to one
+/// numbering. Those from [`STEP_ABS`] read no operand.
+pub const STEPS: &[(&str, u32)] = &[
+    ("STEP_ADD", STEP_ADD),
+    ("STEP_SUB", STEP_SUB),
+    ("STEP_FROM", STEP_FROM),
+    ("STEP_MUL", STEP_MUL),
+    ("STEP_DIV", STEP_DIV),
+    ("STEP_UNDER", STEP_UNDER),
+    ("STEP_MIN", STEP_MIN),
+    ("STEP_MAX", STEP_MAX),
+    ("STEP_LESS", STEP_LESS),
+    ("STEP_GREATER", STEP_GREATER),
+    ("STEP_ABS", STEP_ABS),
+    ("STEP_FRACT", STEP_FRACT),
+    ("STEP_FLOOR", STEP_FLOOR),
+    ("STEP_SQRT", STEP_SQRT),
+    ("STEP_UNIT", STEP_UNIT),
+];
+const STEP_ADD: u32 = 0;
+const STEP_SUB: u32 = 1;
+/// `y - x`.
+const STEP_FROM: u32 = 2;
+const STEP_MUL: u32 = 3;
+const STEP_DIV: u32 = 4;
+/// `y / x`.
+const STEP_UNDER: u32 = 5;
+const STEP_MIN: u32 = 6;
+const STEP_MAX: u32 = 7;
+const STEP_LESS: u32 = 8;
+const STEP_GREATER: u32 = 9;
+const STEP_ABS: u32 = 10;
+const STEP_FRACT: u32 = 11;
+const STEP_FLOOR: u32 = 12;
+const STEP_SQRT: u32 = 13;
+/// Clamped to [0, 1], a node's own clamp.
+const STEP_UNIT: u32 = 14;
+/// The longest chain: its count's top bit is the kernel's unknown nought.
+const CHAIN_MOST: usize = 100;
 
 /// The write-back's slots past the floats a parameter is written to: the
 /// subsurface colour, and the walk's albedo made from it.
@@ -151,6 +217,8 @@ pub const OPCODES: &[(&str, u32)] = &[
     ("OP_ATTRIBUTE", OP_ATTRIBUTE),
     ("OP_GABOR", OP_GABOR),
     ("OP_POWER", OP_POWER),
+    ("OP_LABEL", OP_LABEL),
+    ("OP_CHAIN", OP_CHAIN),
 ];
 
 /// The Gabor Texture's normalization, six of its deviations, worked out as
@@ -252,6 +320,14 @@ pub const TEXTURE_AT: u32 = 1 << 16;
 /// (`shade.rs`'s `colour_of`).
 pub const TEXTURE_MANAGED: u32 = 1 << 17;
 pub const TEXTURE_PYRAMID_SHIFT: u32 = 18;
+/// Where `OP_LABEL`'s settings word says which faces it prints on: every
+/// one (0), those along its axis (1) or against it (2). A label's artwork
+/// neither repeats nor clamps, so the wraps have nothing to say.
+pub const LABEL_SIDE_SHIFT: u32 = 7;
+/// And that it is printed on a see-through part, so that its side is its
+/// face's own, seen from inside too (`shade.rs`'s `printed_face`): in the
+/// place of a wrap, which a label's artwork never does.
+pub const LABEL_ON_GLASS: u32 = 0x200;
 
 /// `textures.wgsl`'s code for a projection.
 pub fn projection_code(projection: Projection) -> u32 {
@@ -422,6 +498,18 @@ pub mod settings {
             | flag(colour_managed, TEXTURE_MANAGED)
             | pyramid << TEXTURE_PYRAMID_SHIFT
     }
+    /// `OP_LABEL`'s.
+    pub fn label(label: &Decal, on_glass: bool, colour_managed: bool, pyramid: u32) -> u32 {
+        let mapping = Mapping { wrap_u: Wrap::Repeat, wrap_v: Wrap::Repeat, ..label.mapping };
+        // Only a planar label keeps to a side (Decal::prints_on).
+        let side = match label.side {
+            _ if mapping.projection != Projection::Planar => 0,
+            DecalSide::Both => 0,
+            DecalSide::Positive => 1,
+            DecalSide::Negative => 2,
+        };
+        texture(TEXTURE_COLOUR, &mapping, false, colour_managed, pyramid) | side << LABEL_SIDE_SHIFT | if on_glass { LABEL_ON_GLASS } else { 0 }
+    }
     /// `OP_WAVE`'s: the point (`value` false) or the value at it.
     pub fn wave(kind: WaveKind, direction: WaveDirection, profile: WaveProfile, value: bool) -> u32 {
         let d = match direction {
@@ -468,10 +556,6 @@ pub mod settings {
 /// constants instead.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refusal {
-    /// A Mix or Add Shader of unlike surfaces.
-    Layered,
-    /// Labels.
-    Decals,
     /// An instruction of a kind the card has no port of yet.
     Instruction(&'static str),
     /// A node the card has no port of yet.
@@ -495,8 +579,6 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refusal::Layered => write!(f, "it mixes unlike surfaces (Mix or Add Shader)"),
-            Refusal::Decals => write!(f, "it carries labels"),
             Refusal::Instruction(what) => write!(f, "it reads {what}"),
             Refusal::Node(what) => write!(f, "its {what} node is not on the card yet"),
             Refusal::Procedural(what) => write!(f, "its {what} pattern is not on the card yet"),
@@ -546,12 +628,56 @@ pub struct CardProgram {
     /// rows of `Placement::inverse_rows` with the offset's component in each
     /// one's fourth lane, then the size. `None` where it is not placed.
     pub placement: Option<u32>,
+    /// The program restricted to the cutout's opacity, and the operand it
+    /// leaves it in, where the material drives one: all a walk crossing the
+    /// surface asks of it.
+    pub cut: Option<(Vec<u32>, u32)>,
+    /// Whether it prints labels.
+    pub labels: bool,
+    /// The labels of a see-through surface, for a walk to ask what ink lies
+    /// where it crosses the glass (`transport.wgsl`'s `crossing_inked`),
+    /// which runs no program: the first of their constants, three a label -
+    /// the mapping's scale and offset; its turn; its blend's sharpness, the
+    /// label's opacity, and the settings word in two, the picture's number
+    /// apart, each a number a float holds - and how many labels there are.
+    /// `None` for any other surface.
+    pub glass_labels: Option<(u32, u32)>,
+    /// The surface a Mix or Add Shader mixes this one with.
+    pub layer: Option<Box<CardLayer>>,
+}
+
+/// A surface's mix with another (`CompiledLayer`): a path sees the one or
+/// the other, chosen at each hit (`shade::choose_layer`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardLayer {
+    /// The chance a path sees the other surface: the opacity this program
+    /// drives, or where there is none, `share`.
+    pub factor: Option<CardProgram>,
+    pub share: f32,
+    /// Added rather than mixed: each seen half the time, counted twice.
+    pub add: bool,
+    /// The other surface's constants, and its program - with the material's
+    /// own bump and labels, which are on whichever surface a path sees -
+    /// which may have a layer of its own.
+    pub constants: tequila_materials::openpbr::Material,
+    pub program: CardProgram,
 }
 
 impl CardProgram {
+    /// A program that does nothing: a surface that is its constants, mixed
+    /// with another.
+    fn nothing() -> CardProgram {
+        CardProgram { bump_here: NONE, bump_height: NONE, tangent: NONE, ..CardProgram::default() }
+    }
+
     /// Whether it bumps the surface by a height.
     pub fn has_bump(&self) -> bool {
         self.bump_height != NONE
+    }
+
+    /// Whether there is anything of it to run.
+    pub fn runs(&self) -> bool {
+        !self.main.is_empty() || !self.writes.is_empty() || self.has_bump() || self.normal_map != 0 || self.tangent != NONE
     }
 }
 
@@ -579,7 +705,25 @@ pub struct GpuProgram {
     /// ([`CardProgram::placement`]), `NONE` for a material where it was
     /// made.
     pub placement: u32,
+    /// The surface it is mixed with ([`CardLayer`]): its entry among the
+    /// materials and the programs, after the scene's own
+    /// ([`ProgramTable::layers`]); `NONE` for one mixed with nothing.
+    pub layer: u32,
+    /// The entry of the program whose opacity is the chance a path sees
+    /// that surface, `NONE` where it is `share`.
+    pub factor: u32,
+    pub share: f32,
+    /// [`CardProgram::glass_labels`]: the first constant times
+    /// [`GLASS_LABELS_MOST`]` + 1`, and the count; `NONE` without.
+    pub labels: u32,
+    /// [`CardProgram::cut`]: its words, `NONE` without, and after them its
+    /// one write-back pair, the opacity's.
+    pub cut_start: u32,
+    pub cut_end: u32,
 }
+
+/// The most labels a see-through material can wear on the card.
+pub const GLASS_LABELS_MOST: u32 = 255;
 
 pub const PROGRAM_RUNS: u32 = 1;
 pub const PROGRAM_BUMPS: u32 = 2;
@@ -594,6 +738,45 @@ pub const PROGRAM_AT_HIT: u32 = 16;
 /// It drives the cutout's opacity, which every ray crossing the surface
 /// asks of it (`SceneSnapshot::opacity_of` is `None`).
 pub const PROGRAM_CUTS: u32 = 32;
+/// It prints labels, which the Labels pass keeps on their own.
+pub const PROGRAM_LABELS: u32 = 64;
+/// Its layer is added to it (Add Shader) rather than mixed with it.
+pub const PROGRAM_ADDS: u32 = 128;
+/// It drives the cutout's opacity by instructions a walk runs itself where
+/// it crosses the surface ([`CUT_HERE_OPS`], `program.wgsl`'s
+/// `prog_run_here`).
+pub const PROGRAM_CUTS_HERE: u32 = 256;
+
+/// The instructions a walk runs itself, a bit each: numbers and the point,
+/// what the library's grilles, perforated sheets and meshes are drawn by. A
+/// cutout drawn by any other - a picture, a noise - is asked of the one place
+/// the whole interpreter runs, and the segment that crossed it run again
+/// once its opacity is known, which costs ten times as much: every walk that
+/// runs an instruction holds its code.
+pub const CUT_HERE_OPS: u32 = 1 << OP_INPUT
+    | 1 << OP_MATH
+    | 1 << OP_VECTOR_MATH
+    | 1 << OP_MAP_RANGE
+    | 1 << OP_MIX
+    | 1 << OP_MAPPING
+    | 1 << OP_COMBINE_XYZ
+    | 1 << OP_SEPARATE_COLOR
+    | 1 << OP_CLAMP
+    | 1 << OP_POWER
+    | 1 << OP_CHAIN;
+
+/// Whether every instruction of `words` is one of [`CUT_HERE_OPS`].
+fn runs_here(words: &[u32]) -> bool {
+    let mut pc = 0;
+    while pc < words.len() {
+        let op = words[pc] & 0xFF;
+        if op >= 32 || CUT_HERE_OPS & (1 << op) == 0 {
+            return false;
+        }
+        pc += 2 + (words[pc] >> 24) as usize;
+    }
+    true
+}
 
 /// [`PROGRAM_AT_HIT`] and [`PROGRAM_CUTS`] of a program's write-back pairs.
 fn hit_flags(writes: &[u32]) -> u32 {
@@ -614,6 +797,12 @@ fn hit_flags(writes: &[u32]) -> u32 {
 }
 
 impl GpuProgram {
+    /// Whether it drives a cutout's opacity that a walk has to ask for
+    /// (`transport.wgsl`'s `cut_wanted`), not work out itself.
+    pub fn asks_to_cut(&self) -> bool {
+        self.flags & (PROGRAM_CUTS | PROGRAM_CUTS_HERE) == PROGRAM_CUTS
+    }
+
     pub const EMPTY: GpuProgram = GpuProgram {
         main_start: 0,
         main_end: 0,
@@ -627,15 +816,34 @@ impl GpuProgram {
         tangent: NONE,
         flags: 0,
         placement: NONE,
+        layer: NONE,
+        factor: NONE,
+        share: 0.0,
+        labels: NONE,
+        cut_start: NONE,
+        cut_end: NONE,
     };
 }
 
-/// Every material's program, laid one after another for the card.
+/// Every material's program, laid one after another for the card, and after
+/// them what mixed materials are mixed with.
 #[derive(Clone, Debug, Default)]
 pub struct ProgramTable {
     pub headers: Vec<GpuProgram>,
     pub words: Vec<u32>,
     pub constants: Vec<[f32; 4]>,
+    /// The entries past the materials' own, in the headers' order.
+    pub layers: Vec<LayerEntry>,
+}
+
+/// An entry of a mixed material's after the scene's materials: another
+/// surface, or the program of a mix's factor.
+#[derive(Clone, Debug)]
+pub struct LayerEntry {
+    /// The scene's material it is of.
+    pub material: usize,
+    /// The surface's constants; `None` for a factor's program.
+    pub surface: Option<Box<tequila_materials::openpbr::Material>>,
 }
 
 impl ProgramTable {
@@ -643,34 +851,29 @@ impl ProgramTable {
     pub fn new(programs: &[Option<CardProgram>]) -> ProgramTable {
         let mut table = ProgramTable::default();
         for program in programs {
-            let Some(p) = program else {
-                table.headers.push(GpuProgram::EMPTY);
-                continue;
-            };
-            let constants = table.constants.len() as u32;
-            table.constants.extend_from_slice(&p.constants);
-            let main_start = table.words.len() as u32;
-            table.words.extend_from_slice(&p.main);
-            let main_end = table.words.len() as u32;
-            let bump_start = table.words.len() as u32;
-            table.words.extend_from_slice(&p.bump);
-            let bump_end = table.words.len() as u32;
-            let writes_start = table.words.len() as u32;
-            table.words.extend_from_slice(&p.writes);
-            table.headers.push(GpuProgram {
-                main_start,
-                main_end,
-                bump_start,
-                bump_end,
-                constants,
-                writes_start,
-                writes_count: (p.writes.len() / 2) as u32,
-                bump_here: p.bump_here,
-                bump_height: p.bump_height,
-                tangent: p.tangent,
-                flags: PROGRAM_RUNS | if p.has_bump() { PROGRAM_BUMPS } else { 0 } | p.normal_map | hit_flags(&p.writes),
-                placement: p.placement.map_or(NONE, |at| constants + at),
-            });
+            let header = program.as_ref().map_or(GpuProgram::EMPTY, |p| table.laid(p));
+            table.headers.push(header);
+        }
+        for (material, program) in programs.iter().enumerate() {
+            let mut at = material;
+            let mut layer = program.as_ref().and_then(|p| p.layer.as_deref());
+            while let Some(l) = layer {
+                // A walk's crossing asks a cutout's opacity of the material's
+                // own surface alone (`SceneSnapshot::opacity_of`), and a
+                // factor is no opacity.
+                let cuts = PROGRAM_CUTS | PROGRAM_CUTS_HERE;
+                let surface = table.entry(LayerEntry { material, surface: Some(Box::new(l.constants.clone())) }, &l.program, cuts);
+                let factor = l.factor.as_ref().map(|f| table.entry(LayerEntry { material, surface: None }, f, cuts | PROGRAM_AT_HIT));
+                let header = &mut table.headers[at];
+                header.layer = surface;
+                header.factor = factor.unwrap_or(NONE);
+                header.share = l.share;
+                if l.add {
+                    header.flags |= PROGRAM_ADDS;
+                }
+                at = surface as usize;
+                layer = l.program.layer.as_deref();
+            }
         }
         // A buffer may not be empty.
         if table.headers.is_empty() {
@@ -683,6 +886,56 @@ impl ProgramTable {
             table.constants.push([0.0; 4]);
         }
         table
+    }
+
+    /// `p`'s words and constants laid after those there are, and where.
+    fn laid(&mut self, p: &CardProgram) -> GpuProgram {
+        let constants = self.constants.len() as u32;
+        self.constants.extend_from_slice(&p.constants);
+        let main_start = self.words.len() as u32;
+        self.words.extend_from_slice(&p.main);
+        let main_end = self.words.len() as u32;
+        let bump_start = self.words.len() as u32;
+        self.words.extend_from_slice(&p.bump);
+        let bump_end = self.words.len() as u32;
+        let writes_start = self.words.len() as u32;
+        self.words.extend_from_slice(&p.writes);
+        let mut cut = (NONE, NONE);
+        let mut here = 0;
+        if let Some((words, opacity)) = &p.cut {
+            cut.0 = self.words.len() as u32;
+            self.words.extend_from_slice(words);
+            cut.1 = self.words.len() as u32;
+            self.words.extend([(std::mem::offset_of!(crate::material::GpuMaterial, geometry_opacity) / 4) as u32, *opacity]);
+            here = if runs_here(words) { PROGRAM_CUTS_HERE } else { 0 };
+        }
+        GpuProgram {
+            main_start,
+            main_end,
+            bump_start,
+            bump_end,
+            constants,
+            writes_start,
+            writes_count: (p.writes.len() / 2) as u32,
+            bump_here: p.bump_here,
+            bump_height: p.bump_height,
+            tangent: p.tangent,
+            flags: if p.runs() { PROGRAM_RUNS } else { 0 } | if p.has_bump() { PROGRAM_BUMPS } else { 0 } | p.normal_map | if p.labels { PROGRAM_LABELS } else { 0 } | hit_flags(&p.writes) | here,
+            placement: p.placement.map_or(NONE, |at| constants + at),
+            labels: p.glass_labels.map_or(NONE, |(first, count)| (constants + first) * (GLASS_LABELS_MOST + 1) + count),
+            cut_start: cut.0,
+            cut_end: cut.1,
+            ..GpuProgram::EMPTY
+        }
+    }
+
+    /// An entry past the materials', its flags without `never`: its index.
+    fn entry(&mut self, layer: LayerEntry, p: &CardProgram, never: u32) -> u32 {
+        let mut header = self.laid(p);
+        header.flags &= !never;
+        self.headers.push(header);
+        self.layers.push(layer);
+        (self.headers.len() - 1) as u32
     }
 }
 
@@ -723,13 +976,13 @@ fn point_ty(input: PointInput) -> Ty {
 
 /// Where a value is: a virtual register (an instruction's result) or a
 /// constant, and how it is read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Source {
     Virtual(usize),
     Constant(u32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Operand {
     source: Source,
     mode: u32,
@@ -1002,12 +1255,16 @@ impl wear::Ops for WearOps<'_, '_> {
     }
 }
 
+#[derive(Clone)]
 struct Op {
     op: u32,
     settings: u32,
     dst: Option<usize>,
     dst2: Option<usize>,
     operands: Vec<Operand>,
+    /// What each step of a chain does ([`STEPS`]), its operands those after
+    /// the first; empty for any other instruction.
+    steps: Vec<u32>,
 }
 
 /// One program's instructions lowered to operations on virtual registers.
@@ -1053,8 +1310,163 @@ impl Builder<'_> {
         }
         let dst = self.fresh();
         let dst2 = two.then(|| self.fresh());
-        self.ops.push(Op { op, settings, dst: Some(dst), dst2, operands });
+        self.ops.push(Op { op, settings, dst: Some(dst), dst2, operands, steps: Vec::new() });
         Ok((dst, dst2))
+    }
+
+    /// The instructions so far as the card runs them, `ends` read after
+    /// them: work done twice done once, sums in chains, and the registers
+    /// given out. Sharing keeps values longer: where that takes more
+    /// registers than there are, each does its own.
+    fn finish(&mut self, ends: &[Operand]) -> Result<(Vec<u32>, usize, Vec<u32>), Refusal> {
+        let ops = std::mem::take(&mut self.ops);
+        let (once, same) = shared(&ops, self.virtuals);
+        let read: Vec<Operand> = ends.iter().map(|o| renamed(*o, &same)).collect();
+        let chains = self.chained(once, &read);
+        let made = match encode(&chains, self.virtuals, &read) {
+            Ok((words, registers, mut map)) => {
+                for v in 0..self.virtuals {
+                    map[v] = map[same[v]];
+                }
+                Ok((words, registers, map))
+            }
+            Err(Refusal::Registers(_)) => {
+                let chains = self.chained(ops, ends);
+                encode(&chains, self.virtuals, ends)
+            }
+            Err(refusal) => Err(refusal),
+        };
+        made
+    }
+
+    /// `ops` with the sums among them in chains ([`OP_CHAIN`]): one whose
+    /// result a later sum alone reads goes into that one's chain.
+    fn chained(&mut self, ops: Vec<Op>, ends: &[Operand]) -> Vec<Op> {
+        let mut uses = vec![0usize; self.virtuals];
+        for o in ops.iter().flat_map(|op| &op.operands).chain(ends) {
+            if let Source::Virtual(v) = o.source {
+                uses[v] += 1;
+            }
+        }
+        let mut out: Vec<Option<Op>> = Vec::with_capacity(ops.len());
+        // Where the chain that makes a value is.
+        let mut made: HashMap<usize, usize> = HashMap::new();
+        for op in ops {
+            let Some(ways) = self.sums(&op) else {
+                out.push(Some(op));
+                continue;
+            };
+            // Of its two operands, the one the longest chain makes.
+            let before = |o: &Operand| match o.source {
+                Source::Virtual(v) if uses[v] == 1 => made.get(&v).copied().filter(|at| out[*at].as_ref().is_some_and(|c| c.steps.len() + 8 <= CHAIN_MOST)),
+                _ => None,
+            };
+            let length = |at: Option<usize>| at.and_then(|at| out[at].as_ref()).map_or(0, |c| c.steps.len());
+            let (at, (first, steps)) = ways.into_iter().map(|way| (before(&way.0), way)).reduce(|best, next| if length(next.0) > length(best.0) { next } else { best }).expect("a sum has a way");
+            let mut chain = match at {
+                Some(at) => out[at].take().expect("the chain is there"),
+                None => Op { op: OP_CHAIN, settings: 0, dst: None, dst2: None, operands: vec![first], steps: Vec::new() },
+            };
+            for (step, operand) in steps {
+                chain.steps.push(step);
+                chain.operands.push(operand);
+            }
+            chain.dst = op.dst;
+            made.insert(op.dst.expect("a sum has a result"), out.len());
+            out.push(Some(chain));
+        }
+        out.into_iter().flatten().collect()
+    }
+
+    /// The ways to run `op` as steps of a chain: the operand the chain
+    /// starts from, and the steps after it. `None` for what is no sum.
+    #[allow(clippy::type_complexity)]
+    fn sums(&mut self, op: &Op) -> Option<Vec<(Operand, Vec<(u32, Operand)>)>> {
+        // What a step that reads no operand is given.
+        let none = Operand { source: Source::Constant(0), mode: MODE_AS_IS };
+        if op.operands.iter().any(|o| o.mode == MODE_LUMINANCE) {
+            return None;
+        }
+        if op.op == OP_MAP_RANGE {
+            // Linear, between numbers known now, as cy_map_range has it.
+            let known = |o: &Operand| match o.source {
+                Source::Constant(c) => Some(self.constants[c as usize][o.mode.saturating_sub(MODE_LANE0) as usize]),
+                Source::Virtual(_) => None,
+            };
+            let [value, from_min, from_max, to_min, to_max, _] = op.operands[..] else { return None };
+            let (Some(f0), Some(f1), Some(t0), Some(t1)) = (known(&from_min), known(&from_max), known(&to_min), known(&to_max)) else { return None };
+            let clamps = match op.settings {
+                s if s == settings::map_range(MapRangeKind::Linear, false) => false,
+                s if s == settings::map_range(MapRangeKind::Linear, true) => true,
+                _ => return None,
+            };
+            if f1 == f0 || !(f1 - f0).is_normal() || !(t1 - t0).is_finite() {
+                return None;
+            }
+            let mut steps = Vec::new();
+            if f0 != 0.0 {
+                steps.push((STEP_SUB, from_min));
+            }
+            if f1 - f0 != 1.0 {
+                steps.push((STEP_DIV, self.constant([f1 - f0; 4])));
+            }
+            if t1 - t0 != 1.0 {
+                steps.push((STEP_MUL, self.constant([t1 - t0; 4])));
+            }
+            if t0 != 0.0 || !clamps {
+                steps.push((STEP_ADD, to_min));
+            }
+            if clamps {
+                steps.push((STEP_MAX, self.constant([t0.min(t1); 4])));
+                steps.push((STEP_MIN, self.constant([t0.max(t1); 4])));
+            }
+            return Some(vec![(value, steps)]);
+        }
+        if op.op != OP_MATH {
+            return None;
+        }
+        let node = op.settings & 0xFF;
+        let is = |wanted: MathOp| node == math_code(wanted);
+        let (a, b) = (*op.operands.first()?, op.operands.get(1).copied().unwrap_or(none));
+        let either = |there: u32, back: u32| vec![(a, vec![(there, b)]), (b, vec![(back, a)])];
+        let alone = |step: u32| vec![(a, vec![(step, none)])];
+        let mut ways = if is(MathOp::Add) {
+            either(STEP_ADD, STEP_ADD)
+        } else if is(MathOp::Subtract) {
+            either(STEP_SUB, STEP_FROM)
+        } else if is(MathOp::Multiply) {
+            either(STEP_MUL, STEP_MUL)
+        } else if is(MathOp::Divide) {
+            either(STEP_DIV, STEP_UNDER)
+        } else if is(MathOp::MultiplyAdd) {
+            // Its product is rounded before the sum.
+            let c = *op.operands.get(2)?;
+            vec![(a, vec![(STEP_MUL, b), (STEP_ADD, c)]), (b, vec![(STEP_MUL, a), (STEP_ADD, c)])]
+        } else if is(MathOp::Minimum) {
+            either(STEP_MIN, STEP_MIN)
+        } else if is(MathOp::Maximum) {
+            either(STEP_MAX, STEP_MAX)
+        } else if is(MathOp::LessThan) {
+            either(STEP_LESS, STEP_GREATER)
+        } else if is(MathOp::GreaterThan) {
+            either(STEP_GREATER, STEP_LESS)
+        } else if is(MathOp::Absolute) {
+            alone(STEP_ABS)
+        } else if is(MathOp::Fraction) {
+            alone(STEP_FRACT)
+        } else if is(MathOp::Floor) {
+            alone(STEP_FLOOR)
+        } else if is(MathOp::Sqrt) {
+            alone(STEP_SQRT)
+        } else {
+            return None;
+        };
+        if op.settings & !0xFF != 0 {
+            for (_, steps) in &mut ways {
+                steps.push((STEP_UNIT, none));
+            }
+        }
+        Some(ways)
     }
 
     fn virtual_held(dst: usize, ty: Ty, mode: u32) -> Held {
@@ -1225,6 +1637,46 @@ impl Builder<'_> {
         let [c1, c2, c3] = mapping_constants(mapping);
         let operands = vec![place, self.constant(c1), self.constant(c2), self.constant(c3)];
         self.push(OP_TEXTURE, settings::texture(mode, mapping, at, colour_managed, pyramid), operands, false)
+    }
+
+    /// `labels` printed one over another on what `writes` makes of the
+    /// surface, or on its `constants`: the colour, the metalness, the
+    /// transmission and the roughness, each written from the last label's.
+    fn print(&mut self, labels: &[(&Decal, CardLabel)], on_glass: bool, constants: &tequila_materials::openpbr::Material, writes: &mut Vec<(u32, Operand)>) -> Result<(), Refusal> {
+        let mut taken = |param: Param, constant: [f32; 4]| {
+            let (offset, colour) = material_slot(param).expect("a label prints over what the card's stack reads");
+            let slot = offset | (colour as u32) << 8;
+            let under = match writes.iter().position(|(s, _)| *s == slot) {
+                Some(at) => writes.swap_remove(at).1,
+                None => self.constant(constant),
+            };
+            (slot, under)
+        };
+        let c = constants.base_color;
+        let mut under = [
+            taken(Param::BaseColor, [c.r, c.g, c.b, 0.0]),
+            taken(Param::BaseMetalness, [constants.base_metalness; 4]),
+            taken(Param::TransmissionWeight, [constants.transmission_weight; 4]),
+            taken(Param::SpecularRoughness, [constants.specular_roughness; 4]),
+        ];
+        for (label, picture) in labels {
+            if picture.pyramid as usize >= MAX_PYRAMIDS {
+                return Err(Refusal::TooManyPictures);
+            }
+            let [c1, c2, c3] = mapping_constants(&label.mapping);
+            let mut operands = vec![self.constant([0.0; 4]), self.constant(c1), self.constant(c2), self.constant(c3)];
+            operands.push(self.constant([label.ink.r, label.ink.g, label.ink.b, label.opacity]));
+            operands.push(self.constant([label.roughness, if label.metallic { 1.0 } else { 0.0 }, 0.0, 0.0]));
+            operands.extend(under.iter().map(|(_, operand)| *operand));
+            let (over, second) = self.push(OP_LABEL, settings::label(label, on_glass, picture.colour_managed, picture.pyramid), operands, true)?;
+            let second = second.expect("two registers were asked for");
+            let lane = |register: usize, mode: u32| Operand { source: Source::Virtual(register), mode };
+            for ((_, operand), made) in under.iter_mut().zip([lane(over, MODE_AS_IS), lane(over, MODE_LANE0 + 3), lane(second, MODE_LANE0), lane(second, MODE_LANE0 + 1)]) {
+                *operand = made;
+            }
+        }
+        writes.extend(under);
+        Ok(())
     }
 
     /// The walk's single-scattering albedo of the colour `colour`, channel
@@ -1858,6 +2310,23 @@ fn bump_of(program: &CompiledGraph, pictures: Pictures) -> Bump {
     }
 }
 
+/// Whether a label prints anywhere (`shade.rs`).
+pub fn prints(label: &Decal) -> bool {
+    label.enabled && label.opacity > 0.0
+}
+
+/// `program`'s labels that print, from the bottom up, with their pictures:
+/// one whose picture is not loaded is not there (`shade.rs`).
+fn labels_of<'a>(program: &'a CompiledGraph, pictures: Pictures) -> Result<Vec<(&'a Decal, CardLabel)>, Refusal> {
+    let printed: Vec<&Decal> = program.decals.iter().filter(|label| prints(label)).collect();
+    match pictures {
+        _ if printed.is_empty() => Ok(Vec::new()),
+        Pictures::On(pictures) => Ok(printed.into_iter().filter_map(|label| Some((label, pictures.label(label.texture)?))).collect()),
+        Pictures::Unknown => Err(Refusal::Instruction("a label's picture")),
+        Pictures::TooLarge { bytes, limit } => Err(Refusal::PicturesTooLarge { bytes, limit }),
+    }
+}
+
 /// `program` lowered for the card: `Ok(None)` where the processor's `shade`
 /// takes its fast path and the material is its constants, `Err` where the
 /// card cannot run it. With no pictures to read, as stage 1 lowered it: no
@@ -1868,16 +2337,36 @@ pub fn lower(program: &CompiledGraph) -> Result<Option<CardProgram>, Refusal> {
 
 /// [`lower`], reading the scene's `pictures`.
 pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<CardProgram>, Refusal> {
-    if program.layer.is_some() {
-        return Err(Refusal::Layered);
+    let own = lower_surface(program, program, pictures)?;
+    let Some(layer) = &program.layer else { return Ok(own) };
+    let mut card = own.unwrap_or_else(CardProgram::nothing);
+    card.layer = Some(Box::new(lower_layer(layer, program, pictures)?));
+    Ok(Some(card))
+}
+
+/// What `own`, or a surface it is mixed with, is mixed with by `layer`.
+fn lower_layer(layer: &CompiledLayer, own: &CompiledGraph, pictures: Pictures) -> Result<CardLayer, Refusal> {
+    let factor = if layer.add { None } else { lower_surface(&layer.factor, &layer.factor, pictures)? };
+    let mut program = lower_surface(&layer.shader, own, pictures)?.unwrap_or_else(CardProgram::nothing);
+    if let Some(next) = &layer.shader.layer {
+        program.layer = Some(Box::new(lower_layer(next, own, pictures)?));
     }
-    if !program.decals.is_empty() {
-        return Err(Refusal::Decals);
-    }
-    if program.instructions.is_empty() || program.driven.is_empty() {
+    Ok(CardLayer { factor, share: if layer.add { 0.5 } else { layer.factor.constants.geometry_opacity.clamp(0.0, 1.0) }, add: layer.add, constants: layer.shader.constants.clone(), program })
+}
+
+/// One surface's program: `program`, bumped by `own`'s height or normal
+/// map - `program` itself, or the material's own surface where `program` is
+/// one it is mixed with, whichever a path sees being bumped by it
+/// (integrator.rs). The material's labels are printed on its own surface
+/// alone, but the Labels pass keeps them wherever a path meets the
+/// material: a surface it is mixed with reads them, and prints nothing.
+fn lower_surface(program: &CompiledGraph, own: &CompiledGraph, pictures: Pictures) -> Result<Option<CardProgram>, Refusal> {
+    let mixed_in = !std::ptr::eq(program, own);
+    let labels = labels_of(own, pictures)?;
+    let shape = bump_of(own, pictures);
+    if (program.instructions.is_empty() || program.driven.is_empty()) && labels.is_empty() && (!mixed_in || matches!(shape, Bump::None)) {
         return Ok(None);
     }
-    let shape = bump_of(program, pictures);
     let bump = match shape {
         Bump::Height(param) => Some(param),
         _ => None,
@@ -1889,8 +2378,9 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
             // A Bump that bumps nothing (its picture not loaded).
             || *param == Param::Bump
             // A displacement with detail moved the geometry when the scene
-            // was built, and shades no further.
-            || (*param == Param::Displacement && program.constants.displacement_detail > 0.0)
+            // was built, and shades no further; and one of a surface mixed in
+            // moves nothing.
+            || (*param == Param::Displacement && (mixed_in || program.constants.displacement_detail > 0.0))
             // The subsurface colour, and the walk's albedo made from it.
             || *param == Param::SubsurfaceColor;
         if !read {
@@ -1921,6 +2411,9 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
     let mut tangent = None;
     for (param, register) in &main.driven {
         let held = builder.held(*register)?;
+        if mixed_in && matches!(param, Param::Bump | Param::Displacement) {
+            continue;
+        }
         if Some(*param) == bump {
             let operand = held.read_as(Ty::Float);
             here = Some(operand);
@@ -1940,13 +2433,35 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
             let albedo = builder.walk_albedo_of(colour, &tequila_materials::openpbr::WalkFit::of(g))?;
             writes.push((WRITE_SUBSURFACE_COLOUR, colour));
             writes.push((WRITE_SUBSURFACE_ALBEDO, albedo));
-            ends.push(colour);
-            ends.push(albedo);
         } else if let Some((offset, colour)) = material_slot(*param) {
             let operand = held.read_as(if colour { Ty::Color } else { Ty::Float });
             writes.push((offset | (colour as u32) << 8, operand));
-            ends.push(operand);
         }
+    }
+    // Whether they are on glass is asked of the material's own surface, on
+    // which they are printed, for the Labels pass over what it is mixed with.
+    let on_glass = tequila_render_core::shade::see_through(own);
+    if !labels.is_empty() {
+        let mut unprinted = Vec::new();
+        builder.print(&labels, on_glass, &program.constants, if mixed_in { &mut unprinted } else { &mut writes })?;
+    }
+    ends.extend(writes.iter().map(|(_, operand)| *operand));
+    // Mixed in, the height here of the material's own surface, or its normal
+    // map's texel, worked out after this one's parameters.
+    let bumped_by = match shape {
+        Bump::Height(param) => Some(param),
+        Bump::NormalUv => Some(Param::Bump),
+        _ => None,
+    };
+    if let (true, Some(param)) = (mixed_in, bumped_by) {
+        let part = own.restricted_to(&[param]);
+        builder.held.clear();
+        builder.lower(&part.instructions)?;
+        let register = part.driven.iter().find(|(p, _)| *p == param).map(|(_, r)| *r).expect("the bump is driven");
+        let held = builder.held(register)?;
+        let operand = if bump.is_some() { held.read_as(Ty::Float) } else { held.operand };
+        here = Some(operand);
+        ends.push(operand);
     }
     // A normal map laid down by a projection: the normal it gives, one more
     // instruction after the program.
@@ -1957,8 +2472,7 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
         here = Some(operand);
         ends.push(operand);
     }
-    let main_ops = std::mem::take(&mut builder.ops);
-    let (main_words, main_registers, map) = encode(&main_ops, builder.virtuals, &ends)?;
+    let (main_words, main_registers, map) = builder.finish(&ends)?;
     let resolve = |o: Operand, map: &[u32]| encode_operand(o, map);
 
     let mut card = CardProgram {
@@ -1974,20 +2488,42 @@ pub fn lower_with(program: &CompiledGraph, pictures: Pictures) -> Result<Option<
             _ => 0,
         },
         placement,
+        labels: !labels.is_empty(),
         ..CardProgram::default()
     };
 
     if let Some(param) = bump {
-        let restricted = program.restricted_to(&[param]);
+        let restricted = own.restricted_to(&[param]);
         let mut builder = Builder { constants: &mut constants, pooled: &mut pooled, pictures, held: HashMap::new(), ops: Vec::new(), virtuals: 0 };
         builder.lower(&restricted.instructions)?;
         let register = restricted.driven.iter().find(|(p, _)| *p == param).map(|(_, r)| *r).expect("the bump is driven");
         let height = builder.held(register)?.read_as(Ty::Float);
-        let ops = std::mem::take(&mut builder.ops);
-        let (words, registers, map) = encode(&ops, builder.virtuals, &[height])?;
+        let (words, registers, map) = builder.finish(&[height])?;
         card.bump = words;
         card.bump_height = encode_operand(height, &map);
         card.registers = card.registers.max(registers);
+    }
+    // A mixed-in surface's opacity is no walk's to ask (`ProgramTable::new`).
+    if !mixed_in && program.driven.iter().any(|(p, _)| *p == Param::Opacity) {
+        let restricted = program.restricted_to(&[Param::Opacity]);
+        let mut builder = Builder { constants: &mut constants, pooled: &mut pooled, pictures, held: HashMap::new(), ops: Vec::new(), virtuals: 0 };
+        builder.lower(&restricted.instructions)?;
+        let register = restricted.driven.iter().find(|(p, _)| *p == Param::Opacity).map(|(_, r)| *r).expect("the opacity is driven");
+        let opacity = builder.held(register)?.read_as(Ty::Float);
+        let (words, registers, map) = builder.finish(&[opacity])?;
+        card.cut = Some((words, encode_operand(opacity, &map)));
+        card.registers = card.registers.max(registers);
+    }
+    if on_glass && !labels.is_empty() {
+        if labels.len() > GLASS_LABELS_MOST as usize {
+            return Err(Refusal::Instruction("more labels on glass than the card can tell apart"));
+        }
+        card.glass_labels = Some((constants.len() as u32, labels.len() as u32));
+        for (label, picture) in &labels {
+            let [scale_offset, turn, [sharpness, ..]] = mapping_constants(&label.mapping);
+            let settings = settings::label(label, true, picture.colour_managed, 0);
+            constants.extend([scale_offset, turn, [sharpness, label.opacity, settings as f32, picture.pyramid as f32]]);
+        }
     }
     card.constants = constants;
     Ok(Some(card))
@@ -1999,6 +2535,50 @@ fn encode_operand(o: Operand, map: &[u32]) -> u32 {
         Source::Constant(c) => c | OPERAND_CONSTANT,
     };
     index | o.mode << OPERAND_MODE_SHIFT
+}
+
+/// `o` reading the value `same` says is the same.
+fn renamed(o: Operand, same: &[usize]) -> Operand {
+    match o.source {
+        Source::Virtual(v) => Operand { source: Source::Virtual(same[v]), ..o },
+        Source::Constant(_) => o,
+    }
+}
+
+/// `ops` with each that does what one before it did left out, and for every
+/// value the one that is the same. A pattern asks for the same distances
+/// time and again, laid down plane by plane: over the library, one
+/// instruction in six. A label is left alone, which also adds to the Labels
+/// pass.
+fn shared(ops: &[Op], virtuals: usize) -> (Vec<Op>, Vec<usize>) {
+    let mut same: Vec<usize> = (0..virtuals).collect();
+    let mut seen: HashMap<(u32, u32, Vec<Operand>), (Option<usize>, Option<usize>)> = HashMap::new();
+    let mut once = Vec::with_capacity(ops.len());
+    for op in ops {
+        let mut op = op.clone();
+        for o in &mut op.operands {
+            *o = renamed(*o, &same);
+        }
+        if op.op != OP_LABEL {
+            let mut key = (op.op, op.settings, op.operands.clone());
+            // A sum, a product, the least and the most of two, whichever way
+            // round.
+            if op.op == OP_MATH && [MathOp::Add, MathOp::Multiply, MathOp::Minimum, MathOp::Maximum].iter().any(|m| op.settings & 0xFF == math_code(*m)) {
+                key.2[..2].sort();
+            }
+            if let Some((dst, dst2)) = seen.get(&key) {
+                for (this, that) in [(op.dst, *dst), (op.dst2, *dst2)] {
+                    if let (Some(this), Some(that)) = (this, that) {
+                        same[this] = that;
+                    }
+                }
+                continue;
+            }
+            seen.insert(key, (op.dst, op.dst2));
+        }
+        once.push(op);
+    }
+    (once, same)
 }
 
 /// The operations with physical registers, allocated by liveness: a
@@ -2061,10 +2641,18 @@ fn encode(ops: &[Op], virtuals: usize, ends: &[Operand]) -> Result<(Vec<u32>, us
             None => 0xFF,
         };
         peak = peak.max(in_use);
-        words.push(op.op | dst << 8 | dst2 << 16 | (op.operands.len() as u32) << 24);
-        words.push(op.settings);
-        for o in &op.operands {
-            words.push(encode_operand(*o, &map));
+        if op.op == OP_CHAIN {
+            words.push(op.op | dst << 8 | dst2 << 16 | (op.steps.len() as u32) << 24);
+            words.push(encode_operand(op.operands[0], &map));
+            for (step, o) in op.steps.iter().zip(&op.operands[1..]) {
+                words.push(encode_operand(*o, &map) | step << 16);
+            }
+        } else {
+            words.push(op.op | dst << 8 | dst2 << 16 | (op.operands.len() as u32) << 24);
+            words.push(op.settings);
+            for o in &op.operands {
+                words.push(encode_operand(*o, &map));
+            }
         }
         // A value nothing reads is free once written.
         for d in op.dst.iter().chain(op.dst2.iter()) {
@@ -2084,10 +2672,33 @@ fn encode(ops: &[Op], virtuals: usize, ends: &[Operand]) -> Result<(Vec<u32>, us
 mod tests {
     use super::*;
 
+    /// Every parameter a program may write has its case in the write-back,
+    /// at the float it is at: one with none would be left as the material
+    /// had it.
+    #[test]
+    fn every_written_parameter_has_its_case() {
+        let wgsl = crate::shader::module("program").expect("program.wgsl").replace("\r\n", "\n");
+        let body = wgsl.split("fn prog_write_back(").nth(1).and_then(|s| s.split("\n}\n").next()).expect("the write-back");
+        let (_, rest) = body.split_once("(slot & 0x100u)").expect("a colour's cases");
+        let (colours, numbers) = rest.split_once("} else {").expect("a number's cases");
+        let mut written = 0;
+        for param in Param::ALL {
+            let Some((at, colour)) = material_slot(param) else { continue };
+            let case = format!("case {at}u: {{ m.");
+            assert!(if colour { colours } else { numbers }.contains(&case), "{param:?}, at float {at}, has no case");
+            written += 1;
+        }
+        assert_eq!(written, colours.matches("case ").count() + numbers.matches("case ").count(), "a case no parameter writes");
+    }
+
     #[test]
     fn opcodes_are_programs_wgsls() {
         let wgsl = crate::shader::module("program").expect("program.wgsl");
         for (name, value) in OPCODES {
+            let line = format!("const {name}: u32 = {value}u;");
+            assert!(wgsl.contains(&line), "program.wgsl has no `{line}`");
+        }
+        for (name, value) in STEPS {
             let line = format!("const {name}: u32 = {value}u;");
             assert!(wgsl.contains(&line), "program.wgsl has no `{line}`");
         }

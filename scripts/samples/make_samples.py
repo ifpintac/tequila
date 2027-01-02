@@ -44,50 +44,83 @@ def black(view, glow, spread):
     return seamless(view, 1.0, [(0.0, glow), (spread, tuple(v * 0.25 for v in glow)), (1.0, (0.0, 0.0, 0.0))])
 
 
+def finer(preset, by, depth):
+    """A library material's nodes, its pattern `by` times as fine and its
+    relief `depth` times as deep."""
+    graph = json.loads((REPO / 'assets' / 'library' / 'standard' / f'{preset}.json').read_text(encoding='utf-8'))['graph']
+    for node in graph['nodes']:
+        if node.get('type') in ('noise_texture', 'voronoi_texture'):
+            for x in node['literals']:
+                if x['socket'] == 'input:2':
+                    x['value']['float'] *= by
+        elif node.get('type') == 'vector_math':
+            for x in node['literals']:
+                if 'vector' in x['value']:
+                    x['value']['vector'] = [v / by for v in x['value']['vector']]
+        elif node['kind'] == 'bump':
+            node['depth'] *= depth
+    return graph
+
+
 def headphones(c, s, models):
     c.import_model(str(models / 'headphones.glb'))
     m = s.materials()
-    nodes = {n['name']: n['id'] for n in c.query('nodes')['nodes']}
+    # What is made of what, before the library's materials take their place.
+    made_of = {name: [p.id for p in c.parts() if p.material == i] for name, i in m.items()}
+
+    def library(preset, *names):
+        for name in names:
+            c.library.apply(preset, *made_of[name])
+        return next(x for x in c.query('materials')['materials'] if x['name'] == preset)
+
+    def set_(material, **params):
+        for k, v in params.items():
+            c.apply('material.set_parameter', material=material, parameter=k, value=v)
 
     def kind(name, type_, **params):
         c.apply('material.set_type', material=m[name], type=type_)
-        for k, v in params.items():
-            c.apply('material.set_parameter', material=m[name], parameter=k, value=v)
+        set_(m[name], **params)
 
-    def library(preset, *names):
-        c.library.apply(preset, *[nodes[n] for n in names if n in nodes])
-
-    def tint(preset, colour):
-        for mat in c.query('materials')['materials']:
-            if mat['name'] == preset:
-                c.apply('material.set_parameter', material=mat['id'], parameter='base_color', value=colour)
-
-    # The midnight colourway: black soft-touch, black leather.
-    shells = [f'{p} {side}' for p in ('Shell', 'Knuckle') for side in 'LR'] + ['Headband', 'Buttons']
-    library('Soft Touch Black', *shells)
-    library('Plastic Satin Black', 'Back L', 'Back R')
-    library('Plastic Leather Grain', 'Cushion L', 'Cushion R', 'Pad')
-    tint('Plastic Leather Grain', [0.018, 0.018, 0.02])
-    library('Stainless Hairline', 'Slider L', 'Slider R')
-    library('Felt Grey', 'Cloth L', 'Cloth R')
-    tint('Felt Grey', [0.025, 0.025, 0.027])
-    kind('Thread', 'plastic', base_color=[0.03, 0.03, 0.032], specular_roughness=0.6)
-    # Printed tone on tone: the same colour, gloss on the matte face.
-    kind('Print', 'plastic', base_color=[0.02, 0.02, 0.022], specular_roughness=0.12)
-    kind('Marks', 'plastic', base_color=[0.02, 0.02, 0.02], specular_roughness=0.5)
-    kind('Port', 'plastic', base_color=[0.005, 0.005, 0.005], specular_roughness=0.6)
-    kind('LED', 'plastic', base_color=[0.7, 0.7, 0.7], specular_roughness=0.2)
+    # The midnight colourway: black on black, told apart by what each part is
+    # made of - soft-touch, leather, anodised and polished metal, steel.
+    library('Soft Touch Black', 'Shell', 'Button')
+    library('Aluminium Anodised Black', 'Plate')
+    library('Plastic Satin Black', 'Housing', 'Inner band', 'Port plastic')
+    library('Gunmetal', 'Ring', 'Bracket', 'Collar')
+    library('Black Nickel', 'Bezel')
+    library('Grille Cloth Black', 'Cloth')
+    library('Stainless Polished', 'Pin', 'Port metal', 'Name')
+    library('Gold Polished', 'Contacts')
+    set_(library('Stainless Hairline', 'Steel')['id'], base_color=[0.5, 0.505, 0.515])
+    set_(library('Thread Bonded Black', 'Thread')['id'], base_color=[0.09, 0.09, 0.093])
+    set_(library('Wire Mesh Nickel Fine', 'Mesh')['id'], base_color=[0.12, 0.12, 0.125])
+    # Protein leather: the leatherette's grain, half the size and shallower.
+    leather = library('Leatherette Black', 'Leather')
+    c.apply('material.set_graph', material=leather['id'],
+            definition=dict(leather['definition'], graph=finer('leatherette_black', 1.9, 0.6)))
+    kind('Light', 'plastic', base_color=[0.75, 0.75, 0.75], specular_roughness=0.25)
+    kind('Print', 'plastic', base_color=[0.22, 0.22, 0.225], specular_roughness=0.55)
+    kind('Marks', 'plastic', base_color=[0.015, 0.015, 0.015], specular_roughness=0.5)
     c.apply('lighting.set_preset', preset='Product')
 
-    target = [0.0, 0.094, 0.0]
-    eye, view = orbit(target, 30, 6, 0.7)
-    pins = [black(view, (0.022, 0.022, 0.025), 0.4),
-            # Black on black, drawn only by its edges.
-            light('Rim left', around(-140, 15), (0.08, 1.2), 40.0, softness=0.3),
-            light('Rim right', around(145, 20), (0.08, 1.2), 34.0, softness=0.3, color=(0.85, 0.9, 1.0)),
-            light('Top rim', around(180, 60), (0.6, 0.12), 14.0, softness=0.4),
-            light('Whisper', around(-30, 30), (0.5, 0.4), 0.5, softness=0.9)]
-    return dict(engine='cycles-gpu', target=target, eye=eye, focal=58, pins=pins, reflections=0.35, exposure=0.0)
+    target = [0.0, 0.098, 0.0]
+    eye, view = orbit(target, 30, 6, 0.98)
+    pins = [black(view, (0.15, 0.15, 0.156), 0.26),
+            # Drawn by its edges, from behind to either side and above.
+            light('Rim left', around(-138, 16), (0.20, 1.3), 24.0, softness=0.6),
+            light('Rim right', around(150, 12), (0.7, 1.4), 2.2, softness=1.0),
+            light('Edge right', around(114, 26), (0.22, 1.3), 24.0, softness=0.8),
+            light('Overhead', around(205, 60), (1.7, 0.7), 11.0, softness=0.8),
+            # And in front, enough to see what it is made of.
+            light('Key', around(-48, 20), (0.40, 1.3), 10.0, softness=0.8),
+            light('Fill', around(40, 30), (1.6, 1.2), 0.9, softness=1.0),
+            light('Bounce', around(10, -32), (1.8, 0.7), 2.2, softness=1.0)]
+    # Close-ups to look round by: what each looks at, from where, and its lens.
+    cameras = {'Hinge': ([0.079, 0.118, 0.0], 45, 12, 0.24, 85), 'Cushion': ([-0.05, 0.05, 0.01], 45, 12, 0.33, 85),
+               'Cup': ([0.075, 0.045, 0.01], 40, 2, 0.33, 85), 'Controls': ([0.074, 0.028, 0.03], 22, 4, 0.16, 100)}
+    return dict(engine='cycles-gpu', target=target, eye=eye, focal=80, pins=pins, reflections=0.35, exposure=0.0,
+                style=dict(display_transform='Camera', glare=0.25), cameras=cameras,
+                floor=dict(ground_reflection_blur=0.12, ground_reflection_fade_distance=0.10))
 
 
 def bottle(c, s, models):
@@ -138,6 +171,68 @@ def bottle(c, s, models):
             light('Edge', (0.8, 0.25, 0.55), (0.06, 0.9), 14.0, softness=0.3)]
     # Glass with liquid inside needs Tequila's own renderer.
     return dict(engine='tequila', target=target, eye=eye, focal=58, pins=pins, reflections=0.55, exposure=-0.15)
+
+
+def lantern(c, s, models):
+    """The ORVEL scent lantern: a little of everything a renderer has to get
+    right, in low sun, which its glass and metal throw about the floor."""
+    c.import_model(str(models / 'lantern.glb'))
+    m = s.materials()
+    made_of = {name: [p.id for p in c.parts() if p.material == i] for name, i in m.items()}
+
+    def set_(material, **params):
+        for k, v in params.items():
+            c.apply('material.set_parameter', material=material, parameter=k, value=v)
+
+    def library(preset, *names, **params):
+        for name in names:
+            c.library.apply(preset, *made_of[name])
+        material = next(x for x in c.query('materials')['materials'] if x['name'] == preset)
+        set_(material['id'], **params)
+        return material
+
+    def kind(name, type_, **params):
+        c.apply('material.set_type', material=m[name], type=type_)
+        set_(m[name], **params)
+
+    library('Glass Crystal', 'Crystal', medium_priority=2.0)
+    library('Glass Amber Bottle', 'Amber glass', medium_priority=2.0, specular_roughness=0.0, transmission_color=[0.88, 0.58, 0.20], transmission_depth=0.010)
+    kind('Oil', 'liquid', specular_roughness=0.0, specular_ior=1.46, medium_priority=1.0, transmission_color=[0.93, 0.74, 0.36], transmission_depth=0.03)
+    library('Glass Frosted', 'Frosted glass')
+    kind('Light', 'emissive', emission_color=[1.0, 0.62, 0.30], emission_luminance=5.0)
+    library('Silicone Translucent', 'Silicone')
+    library('Aluminium Spun', 'Aluminium', 'Deck')
+    library('Stainless Polished', 'Polished', 'Steel')
+    library('Stainless Brushed', 'Badge')
+    library('Nickel Satin', 'Knurled')
+    library('Speaker Fabric Grey Melange', 'Fabric')
+    library('Rubber Black', 'Rubber', 'Washer')
+    library('Plastic Satin Black', 'Plate', 'Port plastic')
+    library('Leather Cognac', 'Leather')
+    library('Gold Polished', 'Contacts')
+    library('Nickel Plated Satin', 'Port metal')
+    kind('Wick', 'diffuse', base_color=[0.78, 0.74, 0.64])
+    kind('Thread', 'plastic', base_color=[0.72, 0.60, 0.40], specular_roughness=0.6)
+    kind('Edge paint', 'plastic', base_color=[0.06, 0.022, 0.012], specular_roughness=0.35)
+    kind('Print white', 'plastic', base_color=[0.86, 0.86, 0.84], specular_roughness=0.45)
+    kind('Print dark', 'plastic', base_color=[0.02, 0.02, 0.022], specular_roughness=0.5)
+    kind('Indicator', 'emissive', emission_color=[0.55, 1.0, 0.62], emission_luminance=6.0)
+    c.apply('lighting.set_preset', preset='Jewelry')         # with what glass and metal throw on the floor
+
+    # Late sun from behind, low enough that what the glass throws lies out in
+    # front, on a floor dark enough to show it.
+    target = [-0.070, 0.062, 0.070]
+    eye, view = orbit(target, 24, 20, 1.37)
+    pins = [seamless(view, 1.0, [(0.0, (0.270, 0.300, 0.318)), (0.025, (0.235, 0.262, 0.279)), (0.055, (0.125, 0.141, 0.152)), (0.10, (0.045, 0.052, 0.057)), (1.0, (0.008, 0.009, 0.010))]),
+            light('Key', around(-52, 36), (0.45, 1.2), 3.0, softness=0.6),
+            light('Edge', around(112, 14), (0.12, 1.4), 9.0, softness=0.3),
+            light('Back', around(200, 30), (1.0, 0.5), 2.2, softness=0.7),
+            light('Fill', around(30, 30), (2.0, 1.2), 0.15, softness=1.0)]
+    lamps = [dict(name='Sun', shape='Sun', at=orbit([0, 0, 0], 176, 34, 1.0)[0], towards=[0, 0, 0], amount=20.0, unit='lx', angle_degrees=0.5, color=[1.0, 0.93, 0.83])]
+    cameras = {'Crystal': ([0.0, 0.150, 0.0], -20, 10, 0.50, 100), 'Base': ([0.0, 0.040, 0.02], -20, 14, 0.42, 90),
+               'Grip': ([0.0, 0.222, 0.0], -30, 12, 0.30, 90), 'Port': ([0.0, 0.028, -0.03], 172, 10, 0.32, 90)}
+    return dict(engine='cycles-gpu', target=target, eye=eye, focal=70, pins=pins, lamps=lamps, reflections=0.05, exposure=0.0,
+                style=dict(display_transform='Camera', glare=0.25), cameras=cameras, floor=dict(ground_reflection_blur=0.45, ground_reflection_fade_distance=0.10))
 
 
 def palma(c, s, models):
@@ -204,8 +299,8 @@ def main():
     samples = int(sys.argv[3]) if len(sys.argv) > 3 else 512
     only = set(sys.argv[4].split(',')) if len(sys.argv) > 4 else None
     out.mkdir(parents=True, exist_ok=True)
-    for name, build, engine in (('Headphones', headphones, 'cycles'), ('Perfume bottle', bottle, 'tequila'),
-                                ('palma P10', palma, 'cycles')):
+    for name, build, engine in (('Headphones', headphones, 'cycles'), ('Scent lantern', lantern, 'cycles'),
+                                ('Perfume bottle', bottle, 'tequila'), ('palma P10', palma, 'cycles')):
         if only and name not in only:
             continue
         with session(CLI, engine) as c:
@@ -213,9 +308,21 @@ def main():
             s.clear()
             look = build(c, s, models)
             s.environment(look['pins'], brightness=1.0, reflections=look['reflections'], ground_size=3.0)
+            for lamp in look.get('lamps', []):
+                s.lamp(**lamp)
+            for parameter, value in look.get('floor', {}).items():
+                c.apply('environment.set_parameter', parameter=parameter, value=value)
             s.grade(exposure=look['exposure'], **look.get('style', {}))
             s.opaque()
             c.look(frm=look['eye'], at=look['target'], focal_length=look['focal'])
+            if look.get('cameras'):
+                hero = c.context()['document']['cameras'][0]
+                c.apply('camera.rename', index=0, name='Hero')
+                for i, (camera, (at, azimuth, elevation, distance, focal)) in enumerate(look['cameras'].items(), 1):
+                    c.apply('camera.add', camera=dict(hero, name=camera))
+                    c.apply('camera.select', index=i)
+                    c.look(frm=orbit(at, azimuth, elevation, distance)[0], at=at, focal_length=focal)
+                c.apply('camera.select', index=0)
             render = c.context()['document']['render']
             render.update({'engine': look['engine'], 'resolution': [1920, 1080], 'max_samples': samples, 'denoise': True})
             c.apply('render.set_settings', render=render)

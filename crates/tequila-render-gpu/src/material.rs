@@ -127,15 +127,35 @@ pub struct GpuMaterial {
     /// crosses - its extinction per metre, and in `[3]` its phase
     /// function's anisotropy; and its single-scattering albedo.
     pub volume_extinction: [f32; 4],
+    /// In `[3]` the record's own place among the scene's materials
+    /// ([`Self::placed`]), which a medium entered through a mixed
+    /// material's surface remembers.
     pub volume_albedo: [f32; 4],
     /// `subsurface_color`, and in `[3]` `subsurface_weight`.
     pub subsurface_color: [f32; 4],
     /// The medium a walk under the surface crosses
     /// (`Material::subsurface_medium`): its extinction per metre, and in
     /// `[3]` its phase function's anisotropy; and its single-scattering
-    /// albedo.
+    /// albedo, and in `[3]` where its [`walk_recipe`] lies among the
+    /// programs' constants ([`Self::walked`]).
     pub subsurface_extinction: [f32; 4],
     pub subsurface_albedo: [f32; 4],
+}
+
+/// What a path carrying wavelengths makes a scattering medium of `m` from
+/// beside its record's colours (`integrator.rs`'s `MediumRecipe`,
+/// `transport.wgsl`'s `medium_at_wavelengths`): the subsurface radius; the
+/// volume's scatter, and in `[3]` the depth its colour is reached in; and
+/// the six numbers of the walk's fit for its anisotropy, three and three.
+/// `None` where nothing of `m` scatters.
+pub fn walk_recipe(m: &Material) -> Option<[[f32; 4]; 4]> {
+    let under = m.subsurface_medium();
+    if under.is_none() && m.volume_scattering().is_none() {
+        return None;
+    }
+    let fit = tequila_materials::openpbr::WalkFit::of(under.map_or(0.0, |s| s.anisotropy));
+    let (r, s) = (m.subsurface_radius, m.transmission_scatter);
+    Some([[r.r, r.g, r.b, 0.0], [s.r, s.g, s.b, m.volume_depth()], [fit.a, fit.b, fit.c, 0.0], [fit.d, fit.e, fit.f, 0.0]])
 }
 
 /// [`GpuMaterial::glass`]: an infinitely thin shell (`geometry_thin_walled`).
@@ -162,6 +182,9 @@ pub const GLASS_SCATTERS: u32 = 128;
 /// spectral path through it takes its crossing tint
 /// ([`GpuMaterial::specular_color`]) rather than its weight's spectrum.
 pub const GLASS_TINTED: u32 = 256;
+/// Labels are printed on the clear glass (`Pane::labelled`): where their ink
+/// lies the material's program takes its [`GLASS_PANE`] away.
+pub const GLASS_LABELLED: u32 = 512;
 
 fn colour(s: Spectrum) -> [f32; 4] {
     [s.r, s.g, s.b, 0.0]
@@ -205,6 +228,7 @@ impl GpuMaterial {
             (pane.is_some_and(|p| p.has_volume()), GLASS_PANE_VOLUME),
             (scattering.is_some(), GLASS_SCATTERS),
             (tinted, GLASS_TINTED),
+            (pane.is_some_and(|p| p.labelled), GLASS_LABELLED),
         ] {
             if on {
                 glass |= flag;
@@ -265,6 +289,18 @@ impl GpuMaterial {
             subsurface_extinction: walk.map_or([0.0; 4], |s| [s.extinction.r, s.extinction.g, s.extinction.b, s.anisotropy]),
             subsurface_albedo: walk.map_or([0.0; 4], |s| [s.albedo.r, s.albedo.g, s.albedo.b, 0.0]),
         }
+    }
+
+    /// The record at `index` of the scene's, which it knows itself by.
+    pub fn placed(mut self, index: usize) -> GpuMaterial {
+        self.volume_albedo[3] = index as f32;
+        self
+    }
+
+    /// The record with its [`walk_recipe`] at `at` of the programs' constants.
+    pub fn walked(mut self, at: usize) -> GpuMaterial {
+        self.subsurface_albedo[3] = at as f32;
+        self
     }
 
     /// Whether the card renders `m` as the processor does: every material's

@@ -223,7 +223,11 @@ reader and the writer being edited separately.
 | `tint` | number | -1 to 1, green against magenta. |
 | `vignette`, `bloom`, `sharpening`, `chromatic_aberration` | number | 0 to 1, off at 0. |
 | `bloom_radius` | number | Fraction of the image's smaller side. |
-| `display_transform` | string | `AgX`, `ACES`, `PBR Neutral`, `sRGB` or `Raw`. |
+| `glare` | number | 0 to 1, off at 0: the share of all the light a lens spreads over the picture, 12% at 1. |
+| `display_transform` | string | `AgX`, `ACES`, `PBR Neutral`, `Camera`, `sRGB` or `Raw`. |
+
+A field left out is neutral, and not what a new project starts with (`Camera`
+and a `glare` of 0.25): a project saved before there was glare has none.
 
 An image style is never part of the render: §01 §9.3 classifies every field
 here as re-developing the existing samples, so changing one costs a pass over
@@ -444,7 +448,7 @@ is spelled exactly as the parameter is named there.
 | `transmission_scatter_anisotropy` | number | Henyey-Greenstein `g`, -1 to 1. |
 | `volume_density` | number | How thick the medium is, as a multiple of what its colour, depth and scatter describe; scales absorption and scattering together. 1 by default; 0 is clear. A Volume Map node drives it to make the medium heterogeneous. Not an OpenPBR parameter. |
 | `transmission_dispersion_abbe` | number | Abbe number. 0 disables dispersion. |
-| `medium_priority` | number | Which medium is present where two overlap: the higher wins (a liquid over its glass). Whole numbers, 0 to 10. |
+| `medium_priority` | number | Which medium is present where two overlap: the higher wins (a liquid over its glass). Whole numbers, 0 to 10. A part left at 0 that stands in a liquid left at 1, as a straw or ice does, is over it. |
 
 **Subsurface**
 

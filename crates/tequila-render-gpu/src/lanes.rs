@@ -48,11 +48,12 @@ const GROUPS: &[(u32, &str, bool)] = &[
     (4, "reflecting", true),
     (8, "FEATURE_CUT_PROGRAMS && (frame.glass_flags & SCENE_CUT_PROGRAMS) != 0u", true),
     (16, "walking", false),
-    (32, "light.wanted || colliding", false),
-    (64, "phase == PH_BEVEL", false),
+    (32, "colliding", false),
+    (64, "phase == PH_LAYER || phase == PH_BEVEL", false),
     (128, "phase >= PH_HIT", false),
     (512, "seg_drawn", false),
     (1024, "spectral_on", true),
+    (2048, "FEATURE_LAYERS && (phase == PH_LAYER || phase == PH_BEVEL)", false),
 ];
 
 /// The lane's flag that it left as a segment set out, carrying `path()`'s
@@ -67,20 +68,20 @@ pub const SETS_OUT: u32 = 0x8000_0000;
 const OPTIONAL: &[(&str, &str, &str, &str)] = &[
     ("PathState", "media", "v.media.len != 0u", "v.media.len = 0u;"),
     ("PathState", "seen", "v.seen.valid", "v.seen.valid = false;"),
+    // Which way the camera's view set out, while the path is still that view.
+    ("PathState", "view", "v.clear", ""),
     ("PathState", "guide", "v.guide.solid != NO_WALK", "v.guide = md_no_guide();"),
     ("PathState", "tp4", "any(v.tp4 != vec4<f32>(1.0))", "v.tp4 = vec4<f32>(1.0);"),
     ("PathState", "rad4", "any(v.rad4 != vec4<f32>(0.0))", "v.rad4 = vec4<f32>(0.0);"),
+    // A scattering medium at the path's wavelengths, while the path is in it.
+    ("PathState", "walk_sigma", "v.walk_sigma.x > 0.0", "v.walk_sigma = vec4<f32>(0.0);"),
+    ("PathState", "walk_albedo", "v.walk_sigma.x > 0.0", "v.walk_albedo = vec4<f32>(0.0);"),
     ("PathState", "receiver_position", "v.receiver", ""),
     ("PathState", "receiver_normal", "v.receiver", ""),
     ("PathState", "receiver_two_sided", "v.receiver", ""),
     // The denoiser's guides, once the path has them.
     ("PathState", "aov_albedo", "v.aov_set", "v.aov_albedo = vec3<f32>(0.0);"),
     ("PathState", "aov_normal", "v.aov_set", "v.aov_normal = vec3<f32>(0.0);"),
-    // A lane carries a light sample only of a collision in a medium (a
-    // surface's is set up and taken at its vertex, in the shade): its lobes
-    // and frame are a surface's.
-    ("LightSampleAt", "bsdf", "!v.medium", ""),
-    ("LightSampleAt", "f", "!v.medium", ""),
     // What only a cutter's cap keeps in a hit.
     ("RayIntersection", "geometry_index", "v.primitive_index == CAP_PRIMITIVE", ""),
     ("RayIntersection", "object_to_world", "v.primitive_index == CAP_PRIMITIVE", ""),
@@ -113,6 +114,7 @@ const KEPT: &[(Scope, &str, &str, u32)] = &[
     (Scope::Path, "floor_reflected", "bool", 1),
     (Scope::Path, "floor_alone_at", "bool", 1),
     (Scope::Path, "floor_wavelength_at", "f32", 1),
+    (Scope::Path, "floor_s", "Sampler", 1),
     (Scope::Path, "escaped", "bool", 1),
     (Scope::Path, "depth", "f32", 1),
     (Scope::Path, "floor_wavelength", "f32", 1),
@@ -152,7 +154,7 @@ const KEPT: &[(Scope, &str, &str, u32)] = &[
     (Scope::Vertex, "seg_hit", "RayIntersection", 0),
     (Scope::Segment, "seg_drawn", "bool", 0),
     (Scope::Segment, "seg_short", "bool", 0),
-    (Scope::Segment, "seg_chance", "vec3<f32>", 0),
+    (Scope::Segment, "seg_chance", "vec4<f32>", 0),
     (Scope::Segment, "seg_depth", "f32", 0),
     (Scope::Vertex, "colliding", "bool", 0),
     (Scope::Segment, "mirror_dir", "vec3<f32>", 0),
@@ -164,8 +166,15 @@ const KEPT: &[(Scope, &str, &str, u32)] = &[
     (Scope::Segment, "seg_rounded", "vec3<f32>", 0),
     (Scope::Segment, "seg_turn", "bool", 0),
     (Scope::Segment, "w", "Walk", 16),
-    (Scope::Vertex, "light", "LightSampleAt", 32),
+    // A light sample's only where a collision in a medium asked for it: a
+    // surface's is set up and taken at its vertex, in the shade.
+    (Scope::Vertex, "struck", "Struck", 32),
     (Scope::Segment, "bevel_at", "BevelAt", 64),
+    // Which of a mixed material's surfaces the path sees, while it is chosen
+    // and its edges rounded.
+    (Scope::Segment, "seg_entry", "u32", 2048),
+    (Scope::Segment, "seg_pick", "f32", 2048),
+    (Scope::Segment, "seg_asked", "bool", 2048),
     (Scope::Vertex, "material", "ProgShaded", 128),
     (Scope::Segment, "seg_pre_s", "Sampler", 512),
     (Scope::Segment, "seg_st", "PathState", 8),

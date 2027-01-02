@@ -10,6 +10,71 @@ use tequila_core::math::{vec2, vec3, Mat4, Ray, Vec2, Vec3};
 use tequila_core::sampler::Sampler;
 use tequila_core::sampling::{sample_polygon_aperture, sample_uniform_disk_concentric};
 
+/// How the picture lies over the scene: where on it a way on through glass
+/// is ([`Camera::picture_view`]).
+///
+/// A backplate is a photograph laid over the picture, of a place as far away
+/// as places are. So through glass it is seen where the way out of the glass
+/// points, as the place itself would be: straight through a pane, turned over
+/// by a ball, blurred by frosted glass. The floor stands for the photograph's
+/// own, so a way on that goes down sees it where it meets the floor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PictureView {
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    back: Vec3,
+    /// Half the picture's size, at a distance of one; for parallel rays, in
+    /// scene units.
+    half: Vec2,
+    /// Where straight ahead is on the picture: its middle, but for a
+    /// shifted lens.
+    ahead: Vec2,
+    parallel: bool,
+    /// The floor's height, where there is one.
+    ground: Option<f32>,
+}
+
+impl PictureView {
+    /// How little in front of the camera a way is taken to go, to be on the
+    /// picture's plane at all.
+    pub const LEAST: f32 = 0.05;
+
+    /// The place on the picture seen through glass, of a path that set out
+    /// from `film` along `view` and left the glass at `from` along
+    /// `direction`, both of length 1. It may have passed the floor since, and
+    /// go on from there.
+    ///
+    /// Towards the sky, by how far that is from where the path set out for,
+    /// and so the place itself where the glass turned nothing, whatever the
+    /// lens blurs. On the floor, where the floor is, as sharp as the lens
+    /// shows what stands there. Past the photograph's edge it goes on
+    /// mirrored: there is more of the place there, and nothing says what.
+    pub fn past_glass(&self, film: Vec2, view: Vec3, from: Vec3, direction: Vec3) -> Vec2 {
+        let floor = self.ground.filter(|_| direction.y < 0.0).map(|ground| from + direction * ((ground - from.y) / direction.y).max(0.0));
+        let place = match floor {
+            // No way is another's place here; where it is, is.
+            _ if self.parallel => self.ahead + self.across(floor.unwrap_or(from) - self.eye, 1.0),
+            Some(at) => self.ahead + self.on_the_plane((at - self.eye).normalize()),
+            None => film + (self.on_the_plane(direction) - self.on_the_plane(view)),
+        };
+        let mirrored = |t: f32| {
+            let t = t - 2.0 * (t * 0.5).floor();
+            if t > 1.0 { 2.0 - t } else { t }
+        };
+        vec2(mirrored(place.x), mirrored(place.y))
+    }
+
+    /// Where `direction` meets the picture's plane, from straight ahead.
+    fn on_the_plane(&self, direction: Vec3) -> Vec2 {
+        self.across(direction, (-direction.dot(self.back)).max(Self::LEAST))
+    }
+
+    fn across(&self, v: Vec3, distance: f32) -> Vec2 {
+        vec2(v.dot(self.right) * 0.5 / (distance * self.half.x), -v.dot(self.up) * 0.5 / (distance * self.half.y))
+    }
+}
+
 /// Full-frame sensor width, the reference every focal length is quoted
 /// against.
 pub const FULL_FRAME_SENSOR_WIDTH_MM: f32 = 36.0;
@@ -259,6 +324,32 @@ impl Camera {
         }
     }
 
+    /// How the picture lies over the scene, for what glass shows of a
+    /// photograph behind it. `None` for a camera that sees all round, whose
+    /// picture has no edges to lay a photograph to. `ground` is the floor's height, if there is a floor.
+    pub fn picture_view(&self, aspect: f32, ground: Option<f32>) -> Option<PictureView> {
+        let axis = |v: Vec3| self.camera_to_world.transform_vector(v);
+        let up = match self.projection {
+            Projection::Perspective { .. } | Projection::Shift { .. } => (self.vertical_fov(aspect) * 0.5).tan(),
+            Projection::Orthographic { scale } => scale * 0.5,
+            Projection::Equirectangular => return None,
+        };
+        let ahead = match self.projection {
+            Projection::Shift { shift_x, shift_y, .. } => vec2(0.5 - shift_x, 0.5 + shift_y),
+            _ => vec2(0.5, 0.5),
+        };
+        Some(PictureView {
+            eye: self.camera_to_world.transform_point(Vec3::ZERO),
+            right: axis(Vec3::X),
+            up: axis(Vec3::Y),
+            back: axis(Vec3::Z),
+            half: vec2(up * aspect, up),
+            ahead,
+            parallel: matches!(self.projection, Projection::Orthographic { .. }),
+            ground,
+        })
+    }
+
     /// Generate a primary ray for a film point.
     ///
     /// `film` is in normalized device coordinates: `(0,0)` is the top-left
@@ -355,6 +446,44 @@ mod tests {
 
     fn sampler() -> Sampler {
         Sampler::new(0, 0, 0, 1)
+    }
+
+    /// Through glass that turns nothing a photograph is where the path set out
+    /// for, whatever the lens; on the floor, where the floor is on the
+    /// picture; and turned one way it moves that way, back from its edge.
+    #[test]
+    fn glass_shows_a_photograph_where_it_turns_the_view_to() {
+        let near = |a: Vec2, b: Vec2, what: &str| assert!((a - b).length() < 1e-4, "{what}: {a:?} for {b:?}");
+        let film = vec2(0.3, 0.8);
+        for projection in [
+            Projection::Perspective { focal_length_mm: 50.0 },
+            Projection::Shift { focal_length_mm: 50.0, shift_x: 0.2, shift_y: -0.1 },
+            Projection::Orthographic { scale: 2.0 },
+        ] {
+            let mut camera = Camera::look_at(vec3(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Y);
+            camera.projection = projection;
+            let picture = camera.picture_view(1.5, None).expect("a picture with edges");
+            let ray = camera.pick_ray(film, 1.5);
+            let from = ray.origin + ray.direction * 2.0;
+            near(picture.past_glass(film, ray.direction, from, ray.direction), film, "straight on");
+            let over_a_floor = camera.picture_view(1.5, Some(-0.5)).expect("a picture with edges");
+            near(over_a_floor.past_glass(film, ray.direction, from, ray.direction), film, "straight on to the floor");
+            // Turned, to another place on the floor; and from under the
+            // floor, once it was passed there.
+            let (place, down) = (vec3(0.1, -0.5, 0.2), vec3(0.6, -0.8, 0.0));
+            let there = camera.project(place, 1.5).expect("in front of the camera");
+            let elsewhere = camera.pick_ray(vec2(0.5, 0.5), 1.5).direction;
+            near(over_a_floor.past_glass(film, ray.direction, place - down * 0.4, down), there, "another place on the floor");
+            near(over_a_floor.past_glass(film, ray.direction, place + down * 1e-5, down), there, "through the floor");
+            near(over_a_floor.past_glass(film, elsewhere, place - down * 0.4, down), there, "from another place in the lens");
+            if !matches!(projection, Projection::Orthographic { .. }) {
+                let other = camera.pick_ray(vec2(0.9, 0.4), 1.5).direction;
+                near(picture.past_glass(film, ray.direction, from, other), vec2(0.9, 0.4), "turned");
+                let past = camera.pick_ray(vec2(1.2, -0.1), 1.5).direction;
+                near(picture.past_glass(film, ray.direction, from, past), vec2(0.8, 0.1), "past the edge");
+            }
+        }
+        assert!(Camera { projection: Projection::Equirectangular, ..Camera::default() }.picture_view(2.0, None).is_none());
     }
 
     #[test]

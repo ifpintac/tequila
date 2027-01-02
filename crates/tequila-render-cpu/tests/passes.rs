@@ -314,7 +314,7 @@ fn every_component_pass_has_something_in_it() {
 fn the_cryptomatte_selects_objects_and_finds_edges() {
     let set = AovSet::standard();
     let (framebuffer, mut aovs) = render(&set, 64);
-    aovs.finish(framebuffer.min_samples());
+    aovs.finish();
 
     let objects = aovs.objects.as_ref().expect("an object Cryptomatte");
     let mut edge_pixels = 0usize;
@@ -481,3 +481,74 @@ fn the_beauty_pass_includes_the_ground() {
     assert!(worst < 1e-3, "the Beauty pass differs from the image by {worst} of it at worst");
 }
 
+/// The Depth pass is the distance from the camera, whatever the camera sees
+/// past on the way: through a part hidden from it, the ray starts again, and
+/// the pass held the distance from there.
+#[test]
+fn depth_is_from_the_camera_past_what_it_does_not_see() {
+    let set = AovSet::standard();
+    let (open, _) = render(&set, 16);
+    let mut hidden = scene();
+    let glass = hidden.meshes.len() as u32;
+    // In front of everything, a pane no camera ray sees.
+    let from = camera().camera_to_world.transform_point(vec3(0.0, 0.0, -1.0));
+    let mut pane = quad(3.0, 0.0, true);
+    for p in &mut pane.positions {
+        *p = vec3(p.x, p.z, 0.0) + from;
+    }
+    pane.normals = vec![Vec3::Z; 4];
+    hidden.meshes.push(Arc::new(pane));
+    let mut part = Instance::new(InstanceId(4), MeshId(glass), MaterialId(0));
+    part.visible_to_camera = false;
+    hidden.instances.push(part);
+    let (past, _) = render_scene(hidden, &set, 16);
+    for (a, b) in past.pixels().iter().zip(open.pixels()) {
+        let (a, b) = (a.mean_depth(), b.mean_depth());
+        assert!((a - b).abs() <= 1e-3 * b.max(1.0), "{a} from the camera past a part it does not see, and {b} without it");
+    }
+}
+
+/// Nothing stands near the middle of a bare floor, so nothing occludes it -
+/// itself neither, modelled a long way from where it stands, its points then
+/// only as exact as the numbers they come from.
+#[test]
+fn a_bare_floor_does_not_occlude_itself() {
+    let set = AovSet::standard();
+    let mut far = quad(4.0, 0.0, true);
+    for p in &mut far.positions {
+        *p = *p + vec3(37.3, 1.7, -41.9);
+    }
+    let bare = SceneSnapshot::new(
+        vec![Arc::new(far)],
+        vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0)).with_transform(Transform::translation(vec3(-37.3, -1.7, 41.9)))],
+        vec![MaterialType::Diffuse.defaults()],
+        Arc::new(Environment::uniform(Spectrum::ONE)),
+    );
+    let (_, aovs) = render_scene(bare, &set, 64);
+    let most = (0..SIZE * SIZE).map(|i| aovs.mean_occlusion(i % SIZE, i / SIZE)).fold(0.0f32, f32::max);
+    assert_eq!(most, 0.0, "a bare floor occludes itself");
+}
+
+/// A mirror is occluded by what stands near it, not by which way what shows
+/// in it faces: a mirror floor under a far ceiling took the ceiling's way,
+/// down, for its own, and came out wholly occluded by itself; and clear
+/// glass took that of what is behind it.
+#[test]
+fn a_mirror_is_occluded_by_what_is_near_it() {
+    let set = AovSet::standard();
+    let mirror = Material { specular_roughness: 0.0, ..MaterialType::Metal.defaults() };
+    let room = SceneSnapshot::new(
+        vec![Arc::new(quad(4.0, 0.0, true)), Arc::new(quad(40.0, 3.0, false))],
+        vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0)), Instance::new(InstanceId(1), MeshId(1), MaterialId(1))],
+        vec![mirror, MaterialType::Diffuse.defaults()],
+        Arc::new(Environment::uniform(Spectrum::ONE)),
+    );
+    let (frame, aovs) = render_scene(room, &set, 16);
+    let mut met = 0;
+    for i in (0..SIZE * SIZE).filter(|i| aovs.object_id[*i] == 0) {
+        let (x, y) = (i % SIZE, i / SIZE);
+        met += (frame.pixel(x, y).mean_normal().y < 0.0) as usize;
+        assert_eq!(aovs.mean_occlusion(x, y), 0.0, "the mirror occludes itself at {x}, {y}");
+    }
+    assert!(met > SIZE * SIZE / 4, "the ceiling shows in the mirror at {met} pixels");
+}

@@ -19,6 +19,7 @@ use tequila_format::output::{
 use tequila_render_core::aov::AovSet;
 use tequila_render_core::camera::Camera;
 use tequila_render_core::framebuffer::{AovBuffers, Framebuffer};
+use tequila_render_core::integrator::floor_light::{self, FloorLight};
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::scheduler::ProgressiveSchedule;
 use tequila_render_core::settings::IntegratorConfig;
@@ -434,16 +435,24 @@ fn progress(card: Option<&crate::card::CardPass>, frame: &Framebuffer, region: O
 
 /// The card failed partway: the processor goes on from the samples it
 /// brought back, which are the ones it would have made itself, and the job
-/// says so.
+/// says so. Where the render keeps passes, only from those the passes came
+/// back with: a picture and passes of different samples do not add up, so
+/// it starts again.
+#[allow(clippy::too_many_arguments)]
 fn card_failed(
     card: &mut Option<crate::card::CardPass>,
     note: &mut Option<String>,
     why: &str,
-    frame: &Framebuffer,
+    frame: &mut Framebuffer,
+    passes: Option<&mut AovBuffers>,
     region: Option<tequila_render_core::scheduler::Tile>,
     id: u64,
     events: &Sender<BatchEvent>,
 ) {
+    if let Some(passes) = passes.filter(|passes| passes.samples.iter().zip(frame.pixels()).any(|(held, pixel)| *held != pixel.samples)) {
+        passes.clear();
+        frame.clear();
+    }
     let samples = region_progress(frame, region).0;
     eprintln!("Tequila: {why}, so the processor renders the rest");
     let _ = events.send(BatchEvent::Stage { id, label: "The graphics card failed: rendering on the processor" });
@@ -520,7 +529,9 @@ fn run(
                 .then(|| FloorReflection::start(scope, job, cancel, begun, &floor_progress));
             // A render that fails stops it rather than waiting on it.
             let _stop = StopOnDrop(&floor_progress.stop);
-            let frame = match render_cycles(job, engine, events, cancel, previews, begun) {
+            // The light the product throws on the floor, likewise.
+            let thrown = ThrownLight::start(scope, job, cancel, &floor_progress.stop);
+            let frame = match render_cycles(job, engine, &thrown, events, cancel, previews, begun) {
                 // A graphics card Cycles could open but not render on -
                 // older than the kernels shipped, or with a driver too old
                 // for them - failed the render; the processor can make it.
@@ -536,7 +547,7 @@ fn run(
                 {
                     eprintln!("Tequila: Cycles could not render on the graphics card, so it renders on the processor: {why}");
                     let _ = events.send(BatchEvent::Stage { id: job.id, label: "The graphics card failed: rendering on the processor" });
-                    render_cycles(job, RenderEngine::CyclesCpu, events, cancel, previews, begun)?
+                    render_cycles(job, RenderEngine::CyclesCpu, &thrown, events, cancel, previews, begun)?
                 }
                 other => other?,
             };
@@ -544,8 +555,17 @@ fn run(
         });
     }
     let device = Device::shared().map_err(|e| e.to_string())?;
-    let intersector =
-        EmbreeIntersector::build(&device, (*job.scene).clone()).map_err(|e| e.to_string())?;
+    // The scene as the processor traces it, built the first time it is asked
+    // for: a render the card makes whole never asks (0.17 s of the 2.1 s of a
+    // model of 2,000 parts, and the memory of its trees).
+    let built = std::cell::OnceCell::new();
+    let intersector = || -> Result<&EmbreeIntersector, String> {
+        if let Some(intersector) = built.get() {
+            return Ok(intersector);
+        }
+        let intersector = EmbreeIntersector::build(&device, (*job.scene).clone()).map_err(|e| e.to_string())?;
+        Ok(built.get_or_init(|| intersector))
+    };
 
     let mut framebuffer = Framebuffer::new(settings.width, settings.height);
     let want_passes = settings.effective_write_passes();
@@ -598,16 +618,15 @@ fn run(
     // Tequila's renderer on the graphics card, where it makes this picture
     // as the processor does; else the processor, and why, which the job
     // says when it finishes.
+    let name = |m: usize| match job.material_names.get(m).filter(|n| !n.trim().is_empty()) {
+        Some(name) => format!("\u{201c}{name}\u{201d}"),
+        None => format!("material {}", m + 1),
+    };
     let (mut card, mut note) = match engine {
         RenderEngine::TequilaGpu => {
             let _ = events.send(BatchEvent::Stage { id: job.id, label: "Preparing the graphics card" });
-            let name = |m: usize| match job.material_names.get(m).filter(|n| !n.trim().is_empty()) {
-                Some(name) => format!("\u{201c}{name}\u{201d}"),
-                None => format!("material {}", m + 1),
-            };
-            let scene = tequila_render_core::intersect::Intersector::scene(&intersector);
             let begun = Instant::now();
-            match crate::card::CardPass::start(scene, &context, (settings.width, settings.height), &job.devices, &name) {
+            match crate::card::CardPass::start(&job.scene, &context, (settings.width, settings.height), aovs.is_some().then_some(&set), &job.devices, &name) {
                 Ok(pass) => {
                     eprintln!("Tequila: the scene on {} in {:.2} s", pass.card, begun.elapsed().as_secs_f64());
                     let note = format!("on {}", pass.card);
@@ -621,6 +640,10 @@ fn run(
         }
         _ => (None, None),
     };
+    // Before the clock starts, as the card's setting up is.
+    if card.is_none() {
+        intersector()?;
+    }
     // The rendering's own time, which the time limit is measured on.
     let started = Clock::start(hold);
     // In batches rather than one sample at a time, so the progress report and
@@ -643,8 +666,8 @@ fn run(
         // leaves the framebuffer as it last brought it back, which the
         // processor goes on from.
         if stop.is_some() || begun.hold.asked() {
-            if let Some(Err(why)) = card.as_mut().map(|pass| pass.bring_back(&mut framebuffer)) {
-                card_failed(&mut card, &mut note, &why, &framebuffer, context.region, job.id, events);
+            if let Some(Err(why)) = card.as_mut().map(|pass| pass.bring_back(&mut framebuffer, aovs.as_mut())) {
+                card_failed(&mut card, &mut note, &why, &mut framebuffer, aovs.as_mut(), context.region, job.id, events);
                 continue;
             }
         }
@@ -677,7 +700,7 @@ fn run(
             None => {
                 let remaining = settings.max_samples.saturating_sub(samples).min(BATCH).max(1);
                 render_pass_with_aovs(
-                    &intersector,
+                    intersector()?,
                     &mut framebuffer,
                     aovs.as_mut().map(|buffers| (buffers, &set)),
                     &context,
@@ -690,7 +713,7 @@ fn run(
         // A card that failed partway: the processor goes on from its
         // samples, which are the ones it would have made itself.
         if let Some(why) = failed {
-            card_failed(&mut card, &mut note, &why, &framebuffer, context.region, job.id, events);
+            card_failed(&mut card, &mut note, &why, &mut framebuffer, aovs.as_mut(), context.region, job.id, events);
             continue;
         }
         let _ = events.send(BatchEvent::Progress {
@@ -718,7 +741,7 @@ fn run(
     if stopped && samples == 0 { return Err("Cancelled before any samples were rendered".into()); }
     let _ = events.send(BatchEvent::Stage { id: job.id, label: if settings.denoise { "Denoising" } else { "Saving image" } });
     if let Some(buffers) = &mut aovs {
-        buffers.finish(samples);
+        buffers.finish();
     }
 
     // ---- The file ------------------------------------------------------
@@ -727,7 +750,7 @@ fn run(
     let (color, alpha) = develop(&framebuffer, settings, settings.alpha_mode.transparent_background(), card.is_some());
     let (color, alpha) = if settings.alpha_mode == AlphaMode::Silhouette {
         let _ = events.send(BatchEvent::Stage { id: job.id, label: "Cutting out" });
-        tequila_render_cpu::Silhouette::trace(&intersector, &context.camera, settings.width, settings.height, SILHOUETTE_SAMPLES, context.scene_seed)
+        tequila_render_cpu::Silhouette::trace(intersector()?, &context.camera, settings.width, settings.height, SILHOUETTE_SAMPLES, context.scene_seed)
             .cut(&color)
     } else {
         (color, alpha)
@@ -738,7 +761,7 @@ fn run(
         height: settings.height,
         color,
         alpha,
-        layers: if want_passes { layers_of(aovs.as_ref(), &set, samples, settings) } else { Vec::new() },
+        layers: if want_passes { layers_of(aovs.as_ref(), &set, settings) } else { Vec::new() },
         style: job.style,
         display: job.display.clone(),
         alpha_mode: output_alpha(settings),
@@ -782,24 +805,62 @@ fn run(
     // Each a render of its own, to the samples the main image reached, so
     // the layers match it in noise and composite back without one standing
     // out. Written beside it as `<image>_<layer>`.
-    for (name, scene) in &job.layers {
+    for (layer_name, scene) in &job.layers {
         if cancel.load(Ordering::Acquire) {
             break;
         }
         let _ = events.send(BatchEvent::Stage { id: job.id, label: "Rendering layers" });
-        let intersector = EmbreeIntersector::build(&device, (**scene).clone()).map_err(|e| e.to_string())?;
+        // On the card that made the image, where it did; one it fails on
+        // is the processor's, and those after it.
+        let set_up = card.take().map(|pass| pass.next(scene, &context, (settings.width, settings.height), &name));
+        let failed = |why: &str| {
+            eprintln!("Tequila: {why}, so the processor renders the layer \u{201c}{layer_name}\u{201d}");
+            format!("the layer \u{201c}{layer_name}\u{201d} on the processor: {why}")
+        };
+        card = match set_up.transpose() {
+            Ok(pass) => pass,
+            Err(why) => {
+                note = Some(note.into_iter().chain([failed(&why)]).collect::<Vec<_>>().join("; "));
+                None
+            }
+        };
+        let mut layer_intersector = None;
         let mut layer = Framebuffer::new(settings.width, settings.height);
         let target = samples.max(1);
-        while region_progress(&layer, context.region).0 < target && !region_progress(&layer, context.region).1 {
-            begun.pause_point(job.id, events, "Rendering layers", &stopping);
-            if cancel.load(Ordering::Acquire) {
-                break;
+        loop {
+            let (held, converged) = progress(card.as_ref(), &layer, context.region);
+            let done = held >= target || converged;
+            if done || cancel.load(Ordering::Acquire) {
+                match card.as_mut().map(|pass| pass.bring_back(&mut layer, None)) {
+                    Some(Err(why)) => {
+                        note = Some(note.into_iter().chain([failed(&why)]).collect::<Vec<_>>().join("; "));
+                        card = None;
+                        continue;
+                    }
+                    _ => break,
+                }
             }
-            let remaining = (target - region_progress(&layer, context.region).0).min(BATCH).max(1);
-            render_pass_with_aovs(&intersector, &mut layer, None, &context, &schedule, remaining);
+            if begun.pause_point(job.id, events, "Rendering layers", &stopping) {
+                continue;
+            }
+            if let Some(pass) = card.as_mut() {
+                if let Err(why) = pass.render(&mut layer, target - held, false) {
+                    note = Some(note.into_iter().chain([failed(&why)]).collect::<Vec<_>>().join("; "));
+                    card = None;
+                }
+                continue;
+            }
+            if layer_intersector.is_none() {
+                layer_intersector = Some(EmbreeIntersector::build(&device, (**scene).clone()).map_err(|e| e.to_string())?);
+            }
+            let Some(traced) = &layer_intersector else { unreachable!("built above") };
+            render_pass_with_aovs(traced, &mut layer, None, &context, &schedule, (target - held).min(BATCH));
+        }
+        if let Some(pass) = &card {
+            eprintln!("Tequila: the layer \u{201c}{layer_name}\u{201d} on {}, {}", pass.card, pass.said(region_progress(&layer, context.region).0));
         }
         // A layer always carries alpha, so its colour is its foreground.
-        let (color, alpha) = develop(&layer, settings, true, false);
+        let (color, alpha) = develop(&layer, settings, true, card.is_some());
         let output = RenderOutput {
             width: settings.width,
             height: settings.height,
@@ -816,7 +877,7 @@ fn run(
             },
         };
         output
-            .write(&layer_path(&path, name), format)
+            .write(&layer_path(&path, layer_name), format)
             .map_err(|e| e.to_string())?;
     }
 
@@ -947,18 +1008,11 @@ pub(crate) fn cycles_here() -> &'static Result<bool, String> {
 /// renders on the processor.
 pub(crate) fn engine_for(settings: &RenderSettings, layers: bool) -> (RenderEngine, Option<String>) {
     let engine = settings.engine;
-    // Tequila's renderer on the graphics card makes the image alone so far
-    // (`docs/07` R3's tier C): what else a render asks, the same renderer
-    // makes on the processor. Whether the card makes this scene's picture
-    // as the processor does is known only from the scene, when it renders
-    // (`card::CardPass::start`).
+    // Tequila's renderer on the graphics card makes the image, its region
+    // and its layers, and its passes and light groups. Whether it makes this
+    // scene's picture as the processor does is known only from the scene,
+    // when it renders (`card::CardPass::start`).
     if engine == RenderEngine::TequilaGpu {
-        if layers || settings.region.is_some() {
-            return (RenderEngine::Tequila, Some("layers and regions are rendered on the processor for now".into()));
-        }
-        if settings.effective_write_passes() || settings.relight {
-            return (RenderEngine::Tequila, Some("passes and light groups are rendered on the processor for now".into()));
-        }
         return match crate::card::card_here() {
             Ok(_) => (engine, None),
             Err(why) => (RenderEngine::Tequila, Some(format!("{why}, so the processor renders"))),
@@ -1137,6 +1191,7 @@ fn cycles_passes(
 fn render_cycles(
     job: &BatchJob,
     engine: RenderEngine,
+    thrown: &ThrownLight,
     events: &Sender<BatchEvent>,
     cancel: &AtomicBool,
     previews: &Previews,
@@ -1184,13 +1239,18 @@ fn render_cycles(
         light_groups: keeping,
         shadow_glass: job.config.shadow_glass(),
         manifold_caustics: job.config.manifold_caustics(),
+        bounces: translate::BounceLimits::of(&job.config),
     };
+    let images = &mut translate::Images::default();
     let translation = if keeping {
         let names = translate::Names { objects: job.object_names.clone(), materials: job.material_names.clone() };
-        translate::build_named(&mut session, &job.scene, &view, &names)?
+        translate::build_named(&mut session, &job.scene, &view, images, &names)?
     } else {
-        translate::build(&mut session, &job.scene, &view)?
+        translate::build_with(&mut session, &job.scene, &view, images)?
     };
+    if let Some(light) = thrown.wait(job, events) {
+        translate::lay_floor_light(&mut session, &job.scene, &view, images, light)?;
+    }
     if keeping {
         session.add_pass("Depth", "depth", 1, None)?;
         session.add_pass("Position", "position", 3, None)?;
@@ -1521,6 +1581,51 @@ struct FloorReflection<'scope> {
     pool: Option<Arc<rayon::ThreadPool>>,
 }
 
+/// The light the product's glass and metal throw on the floor, for a Cycles
+/// render with caustics (`integrator::floor_light`), traced on a thread of its
+/// own from the job's start: Cycles takes as long to open its device and take
+/// in the scene, and does little on the processor meanwhile.
+struct ThrownLight<'scope> {
+    thread: Mutex<Option<std::thread::ScopedJoinHandle<'scope, Option<FloorLight>>>>,
+    /// Once it is done: a render the graphics card failed is made again on the
+    /// processor, with the same light.
+    light: std::sync::OnceLock<Option<FloorLight>>,
+}
+
+impl<'scope> ThrownLight<'scope> {
+    fn start<'env>(scope: &'scope std::thread::Scope<'scope, 'env>, job: &'env BatchJob, cancel: &'env AtomicBool, stop: &'env AtomicBool) -> ThrownLight<'scope> {
+        let thread = job.config.photon_caustics().then(|| {
+            scope.spawn(move || {
+                let started = Instant::now();
+                let stopping = || stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
+                let rough = floor_light::shows_rough(&job.scene);
+                let light = tequila_render_cpu::floor_light(&job.scene, &job.config, rough, floor_light::Detail::FINAL, Some(&tequila_denoise::clean_light), &stopping);
+                if tracing() {
+                    eprintln!("Tequila: the light thrown on the floor took {:.1} s", started.elapsed().as_secs_f64());
+                }
+                light.unwrap_or_else(|error| {
+                    eprintln!("Tequila: the light thrown on the floor could not be traced: {error}");
+                    None
+                })
+            })
+        });
+        ThrownLight { thread: Mutex::new(thread), light: std::sync::OnceLock::new() }
+    }
+
+    /// The light, once it is there: `None` without caustics, or where nothing
+    /// throws any.
+    fn wait(&self, job: &BatchJob, events: &Sender<BatchEvent>) -> Option<&FloorLight> {
+        let traced = || {
+            let thread = self.thread.lock().unwrap().take()?;
+            if !thread.is_finished() {
+                let _ = events.send(BatchEvent::Stage { id: job.id, label: "Tracing the light on the floor" });
+            }
+            thread.join().ok().flatten()
+        };
+        self.light.get_or_init(traced).as_ref()
+    }
+}
+
 /// What the floor's thread says of itself, and is told.
 #[derive(Default)]
 struct FloorProgress {
@@ -1747,7 +1852,7 @@ fn tracing() -> bool {
 /// The calling thread's priority: normal, or lowered, for work that should
 /// have only what the rest leaves - below normal on Windows, niceness 10 on
 /// Linux (where it is the thread's own), the utility class on a Mac.
-fn set_priority(normal: bool) {
+pub(crate) fn set_priority(normal: bool) {
     #[cfg(windows)]
     {
         extern "system" {
@@ -1921,7 +2026,7 @@ impl Relight {
             .map(|(index, pass)| {
                 let mut image: Vec<tequila_core::spectrum::Spectrum> = (0..height)
                     .flat_map(|y| (0..width).map(move |x| (x, y)))
-                    .map(|(x, y)| buffers.passes.mean(index, x, y, samples))
+                    .map(|(x, y)| buffers.mean(index, x, y))
                     .collect();
                 // Each group denoised on its own, against the same guides as
                 // the image, so a recombination is as clean as the render.
@@ -2169,7 +2274,6 @@ pub(crate) fn smooth_alpha(width: usize, height: usize, alpha: Vec<f32>, denoise
 fn layers_of(
     aovs: Option<&AovBuffers>,
     set: &AovSet,
-    samples: u32,
     settings: &RenderSettings,
 ) -> Vec<(String, Vec<tequila_core::spectrum::Spectrum>, Option<Vec<f32>>)> {
     use tequila_core::spectrum::Spectrum;
@@ -2191,7 +2295,7 @@ fn layers_of(
         .iter()
         .enumerate()
         .filter(|(_, pass)| pass.name != "Beauty")
-        .map(|(index, pass)| (pass.name.clone(), each(&|x, y| aovs.passes.mean(index, x, y, samples)), None))
+        .map(|(index, pass)| (pass.name.clone(), each(&|x, y| aovs.mean(index, x, y)), None))
         .collect();
 
     // The data passes a compositor reaches for, which a PSD had none of:
@@ -2200,7 +2304,7 @@ fn layers_of(
     if set.data.ambient_occlusion {
         layers.push((
             "AmbientOcclusion".into(),
-            each(&|x, y| Spectrum::splat(aovs.mean_occlusion(x, y, samples))),
+            each(&|x, y| Spectrum::splat(aovs.mean_occlusion(x, y))),
             None,
         ));
     }
@@ -2210,13 +2314,13 @@ fn layers_of(
     if set.data.labels {
         // Straight colour, as a layer's pixels are, with the coverage beside it.
         let straight = each(&|x, y| {
-            let (colour, alpha) = aovs.mean_labels(x, y, samples);
+            let (colour, alpha) = aovs.mean_labels(x, y);
             if alpha > 1e-4 { colour * (1.0 / alpha) } else { Spectrum::ZERO }
         });
         let mut coverage = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
-                coverage.push(aovs.mean_labels(x, y, samples).1.clamp(0.0, 1.0));
+                coverage.push(aovs.mean_labels(x, y).1.clamp(0.0, 1.0));
             }
         }
         layers.push(("Labels".into(), straight, Some(coverage)));
@@ -2580,6 +2684,73 @@ mod tests {
                 (cycles / tequila - 1.0).abs() < 0.04,
                 "with a lamp of {intensity} cd, the shadow darkened Tequila's render by {tequila:.2} and Cycles' by {cycles:.2}"
             );
+        }
+    }
+
+    /// A glass ball focuses a lamp to a bright spot on the floor beside it, in
+    /// a finished Cycles render as in Tequila's own, which finds it by photons
+    /// all the way to the picture; and with caustics off there is none. Over a
+    /// clear floor, where the picture's alpha is all there is of the floor,
+    /// the two agree as well.
+    #[test]
+    fn a_glass_ball_throws_its_light_on_the_floor_in_both_renderers() {
+        use tequila_core::spectrum::Spectrum;
+        use tequila_render_core::environment::{Background, Environment};
+        use tequila_render_core::light::{Light, LightKind, LightSet, PointLight};
+        use tequila_render_core::scene::ShadowCatcher;
+        use tequila_scene::render::AlphaMode;
+        if let Err(why) = tequila_render_cycles::available() {
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let picture = |engine: RenderEngine, caustics: bool, alpha_mode: AlphaMode| {
+            let directory = scratch(&format!("tequila-thrown-{}-{caustics}-{alpha_mode:?}", engine.key()));
+            let renderer = BatchRenderer::new();
+            let mut render = job(1, &directory, RenderSettings { engine, width: 96, height: 72, max_samples: 256, denoise: false, alpha_mode, ..Default::default() });
+            let mut scene = (*render.scene).clone().with_lights(Arc::new(LightSet::new(vec![Light::new(LightKind::Point(PointLight {
+                position: vec3(-5.0, 6.0, -1.0),
+                intensity: Spectrum::splat(60.0),
+                radius: 0.1,
+            }))])));
+            scene.environment = Arc::new(Environment::uniform(Spectrum::splat(0.25)));
+            scene.background = Background::Color(Spectrum::splat(0.2));
+            scene.instances[1].shadow_catcher = Some(ShadowCatcher::default());
+            scene.materials[0] = tequila_render_core::material::Material { specular_roughness: 0.0, ..tequila_materials::material_type::MaterialType::GlassSolid.defaults() };
+            scene.programs.clear();
+            render.scene = Arc::new(scene);
+            render.camera = Camera::look_at(vec3(2.2, 6.5, 3.5), vec3(0.9, 0.0, 0.2), Vec3::Y);
+            render.config = IntegratorConfig { caustics, ..IntegratorConfig::product() };
+            renderer.submit(render);
+            match wait_for_finish(&renderer) {
+                BatchEvent::Finished { preview, note, .. } => {
+                    assert!(note.is_none_or(|note| !note.contains("Tequila")), "another renderer made it");
+                    preview
+                }
+                BatchEvent::Failed { message, .. } => panic!("{message}"),
+                _ => unreachable!(),
+            }
+        };
+        // By blocks of eight pixels, how much brighter the light makes the
+        // picture, laid over a grey page where it is clear: the colour of a
+        // pixel hardly there says nothing.
+        let blocks = |lit: &[u8], dark: &[u8]| -> Vec<f64> {
+            let over = |pixel: &[u8]| {
+                let alpha = f64::from(pixel[3]) / 255.0;
+                pixel[..3].iter().map(|&v| f64::from(v) * alpha + 128.0 * (1.0 - alpha)).sum::<f64>()
+            };
+            let mean = |p: &[u8], bx: usize, by: usize| (0..64).map(|i| (by * 8 + i / 8) * 96 + bx * 8 + i % 8).map(|i| over(&p[i * 4..i * 4 + 4])).sum::<f64>() / 192.0;
+            (0..9 * 12).map(|b| mean(lit, b % 12, b / 12) - mean(dark, b % 12, b / 12)).collect()
+        };
+        for alpha in [AlphaMode::None, AlphaMode::Straight] {
+            let [tequila, cycles] = [RenderEngine::Tequila, RenderEngine::CyclesCpu].map(|engine| blocks(&picture(engine, true, alpha), &picture(engine, false, alpha)));
+            let brightest = |b: &[f64]| b.iter().enumerate().fold((0, 0.0), |most, (i, &v)| if v > most.1 { (i, v) } else { most });
+            let apart = tequila.iter().zip(&cycles).map(|(a, b)| (a - b).abs()).sum::<f64>() / tequila.len() as f64;
+            let (of_tequila, of_cycles) = (brightest(&tequila), brightest(&cycles));
+            println!("{alpha:?}: the spot is {:.1} brighter in Tequila's picture and {:.1} in Cycles', {apart:.2} apart on the whole", of_tequila.1, of_cycles.1);
+            assert!(of_tequila.1 > 20.0, "{alpha:?}: there is no spot to compare: {:.1}", of_tequila.1);
+            assert_eq!(of_tequila.0, of_cycles.0, "{alpha:?}: the spot is elsewhere");
+            assert!((of_cycles.1 / of_tequila.1 - 1.0).abs() < 0.12, "{alpha:?}: the spot is {:.1} brighter in Tequila's picture and {:.1} in Cycles'", of_tequila.1, of_cycles.1);
+            assert!(apart < 1.5, "{alpha:?}: {apart:.2} apart on the whole");
         }
     }
 
@@ -3146,8 +3317,9 @@ mod tests {
     /// renderer, with no shadow catcher in the scene: a plate striped across
     /// the frame lands on the same pixels around a plastic sphere, and
     /// through clear glass, thin or solid, which shows the plate rather than
-    /// the environment it would refract. Cycles showed the environment
-    /// instead, around the sphere and through it.
+    /// the environment behind it, straight through where it is thin and bent
+    /// as the sphere bends the view where it is solid. Cycles showed the
+    /// environment instead, around the sphere and through it.
     /// Skipped where Cycles is not installed.
     #[test]
     fn a_backplate_shows_behind_the_product_in_cycles() {
@@ -4899,7 +5071,8 @@ mod tests {
         let (events, _heard) = std::sync::mpsc::channel();
         let (slot, size) = (Mutex::new(None), AtomicU64::new(0));
         let previews = Previews { slot: &slot, size: &size };
-        let frame = render_cycles(&job, RenderEngine::CyclesCpu, &events, &AtomicBool::new(false), &previews, Clock::start(&Hold::default())).expect("Cycles renders");
+        let thrown = ThrownLight { thread: Mutex::new(None), light: std::sync::OnceLock::new() };
+        let frame = render_cycles(&job, RenderEngine::CyclesCpu, &thrown, &events, &AtomicBool::new(false), &previews, Clock::start(&Hold::default())).expect("Cycles renders");
         let passes = frame.passes.as_ref().expect("the passes");
 
         // Along the same rays, through Tequila's own tracer.
@@ -7888,12 +8061,10 @@ mod tests {
         assert_eq!(RenderSettings::default().engine, RenderEngine::CyclesGpu);
         for engine in RenderEngine::ALL {
             let relit = RenderSettings { engine, relight: true, ..RenderSettings::default() };
-            // Tequila's renderer on the card hands light groups to itself on
-            // the processor.
             let by_tequila = engine.is_tequila() || !tequila_render_cycles::has_passes() || cycles_here().is_err();
-            assert_eq!(engine_for(&relit, false).0 == RenderEngine::Tequila, by_tequila, "{engine:?} with light groups");
+            assert_eq!(engine_for(&relit, false).0.is_tequila(), by_tequila, "{engine:?} with light groups");
             let plain = RenderSettings { engine, ..RenderSettings::default() };
-            assert_eq!(engine_for(&plain, true).0, RenderEngine::Tequila, "{engine:?} with layers");
+            assert!(engine_for(&plain, true).0.is_tequila(), "{engine:?} with layers");
         }
         let tequila = RenderSettings { engine: RenderEngine::Tequila, ..RenderSettings::default() };
         assert_eq!(engine_for(&tequila, false), (RenderEngine::Tequila, None));
@@ -8977,17 +9148,45 @@ mod tests {
     /// turning one off takes away exactly its light.
     #[test]
     fn a_relightable_render_recombines_into_itself() {
+        recombines("tequila-batch-relight", 16, RenderEngine::Tequila);
+    }
+
+    /// The same of a render on the graphics card, whose light groups are its
+    /// own; where the denoiser is off and pixels settle at different counts.
+    #[test]
+    fn a_relightable_render_on_the_card_recombines_into_itself() {
+        if no_card() {
+            return;
+        }
+        recombines("tequila-batch-relight-card", 16, RenderEngine::TequilaGpu);
+        recombines("tequila-batch-relight-card-settled", 128, RenderEngine::TequilaGpu);
+    }
+
+    /// The same where pixels settled at different counts, as adaptive
+    /// sampling leaves them: every group was divided by the most any pixel
+    /// had, so the light was up to eight times too dark where a pixel had
+    /// settled early, and moving any slider in Relight darkened the picture
+    /// in patches.
+    #[test]
+    fn a_relightable_render_recombines_where_pixels_settled_early() {
+        recombines("tequila-batch-relight-settled", 128, RenderEngine::Tequila);
+    }
+
+    fn recombines(folder: &str, max_samples: u32, engine: RenderEngine) {
         use tequila_core::spectrum::Spectrum;
         use tequila_render_core::light::{Light, LightKind, LightSet, PointLight};
-        let directory = scratch("tequila-batch-relight");
+        let directory = scratch(folder);
         let renderer = BatchRenderer::new();
         let mut relit = job(
             4,
             &directory,
             RenderSettings {
+                engine,
                 width: 32,
                 height: 24,
-                max_samples: 16,
+                max_samples,
+                adaptive: true,
+                adaptive_threshold: Some(0.05),
                 // Off, so the check is exact: the image is the mean of the
                 // samples and the groups are the same samples, split.
                 denoise: false,
@@ -9006,7 +9205,11 @@ mod tests {
         renderer.submit(relit);
 
         let data = match wait_for_finish(&renderer) {
-            BatchEvent::Finished { relight: Some(data), .. } => data,
+            BatchEvent::Finished { relight: Some(data), note, .. } => {
+                let note = note.unwrap_or_default();
+                assert!(engine == RenderEngine::Tequila || note.starts_with("on ") && !note.contains("processor"), "{note}");
+                data
+            }
             BatchEvent::Finished { relight: None, .. } => panic!("the render kept no light groups"),
             BatchEvent::Failed { message, .. } => panic!("the job failed: {message}"),
             _ => unreachable!(),
@@ -9067,7 +9270,7 @@ mod tests {
             }
         }
         let settings = RenderSettings { width: 2, height: 2, ..Default::default() };
-        let layers = layers_of(Some(&aovs), &set, 1, &settings);
+        let layers = layers_of(Some(&aovs), &set, &settings);
         let named = |name: &str| layers.iter().find(|(n, _, _)| n == name);
         assert!(named("AmbientOcclusion").is_some() && named("Shadow").is_some(), "no data passes");
         let (_, colour, alpha) = named("Labels").expect("no Labels layer");
@@ -9633,6 +9836,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    /// An EXR with its passes rendered on the graphics card is the
+    /// processor's, channel by channel: the light split, the data, the
+    /// occlusion and the mattes, with a region, where pixels settle at
+    /// different counts, and watched as it renders (the picture is then read
+    /// back between calls and the passes only at the end).
+    #[test]
+    fn a_queued_exrs_passes_on_the_card_are_the_processors() {
+        use tequila_scene::render::Region;
+        if no_card() {
+            return;
+        }
+        let directory = scratch("tequila-batch-passes-card");
+        let renderer = BatchRenderer::new();
+        for (case, adaptive, region, watched) in [
+            ("plain", false, None, None),
+            ("settled", true, None, Some((64, 48))),
+            ("region", true, Some(Region { x: 21, y: 9, width: 50, height: 40 }), None),
+        ] {
+            renderer.show_previews_at(watched);
+            let read: Vec<Vec<(String, Vec<f32>)>> = [RenderEngine::TequilaGpu, RenderEngine::Tequila].into_iter().enumerate().map(|(i, engine)| {
+                renderer.submit(job(
+                    30 + i as u64,
+                    &directory,
+                    RenderSettings {
+                        engine, width: 96, height: 64, max_samples: 64, adaptive, region, denoise: false,
+                        format: OutputFormat::Exr, write_passes: true,
+                        filename_template: format!("{case}-{}", engine.key()),
+                        ..Default::default()
+                    },
+                ));
+                let path = match wait_for_finish(&renderer) {
+                    BatchEvent::Finished { path, note, .. } => {
+                        let note = note.unwrap_or_default();
+                        assert!(engine == RenderEngine::Tequila || note.starts_with("on ") && !note.contains("processor"), "{case}: {note}");
+                        path
+                    }
+                    BatchEvent::Failed { message, .. } => panic!("{case}: {message}"),
+                    _ => unreachable!(),
+                };
+                let read = exr::prelude::read_all_flat_layers_from_file(&path).expect("the file reads back");
+                read.layer_data[0].channel_data.list.iter().map(|c| (c.name.to_string(), c.sample_data.values_as_f32().collect())).collect()
+            }).collect();
+            let (card, processor) = (&read[0], &read[1]);
+            let names = |of: &[(String, Vec<f32>)]| of.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+            assert_eq!(names(card), names(processor), "{case}");
+            assert!(names(card).iter().any(|n| n == "AmbientOcclusion"), "{:?}", names(card));
+            let mut something = 0;
+            for ((name, a), (_, b)) in card.iter().zip(processor) {
+                // Which part a matte's channel holds is a name's bits; how
+                // much of it is the next channel's.
+                let id = name.starts_with("Crypto") && (name.ends_with(".R") || name.ends_with(".B"));
+                let scale = if id { 0.0 } else { b.iter().filter(|v| v.is_finite()).fold(1.0f32, |m, v| m.max(v.abs())) };
+                something += b.iter().any(|v| *v != 0.0) as usize;
+                let far = a.iter().zip(b).filter(|(a, b)| if id { a.to_bits() != b.to_bits() } else { !((*a - *b).abs() <= 0.02 * scale || a == b) }).count();
+                assert!(far as f64 <= 0.005 * b.len() as f64, "{case}: {name} is apart at {far} of {} pixels", b.len());
+            }
+            assert!(something > 20, "{case}: {something} channels with something in them");
+        }
+        renderer.show_previews_at(None);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A card that fails partway leaves the processor the samples it brought
+    /// back; but with passes, only where they came back with the picture: a
+    /// picture of more samples than its passes would not be their sum.
+    #[test]
+    fn a_card_that_fails_partway_leaves_no_passes_short_of_the_picture() {
+        let set = AovSet::standard();
+        let one = tequila_render_core::integrator::PathResult { radiance: tequila_core::spectrum::Spectrum::splat(0.5), coverage: 1.0, ..Default::default() };
+        let split = tequila_render_core::aov::PathPasses::new(set.light_paths.len());
+        let (events, _heard) = std::sync::mpsc::channel();
+        for (of_passes, left) in [(2, 2), (0, 0), (1, 0)] {
+            let (mut frame, mut passes) = (Framebuffer::new(2, 2), AovBuffers::new(2, 2, &set));
+            for i in 0..4 {
+                for _ in 0..2 {
+                    frame.pixel_mut(i % 2, i / 2).accumulate(&one, false);
+                }
+                for _ in 0..of_passes {
+                    passes.accumulate(i % 2, i / 2, &one, &split);
+                }
+            }
+            let mut note = None;
+            card_failed(&mut None, &mut note, "the graphics card failed", &mut frame, Some(&mut passes), None, 1, &events);
+            assert!(frame.pixels().iter().all(|p| p.samples == left) && passes.samples.iter().all(|s| *s == left), "{of_passes} samples of the passes");
+            assert_eq!(note.as_deref(), Some(format!("on the processor from {left} samples: the graphics card failed").as_str()));
+            card_failed(&mut None, &mut note, "the graphics card failed", &mut frame, None, None, 1, &events);
+            assert!(frame.pixels().iter().all(|p| p.samples == left), "a render without passes keeps what it has");
+        }
+    }
+
     /// Whether there is no card here for Tequila's renderer: the test is
     /// skipped, or fails where `TEQUILA_REQUIRE_RAY_QUERIES=1` says there
     /// must be one.
@@ -9751,6 +10044,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    /// A render with caustic photons stays on the card, and is the
+    /// processor's: the light a glass ball throws on the floor, whole, in a
+    /// region and with its passes; and there is light thrown in it.
+    #[test]
+    fn a_render_with_caustics_on_the_card_is_the_processors_picture() {
+        use tequila_core::spectrum::Spectrum;
+        use tequila_render_core::environment::{Background, Environment};
+        use tequila_render_core::light::{Light, LightKind, LightSet, PointLight};
+        if no_card() {
+            return;
+        }
+        let directory = scratch("tequila-batch-card-caustics");
+        let renderer = BatchRenderer::new();
+        let asked = |id: u64, engine: RenderEngine, caustics: bool, passes: bool| {
+            let settings = RenderSettings { engine, width: 96, height: 72, max_samples: 64, adaptive: false, denoise: false, write_passes: passes, format: if passes { tequila_scene::render::OutputFormat::Exr } else { Default::default() }, filename_template: format!("{}-{id}", engine.key()), ..Default::default() };
+            let mut asked = job(id, &directory, settings);
+            let lamp = Light::new(LightKind::Point(PointLight { position: vec3(-5.0, 6.0, -1.0), intensity: Spectrum::splat(60.0), radius: 0.1 }));
+            let mut scene = (*asked.scene).clone().with_lights(Arc::new(LightSet::new(vec![lamp])));
+            scene.environment = Arc::new(Environment::uniform(Spectrum::splat(0.25)));
+            scene.background = Background::Color(Spectrum::splat(0.2));
+            scene.instances[1].shadow_catcher = Some(Default::default());
+            scene.materials[0] = tequila_render_core::material::Material { specular_roughness: 0.0, ..tequila_materials::material_type::MaterialType::GlassSolid.defaults() };
+            scene.programs.clear();
+            asked.scene = Arc::new(scene);
+            asked.camera = Camera::look_at(vec3(2.2, 6.5, 3.5), vec3(0.9, 0.0, 0.2), Vec3::Y);
+            asked.config = IntegratorConfig { caustics, ..IntegratorConfig::product() };
+            asked
+        };
+        let mut render = |id, engine, caustics, passes| {
+            renderer.submit(asked(id, engine, caustics, passes));
+            finished(&renderer)
+        };
+        for passes in [false, true] {
+            let (card, note, _) = render(1 + u64::from(passes) * 10, RenderEngine::TequilaGpu, true, passes);
+            let note = note.unwrap_or_default();
+            assert!(note.starts_with("on ") && !note.starts_with("on the processor"), "{note}");
+            let (processor, _, _) = render(2 + u64::from(passes) * 10, RenderEngine::Tequila, true, passes);
+            within_parity(apart(&card, &processor), &format!("with caustics{}, the card's render {note}", if passes { " and its passes" } else { "" }));
+            let (without, _, _) = render(3 + u64::from(passes) * 10, RenderEngine::TequilaGpu, false, passes);
+            let (_, most, _) = apart(&card, &without);
+            assert!(most > 0.1, "no light is thrown: {most} at the most");
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     /// A denoised render on the card, its guides the card's own and denoised
     /// there (where the card has a denoiser), against the processor's own
     /// denoised render of the same samples: the demo scene at 64 samples,
@@ -9787,8 +10125,9 @@ mod tests {
     /// x 1080, 256 samples, denoised, its own adaptive sampling, from its
     /// camera - on each engine `TEQUILA_TIMED` names (`card`; `card-every`,
     /// the card without adaptive sampling; `cycles`; `processor`; the first
-    /// three by default), its picture written into `TEQUILA_PICTURES`, and
-    /// the job's seconds and samples said. Run by hand.
+    /// three by default; `card+passes`, an EXR with its passes, as any of
+    /// them) - its picture written into `TEQUILA_PICTURES`, and the job's
+    /// seconds and samples said. Run by hand.
     #[test]
     #[ignore = "times the Headphones sample's final render, for a person to read"]
     fn the_headphones_final_render_timed() {
@@ -9798,13 +10137,14 @@ mod tests {
             return;
         };
         std::fs::create_dir_all(&folder).unwrap();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/samples/Headphones.tequila");
-        let document = tequila_format::load(&path).expect("the Headphones sample").document;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/tequila-format/tests/data/first_headphones.tequila");
+        let document = tequila_format::load(&path).expect("the first headphones").document;
         let mut project = crate::project::Project::with_document(document, Arc::new(tequila_scene::demo::studio_environment()));
         let runs = std::env::var("TEQUILA_TIMED").unwrap_or_else(|_| "card,card-every,cycles".to_string());
         for run in runs.split(',').map(str::trim) {
             let own = project.render_settings().clone();
-            let (engine, adaptive) = match run {
+            let (made_by, passes) = run.strip_suffix("+passes").map_or((run, false), |made_by| (made_by, true));
+            let (engine, adaptive) = match made_by {
                 "card" => (RenderEngine::TequilaGpu, own.adaptive),
                 "card-every" => (RenderEngine::TequilaGpu, false),
                 "cycles" => (RenderEngine::CyclesGpu, own.adaptive),
@@ -9819,7 +10159,8 @@ mod tests {
                 max_seconds: None,
                 denoise: true,
                 adaptive,
-                format: OutputFormat::Png,
+                format: if passes { OutputFormat::Exr } else { OutputFormat::Png },
+                write_passes: passes,
                 filename_template: run.into(),
                 output_directory: folder.display().to_string(),
                 ..own
@@ -9894,7 +10235,7 @@ mod tests {
     }
 
     /// A render the card would make otherwise than the processor - here
-    /// with photon caustics, which it leaves out - the processor renders
+    /// with manifold caustics, which it leaves out - the processor renders
     /// instead, and the job says why.
     #[test]
     fn a_render_the_card_would_make_otherwise_is_the_processors() {
@@ -9905,6 +10246,7 @@ mod tests {
         let renderer = BatchRenderer::new();
         let mut asked = job(3, &directory, RenderSettings { engine: RenderEngine::TequilaGpu, width: 32, height: 24, max_samples: 4, denoise: false, ..Default::default() });
         asked.config.caustics = true;
+        asked.config.caustics_method = tequila_render_core::settings::CausticsMethod::Manifold;
         renderer.submit(asked);
         let (_, note, samples) = finished(&renderer);
         let note = note.expect("the job says why the processor rendered it");
@@ -9913,11 +10255,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// What Tequila's renderer on the card makes alone so far - the image -
-    /// it makes; layers, regions, passes and light groups the processor
-    /// does, saying so, as it does where there is no card.
+    /// A region and the layers of a queued render come off the card as the
+    /// processor makes them: the region where it belongs in the image and
+    /// nothing outside it, and each layer's file.
     #[test]
-    fn the_card_engine_leaves_what_it_does_not_make_to_the_processor() {
+    fn a_region_and_layers_on_the_card_are_the_processors() {
+        use tequila_scene::render::{AlphaMode, Region};
+        if no_card() {
+            return;
+        }
+        let directory = scratch("tequila-batch-card-layers");
+        let renderer = BatchRenderer::new();
+        let region = Region { x: 37, y: 21, width: 90, height: 70 };
+        let made: Vec<_> = [RenderEngine::TequilaGpu, RenderEngine::Tequila].into_iter().enumerate().map(|(i, engine)| {
+            let settings = RenderSettings {
+                engine, width: 160, height: 120, max_samples: 64, adaptive: false, denoise: false,
+                alpha_mode: AlphaMode::Straight, region: Some(region), filename_template: engine.key().into(), ..Default::default()
+            };
+            let mut asked = job(20 + i as u64, &directory, settings);
+            for hidden in 0..2 {
+                let mut layer = (*asked.scene).clone();
+                layer.instances[hidden].visible_to_camera = false;
+                asked.layers.push((format!("without {hidden}"), Arc::new(layer)));
+            }
+            renderer.submit(asked);
+            match wait_for_finish(&renderer) {
+                BatchEvent::Finished { samples, note, preview, path, .. } => {
+                    assert_eq!(samples, 64);
+                    if engine == RenderEngine::TequilaGpu {
+                        let note = note.unwrap_or_default();
+                        assert!(note.starts_with("on ") && !note.contains("processor"), "{note}");
+                    }
+                    let layers: Vec<Vec<u8>> = (0..2).map(|hidden| {
+                        let file = layer_path(std::path::Path::new(&path), &format!("without {hidden}"));
+                        let image = tequila_texture::image::Image::load_raw(&file).expect("the layer's file reads");
+                        assert_eq!(image.channels, 4, "a layer has its coverage");
+                        image.data.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect()
+                    }).collect();
+                    (preview, layers)
+                }
+                BatchEvent::Failed { message, .. } => panic!("{message}"),
+                _ => unreachable!(),
+            }
+        }).collect();
+        let inside = |i: usize| (region.x..region.x + region.width).contains(&(i % 160)) && (region.y..region.y + region.height).contains(&(i / 160));
+        let ((card, card_layers), (processor, layers)) = (&made[0], &made[1]);
+        within_parity(apart(card, processor), "a region on the card");
+        for picture in [card].into_iter().chain(card_layers) {
+            assert!(picture.chunks_exact(4).enumerate().all(|(i, p)| inside(i) || p[3] == 0), "nothing outside the region");
+            assert!(picture.chunks_exact(4).enumerate().any(|(i, p)| inside(i) && p[3] > 0), "something in it");
+        }
+        for (i, (a, b)) in card_layers.iter().zip(layers).enumerate() {
+            within_parity(apart(a, b), &format!("layer {i} on the card"));
+        }
+        assert!(apart(&card_layers[0], &card_layers[1]).0 > 0.01, "the layers are two pictures");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Tequila's renderer on the card makes all a render asks for: the
+    /// image, a region of it, its layers, its passes and its light groups;
+    /// the processor does where there is no card, saying so.
+    #[test]
+    fn the_card_engine_makes_all_a_render_asks_for() {
         use tequila_scene::render::{OutputFormat, Region};
         let card = RenderSettings { engine: RenderEngine::TequilaGpu, ..Default::default() };
         let (engine, why) = engine_for(&card, false);
@@ -9928,10 +10327,8 @@ mod tests {
         let region = RenderSettings { region: Some(Region { x: 0, y: 0, width: 8, height: 8 }), ..card.clone() };
         let passes = RenderSettings { write_passes: true, format: OutputFormat::Exr, ..card.clone() };
         let relit = RenderSettings { relight: true, ..card.clone() };
-        for (settings, layers) in [(&region, false), (&passes, false), (&relit, false), (&card, true)] {
-            let (engine, why) = engine_for(settings, layers);
-            assert_eq!(engine, RenderEngine::Tequila);
-            assert!(why.is_some_and(|w| w.ends_with("on the processor for now")));
+        for (settings, layers) in [(&region, false), (&card, true), (&passes, false), (&relit, false)] {
+            assert_eq!(engine_for(settings, layers), engine_for(&card, false));
         }
     }
 }

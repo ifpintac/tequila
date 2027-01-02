@@ -180,7 +180,9 @@ pub fn run(options: &Options, name: &str) -> Result<(), String> {
     } else {
         framing(&options, &document, aspect).0
     };
-    let mut style = document.image_style.clone();
+    // The generated scenes with no look, so that their figures stay
+    // comparable whatever a new project starts with.
+    let mut style = if generated.is_some() { tequila_color::ImageStyle::default() } else { document.image_style.clone() };
     style = tequila_scene::lighting::developed_style(style, &camera);
 
     let mut config = document.lighting.config();
@@ -427,8 +429,13 @@ fn with_cycles(
         light_groups: false,
         shadow_glass: lighting.shadow_glass(),
         manifold_caustics: lighting.manifold_caustics(),
+        bounces: translate::BounceLimits::of(lighting),
     };
-    let translation = translate::build(&mut session, scene, &view)?;
+    let images = &mut translate::Images::default();
+    let translation = translate::build_with(&mut session, scene, &view, images)?;
+    if let Some(light) = super::thrown_on_the_floor(scene, lighting)? {
+        translate::lay_floor_light(&mut session, scene, &view, images, &light)?;
+    }
     let under = translation.background_under.then(|| translate::background(scene, &camera, width, height));
     let quality = match project {
         Some(settings) => translate::Quality::with_lighting(false, false, None, lighting)

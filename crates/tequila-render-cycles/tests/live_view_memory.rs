@@ -71,6 +71,7 @@ fn live_view(states: Option<&str>) -> u64 {
         light_groups: false,
         shadow_glass: tequila_render_core::settings::IntegratorConfig::product().shadow_glass(),
         manifold_caustics: false,
+        bounces: Default::default(),
     };
     session.begin_edit();
     let built = translate::build_with(&mut session, &scene, &view, &mut translate::Images::default()).and_then(|_| {

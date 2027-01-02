@@ -81,6 +81,41 @@ impl Visibility {
     }
 }
 
+/// Which of the lamps' light a surface can take, for choosing one that
+/// lights it ([`LightSet::select_at`]): a lamp kept to reflections lights a
+/// matte floor no more than one that is off does, and a floor whose samples
+/// went to a large softbox of that kind had next to none left for the lamp
+/// that lights it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Takes {
+    /// Light reaches it from both sides: it lets light through.
+    pub two_sided: bool,
+    /// It has a matte lobe, which takes the light of a lamp that lights
+    /// diffusely.
+    pub matte: bool,
+    /// It has a glossy one, which takes that of a lamp that shows in
+    /// reflections. Not a mirror-smooth one, which no light sample can hit.
+    pub glossy: bool,
+}
+
+impl Takes {
+    /// All there is, on the side it faces.
+    pub const ALL: Takes = Takes { two_sided: false, matte: true, glossy: true };
+    /// A matte surface.
+    pub const MATTE: Takes = Takes { two_sided: false, matte: true, glossy: false };
+
+    pub fn of(flags: tequila_materials::BsdfFlags) -> Takes {
+        use tequila_materials::BsdfFlags;
+        Takes { two_sided: flags.contains(BsdfFlags::TRANSMISSION), matte: flags.contains(BsdfFlags::DIFFUSE), glossy: flags.contains(BsdfFlags::GLOSSY) }
+    }
+}
+
+/// What the light of a lamp kept to reflections counts for beside another's
+/// on a surface that is matte under its gloss, in choosing between them: a
+/// plastic or a varnish gives back a twentieth of what falls on it as gloss,
+/// more at a slant, and most of the rest as its colour.
+pub const GLOSS_OVER_MATTE: f32 = 0.1;
+
 /// One sample of a light, taken towards a shading point.
 #[derive(Clone, Copy, Debug)]
 pub struct LightSample {
@@ -175,6 +210,28 @@ impl AreaLight {
             offset.dot(self.half_u) / self.half_u.length_squared().max(1e-12),
             offset.dot(self.half_v) / self.half_v.length_squared().max(1e-12),
         )
+    }
+
+    /// How bright it shows at `point` on its plane, seen along `direction`,
+    /// against its radiance: its face there, by what its spread sends that
+    /// way. Nought from behind, and past a disc's edge: what
+    /// [`AreaLight::met_along`] finds, for its stand-in where the camera
+    /// sees it.
+    pub fn shown_at(&self, point: Vec3, direction: Vec3) -> f32 {
+        let cos_light = -direction.dot(self.normal());
+        let cos_light = if self.two_sided { cos_light.abs() } else { cos_light };
+        if cos_light <= 1e-6 {
+            return 0.0;
+        }
+        let offset = point - self.position;
+        let (su, sv) = (
+            offset.dot(self.half_u) / self.half_u.length_squared().max(1e-12),
+            offset.dot(self.half_v) / self.half_v.length_squared().max(1e-12),
+        );
+        if self.disc && su * su + sv * sv > 1.0 {
+            return 0.0;
+        }
+        self.spread_attenuation(cos_light) * self.face(su, sv)
     }
 
     /// The brightest [`AreaLight::face`] can be: no more than its peak
@@ -563,24 +620,96 @@ impl PointLight {
         self.intensity.luminance() * 4.0 * PI
     }
 
-    pub fn sample(&self, from: Vec3, u: Vec2) -> Option<LightSample> {
-        let offset = if self.radius > 0.0 {
-            // A point on the sphere's surface, facing the shading point.
-            let towards = (from - self.position).try_normalize()?;
-            let frame = Onb::from_normal(towards);
-            let z = 1.0 - 2.0 * u.x;
-            let r = (1.0 - z * z).max(0.0).sqrt();
-            let phi = TAU * u.y;
-            let local = Vec3 {
-                x: r * phi.cos(),
-                y: r * phi.sin(),
-                z,
-            };
-            self.position + frame.to_world(local) * self.radius - from
-        } else {
-            self.position - from
-        };
+    /// The radiance of one with a radius, alike all over and every way: its
+    /// intensity over the disc its sphere shows from any side.
+    pub fn radiance(&self) -> Spectrum {
+        self.intensity * (1.0 / (PI * self.radius * self.radius))
+    }
 
+    /// The directions from `from` its sphere fills: the way to its middle
+    /// and one less the cosine of the angle about it, which is two - every
+    /// direction - from inside.
+    fn cone(&self, from: Vec3) -> (Vec3, f32) {
+        let offset = self.position - from;
+        let distance_squared = offset.length_squared();
+        let axis = offset.try_normalize().unwrap_or(Vec3::Y);
+        let sine_squared = self.radius * self.radius / distance_squared.max(1e-30);
+        if sine_squared < 1.0 {
+            // Not 1 - cos, which has no digits left for a small bulb.
+            (axis, sine_squared / (1.0 + (1.0 - sine_squared).sqrt()))
+        } else {
+            (axis, 2.0)
+        }
+    }
+
+    /// How far from `from` along `direction` its sphere is met: its near
+    /// side, or from inside its far one.
+    fn reach_along(&self, from: Vec3, direction: Vec3) -> Option<f32> {
+        let offset = self.position - from;
+        let middle = offset.dot(direction);
+        // How far off its middle the ray passes, by the vector there, which
+        // keeps the digits the squares of the distances lose.
+        let off = offset - direction * middle;
+        let inside = self.radius * self.radius - off.length_squared();
+        if inside < 0.0 {
+            return None;
+        }
+        let half = inside.sqrt();
+        let t = if middle - half > 1e-6 { middle - half } else { middle + half };
+        (t > 1e-6).then_some(t)
+    }
+
+    /// What a ray meets of it: the radiance of its sphere and how far along
+    /// that is. A point has nothing to meet.
+    pub fn met_along(&self, from: Vec3, direction: Vec3) -> Option<(Spectrum, f32)> {
+        if self.radius <= 0.0 {
+            return None;
+        }
+        self.reach_along(from, direction).map(|t| (self.radiance(), t))
+    }
+
+    /// The density [`PointLight::sample`] draws `direction` with.
+    pub fn pdf(&self, from: Vec3, direction: Vec3) -> f32 {
+        if self.radius <= 0.0 || self.reach_along(from, direction).is_none() {
+            return 0.0;
+        }
+        1.0 / (TAU * self.cone(from).1)
+    }
+
+    /// A point drawn evenly over its whole sphere.
+    pub fn point_on(&self, u: Vec2) -> Vec3 {
+        let z = 1.0 - 2.0 * u.x;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let phi = TAU * u.y;
+        self.position + Vec3 { x: r * phi.cos(), y: r * phi.sin(), z } * self.radius
+    }
+
+    /// A point is where it is. One with a radius is a sphere, drawn evenly
+    /// over the directions it fills, so its samples differ by nothing but
+    /// what is in their way. Its light used to be drawn over its whole
+    /// surface, each point of it sending the whole intensity by its own
+    /// distance - through the bulb, for the half turned away.
+    pub fn sample(&self, from: Vec3, u: Vec2) -> Option<LightSample> {
+        if self.radius > 0.0 {
+            let (axis, spread) = self.cone(from);
+            let away = u.x * spread;
+            let (cos, sin) = (1.0 - away, (away * (2.0 - away)).max(0.0).sqrt());
+            let phi = TAU * u.y;
+            let direction = Onb::from_normal(axis).to_world(Vec3 { x: sin * phi.cos(), y: sin * phi.sin(), z: cos });
+            // The cone's own edge, where rounding passes the sphere by, is as
+            // far as its silhouette.
+            let distance = self.reach_along(from, direction).unwrap_or_else(|| {
+                ((self.position - from).length_squared() - self.radius * self.radius).max(0.0).sqrt()
+            });
+            return Some(LightSample {
+                direction,
+                radiance: self.radiance(),
+                distance,
+                pdf: 1.0 / (TAU * spread),
+                is_delta: false,
+            });
+        }
+        let offset = self.position - from;
         let distance_squared = offset.length_squared();
         if distance_squared < 1e-12 {
             return None;
@@ -594,7 +723,7 @@ impl PointLight {
             radiance: self.intensity / distance_squared,
             distance,
             pdf: 1.0,
-            is_delta: self.radius <= 0.0,
+            is_delta: true,
         })
     }
 }
@@ -915,8 +1044,9 @@ impl Light {
     pub fn pdf(&self, from: Vec3, direction: Vec3) -> f32 {
         match &self.kind {
             LightKind::Area(l) => l.pdf(from, direction),
+            LightKind::Point(l) => l.pdf(from, direction),
             // Nothing in the scene a BSDF ray could meet, the sun included.
-            LightKind::Point(_) | LightKind::Spot(_) | LightKind::Ies(_) | LightKind::Distant(_) => 0.0,
+            LightKind::Spot(_) | LightKind::Ies(_) | LightKind::Distant(_) => 0.0,
         }
     }
 
@@ -929,15 +1059,16 @@ impl Light {
         }
     }
 
-    /// Whether a ray can meet this light ([`Light::met_along`]): a panel,
-    /// or a sun with a disc. A point, a spot and an IES light have no
-    /// extent to meet, and a point with a radius is sampled as a point.
+    /// Whether a ray can meet this light ([`Light::met_along`]): a panel, a
+    /// bulb with a radius, or a sun with a disc. A point, a spot and an IES
+    /// light have no extent to meet.
     pub fn can_be_met(&self) -> bool {
         self.enabled
             && match &self.kind {
                 LightKind::Area(_) => true,
                 LightKind::Distant(l) => !l.is_delta(),
-                LightKind::Point(_) | LightKind::Spot(_) | LightKind::Ies(_) => false,
+                LightKind::Point(l) => l.radius > 0.0,
+                LightKind::Spot(_) | LightKind::Ies(_) => false,
             }
     }
 
@@ -952,8 +1083,9 @@ impl Light {
         }
         match &self.kind {
             LightKind::Area(l) => l.met_along(from, direction),
+            LightKind::Point(l) => l.met_along(from, direction),
             LightKind::Distant(l) => l.met_along(direction).map(|radiance| (radiance, f32::INFINITY)),
-            LightKind::Point(_) | LightKind::Spot(_) | LightKind::Ies(_) => None,
+            LightKind::Spot(_) | LightKind::Ies(_) => None,
         }
     }
 
@@ -963,8 +1095,9 @@ impl Light {
     pub fn density_along(&self, from: Vec3, direction: Vec3) -> f32 {
         match &self.kind {
             LightKind::Area(l) => l.pdf(from, direction),
+            LightKind::Point(l) => l.pdf(from, direction),
             LightKind::Distant(l) => l.pdf_along(direction),
-            LightKind::Point(_) | LightKind::Spot(_) | LightKind::Ies(_) => 0.0,
+            LightKind::Spot(_) | LightKind::Ies(_) => 0.0,
         }
     }
 
@@ -990,14 +1123,10 @@ impl Light {
             LightKind::Ies(l) => point(l.sample(from, Vec2::ZERO)),
             LightKind::Distant(l) => l.irradiance.luminance().max(0.0) * cone_cosine(normal, -l.direction, l.half_angle.sin()),
             LightKind::Point(l) => {
-                let offset = l.position - from;
-                let distance = offset.length();
-                if distance <= 0.0 {
-                    return 0.0;
-                }
-                let nearest = (distance - l.radius).max(distance * 1e-3);
-                l.intensity.luminance().max(0.0) * cone_cosine(normal, offset / distance, l.radius / distance)
-                    / (nearest * nearest)
+                // Drawn evenly over the cone its sphere fills.
+                let (axis, spread) = l.cone(from);
+                let sine = l.radius / (l.position - from).length().max(1e-15);
+                l.radiance().luminance().max(0.0) * cone_cosine(normal, axis, sine) * (TAU * spread)
             }
             LightKind::Area(l) => {
                 let to_light = l.position - from;
@@ -1121,7 +1250,12 @@ impl LightSet {
         let total: f32 = powers.iter().sum();
         let lit = powers.iter().filter(|&&p| p > 0.0).count();
         let weak = lit >= 2 && powers.iter().any(|&p| p > 0.0 && p * WEAK_LAMP * (lit as f32) < total);
-        let strategy = if count > HIERARCHY_THRESHOLD || weak {
+        // And one kept to reflections, or out of them, which the table would
+        // choose for surfaces it lights nothing of ([`Takes`]).
+        let kept = lit >= 2 && lights.iter().zip(&powers).any(|(l, &p)| p > 0.0 && l.visibility.diffuse != l.visibility.specular);
+        // Nor one linked to some parts alone, for the others.
+        let linked = lit >= 2 && lights.iter().zip(&powers).any(|(l, &p)| p > 0.0 && !l.links.is_all());
+        let strategy = if count > HIERARCHY_THRESHOLD || weak || kept || linked {
             SelectionStrategy::Hierarchy
         } else {
             SelectionStrategy::Alias
@@ -1218,9 +1352,13 @@ impl LightSet {
             sin_o: node.sin_o,
             cos_e: node.cos_e,
             power: node.power,
+            matte: node.matte,
+            glossy: node.glossy,
             first: node.first,
             children: node.children,
             parent: node.parent,
+            next: node.next,
+            links_of: node.links_of,
             distant: node.distant,
         })
     }
@@ -1251,13 +1389,22 @@ pub struct LightNodeView {
     pub cos_o: f32,
     pub sin_o: f32,
     pub cos_e: f32,
+    /// Of the lights that light matte surfaces and show in glossy ones, of
+    /// those kept out of reflections, and of those kept to them.
     pub power: f32,
+    pub matte: f32,
+    pub glossy: f32,
     /// A leaf's light, at this place in [`LightSet::order`].
     pub first: u32,
     /// The two children, or `None` for a leaf.
     pub children: Option<(u32, u32)>,
-    /// The node above, `u32::MAX` at the root.
+    /// The node above, `u32::MAX` at a root.
     pub parent: u32,
+    /// At a root, the next one, `u32::MAX` at the last; and a light whose
+    /// light links are those of every light under it, `u32::MAX` where they
+    /// light every part.
+    pub next: u32,
+    pub links_of: u32,
     /// The suns' subtree.
     pub distant: bool,
 }
@@ -1301,16 +1448,17 @@ impl LightSet {
     /// of the time merely because it is bright, and a weak lamp beside the
     /// point is not passed over merely because it is weak.
     ///
-    /// `normal` is the surface's, facing the side the path is on; a surface
-    /// that lets light through (`two_sided`) is lit from both sides.
-    pub fn select_at(&self, point: Vec3, normal: Vec3, two_sided: bool, u: f32) -> Option<(LightId, f32)> {
+    /// `normal` is the surface's, facing the side the path is on, and `takes`
+    /// which light it can take; one that lets light through is lit from both
+    /// sides. `instance` is the part it is on, which of the lamps linked to
+    /// some parts alone only its own light: `None` where no lamp does.
+    pub fn select_at(&self, point: Vec3, normal: Vec3, takes: Takes, instance: u32, u: f32) -> Option<(LightId, f32)> {
         if self.strategy == SelectionStrategy::Alias || self.nodes.is_empty() {
             return self.select(u);
         }
 
-        let mut index = 0usize;
-        let mut probability = 1.0f32;
-        let mut u = u.clamp(0.0, 1.0);
+        let (root, mut probability, mut u) = self.tree_at(point, normal, takes, instance, u.clamp(0.0, 1.0))?;
+        let mut index = root as usize;
 
         loop {
             let node = self.nodes[index];
@@ -1323,7 +1471,7 @@ impl LightSet {
                 return Some((LightId(light), probability));
             };
 
-            let p_left = self.left_share((left, right), point, normal, two_sided);
+            let p_left = self.left_share((left, right), point, normal, takes);
             if u < p_left {
                 // Rescaled so the same variate keeps choosing all the way down,
                 // rather than each level needing its own dimension — which would
@@ -1348,14 +1496,79 @@ impl LightSet {
         }
     }
 
+    /// The hierarchies, one for each set of parts the lamps are linked to,
+    /// by their roots: those whose lamps light `instance`, and what each is
+    /// worth sampling.
+    fn trees(&self, point: Vec3, normal: Vec3, takes: Takes, instance: u32) -> impl Iterator<Item = (u32, f32)> + '_ {
+        std::iter::successors(Some(0u32), |&root| Some(self.nodes[root as usize].next).filter(|&next| next != u32::MAX))
+            .filter(move |&root| self.lights.get(self.nodes[root as usize].links_of as usize).is_none_or(|light| light.links.lights(instance)))
+            .map(move |root| (root, self.nodes[root as usize].importance(point, normal, takes)))
+    }
+
+    /// Whether the lamps light every part alike, in one hierarchy.
+    fn one_tree(&self) -> bool {
+        self.nodes[0].next == u32::MAX && self.nodes[0].links_of == u32::MAX
+    }
+
+    /// The hierarchy a lamp is chosen from, its chance and what is left of
+    /// the variate: by what each is worth of those that light the part, and
+    /// one as often as another where none seems to be worth anything.
+    ///
+    /// A lamp linked to another part was chosen here by its power and then
+    /// lit nothing. The brighter it was, the fewer of the samples were left
+    /// for the lamps that do light the part, each counting for more, until
+    /// they read as fireflies and were cut: a lamp on the ice in a glass took
+    /// a quarter of the sun's light off the table it stands on.
+    fn tree_at(&self, point: Vec3, normal: Vec3, takes: Takes, instance: u32, u: f32) -> Option<(u32, f32, f32)> {
+        if self.one_tree() {
+            return Some((0, 1.0, u));
+        }
+        let (count, total) = self.trees(point, normal, takes, instance).fold((0u32, 0.0f32), |(n, sum), (_, worth)| (n + 1, sum + worth));
+        let by_worth = total > 0.0 && total.is_finite();
+        let mut below = 0.0f32;
+        let mut chosen = None;
+        for (root, worth) in self.trees(point, normal, takes, instance) {
+            let share = if by_worth { worth / total } else { 1.0 / count as f32 };
+            if share <= 0.0 {
+                continue;
+            }
+            chosen = Some((root, share, ((u - below) / share).clamp(0.0, 1.0)));
+            below += share;
+            if u < below {
+                break;
+            }
+        }
+        chosen
+    }
+
+    /// The chance [`LightSet::tree_at`] chooses the hierarchy with this root.
+    fn tree_share(&self, root: u32, point: Vec3, normal: Vec3, takes: Takes, instance: u32) -> f32 {
+        if self.one_tree() {
+            return 1.0;
+        }
+        let (mut count, mut total, mut own) = (0u32, 0.0f32, None);
+        for (tree, worth) in self.trees(point, normal, takes, instance) {
+            count += 1;
+            total += worth;
+            if tree == root {
+                own = Some(worth);
+            }
+        }
+        match own {
+            None => 0.0,
+            Some(worth) if total > 0.0 && total.is_finite() => worth / total,
+            Some(_) => 1.0 / count as f32,
+        }
+    }
+
     /// The share of a choice from `point` the left child of a node gets: its
     /// importance's share (`LightNode::importance`). Where neither child can
     /// light the point by the heuristic's reckoning, a coin flip rather than
     /// giving up, which keeps the estimator unbiased in the corner where the
     /// importance heuristic underestimates; giving up would lose real light.
-    fn left_share(&self, (left, right): (u32, u32), point: Vec3, normal: Vec3, two_sided: bool) -> f32 {
-        let importance_left = self.nodes[left as usize].importance(point, normal, two_sided);
-        let importance_right = self.nodes[right as usize].importance(point, normal, two_sided);
+    fn left_share(&self, (left, right): (u32, u32), point: Vec3, normal: Vec3, takes: Takes) -> f32 {
+        let importance_left = self.nodes[left as usize].importance(point, normal, takes);
+        let importance_right = self.nodes[right as usize].importance(point, normal, takes);
         let total = importance_left + importance_right;
         if total > 0.0 && total.is_finite() {
             importance_left / total
@@ -1374,7 +1587,7 @@ impl LightSet {
     /// `point`, for MIS: what a light sample there divided by, which a bounce
     /// meeting the same lamp is weighed against. The walk down to its leaf,
     /// step by step from the leaf up, each step the share its side got.
-    pub fn selection_pdf_at(&self, point: Vec3, normal: Vec3, two_sided: bool, id: LightId) -> f32 {
+    pub fn selection_pdf_at(&self, point: Vec3, normal: Vec3, takes: Takes, instance: u32, id: LightId) -> f32 {
         if self.strategy == SelectionStrategy::Alias || self.nodes.is_empty() {
             return self.selection_pdf(id);
         }
@@ -1383,11 +1596,11 @@ impl LightSet {
         let mut node = leaf;
         while let Some(parent) = self.nodes.get(self.nodes[node as usize].parent as usize) {
             let Some(children) = parent.children else { break };
-            let left = self.left_share(children, point, normal, two_sided);
+            let left = self.left_share(children, point, normal, takes);
             probability *= if children.0 == node { left } else { 1.0 - left };
             node = self.nodes[node as usize].parent;
         }
-        probability
+        probability * self.tree_share(node, point, normal, takes, instance)
     }
 }
 
@@ -1431,13 +1644,21 @@ struct LightNode {
     cos_e: f32,
     /// The lights' power; for suns, pi times their illuminance, which is
     /// what a lamp's power over its distance squared makes on a surface
-    /// facing it.
+    /// facing it. Of those that light matte surfaces and show in glossy ones.
     power: f32,
+    /// That of the ones kept out of reflections, and of the ones kept to
+    /// them ([`Takes`]).
+    matte: f32,
+    glossy: f32,
     /// Index into the reordered light list. Meaningful only for a leaf.
     first: u32,
     children: Option<(u32, u32)>,
-    /// The node above, `u32::MAX` at the root.
+    /// The node above, `u32::MAX` at a root.
     parent: u32,
+    /// A root's next root, and one of its lights, whose light links all of
+    /// them have; `u32::MAX` for no other, and for links to every part.
+    next: u32,
+    links_of: u32,
     /// Suns: lights with no place, only a direction.
     distant: bool,
 }
@@ -1464,8 +1685,9 @@ impl LightNode {
     /// light five times what the upper bound alone gives in the accents'
     /// patches, and eight times on the floor round them: the lower bound of a
     /// cluster the point stands in is nothing, however near its lamps.
-    fn importance(&self, point: Vec3, normal: Vec3, two_sided: bool) -> f32 {
-        if self.power <= 0.0 {
+    fn importance(&self, point: Vec3, normal: Vec3, takes: Takes) -> f32 {
+        let power = self.power_for(takes);
+        if power <= 0.0 {
             return 0.0;
         }
         // The way to the subtree, how far, and the half-angle its bounds
@@ -1500,7 +1722,7 @@ impl LightNode {
         // contributes nothing, which is the single biggest saving the
         // heuristic makes in a scene lit from one side.
         let mut cos_i = direction.dot(normal).clamp(-1.0, 1.0);
-        if two_sided {
+        if takes.two_sided {
             cos_i = cos_i.abs();
         }
         // The angle less the bounds' half-angle, no less than nothing.
@@ -1538,7 +1760,17 @@ impl LightNode {
                 outside
             }
         };
-        self.power * cos_incident * outgoing / distance_squared
+        power * cos_incident * outgoing / distance_squared
+    }
+
+    /// The power of the lamps that can light a surface by what it takes.
+    fn power_for(&self, takes: Takes) -> f32 {
+        let gloss = match (takes.glossy, takes.matte) {
+            (false, _) => 0.0,
+            (true, true) => GLOSS_OVER_MATTE,
+            (true, false) => 1.0,
+        };
+        self.power + if takes.matte { self.matte } else { 0.0 } + self.glossy * gloss
     }
 }
 
@@ -1550,26 +1782,56 @@ impl LightNode {
 /// advantage is a traversal cost this structure does not pay — every descent
 /// visits exactly one child. The suns go in a subtree of their own beside the
 /// rest.
+///
+/// And the lamps linked to some parts alone in hierarchies of their own, one
+/// for each set of parts, so that a part's lamps are chosen from those that
+/// light it ([`LightSet::tree_at`]).
 fn build_hierarchy(lights: &[Light], powers: &[f32]) -> (Vec<LightNode>, Vec<u32>, Vec<u32>) {
     if lights.is_empty() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let is_distant = |i: &u32| matches!(lights[*i as usize].kind, LightKind::Distant(_));
-    let mut order: Vec<u32> = (0..lights.len() as u32).filter(|i| !is_distant(i)).collect();
-    let local = order.len();
-    order.extend((0..lights.len() as u32).filter(is_distant));
-    let mut nodes = Vec::with_capacity(lights.len() * 2 + 1);
-    let (distant, total) = (lights.len() - local, lights.len());
-    if local > 0 && distant > 0 {
-        // A root over the two, whose own bounds no one asks for.
-        let mut root = cover(lights, powers, &order, false);
-        root.parent = u32::MAX;
-        nodes.push(root);
-        let left = split(lights, powers, &mut order, &mut nodes, 0, local, 0, false);
-        let right = split(lights, powers, &mut order, &mut nodes, local, distant, 0, true);
-        nodes[0].children = Some((left, right));
-    } else {
-        split(lights, powers, &mut order, &mut nodes, 0, total, u32::MAX, local == 0);
+    let mut groups: Vec<Vec<u32>> = Vec::new();
+    for id in 0..lights.len() as u32 {
+        match groups.iter_mut().find(|group| lights[group[0] as usize].links == lights[id as usize].links) {
+            Some(group) => group.push(id),
+            None => groups.push(vec![id]),
+        }
+    }
+    let mut order: Vec<u32> = Vec::with_capacity(lights.len());
+    let mut nodes: Vec<LightNode> = Vec::with_capacity(lights.len() * 2 + groups.len());
+    // Beside other hierarchies the suns have one of their own, weighed
+    // against them as suns.
+    let several = groups.len() > 1;
+    let mut last = None;
+    for group in groups {
+        let (suns, others): (Vec<u32>, Vec<u32>) = group.iter().partition(|i| is_distant(i));
+        let mut roots = Vec::new();
+        if several || suns.is_empty() || others.is_empty() {
+            for (ids, distant) in [(others, false), (suns, true)] {
+                if !ids.is_empty() {
+                    let first = order.len();
+                    order.extend(&ids);
+                    roots.push(split(lights, powers, &mut order, &mut nodes, first, ids.len(), u32::MAX, distant));
+                }
+            }
+        } else {
+            // A root over the two, whose own bounds no one asks for.
+            order.extend(others.iter().chain(&suns));
+            nodes.push(cover(lights, powers, &order, false));
+            let left = split(lights, powers, &mut order, &mut nodes, 0, others.len(), 0, false);
+            let right = split(lights, powers, &mut order, &mut nodes, others.len(), suns.len(), 0, true);
+            nodes[0].children = Some((left, right));
+            roots.push(0);
+        }
+        for root in roots {
+            if !lights[group[0] as usize].links.is_all() {
+                nodes[root as usize].links_of = group[0];
+            }
+            if let Some(last) = last.replace(root) {
+                nodes[last as usize].next = root;
+            }
+        }
     }
     let mut leaves = vec![u32::MAX; lights.len()];
     for (index, node) in nodes.iter().enumerate() {
@@ -1639,7 +1901,7 @@ fn split(
 fn cover(lights: &[Light], powers: &[f32], ids: &[u32], distant: bool) -> LightNode {
     let mut bounds = Aabb::EMPTY;
     let mut axis_sum = Vec3::ZERO;
-    let mut power = 0.0;
+    let (mut power, mut matte, mut glossy) = (0.0, 0.0, 0.0);
     let mut theta_e: f32 = 0.0;
     for id in ids {
         let light = &lights[*id as usize];
@@ -1650,7 +1912,12 @@ fn cover(lights: &[Light], powers: &[f32], ids: &[u32], distant: bool) -> LightN
         // a bright cluster's axis away from where the light actually goes.
         let weight = powers[*id as usize].max(1e-6);
         axis_sum = axis_sum + light_axis(light) * weight;
-        power += match &light.kind {
+        let kind = match (light.visibility.diffuse, light.visibility.specular) {
+            (true, false) => &mut matte,
+            (false, true) => &mut glossy,
+            _ => &mut power,
+        };
+        *kind += match &light.kind {
             // pi times the illuminance, as a lamp's power over its distance
             // squared is pi times what it makes on a surface facing it.
             LightKind::Distant(sun) if light.power() > 0.0 => PI * sun.irradiance.luminance().max(0.0),
@@ -1679,9 +1946,13 @@ fn cover(lights: &[Light], powers: &[f32], ids: &[u32], distant: bool) -> LightN
         sin_o: theta_o.sin(),
         cos_e: theta_e.cos(),
         power,
+        matte,
+        glossy,
         first: 0,
         children: None,
         parent: u32::MAX,
+        next: u32::MAX,
+        links_of: u32::MAX,
         distant,
     }
 }
@@ -1870,15 +2141,19 @@ mod tests {
                 sin_o: theta_o.sin(),
                 cos_e: theta_e.cos(),
                 power: 1.0,
+                matte: 0.0,
+                glossy: 0.0,
                 first: 0,
                 children: None,
                 parent: u32::MAX,
+                next: u32::MAX,
+                links_of: u32::MAX,
                 distant: case % 7 == 0,
             };
             let point = vec3(rng.next_f32() * 6.0 - 3.0, rng.next_f32() * 6.0 - 3.0, rng.next_f32() * 6.0 - 3.0);
             let normal = unit(&mut rng);
             let two_sided = case % 2 == 0;
-            let by_cosines = node.importance(point, normal, two_sided);
+            let by_cosines = node.importance(point, normal, Takes { two_sided, ..Takes::ALL });
             let by_angles = importance_by_angles(&node, theta_o, theta_e, point, normal, two_sided);
             // Where either is next to a cut-off the other may fall either
             // side of it; elsewhere they agree to rounding.
@@ -1983,7 +2258,7 @@ mod tests {
             let mut reported = vec![0.0f32; set.len()];
             for i in 0..SWEEP {
                 let u = (i as f32 + 0.5) / SWEEP as f32;
-                if let Some((id, p)) = set.select_at(point, Vec3::Y, false, u) {
+                if let Some((id, p)) = set.select_at(point, Vec3::Y, Takes::ALL, 0, u) {
                     counts[id.0 as usize] += 1;
                     if !seen[id.0 as usize] {
                         seen[id.0 as usize] = true;
@@ -2028,7 +2303,7 @@ mod tests {
         let mut far = 0.0f32;
         for i in 0..20000 {
             let u = (i as f32 + 0.5) / 20000.0;
-            let Some((id, p)) = set.select_at(point, Vec3::Y, false, u) else {
+            let Some((id, p)) = set.select_at(point, Vec3::Y, Takes::ALL, 0, u) else {
                 continue;
             };
             let x = match &set.get(id).unwrap().kind {
@@ -2074,7 +2349,7 @@ mod tests {
         let mut upward: f32 = 0.0;
         for i in 0..20000 {
             let u = (i as f32 + 0.5) / 20000.0;
-            let Some((id, p)) = set.select_at(Vec3::ZERO, Vec3::Y, false, u) else {
+            let Some((id, p)) = set.select_at(Vec3::ZERO, Vec3::Y, Takes::ALL, 0, u) else {
                 continue;
             };
             if id.0 == 4 {
@@ -2103,7 +2378,7 @@ mod tests {
         let mut chosen = 0;
         for i in 0..1000 {
             let u = (i as f32 + 0.5) / 1000.0;
-            if let Some((_, p)) = set.select_at(point, -Vec3::Y, false, u) {
+            if let Some((_, p)) = set.select_at(point, -Vec3::Y, Takes::ALL, 0, u) {
                 assert!(p > 0.0);
                 chosen += 1;
             }
@@ -2315,6 +2590,49 @@ mod tests {
             far.radiance.luminance()
         );
         assert!(near.is_delta, "a zero-radius point light is a delta");
+    }
+
+    /// A bulb lights what a point of its intensity does - a sphere that glows
+    /// alike all over sends out what a point does, whatever its size - from
+    /// next to it to far off; its samples are met by the ray they are drawn
+    /// along, at the density they say; and a ray past it meets nothing.
+    #[test]
+    fn a_round_bulb_lights_as_a_point_and_is_met_where_it_is() {
+        let point = PointLight { position: vec3(0.3, 2.0, -0.1), intensity: Spectrum::splat(20.0), radius: 0.0 };
+        for (radius, from) in [(0.4, vec3(0.3, 1.5, -0.1)), (0.4, vec3(0.0, 0.0, 0.0)), (0.05, vec3(1.0, 0.0, 2.0)), (0.002, vec3(-3.0, 0.0, 4.0))] {
+            let bulb = PointLight { radius, ..point };
+            let light = Light::new(LightKind::Point(bulb));
+            assert!(light.can_be_met() && !light.is_delta());
+            // On a surface facing it, straight on, all of it above the
+            // surface: exactly the inverse square of its middle's distance.
+            let to = bulb.position - from;
+            let normal = to.normalize();
+            let mut sum = 0.0f64;
+            let n = 64;
+            for i in 0..n * n {
+                let u = vec2(((i % n) as f32 + 0.5) / n as f32, ((i / n) as f32 + 0.5) / n as f32);
+                let sample = light.sample(from, u).expect("lit from everywhere");
+                sum += f64::from(sample.radiance.luminance() * sample.direction.dot(normal) / sample.pdf);
+                let (met, t) = light.met_along(from, sample.direction).expect("met along its own sample");
+                assert_eq!(met, sample.radiance);
+                assert!((t - sample.distance).abs() <= 1e-4 * t, "met {t} along, sampled {}", sample.distance);
+                let density = light.density_along(from, sample.direction);
+                assert!((density - sample.pdf).abs() <= 1e-4 * sample.pdf, "a density of {density} against {}", sample.pdf);
+            }
+            let expected = f64::from(point.sample(from, Vec2::ZERO).expect("lit").radiance.luminance());
+            let got = sum / f64::from(n * n);
+            assert!((got / expected - 1.0).abs() < 2e-3, "radius {radius} from {from:?}: {got} against a point's {expected}");
+            let aside = (to + normal.cross(vec3(0.6, 0.1, 0.8)).normalize() * (radius * 1.2)).normalize();
+            assert!(light.met_along(from, aside).is_none() || to.length() < 2.0 * radius, "met past its edge");
+            assert!(light.met_along(from, -normal).is_none(), "met behind");
+        }
+        // From inside it is met whichever way, and drawn over every way.
+        let light = Light::new(LightKind::Point(PointLight { radius: 0.5, ..point }));
+        let inside = point.position + vec3(0.1, 0.2, 0.0);
+        for i in 0..32 {
+            let sample = light.sample(inside, vec2((i as f32 + 0.5) / 32.0, (i * 13 % 32) as f32 / 32.0)).expect("lit");
+            assert!((sample.pdf - 0.25 / PI).abs() < 1e-6 && light.met_along(inside, sample.direction).is_some());
+        }
     }
 
     /// A point light with a radius is no longer a delta, because a BSDF sample
@@ -2597,7 +2915,7 @@ mod tests {
             let (mut tree, mut table, mut worst) = (0.0f32, 0.0f32, f32::INFINITY);
             for (i, patch) in patches.iter().enumerate() {
                 let shares = shares_of_the_light(&lights, *patch);
-                let chance = |id: usize| set.selection_pdf_at(*patch, Vec3::Y, false, LightId(id as u32));
+                let chance = |id: usize| set.selection_pdf_at(*patch, Vec3::Y, Takes::ALL, 0, LightId(id as u32));
                 tree += shares.iter().enumerate().map(|(id, s)| s * s / chance(id).max(1e-9)).sum::<f32>() - 1.0;
                 table += shares.iter().enumerate().map(|(id, s)| s * s / set.selection_pdf(LightId(id as u32))).sum::<f32>() - 1.0;
                 worst = worst.min(chance(i + 1) / shares[i + 1]);
@@ -2621,25 +2939,62 @@ mod tests {
         lights.push(Light::new(LightKind::Distant(DistantLight { direction: vec3(0.3, -1.0, -0.2).normalize(), irradiance: Spectrum::splat(2.0), half_angle: 0.01 })));
         let set = LightSet::new(lights);
         assert_eq!(set.strategy(), SelectionStrategy::Hierarchy);
-        for (point, normal, two_sided) in [(patches[2], Vec3::Y, false), (vec3(0.0, 0.5, 0.0), vec3(0.0, 0.0, 1.0), true), (vec3(0.5, 1.0, 0.2), -Vec3::Y, false)] {
+        // And with one of them kept to reflections and one out of them.
+        let mut kept = set.lights().to_vec();
+        kept[0].visibility.diffuse = false;
+        kept[3].visibility.specular = false;
+        let kept = LightSet::new(kept);
+        let through = Takes { two_sided: true, ..Takes::ALL };
+        let glossy = Takes { two_sided: false, matte: false, glossy: true };
+        for (set, point, normal, takes) in [
+            (&set, patches[2], Vec3::Y, Takes::ALL),
+            (&set, vec3(0.0, 0.5, 0.0), vec3(0.0, 0.0, 1.0), through),
+            (&set, vec3(0.5, 1.0, 0.2), -Vec3::Y, Takes::ALL),
+            (&kept, patches[2], Vec3::Y, Takes::ALL),
+            (&kept, patches[2], Vec3::Y, Takes::MATTE),
+            (&kept, vec3(0.0, 0.5, 0.0), vec3(0.0, 0.0, 1.0), glossy),
+        ] {
             const SWEEP: usize = 40000;
             let mut counts = vec![0usize; set.len()];
             let mut total = 0.0;
             for i in 0..SWEEP {
                 let u = (i as f32 + 0.5) / SWEEP as f32;
-                let (id, p) = set.select_at(point, normal, two_sided, u).expect("a light");
+                let (id, p) = set.select_at(point, normal, takes, 0, u).expect("a light");
                 counts[id.0 as usize] += 1;
-                let at = set.selection_pdf_at(point, normal, two_sided, id);
+                let at = set.selection_pdf_at(point, normal, takes, 0, id);
                 assert!((p - at).abs() < 1e-5 * p.max(1.0), "select_at reported {p} for light {}, selection_pdf_at {at}", id.0);
             }
             for (id, count) in counts.iter().enumerate() {
-                let claimed = set.selection_pdf_at(point, normal, two_sided, LightId(id as u32));
+                let claimed = set.selection_pdf_at(point, normal, takes, 0, LightId(id as u32));
                 total += claimed;
                 let frequency = *count as f32 / SWEEP as f32;
                 assert!((frequency - claimed).abs() < 2e-3, "light {id} from {point:?} is chosen {frequency} of the time, and claims {claimed}");
             }
             assert!((total - 1.0).abs() < 1e-4, "the probabilities from {point:?} sum to {total}");
         }
+    }
+
+    /// A lamp kept to reflections takes no light sample from a matte floor,
+    /// however much brighter it is than the lamp that lights it; nor one kept
+    /// out of them from chrome.
+    #[test]
+    fn a_lamp_a_surface_cannot_show_is_never_chosen_there() {
+        let mut reflected = Light::new(LightKind::Area(AreaLight { radiance: Spectrum::splat(900.0), ..softbox() }));
+        reflected.visibility.diffuse = false;
+        let mut unseen = Light::new(LightKind::Area(softbox()));
+        unseen.visibility.specular = false;
+        let set = LightSet::new(vec![reflected, unseen]);
+        assert_eq!(set.strategy(), SelectionStrategy::Hierarchy);
+        let chrome = Takes { two_sided: false, matte: false, glossy: true };
+        for (takes, lit_by) in [(Takes::MATTE, 1), (chrome, 0)] {
+            for i in 0..1000 {
+                let (id, p) = set.select_at(Vec3::ZERO, Vec3::Y, takes, 0, i as f32 / 1000.0).expect("a light");
+                assert!(id.0 == lit_by && p == 1.0, "{takes:?} chose lamp {} at {p}", id.0);
+            }
+        }
+        // A plastic shows both.
+        let chance = |id| set.selection_pdf_at(Vec3::ZERO, Vec3::Y, Takes::ALL, 0, LightId(id));
+        assert!(chance(0) > 0.5 && chance(1) > 0.0, "{} and {}", chance(0), chance(1));
     }
 
     /// Lamps of about the same power keep the table, as they always did,
@@ -2653,5 +3008,41 @@ mod tests {
         let mut dark = panel(10.0);
         dark.enabled = false;
         assert_eq!(LightSet::new(vec![panel(10.0), dark]).strategy(), SelectionStrategy::Alias);
+    }
+
+    /// A part's lamps are chosen from those that light it: a lamp linked to
+    /// another is never drawn for it, however bright, and the rest are as
+    /// often as if it were not there.
+    #[test]
+    fn a_lamp_linked_to_another_part_is_never_chosen() {
+        let lamp = |x: f32, intensity: f32, links: LightLinks| {
+            let mut light = Light::new(LightKind::Point(PointLight { position: vec3(x, 2.0, 0.0), intensity: Spectrum::splat(intensity), radius: 0.0 }));
+            light.links = links;
+            light
+        };
+        let sun = Light::new(LightKind::Distant(DistantLight { direction: -Vec3::Y, irradiance: Spectrum::splat(1.0), half_angle: 0.0 }));
+        let only = |parts: &[u32]| LightLinks::Only(parts.into());
+        let lights = vec![sun, lamp(-1.0, 1.0, LightLinks::All), lamp(0.0, 1000.0, only(&[1])), lamp(1.0, 500.0, only(&[1])), lamp(1.0, 5.0, LightLinks::AllBut([2u32].as_slice().into())), lamp(0.5, 50.0, only(&[7]))];
+        let set = LightSet::new(lights.clone());
+        for instance in 0..4u32 {
+            let mut times = [0u32; 6];
+            const DRAWS: u32 = 20_000;
+            for i in 0..DRAWS {
+                let (id, p) = set.select_at(Vec3::ZERO, Vec3::Y, Takes::ALL, instance, (i as f32 + 0.5) / DRAWS as f32).expect("a light");
+                assert!(lights[id.0 as usize].links.lights(instance), "part {instance} drew lamp {}, which does not light it", id.0);
+                assert!((set.selection_pdf_at(Vec3::ZERO, Vec3::Y, Takes::ALL, instance, id) / p - 1.0).abs() < 1e-5);
+                times[id.0 as usize] += 1;
+            }
+            let mut total = 0.0;
+            for (id, &n) in times.iter().enumerate() {
+                let p = set.selection_pdf_at(Vec3::ZERO, Vec3::Y, Takes::ALL, instance, LightId(id as u32));
+                assert!((n as f32 / DRAWS as f32 - p).abs() < 1e-3, "part {instance}: lamp {id} drawn {n} times of {DRAWS}, its chance {p}");
+                assert_eq!(p > 0.0, lights[id].links.lights(instance), "part {instance}, lamp {id}: {p}");
+                total += p;
+            }
+            assert!((total - 1.0).abs() < 1e-4, "part {instance}: the chances add up to {total}");
+        }
+        // Where no lamp lights a part, none is chosen.
+        assert_eq!(LightSet::with_strategy(vec![lamp(0.0, 1.0, only(&[1]))], SelectionStrategy::Hierarchy).select_at(Vec3::ZERO, Vec3::Y, Takes::ALL, 0, 0.5), None);
     }
 }

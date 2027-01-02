@@ -55,7 +55,7 @@ fn records_have_one_layout_on_both_sides() {
         &module,
         GpuCatcher {
             shadow_color, bounce, reflections, reflection_roughness, reflection_fade, fade, reflection_fresnel,
-            occlusion_only, occlusion_radius, shadows, bounce_falloff, product_light, _pad,
+            occlusion_only, occlusion_radius, shadows, bounce_falloff, product_light, part, _pad,
         }
     );
     let source = shader::source("frame");
@@ -71,7 +71,10 @@ fn records_have_one_layout_on_both_sides() {
             ground_illumination, light_count, light_hierarchy, lamp_flags, pixel_spread, max_transmission_bounces, shadow_glass,
             glass_flags, row_base, row_stride, background, plate_offset, plate_width, plate_height, camera_flags,
             lens_radius, focus_distance, aperture_blades, aperture_rotation, shift_x, shift_y, filter_width, filter_last,
-            cutters, dome_radius, dome_height, dome_flatten, spectral_base, list_base, list_count, list_pad0, list_pad1, filter_table,
+            cutters, dome_radius, dome_height, dome_flatten, spectral_base, list_base, list_count, window_x, window_y,
+            film_width, film_height, glass_offset, ground_height, photon_base, photon_raw, photon_sorted, photon_starts,
+            photon_total, photon_buckets, photon_sources, photon_targets, photon_sky, photon_pass, photon_from, photon_to,
+            photon_radius, photon_cell, photon_far, photon_pad, filter_table,
         }
     );
     layout!(&module, PixelSums { sum, background, squares_high, squares_low, samples, first_instance, albedo, normal });
@@ -102,7 +105,7 @@ fn records_have_one_layout_on_both_sides() {
             shadow_link_count,
         }
     );
-    layout!(&module, GpuLightNode { centre, axis, cos_o, sin_o, cos_e, distant, left, right, parent, light });
+    layout!(&module, GpuLightNode { centre, axis, kept, next, links_of, cos_o, sin_o, cos_e, distant, left, right, parent, light });
     let source = shader::source("emitters");
     let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
     layout!(&module, GpuEmitterNode { centre, axis, a, b, c, normal, radiance, power, parent, left, right, instance, primitive, _pad });
@@ -110,7 +113,7 @@ fn records_have_one_layout_on_both_sides() {
     let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
     layout!(
         &module,
-        GpuProgram { main_start, main_end, bump_start, bump_end, constants, writes_start, writes_count, bump_here, bump_height, tangent, flags, placement }
+        GpuProgram { main_start, main_end, bump_start, bump_end, constants, writes_start, writes_count, bump_here, bump_height, tangent, flags, placement, layer, factor, share, labels, cut_start, cut_end }
     );
 }
 

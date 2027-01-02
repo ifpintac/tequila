@@ -2151,7 +2151,10 @@ pub(crate) fn read_integrator(value: &Value, default: IntegratorConfig) -> Integ
         pixel_spread: default.pixel_spread,
         in_floor_reflection: false,
         floor_reflection_only: false,
-        reflected: false,
+        gathering_for_floor: false,
+        reflected: None,
+        view: None,
+        picture: None,
         cycles: read_cycles_transport(value.get("cycles")),
         // The render's, set per render.
         pixel_filter: default.pixel_filter,
@@ -2201,6 +2204,7 @@ pub(crate) fn image_style_to_json(style: &ImageStyle) -> Value {
         .set("vignette", style.vignette)
         .set("bloom", style.bloom)
         .set("bloom_radius", style.bloom_radius)
+        .set("glare", style.glare)
         .set("sharpening", style.sharpening)
         .set("chromatic_aberration", style.chromatic_aberration)
         .set("display_transform", style.display.label());
@@ -2556,6 +2560,7 @@ pub(crate) fn read_image_style_value(value: &Value) -> ImageStyle {
         vignette: number("vignette", default.vignette),
         bloom: number("bloom", default.bloom),
         bloom_radius: number("bloom_radius", default.bloom_radius),
+        glare: number("glare", default.glare),
         sharpening: number("sharpening", default.sharpening),
         chromatic_aberration: number("chromatic_aberration", default.chromatic_aberration),
         display: value
@@ -4003,12 +4008,12 @@ mod forward_compatibility_tests {
 mod display_default_tests {
     use super::*;
 
-    /// New scenes get PBR Neutral; a file saved before the transform was
+    /// New scenes get the Camera look; a file saved before the transform was
     /// written keeps AgX, which it was rendered with — changing the default
     /// must not change how an old project looks.
     #[test]
-    fn new_scenes_are_neutral_and_old_files_keep_agx() {
-        assert_eq!(ImageStyle::default().display, DisplayTransform::PbrNeutral);
+    fn new_scenes_look_through_a_camera_and_old_files_keep_agx() {
+        assert_eq!(SceneDocument::new().image_style, ImageStyle::starting());
         let old = json::parse(br#"{"type":"Basic","exposure":0}"#).unwrap();
         assert_eq!(read_image_style_value(&old).display, DisplayTransform::AgX);
         let saved = image_style_to_json(&ImageStyle {
@@ -4016,6 +4021,28 @@ mod display_default_tests {
             ..ImageStyle::default()
         });
         assert_eq!(read_image_style_value(&saved).display, DisplayTransform::Aces);
+    }
+
+    /// A project saved before 2026-12-28 has no glare in it and says PBR
+    /// Neutral, and opens so: the perfume bottle, and the headphones first
+    /// shipped. The palma's look is its own, with no glare either. The
+    /// headphones made since say Camera and a little glare. A project with no
+    /// look at all has none, and a new project's comes back as it was saved.
+    #[test]
+    fn a_saved_project_keeps_its_look() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let look = |file: &str| load(&here.join(file)).expect("the project opens").document.image_style;
+        for name in ["tests/data/first_headphones", "../../assets/samples/Perfume bottle"] {
+            let look = look(&format!("{name}.tequila"));
+            assert_eq!(look, ImageStyle { exposure: look.exposure, ..ImageStyle::default() }, "{name}");
+        }
+        let palma = ImageStyle { display: DisplayTransform::AgX, contrast: 1.35, saturation: 1.15, bloom: 0.05, ..ImageStyle::default() };
+        assert_eq!(look("../../assets/samples/palma P10.tequila"), palma);
+        assert_eq!(look("../../assets/samples/Headphones.tequila"), ImageStyle::starting());
+        assert_eq!(look("../../assets/samples/Scent lantern.tequila"), ImageStyle::starting());
+        assert_eq!(read_image_style(&json::parse(b"{}").unwrap()), ImageStyle::default());
+        let starting = ImageStyle::starting();
+        assert_eq!(read_image_style_value(&image_style_to_json(&starting)), starting);
     }
 }
 

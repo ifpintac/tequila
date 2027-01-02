@@ -101,7 +101,9 @@ pub struct Material {
     /// higher number wins, so a liquid modelled a fraction of a millimetre
     /// into its glass fills the glass rather than leaving an air gap, and
     /// the glass's surface inside the liquid is not there at all. Equal
-    /// priorities go to whichever was entered last. Whole numbers, 0 to 10.
+    /// priorities go to whichever was entered last. Whole numbers, 0 to 10,
+    /// but for a part that stands in a liquid, which the renderers' scene
+    /// puts just over it (`tequila-scene`'s `media`).
     pub medium_priority: f32,
 
     // --- subsurface ------------------------------------------------------

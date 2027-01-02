@@ -206,10 +206,11 @@ impl Texture {
         &self.pyramid
     }
 
-    /// Build premultiplied MIPs only for textures used as decals. Alpha never
-    /// goes through a color transfer function; invisible RGB cannot bleed.
-    pub fn sample_decal(&self, mapping: &Mapping, point: &SurfacePoint) -> (Vec3, f32) {
-        let pyramid = self.decal_pyramid.get_or_init(|| {
+    /// The picture as a label reads it, its colour multiplied by its alpha:
+    /// built only for textures used as decals. Alpha never goes through a
+    /// color transfer function; invisible RGB cannot bleed.
+    pub fn decal_pyramid(&self) -> &MipPyramid {
+        self.decal_pyramid.get_or_init(|| {
             let source = self.pyramid.base();
             let mut data = Vec::with_capacity(source.width * source.height * 4);
             for y in 0..source.height {
@@ -227,12 +228,18 @@ impl Texture {
                 data,
                 color_space: source.color_space,
             })
-        });
+        })
+    }
+
+    /// A label's colour, premultiplied, and its coverage at a point, through
+    /// the label's own mapping: nothing beyond the picture's edges.
+    pub fn sample_decal(&self, mapping: &Mapping, point: &SurfacePoint) -> (Vec3, f32) {
+        let pyramid = self.decal_pyramid();
         let mut color = Vec3::ZERO;
         let mut alpha = 0.0;
         for contribution in mapping.project(point) {
             let uv = contribution.coords;
-            let rgba = pyramid.sample_rgba_border(uv.u, uv.v, uv.width());
+            let rgba = pyramid.sample_rgba_border(uv.u, uv.v, uv.lookup_width());
             color += tequila_core::math::vec3(rgba[0], rgba[1], rgba[2]) * contribution.weight;
             alpha += rgba[3] * contribution.weight;
         }
@@ -351,7 +358,7 @@ impl Texture {
             if !wrap_u.is_inside(coords.u) || !wrap_v.is_inside(coords.v) {
                 continue;
             }
-            let value = sample_axes(pyramid, coords.u, coords.v, coords.width(), wrap_u, wrap_v);
+            let value = sample_axes(pyramid, coords.u, coords.v, coords.lookup_width(), wrap_u, wrap_v);
             total = total + value * contribution.weight;
             weight += contribution.weight;
         }
@@ -415,7 +422,7 @@ impl Texture {
             ) else {
                 continue;
             };
-            let texel = sample_axes(&self.pyramid, coords.u, coords.v, coords.width(), wrap_u, wrap_v);
+            let texel = sample_axes(&self.pyramid, coords.u, coords.v, coords.lookup_width(), wrap_u, wrap_v);
             // Green is up the image, and v runs down it.
             let frame = crate::TangentFrame { normal: n, tangent, bitangent: -down };
             total = total + frame.decode_normal_map(texel, 1.0) * contribution.weight;
@@ -652,7 +659,7 @@ mod tests {
             .map(|c| {
                 texture
                     .pyramid()
-                    .sample(c.coords.u, c.coords.v, c.coords.width(), Wrap::Repeat)
+                    .sample(c.coords.u, c.coords.v, c.coords.lookup_width(), Wrap::Repeat)
                     .x
                     * c.weight
             })
@@ -663,6 +670,46 @@ mod tests {
             "blended to {} rather than the weighted mean of the planes, {expected}",
             blended.x
         );
+    }
+
+    /// A picture's edge is as sharp as the pixels it is seen through. The
+    /// samples of a pixel that lies all on one side of an edge average to
+    /// that side's colour; each lookup averaging a whole pixel of its own as
+    /// well, a fifth of the other side came with them, and every print on a
+    /// product was softer than the picture's own resolution. The same for a
+    /// label, and for a cutout's alpha.
+    #[test]
+    fn a_pixel_next_to_an_edge_keeps_to_its_own_side_of_it() {
+        // Black to the left, white and opaque to the right; a pixel is eight
+        // texels wide, and ends where the white begins.
+        let size = 256;
+        let mut data = vec![0.0f32; size * size * 4];
+        for texel in 0..size * size {
+            if texel % size >= size / 2 {
+                data[texel * 4..texel * 4 + 4].fill(1.0);
+            }
+        }
+        let image = Image { width: size, height: size, channels: 4, data, color_space: ColorSpace::Raw };
+        let mapping = Mapping { projection: Projection::Uv, ..Default::default() };
+        let texture = Texture::from_linear(image, MapRole::Data, mapping.clone());
+        let pixel = 8.0 / size as f32;
+        let (mut seen, mut printed, mut present) = (0.0, 0.0, 0.0);
+        let samples = 16;
+        for j in 0..samples {
+            for i in 0..samples {
+                let at = |k: usize| (k as f32 + 0.5) / samples as f32;
+                let mut p = point(Vec3::ZERO, Vec3::Z, (0.5 - pixel * at(i), 0.3 + pixel * at(j)));
+                p.footprint = pixel;
+                p.uv_footprint = Some([pixel, pixel]);
+                seen += texture.sample(&p).x;
+                printed += texture.sample_decal(&mapping, &p).1;
+                present += texture.sample_alpha(&mapping, &p);
+            }
+        }
+        for (what, sum) in [("picture", seen), ("label", printed), ("cutout", present)] {
+            let leaked = sum / (samples * samples) as f32;
+            assert!(leaked < 0.03, "{:.1}% of the {what} beyond the edge shows in the pixel beside it", leaked * 100.0);
+        }
     }
 
     /// A clamped texture leaves the surface alone outside its own extent. This

@@ -1852,7 +1852,8 @@ fn quality_section(ui: &mut egui::Ui, settings: &mut RenderSettings) {
 }
 
 /// Whether Tequila's renderer traces wavelengths or RGB (`docs/01` §7.4).
-/// Greyed out for Cycles, which renders RGB whatever it says.
+/// Greyed out for Cycles, which splits light in glass that disperses and
+/// renders RGB otherwise, whatever it says.
 fn spectral_picker(ui: &mut egui::Ui, settings: &mut RenderSettings) {
     use tequila_render_core::settings::SpectralMode;
     let cycles = settings.engine.is_cycles();
@@ -1868,7 +1869,7 @@ fn spectral_picker(ui: &mut egui::Ui, settings: &mut RenderSettings) {
             if ui
                 .add_enabled(!cycles, egui::SelectableLabel::new(settings.spectral == mode, mode.label()))
                 .on_hover_text(hint)
-                .on_disabled_hover_text("Cycles renders in RGB; Spectral is for Tequila's renderer")
+                .on_disabled_hover_text("Cycles splits light into its colours in glass by itself and is RGB otherwise; Spectral is for Tequila's renderer")
                 .clicked()
             {
                 settings.spectral = mode;

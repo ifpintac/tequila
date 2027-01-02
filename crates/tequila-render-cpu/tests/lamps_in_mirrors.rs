@@ -110,3 +110,95 @@ fn a_mirror_shows_a_disc_lamp_as_the_disc_it_is() {
     assert!(disc > 100.0, "the mirror shows little of the glowing disc: {disc:.2}");
     assert!((lamp / disc - 1.0).abs() < 0.03, "the mirror shows the disc lamp at {lamp:.2} in all, a glowing disc at {disc:.2}");
 }
+
+/// A softbox hidden from the camera shows through glass that bends light, as
+/// one the camera sees does and as Cycles shows both: hiding it keeps its
+/// panel out of the frame, not out of the bottle. Through a window, which
+/// bends nothing, it is hidden still. Only the faces' own reflections of it
+/// showed, so a solid glass between the camera and a softbox was dark.
+#[test]
+fn glass_that_bends_light_shows_a_lamp_hidden_from_the_camera() {
+    let seen = |thin: bool, hidden: bool| {
+        // A pane across the whole view, solid with a second face or a window.
+        let along = vec3(0.0, -1.0, -2.0).normalize();
+        let (across, up) = (Vec3::X, Vec3::X.cross(along).normalize());
+        let face = |at: Vec3, towards: f32| {
+            let corners = vec![at - across * 2.0 - up * 2.0, at + across * 2.0 - up * 2.0, at + across * 2.0 + up * 2.0, at - across * 2.0 + up * 2.0];
+            let one = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+            (corners, one.dot(along) * towards > 0.0)
+        };
+        let middle = vec3(0.0, 1.0, 2.0) + along;
+        let (mut positions, mut indices) = (Vec::new(), Vec::new());
+        for (at, towards) in if thin { vec![(middle, -1.0)] } else { vec![(middle, -1.0), (middle + along * 0.2, 1.0)] } {
+            let (corners, right) = face(at, towards);
+            let first = positions.len() as u32;
+            positions.extend(corners);
+            indices.extend(if right { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] }.map(|i: u32| first + i));
+        }
+        let glass = Material { geometry_thin_walled: thin, transmission_dispersion_abbe: 0.0, specular_roughness: 0.0, ..MaterialType::Dielectric.defaults() };
+        // The lamp behind it, facing the camera.
+        let at = vec3(0.0, 1.0, 2.0) + along * 3.0;
+        let (half_u, half_v) = if across.cross(up).dot(-along) > 0.0 { (across * 0.3, up * 0.3) } else { (up * 0.3, across * 0.3) };
+        let mut lamp = Light::new(LightKind::Area(AreaLight { position: at, half_u, half_v, radiance: Spectrum::splat(10.0), disc: false, two_sided: false, spread: std::f32::consts::PI, falloff: 0.0, fade: 0.0 }));
+        lamp.visibility.camera = !hidden;
+        let scene = SceneSnapshot::new(
+            vec![Arc::new(Mesh::new(positions, indices))],
+            vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0))],
+            vec![glass],
+            Arc::new(Environment::uniform(Spectrum::ZERO)),
+        )
+        .with_lights(Arc::new(LightSet::new(vec![lamp])));
+        total(&render(scene, 64))
+    };
+    let (shown, hidden) = (seen(false, false), seen(false, true));
+    println!("through solid glass a lamp the camera sees {shown:.2} in all, a hidden one {hidden:.2}; through a window {:.2} and {:.2}", seen(true, false), seen(true, true));
+    assert!(shown > 10.0, "solid glass shows little of a lamp behind it: {shown:.2}");
+    assert!((hidden / shown - 1.0).abs() < 0.01, "solid glass shows a hidden lamp at {hidden:.2}, one the camera sees at {shown:.2}");
+    assert!(seen(true, false) > 10.0 && seen(true, true) < shown * 0.01, "a window shows a hidden lamp: {:.2}", seen(true, true));
+}
+
+/// A lamp linked to some parts alone shows in no other part's reflections,
+/// plain glass the camera looks at among them: its reflection there is a path
+/// of its own, which asked no lamp for its links, so a lamp for the label in
+/// a bottle stood as a white card in the bottle's face.
+#[test]
+fn glass_does_not_reflect_a_lamp_linked_to_another_part() {
+    let seen = |thin: bool, lights: Option<u32>| {
+        // A pane on the floor of the view, solid with a second face or thin.
+        let face = |y: f32, up: bool| {
+            let corners = [vec3(-3.0, y, -3.0), vec3(3.0, y, -3.0), vec3(3.0, y, 3.0), vec3(-3.0, y, 3.0)];
+            (corners, if up { [0u32, 2, 1, 0, 3, 2] } else { [0, 1, 2, 0, 2, 3] })
+        };
+        let (mut positions, mut indices) = (Vec::new(), Vec::new());
+        for (y, up) in if thin { vec![(0.0, true)] } else { vec![(0.0, true), (-0.2, false)] } {
+            let first = positions.len() as u32;
+            let (corners, order) = face(y, up);
+            positions.extend(corners);
+            indices.extend(order.map(|i| first + i));
+        }
+        let glass = Material { geometry_thin_walled: thin, transmission_dispersion_abbe: 0.0, specular_roughness: 0.0, ..MaterialType::Dielectric.defaults() };
+        let mirrored = vec3(0.0, 1.0, -2.0).normalize();
+        let (across, up) = (Vec3::X, (-mirrored).cross(Vec3::X).normalize());
+        let (half_u, half_v) = if across.cross(up).dot(-mirrored) > 0.0 { (across * 0.4, up * 0.4) } else { (up * 0.4, across * 0.4) };
+        let mut lamp = Light::new(LightKind::Area(AreaLight { position: mirrored * 2.5, half_u, half_v, radiance: Spectrum::splat(10.0), disc: false, two_sided: false, spread: std::f32::consts::PI, falloff: 0.0, fade: 0.0 }));
+        lamp.visibility.camera = false;
+        if let Some(part) = lights {
+            lamp.links = tequila_render_core::light::LightLinks::Only(vec![part].into());
+        }
+        let scene = SceneSnapshot::new(
+            vec![Arc::new(Mesh::new(positions, indices))],
+            vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0))],
+            vec![glass],
+            Arc::new(Environment::uniform(Spectrum::ZERO)),
+        )
+        .with_lights(Arc::new(LightSet::new(vec![lamp])));
+        total(&render(scene, 64))
+    };
+    for thin in [false, true] {
+        let (all, glass, other) = (seen(thin, None), seen(thin, Some(0)), seen(thin, Some(1)));
+        println!("thin {thin}: the glass reflects a lamp for all at {all:.2}, one for the glass at {glass:.2}, one for another part at {other:.2}");
+        assert!(all > 5.0, "the glass reflects little of the lamp: {all:.2}");
+        assert!((glass / all - 1.0).abs() < 0.01, "the glass reflects a lamp linked to it at {glass:.2}, one for all at {all:.2}");
+        assert!(other < all * 0.001, "the glass reflects a lamp linked to another part: {other:.2} of {all:.2}");
+    }
+}

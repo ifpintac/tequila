@@ -295,3 +295,117 @@ fn a_half_open_surface_over_a_catcher_covers_its_pixels_smoothly() {
          between neighbouring pixels after 8 samples; settled, it is smooth"
     );
 }
+
+/// A ball of `material` before what `scene` puts behind it, seen straight on:
+/// the mean light over the ball's middle.
+fn through_a_ball(material: Material, wall: Option<Material>, environment: Environment) -> f32 {
+    let mut instances = vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0))];
+    let mut materials = vec![material];
+    if let Some(wall) = wall {
+        // Six units behind, facing the camera.
+        let stands = Transform::translation(vec3(0.0, 0.0, -6.0)) * Transform::rotation(Vec3::X, std::f32::consts::FRAC_PI_2);
+        instances.push(Instance::new(InstanceId(1), MeshId(1), MaterialId(1)).with_transform(stands));
+        materials.push(wall);
+    }
+    let meshes = vec![Arc::new(tequila_scene::demo::uv_sphere(1.0, 96, 48)), Arc::new(tequila_scene::demo::ground_plane(40.0))];
+    let scene = SceneSnapshot::new(meshes, instances, materials, Arc::new(environment));
+    let device = Device::shared().expect("an Embree device");
+    let intersector = EmbreeIntersector::build(&device, scene).expect("builds");
+    let mut framebuffer = Framebuffer::new(40, 40);
+    let context = RenderContext {
+        camera: tequila_render_core::camera::Camera::look_at(vec3(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y),
+        ..RenderContext::default()
+    };
+    render_pass(&intersector, &mut framebuffer, &context, &ProgressiveSchedule::default(), 256);
+    mean(&framebuffer, 17, 17, 23, 23)
+}
+
+/// Glass that is half there is glass to the light that goes in through its
+/// surface and nothing to the light that goes in by its holes: a ball that
+/// bends nothing mixes its tint with what is behind it by its opacity, and at
+/// none of it is not there. What came out by a hole went on being tinted all
+/// the way to the wall, and what went in by one was tinted from the ball's
+/// back to the wall.
+#[test]
+fn glass_with_holes_tints_what_goes_in_through_its_surface() {
+    let glass = |opacity: f32| Material {
+        specular_ior: 1.0,
+        specular_roughness: 0.0,
+        transmission_color: tequila_core::spectrum::Spectrum::splat(0.5),
+        transmission_depth: 1.0,
+        geometry_opacity: opacity,
+        ..MaterialType::GlassSolid.defaults()
+    };
+    let wall = Material {
+        emission_color: tequila_core::spectrum::Spectrum::ONE,
+        emission_luminance: 1.0,
+        ..MaterialType::Emissive.defaults()
+    };
+    let black = || Environment::uniform(tequila_core::spectrum::Spectrum::ZERO);
+    let bare = 1.0;
+    let whole = through_a_ball(glass(1.0), Some(wall.clone()), black());
+    // Two units of glass that halves the light in each.
+    assert!((whole - 0.25).abs() < 0.01, "{whole} of the wall's light through the whole ball, not a quarter");
+    for opacity in [0.8, 0.5, 0.2, 0.0] {
+        let holed = through_a_ball(glass(opacity), Some(wall.clone()), black());
+        let mixed = whole * opacity + bare * (1.0 - opacity);
+        assert!((holed - mixed).abs() < 0.03, "{holed} through a ball {opacity} there, not {mixed}");
+    }
+}
+
+/// Glass none of which is there leaves what is in it as it is without the
+/// glass: a ball of glass in one bends light by its own index, not by the
+/// little it has over glass that is gone.
+#[test]
+fn glass_that_is_all_hole_leaves_what_is_in_it_alone() {
+    let sky = || Arc::new(tequila_scene::demo::studio_environment());
+    let shown = |around: bool| {
+        let inner = Material { specular_ior: 1.5, specular_roughness: 0.0, medium_priority: 1.0, ..MaterialType::GlassSolid.defaults() };
+        let gone = Material { geometry_opacity: 0.0, transmission_color: tequila_core::spectrum::Spectrum::splat(0.2), transmission_depth: 0.5, medium_priority: 0.0, ..inner.clone() };
+        let mut instances = vec![Instance::new(InstanceId(0), MeshId(0), MaterialId(0))];
+        if around {
+            instances.push(Instance::new(InstanceId(1), MeshId(1), MaterialId(1)));
+        }
+        let meshes = vec![Arc::new(tequila_scene::demo::uv_sphere(0.6, 96, 48)), Arc::new(tequila_scene::demo::uv_sphere(1.0, 96, 48))];
+        let scene = SceneSnapshot::new(meshes, instances, vec![inner, gone], sky());
+        let device = Device::shared().expect("an Embree device");
+        let intersector = EmbreeIntersector::build(&device, scene).expect("builds");
+        let mut framebuffer = Framebuffer::new(40, 40);
+        let context = RenderContext {
+            camera: tequila_render_core::camera::Camera::look_at(vec3(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y),
+            ..RenderContext::default()
+        };
+        render_pass(&intersector, &mut framebuffer, &context, &ProgressiveSchedule::default(), 128);
+        [mean(&framebuffer, 15, 14, 25, 19), mean(&framebuffer, 15, 21, 25, 26)]
+    };
+    let (with, without) = (shown(true), shown(false));
+    for (a, b) in with.iter().zip(without) {
+        assert!((a - b).abs() < 0.03 * b.max(0.1), "{with:?} in glass that is not there, {without:?} without it");
+    }
+}
+
+/// Light wandering under a waxy part's surface meets that surface from
+/// inside whatever holes it has, as in Cycles, and wanders no further than
+/// the part goes: in a white world it cannot matter to it that a wall as
+/// white as the world stands behind it. It went out through the holes still
+/// wandering, and set out from the far side's inner face to wander in the
+/// air; and the wall lit the part's near side straight through it.
+#[test]
+fn light_under_wax_with_holes_stays_under_it() {
+    let one = tequila_core::spectrum::Spectrum::ONE;
+    let wax = |opacity: f32| Material {
+        base_weight: 1.0,
+        specular_weight: 0.0,
+        subsurface_weight: 1.0,
+        subsurface_color: tequila_core::spectrum::Spectrum::splat(0.6),
+        subsurface_radius: tequila_core::spectrum::Spectrum::splat(0.2),
+        geometry_opacity: opacity,
+        ..MaterialType::Diffuse.defaults()
+    };
+    let wall = Material { base_weight: 0.0, specular_weight: 0.0, emission_color: one, emission_luminance: 1.0, ..MaterialType::Emissive.defaults() };
+    for opacity in [1.0, 0.5] {
+        let alone = through_a_ball(wax(opacity), None, Environment::uniform(one));
+        let walled = through_a_ball(wax(opacity), Some(wall.clone()), Environment::uniform(one));
+        assert!((walled - alone).abs() < 0.015, "wax {opacity} there shows {walled} before a white wall, {alone} without it");
+    }
+}

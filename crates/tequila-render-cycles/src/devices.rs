@@ -282,6 +282,7 @@ mod tests {
             shared_memory: false,
             cycles: vec![tequila_render_core::devices::CyclesDevice { kind: "OPTIX".into(), id: "CUDA_NVIDIA GeForce RTX 3060_0000:03:00_OptiX".into() }],
             gpu_backends: Vec::new(),
+            adapter: None,
         });
         let two = plan(&list, &keys(&[BIG, "gpu:NVIDIA GeForce RTX 3060#2"]), Use::Final, true);
         assert_eq!(two.device, "CUDA_NVIDIA GeForce RTX 3060_0000:01:00_OptiX\nCUDA_NVIDIA GeForce RTX 3060_0000:03:00_OptiX");

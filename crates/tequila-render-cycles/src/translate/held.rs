@@ -42,6 +42,7 @@
 use super::*;
 use std::sync::Arc;
 use tequila_core::ids::InstanceId;
+use tequila_render_core::integrator::floor_light;
 use tequila_render_core::scene::{Instance, Mesh, Origin};
 use tequila_render_core::shade::TextureTable;
 
@@ -71,6 +72,16 @@ pub struct Held {
     ground: Option<Arc<Mesh>>,
     lamps: lamps::Lamps,
     world: Option<World>,
+    /// The ground's shader, which has the light on it ([`floor`]).
+    floor: Option<floor::Floor>,
+    /// What glass shows behind the scene ([`backdrop`]).
+    backdrop: backdrop::Behind,
+    /// The height the floor's own rays start below, as the shaders have it,
+    /// and the light thrown on the floor ([`thrown`]).
+    floor_line: Option<f32>,
+    sheet: Option<thrown::Sheet>,
+    /// Whether the floor is told of that light at all.
+    told: bool,
     /// Whether the environment is sampled by the quick map
     /// ([`Held::sample_environment`]).
     quick: bool,
@@ -92,6 +103,8 @@ struct Hidden {
 
 struct Spare {
     shader: Node,
+    /// [`Held::floor_line`] as it was built.
+    floor_line: Option<f32>,
     look: Look<Arc<CompiledGraph>, Arc<BumpSource>, Material, TextureTable>,
 }
 
@@ -197,6 +210,11 @@ pub struct Plan {
     /// Whether the lamps are others, and whether the world is.
     lamps: bool,
     world: bool,
+    /// The ground, by its place in the new scene, where the light on it is
+    /// other and reflections see that ([`floor`]).
+    relit: Option<usize>,
+    /// [`Held::floor_line`] afterwards.
+    floor_line: Option<f32>,
 }
 
 impl Plan {
@@ -207,7 +225,7 @@ impl Plan {
 
     /// Whether shaders are built again, which needs [`Session::can_reopen`].
     pub fn repaints(&self) -> bool {
-        !self.changed.is_empty() || self.world
+        !self.changed.is_empty() || self.world || self.relit.is_some()
     }
 
     /// Whether the environment, or what is behind the scene, is another.
@@ -226,6 +244,10 @@ impl Held {
             ground: scene.instances.iter().find(|i| is_ground(i)).and_then(|i| scene.meshes.get(i.mesh.index())).cloned(),
             lamps: made.lamps.clone(),
             world: made.world,
+            floor: made.floor,
+            backdrop: made.backdrop,
+            floor_line: made.floor_line,
+            told: made.told,
             background_under: made.background_under,
             ..Held::default()
         }
@@ -268,6 +290,11 @@ impl Held {
             || self.meshes.len() != old.instances.len()
             || self.shaders.len() != old.materials.len()
         {
+            return None;
+        }
+        // With the first glass that spreads light into its colours, or without
+        // the last, all clear glass is another (`rainbow`).
+        if old.has_dispersion() != new.has_dispersion() {
             return None;
         }
         let (relit, world) = (!same_lamps(old, new), !same_world(old, new));
@@ -317,7 +344,23 @@ impl Held {
             }
             materials.push(source);
         }
-        if made_up.next().is_some() || changed.iter().any(|&material| wears_a_joined_solid(new, material)) {
+        if made_up.next().is_some() {
+            return None;
+        }
+        // Where the floor is, which the shaders that keep light from its own
+        // rays go by.
+        let floor_line = self.floor_line_in(new);
+        for (index, source) in materials.iter().enumerate() {
+            let built_for = match source {
+                Source::Shown(_) => self.floor_line,
+                Source::Hidden(key) => self.spare.get(key)?.floor_line,
+                Source::New | Source::StandIn => continue,
+            };
+            if built_for != floor_line && !changed.contains(&index) && thrown::apart(new, index) {
+                changed.push(index);
+            }
+        }
+        if changed.iter().any(|&material| wears_a_joined_solid(new, material)) {
             return None;
         }
         let shader = |material: usize| match materials.get(material)? {
@@ -336,7 +379,7 @@ impl Held {
         // that are shown otherwise than they were hidden.
         let (mut show, mut make, mut moved) = (Vec::new(), Vec::new(), Vec::new());
         let (mut replace, mut given_up) = (Vec::new(), Vec::new());
-        let mut ground = None;
+        let (mut ground, mut resized) = (None, false);
         for (index, (instance, origin)) in new.instances.iter().zip(&is.instances).enumerate() {
             if instance.light_proxy {
                 parts.push(Source::StandIn);
@@ -353,6 +396,7 @@ impl Held {
                 let mut alike = same_kind(before, instance) && material_at.get(before.material.index()).copied().flatten() == Some(instance.material.index());
                 if is_ground(instance) {
                     ground = Some((index, scale_from(self.ground.as_ref()?, mesh)?));
+                    resized = !same_mesh(old.meshes.get(before.mesh.index())?, mesh);
                 } else {
                     alike = alike && same_mesh(old.meshes.get(before.mesh.index())?, mesh);
                 }
@@ -445,7 +489,11 @@ impl Held {
             return None;
         }
         let outdated = given_up.into_iter().map(|(origin, _)| origin).collect();
-        Some(Plan { parts, materials, hide, delete, replace, moved, changed, ground, outdated, left, lamps: relit, world })
+        // What the ground returns to a reflection is measured by the light
+        // it gets in the open: the environment's all over, and the lamps' in
+        // a picture as large as it is.
+        let lit = self.floor.is_some() && (relit || world || resized && !lights.is_empty());
+        Some(Plan { parts, materials, hide, delete, replace, moved, changed, ground, outdated, left, lamps: relit, world, relit: ground.filter(|_| lit).map(|(index, _)| index), floor_line })
     }
 
     /// How much of what is no longer in the scene ([`weight`]) a session keeps
@@ -466,10 +514,10 @@ impl Held {
         }
         let made = if plan.makes() { self.make(session, old, new, plan, images, view)? } else { Made::default() };
         let after = self.after(old, plan, &made).ok_or_else(gone)?;
-        if plan.lamps || plan.world {
+        if plan.lamps || plan.world || plan.relit.is_some() {
             self.light(session, old, new, plan, images, view)?;
         }
-        if !plan.changed.is_empty() && !update_materials(session, new, &after.shaders, &plan.changed, images, view.light_materials, view.shadow_glass)? {
+        if !plan.changed.is_empty() && !update_materials(session, new, &after.shaders, &plan.changed, images, view)? {
             return Err("a material could not be built again in place".to_string());
         }
         for ((instance, source), object) in new.instances.iter().zip(&plan.parts).zip(&after.objects) {
@@ -498,19 +546,85 @@ impl Held {
         if let Some((index, scale)) = plan.ground {
             if let Some(object) = after.objects[index] {
                 let instance = &new.instances[index];
-                place(session, object, &(Y_UP_TO_Z_UP * instance.transform.matrix * Mat4::scale(Vec3::splat(scale))), instance)?;
+                let mesh = new.meshes.get(instance.mesh.index()).ok_or("the ground has no mesh")?;
+                place(session, object, &(floor::placed(instance, mesh) * Mat4::scale(Vec3::splat(scale))), instance)?;
             }
         }
         for &i in plan.hide.iter().chain(&plan.delete).chain(&plan.replace) {
             if let Some(object) = self.objects[i] {
+                if session.has_object_motion() {
+                    session.object_motion(object, &[])?;
+                }
                 session.set_transform(object, "tfm", &shrunk(&rows(&(Y_UP_TO_Z_UP * old.instances[i].transform.matrix))))?;
             }
         }
         self.settle(old, plan, after).ok_or_else(gone)?;
+        follow_glass(session, new, &self.objects)?;
+        self.keep_backdrop(session, new, images, view)?;
+        if let Some(sheet) = &mut self.sheet {
+            sheet.follow(session, new, view)?;
+        }
         Ok(true)
     }
 
-    /// The lamps and the world of `new`, as `plan` finds them to be others.
+    /// Have what glass shows behind the scene follow `scene` and `view`, where
+    /// neither the world nor the background is another: the first glass in
+    /// it, or none left, a camera with another lens, a part taken far out.
+    /// Nothing, for most edits.
+    pub fn keep_backdrop(&mut self, session: &mut Session, scene: &SceneSnapshot, images: &mut Images, view: &View) -> Result<(), String> {
+        if !self.backdrop.outdated(scene, view) || !session.can_reopen() {
+            return Ok(());
+        }
+        let mut out = Translation::default();
+        let mut builder = Builder::changing(session, scene, view, images, &mut out);
+        let ground = scene.instances.iter().position(floor::mirrored).filter(|_| self.backdrop.of_another_lens(scene, view));
+        if let (Some(ground), Some(floor)) = (ground, self.floor) {
+            builder.floor_shader(ground, view, Some(floor))?;
+            self.floor = builder.out.floor;
+        }
+        // What is behind the floor goes by the lens, as what is past glass.
+        if self.backdrop.of_another_lens(scene, view) {
+            if let Some(sheet) = self.sheet.take() {
+                self.sheet = builder.sheet(view, sheet.light.clone(), Some(sheet))?;
+            }
+        }
+        builder.backdrop(view, Some(self.backdrop))?;
+        self.backdrop = builder.out.backdrop;
+        Ok(())
+    }
+
+    /// The height the floor's own rays start below in `scene`: the one the
+    /// shaders have, wherever that still does.
+    fn floor_line_in(&self, scene: &SceneSnapshot) -> Option<f32> {
+        self.told.then(|| floor_light::floor_line(scene, self.floor_line)).flatten().or(self.floor_line)
+    }
+
+    /// Whether the shaders built go for `scene` as for the one before as to
+    /// where its floor is, when only its parts have moved.
+    pub fn keeps_floor_line(&self, scene: &SceneSnapshot) -> bool {
+        self.floor_line_in(scene) == self.floor_line || !floor_light::lands_in(scene, floor_light::shows_rough(scene))
+    }
+
+    /// Materials have been built again for `scene` ([`update_materials`]):
+    /// the first to throw light on the floor may be among them.
+    pub fn repainted(&mut self, scene: &SceneSnapshot) {
+        self.floor_line = self.floor_line_in(scene);
+    }
+
+    /// Lay `light`, thrown on the floor of `scene`, over it, in place of what
+    /// is there. `Ok(false)` when the Cycles library cannot.
+    pub fn lay_floor_light(&mut self, session: &mut Session, scene: &SceneSnapshot, images: &mut Images, view: &View, light: Arc<Thrown>) -> Result<bool, String> {
+        if self.sheet.is_some() && !session.can_reopen() {
+            return Ok(false);
+        }
+        let mut out = Translation::default();
+        let mut builder = Builder::changing(session, scene, view, images, &mut out);
+        self.sheet = builder.sheet(view, light, self.sheet.take())?;
+        Ok(true)
+    }
+
+    /// The lamps and the world of `new`, as `plan` finds them to be others,
+    /// and the ground by the light they bring onto it.
     fn light(&mut self, session: &mut Session, old: &SceneSnapshot, new: &SceneSnapshot, plan: &Plan, images: &mut Images, view: &View) -> Result<(), String> {
         let mut out = Translation::default();
         let mut builder = Builder::changing(session, new, view, images, &mut out);
@@ -520,9 +634,26 @@ impl Held {
         if plan.world {
             builder.surroundings(view, self.world)?;
             self.background_under = builder.out.background_under;
+            builder.backdrop(view, Some(self.backdrop))?;
+            self.backdrop = builder.out.backdrop;
+            if let Some(sheet) = self.sheet.take() {
+                self.sheet = builder.sheet(view, sheet.light.clone(), Some(sheet))?;
+            }
+        }
+        // Before the pictures of an old environment go, for the ground shows
+        // reflections the environment too.
+        if let Some(ground) = plan.relit {
+            builder.floor_shader(ground, view, self.floor)?;
+            self.floor = builder.out.floor;
+        }
+        if plan.world {
             // An environment's pictures are its own: each step of its contrast
             // is another, as large as the first.
-            let pictures = |scene: &SceneSnapshot| [Some(scene.environment.image()), scene.environment.camera_image()].map(|image| image.map(|image| Arc::as_ptr(image) as usize));
+            let pictures = |scene: &SceneSnapshot| {
+                let environment = &scene.environment;
+                let plate = if let Background::Backplate { image } = &scene.background { Some(image) } else { None };
+                [Some(environment.image()), environment.camera_image(), environment.glass_image(), plate].map(|image| image.map(|image| Arc::as_ptr(image) as usize))
+            };
             let still = pictures(new);
             for picture in pictures(old).into_iter().flatten().filter(|&picture| !still.contains(&Some(picture))) {
                 images.forget(session, picture);
@@ -645,12 +776,13 @@ impl Held {
         }
         for i in (0..worn.len()).filter(|&i| !worn[i]) {
             let (key, look) = (was.materials[i]?, LookOf::of(old, i)?.held());
-            self.spare.insert(key, Spare { shader: self.shaders[i], look });
+            self.spare.insert(key, Spare { shader: self.shaders[i], floor_line: self.floor_line, look });
         }
         self.objects = after.objects;
         self.meshes = after.meshes;
         self.shaders = after.shaders;
         self.left = plan.left;
+        self.floor_line = plan.floor_line;
         Some(())
     }
 }

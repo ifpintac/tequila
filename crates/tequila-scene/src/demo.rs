@@ -424,6 +424,69 @@ pub fn import_of(document: &crate::SceneDocument, materials: Vec<crate::material
     Command::Import { payload: Box::new(payload) }
 }
 
+/// Clear parts and what they touch, as CAD has them: on a light table a
+/// glass of amber drink, a glass with a white plastic filling and a block of
+/// glass, each wall where the one it touches is. With `apart` they are drawn
+/// that far from touching instead - the drink into its glass, the rest off
+/// what it rests against - which is the picture the first should give.
+pub fn touching_parts(apart: f32) -> crate::SceneDocument {
+    use crate::material::MaterialDefinition;
+    use tequila_core::spectrum::Spectrum;
+    use tequila_materials::material_type::MaterialType;
+    use tequila_materials::openpbr::Material;
+    // A turned solid: its outline from the axis round to the axis again.
+    let turned = |outline: &[(f32, f32)]| {
+        const SIDES: u32 = 96;
+        let mut positions = Vec::new();
+        for (radius, height) in outline {
+            positions.extend((0..SIDES).map(|k| {
+                let (sin, cos) = (std::f32::consts::TAU * k as f32 / SIDES as f32).sin_cos();
+                vec3(radius * cos, *height, radius * sin)
+            }));
+        }
+        let mut indices = Vec::new();
+        for ring in 0..outline.len() as u32 - 1 {
+            for k in 0..SIDES {
+                let (a, b) = (ring * SIDES + k, ring * SIDES + (k + 1) % SIDES);
+                let (c, d) = (a + SIDES, b + SIDES);
+                // At the axis one of the two is no triangle.
+                if outline[ring as usize].0 > 0.0 {
+                    indices.extend([a, c, b]);
+                }
+                if outline[ring as usize + 1].0 > 0.0 {
+                    indices.extend([b, c, d]);
+                }
+            }
+        }
+        Mesh::new(positions, indices)
+    };
+    let amber = Material {
+        transmission_color: Spectrum { r: 0.9, g: 0.5, b: 0.12 },
+        transmission_depth: 0.03,
+        ..MaterialType::Liquid.defaults()
+    };
+    let materials = vec![
+        MaterialDefinition::new("Table", MaterialType::Plastic, Material::plastic(Spectrum::splat(0.8), 0.5)),
+        MaterialDefinition::new("Clear glass", MaterialType::GlassSolid, MaterialType::GlassSolid.defaults()),
+        MaterialDefinition::new("Amber drink", MaterialType::Liquid, amber),
+    ];
+    let glass = || turned(&[(0.0, 0.0), (0.03, 0.0), (0.03, 0.08), (0.027, 0.08), (0.027, 0.004), (0.0, 0.004)]);
+    let filled = |by: f32| turned(&[(0.0, 0.004 - by), (0.027 + by, 0.004 - by), (0.027 + by, 0.05), (0.0, 0.05)]);
+    // The table stands on the floor.
+    let at = |x: f32, z: f32| Transform::translation(vec3(x, 0.01 + apart, z));
+    document_of(
+        materials,
+        &[
+            (turned(&[(0.0, -0.01 - apart), (0.14, -0.01 - apart), (0.14, -apart), (0.0, -apart)]), at(0.0, 0.0), 0),
+            (glass(), at(-0.045, 0.02), 1),
+            (filled(apart), at(-0.045, 0.02), 2),
+            (glass(), at(0.045, 0.02), 1),
+            (filled(-apart), at(0.045, 0.02), 0),
+            (turned(&[(0.0, 0.0), (0.035, 0.0), (0.035, 0.014), (0.0, 0.014)]), at(0.0, -0.06), 1),
+        ],
+    )
+}
+
 /// A small assembly to take apart: a base with a lid on it and a part
 /// beside it, and a knob - a sub-assembly of a cap and a stem, turned a
 /// quarter and doubled in size - on the other side; and a light, which is

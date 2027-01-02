@@ -85,9 +85,9 @@ struct FrameParams {
     // SCENE_EMITTERS: the glowing triangles are lights (emitters.wgsl);
     // SCENE_LIGHT_MATERIALS: IntegratorConfig::light_source_materials;
     // SCENE_BEVEL: some material rounds its edges (edge_radius);
-    // SCENE_BACKGROUND_COLOUR, SCENE_BACKPLATE: the camera, and the mirrors
-    // and glass it sees through, see a colour or a backplate's picture past
-    // the parts (integrator.rs's past_the_scene); SCENE_FINITE_DOME: the
+    // SCENE_BACKGROUND_COLOUR, SCENE_BACKPLATE: the camera, on its own and
+    // through glass, sees a colour or a backplate's picture past the parts
+    // (integrator.rs's past_the_scene); SCENE_FINITE_DOME: the
     // environment is a dome of a size (dome_*), looked up from where a path
     // is.
     glass_flags: u32,
@@ -139,10 +139,48 @@ struct FrameParams {
     // list of pixels still sampling (frame_list), from its list_base-th.
     list_base: u32,
     list_count: u32,
-    list_pad0: u32,
-    list_pad1: u32,
+    // The frame as a window of a larger one (transport.rs's Window, a
+    // render's region): where its first pixel is in the whole, and the
+    // whole's size, which the film and each pixel's samples go by. A frame
+    // of its own is at 0, 0 of its own size.
+    window_x: u32,
+    window_y: u32,
+    film_width: u32,
+    film_height: u32,
+    // Where what clear glass shows past it starts in env_camera_image, the
+    // environment's own size (environment.wgsl's env_past_glass): 0 for
+    // none, where the image that lights is that picture already.
+    glass_offset: u32,
+    // The floor's height (SceneSnapshot::ground_height), NO_GROUND for none.
+    ground_height: f32,
+    // A pass's caustic photons (photons.rs, photon_map.wgsl), none at a
+    // total of nought: where what they are traced from starts in
+    // frame_samples, the photons as traced, as sorted, and the cells'
+    // starts; how many there are and how many buckets of cells; how many
+    // sources, targets and directions of the open sky. Which pass's they
+    // are, and which of them a dispatch traces. How near a reading takes
+    // them, the cells' size, and how far out one from the sky starts.
+    photon_base: u32,
+    photon_raw: u32,
+    photon_sorted: u32,
+    photon_starts: u32,
+    photon_total: u32,
+    photon_buckets: u32,
+    photon_sources: u32,
+    photon_targets: u32,
+    photon_sky: u32,
+    photon_pass: u32,
+    photon_from: u32,
+    photon_to: u32,
+    photon_radius: f32,
+    photon_cell: f32,
+    photon_far: f32,
+    photon_pad: u32,
     filter_table: array<vec4<f32>, 256>,
 };
+
+// FrameParams::ground_height where there is no floor.
+const NO_GROUND: f32 = -1e30;
 
 // FrameParams::camera_flags (transport.rs's CAMERA_*): a thin lens with an
 // opening, each ray drawn from a point on it through its pinhole ray's
@@ -205,6 +243,7 @@ const LAMPS_SKY_PAST_FLOORS: u32 = 256u;
 // wavelength), the denoiser's albedo (and in w the part met), its normal.
 // Added up on the card while pixels settle, the buffer holds instead the
 // pixels still sampling, one a word (settle.wgsl's list_main, frame_list).
+// Past either, a pass's photons (photon_map.wgsl).
 @group(3) @binding(1) var<storage, read_write> frame_samples: array<vec4<f32>>;
 const SAMPLE_VECTORS: u32 = 4u;
 
@@ -245,15 +284,16 @@ const NO_SAMPLE: u32 = 0xffffffffu;
 // or holds the count the pass brings the rest to (sample_base). A pixel's
 // count rises as each sample is added up, so the next index is read again
 // for each; a lane that left a sample for another pipeline reads the same
-// one on its return, as nothing was added meanwhile.
-fn next_sample(pixel: u32, i: u32) -> u32 {
+// one on its return, as nothing was added meanwhile. `kept_back` are the
+// samples drawn and not added up yet (gather.wgsl).
+fn next_sample(pixel: u32, i: u32, kept_back: u32) -> u32 {
     if (i >= frame.samples) {
         return NO_SAMPLE;
     }
     if ((frame.mode & 1u) == 0u) {
         return frame.sample_base + i;
     }
-    let held = frame_pixels[pixel].samples;
+    let held = frame_pixels[pixel].samples + kept_back;
     if (frame.sample_base != NO_SAMPLE && (held >= frame.sample_base || frame_pixels[pixel].albedo.w != 0.0)) {
         return NO_SAMPLE;
     }

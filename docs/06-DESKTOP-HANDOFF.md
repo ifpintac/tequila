@@ -378,21 +378,18 @@ wanted. The eye beside each pin takes it out of the picture; it goes on
 lighting the scene and appearing in reflections. Off is the default, because
 that is the better-looking render.
 
-Switching the background to a solid colour is *not* the same thing, and the
-difference is the reason the flag exists rather than a note telling people to
-do that. §1.5 replaces the view along the whole specular chain, so a flat
-backdrop takes the softbox reflections off chrome along with it — a chrome
-product ends up reflecting a dead grey field. A hidden pin leaves only the
-primary ray's view. Three render tests hold the three claims apart: a solid
-background leaves the light on the product alone, a mirror reflects the
-backdrop rather than the pin, and a hidden pin still lights and still
-reflects.
-
-That asymmetry is deliberate and worth remembering when touching
-`integrator.rs`. A backplate *should* appear in chrome, or the product looks
-pasted onto the photograph. A softbox should not appear behind the product but
-should appear in it. They are different rules and the escape branch now carries
-both.
+Whatever the backdrop is made of - pins only the camera sees, a solid colour, a
+backplate - it stands behind the product, and one rule follows from that
+(*changed 2026-12-28*, `integrator.rs`'s `past_the_scene`): the camera sees it
+beside the product and through glass, and every reflection shows what lights
+the product, which stands round it and in front. A solid background therefore
+leaves the softboxes in chrome, and a clear bottle on a dark sweep is dark
+where it is clear. Glass that turns the view far to the side sees past the
+backdrop's edge, to the room, which is what draws a bottle's lit edges
+(`environment.rs`'s `GlassView`). `tequila-render-cpu`'s `pin_background.rs`
+holds each part of it.
+A photograph behind thick glass is bent as the glass bends the view: a ball
+turns it over and frosted glass blurs it (`PictureView`).
 
 Remaining on §1.5: sun and sky (Hosek-Wilkie), and the 360° canvas with
 draggable pins. The per-pin controls and aiming by clicking the model cover the
@@ -792,7 +789,10 @@ Every material parameter is now implemented; nothing is greyed out.
   each sample and lands as focused patterns on the floor and on parts, the
   shadow catcher included. The older notes below saying caustics is a
   stored setting without a solver are out of date. Thin-walled Glass passes
-  light straight through, so it makes none; use Glass Solid.
+  light straight through, so it makes none; use Glass Solid. Cycles shows
+  them too, in final renders and in the Rendered view, on the ground and not
+  on other parts: Tequila traces the light onto the ground and Cycles lays it
+  there (`docs/07` §2.6, item 30).
 
 - **Manifold caustics** (Lighting → Transport → Caustics: Off / Photons /
   Manifold; `--caustics-method manifold` on the command line;

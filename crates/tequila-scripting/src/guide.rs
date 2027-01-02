@@ -58,7 +58,7 @@ pub const PAGES: &[Page] = &[
     page!("camera", "The view and saved cameras: standard views, lens, depth of field, composition guides"),
     page!("variants", "Colourways, model sets, Snapshots (studios) and the configurator; studio presets; material templates"),
     page!("rendering", "Rendering: a quick look, a final render, the queue, size, samples, format, transparency, layers, passes"),
-    page!("image", "The look after the render: exposure, contrast, white balance, tone curve, bloom, vignette, colour management"),
+    page!("image", "The look after the render: exposure, contrast, white balance, tone curve, bloom, glare, vignette, colour management"),
     page!("animation", "A turntable, a 360-degree spin viewer and an exploded view"),
     page!("fixing", "Fixing a model: wrong size, one lump, faceted curves, lying on its side, missing parts, no UVs"),
     page!("files", "Files: importing a model, updating it from its file, saving, exporting to glTF, USD, AR, the web"),

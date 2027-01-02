@@ -10,7 +10,50 @@ use tequila_render_gpu::variants::KernelFeatures;
 #[test]
 fn every_module_compiles_for_vulkan_and_metal() {
     for (name, _) in shader::MODULES {
-        translate(name, &shader::source(name), None);
+        // The walk of a tree is only ever part of a scene's kernel, and a
+        // render's passes, the kernel's own maths and the floor's light
+        // gathered, of the transport's, as what reads and traces caustic
+        // photons is.
+        let source = match *name {
+            "tree" => shader::walked_by_tree(&shader::source("scene")),
+            "passes" => shader::passes_source("transport"),
+            "maths" => shader::with_own_maths(&shader::source("transport")),
+            "gather" => shader::gathered_source("transport"),
+            "photon_map" | "photons" => shader::photons_source("transport", false),
+            name => shader::source(name),
+        };
+        translate(name, &source, None);
+    }
+}
+
+/// The transport kernel as a card without ray queries runs it (`docs/07`
+/// R5.1), whole and split, with every part and with none: it asks for no ray
+/// queries, and binds as many buffers as the other.
+#[test]
+fn the_walk_of_a_tree_compiles_for_vulkan_and_metal() {
+    let (whole, split) = (shader::source("transport"), shader::split_source("transport"));
+    let walked = [shader::walked_by_tree(&whole), shader::walked_by_tree(&split)];
+    for (walked, queries) in walked.iter().zip([&whole, &split]) {
+        assert!(!walked.contains("rayQuery") && !walked.contains("ray_query;") && !walked.contains("RAY_QUERY") && !walked.contains("RAY_FLAG"), "a ray query is left in the walk's kernel");
+        assert_eq!(shader::bound_buffers(walked), shader::bound_buffers(queries));
+    }
+    for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
+        translate(&format!("transport-tree-{label}"), &walked[0], Some((kernel, 0, "transport_main")));
+        for (stage, entry) in [(1, "stage_main"), (2, "program_main"), (3, "stage_main")] {
+            translate(&format!("transport-tree-{label}-split{stage}"), &walked[1], Some((kernel, stage, entry)));
+        }
+    }
+}
+
+/// The kernel with its own sines, arcs and powers, for a card whose own are
+/// loose, its path's flags as numbers and its turns counted: whole, split and with a render's passes, by a tree and not.
+#[test]
+fn the_kernel_with_its_own_maths_compiles_for_vulkan_and_metal() {
+    let sources = [("whole", shader::source("transport"), 0, "transport_main"), ("shade", shader::split_source("transport"), 3, "stage_main"), ("passes", shader::passes_source("transport"), 0, "transport_main")];
+    for (label, source, stage, entry) in sources {
+        for (rays, source) in [("queries", source.clone()), ("tree", shader::walked_by_tree(&source))] {
+            translate(&format!("transport-own-maths-{label}-{rays}"), &shader::made_over(&source), Some((KernelFeatures::ALL, stage, entry)));
+        }
     }
 }
 
@@ -22,6 +65,52 @@ fn the_kernels_variants_compile_for_vulkan_and_metal() {
     let source = shader::source("transport");
     for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
         translate(&format!("transport-{label}"), &source, Some((kernel, 0, "transport_main")));
+    }
+}
+
+/// The kernel that gathers the light the product sends onto the floor, with
+/// ray queries and by a tree, with every part and with none, and with its
+/// own maths.
+#[test]
+fn the_gathering_kernel_compiles_for_vulkan_and_metal() {
+    let source = shader::gathered_source("transport");
+    let walked = shader::walked_by_tree(&source);
+    for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
+        translate(&format!("transport-gather-{label}"), &source, Some((kernel, 0, "gather_main")));
+        translate(&format!("transport-gather-tree-{label}"), &walked, Some((kernel, 0, "gather_main")));
+        translate(&format!("transport-gather-own-maths-{label}"), &shader::made_over(&walked), Some((kernel, 0, "gather_main")));
+    }
+}
+
+/// The kernel that keeps a render's passes, with ray queries and by a tree,
+/// with every part and with none.
+#[test]
+fn the_passes_kernel_compiles_for_vulkan_and_metal() {
+    let source = shader::passes_source("transport");
+    let walked = shader::walked_by_tree(&source);
+    assert!(!walked.contains("rayQuery") && !walked.contains("ray_query;") && !walked.contains("RAY_QUERY") && !walked.contains("RAY_FLAG"), "a ray query is left in the walk's kernel");
+    for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
+        translate(&format!("transport-passes-{label}"), &source, Some((kernel, 0, "transport_main")));
+        translate(&format!("transport-passes-tree-{label}"), &walked, Some((kernel, 0, "transport_main")));
+    }
+}
+
+/// The kernels that read caustic photons, with a render's passes and
+/// without, and the one that traces them, with ray queries and by a tree,
+/// with every part and with none, and with their own maths.
+#[test]
+fn the_photon_kernels_compile_for_vulkan_and_metal() {
+    for (passes, entries) in [(false, &["transport_main", "photon_main"][..]), (true, &["transport_main"])] {
+        let source = shader::photons_source("transport", passes);
+        let walked = shader::walked_by_tree(&source);
+        let which = if passes { "-passes" } else { "" };
+        for entry in entries {
+            for (label, kernel) in [("all", KernelFeatures::ALL), ("none", KernelFeatures::NONE)] {
+                translate(&format!("transport-photons{which}-{entry}-{label}"), &source, Some((kernel, 0, entry)));
+                translate(&format!("transport-photons{which}-{entry}-tree-{label}"), &walked, Some((kernel, 0, entry)));
+                translate(&format!("transport-photons{which}-{entry}-own-maths-{label}"), &shader::made_over(&walked), Some((kernel, 0, entry)));
+            }
+        }
     }
 }
 
@@ -49,8 +138,15 @@ fn the_split_compiles_for_vulkan_and_metal() {
 fn the_transport_kernel_fits_metals_buffer_slots() {
     const METAL_USABLE: usize = 31 - 2;
     // The kernel as one pipeline, and split: the split's lanes are a buffer
-    // more (`docs/07` D5).
-    for (label, source) in [("the transport kernel", shader::source("transport")), ("the transport kernel split", shader::split_source("transport"))] {
+    // more (`docs/07` D5), as a render's passes are.
+    for (label, source) in [
+        ("the transport kernel", shader::source("transport")),
+        ("the transport kernel split", shader::split_source("transport")),
+        ("the transport kernel with passes", shader::passes_source("transport")),
+        ("the transport kernel gathering", shader::gathered_source("transport")),
+        ("the transport kernel with photons", shader::photons_source("transport", false)),
+        ("the transport kernel with photons and passes", shader::photons_source("transport", true)),
+    ] {
         let module = naga::front::wgsl::parse_str(&source).expect("transport.wgsl parses");
         let buffers: Vec<String> = module
             .global_variables
@@ -77,7 +173,11 @@ fn translate(name: &str, source: &str, kernel: Option<(KernelFeatures, u32, &str
     let out = std::env::temp_dir().join("tequila-wgsl");
     std::fs::create_dir_all(&out).expect("a folder for the translations");
     let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}.wgsl does not parse:\n{}", e.emit_to_string(source)));
-    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+    let mut capabilities = naga::valid::Capabilities::all();
+    if !source.contains("ray_query") {
+        capabilities.remove(naga::valid::Capabilities::RAY_QUERY);
+    }
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}.wgsl does not validate:\n{}", e.emit_to_string(source)));
     let mut constants: naga::back::PipelineConstants = kernel.map(|(k, _, _)| k.constants()).unwrap_or_default().into_iter().map(|(n, v)| (n.to_string(), v)).collect();

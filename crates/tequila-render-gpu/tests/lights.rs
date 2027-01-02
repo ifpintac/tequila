@@ -16,7 +16,7 @@ use tequila_core::math::{vec2, vec3, Vec3};
 use tequila_core::rng::Pcg32;
 use tequila_core::spectrum::Spectrum;
 use tequila_render_core::light::{
-    AreaLight, DistantLight, Light, LightKind, LightSet, PointLight, SelectionStrategy, SpotLight, Visibility,
+    AreaLight, DistantLight, Light, LightKind, LightLinks, LightSet, PointLight, SelectionStrategy, SpotLight, Visibility,
 };
 use tequila_render_gpu::harness::Harness;
 use tequila_render_gpu::lights::{light_record, GpuLight, LightRecords};
@@ -350,6 +350,14 @@ fn lamp_set(rng: &mut Pcg32, strategy: Option<SelectionStrategy>) -> LightSet {
                     LightKind::Ies(_) => {}
                 }
             }
+            // Some linked to a few parts, or to all but them, often the same.
+            let linked = rng.next_f32();
+            let some: std::sync::Arc<[u32]> = if rng.next_f32() < 0.5 { [1, 3].into() } else { [2].into() };
+            light.links = match linked {
+                l if l < 0.15 => LightLinks::Only(some),
+                l if l < 0.3 => LightLinks::AllBut(some),
+                _ => LightLinks::All,
+            };
             light
         })
         .collect();
@@ -381,42 +389,46 @@ fn choosing_a_lamp_is_the_processors() {
         let lights: &[u32] = bytemuck::cast_slice(&records.lights);
         let nodes_owned = if records.nodes.is_empty() { vec![Default::default()] } else { records.nodes.clone() };
         let nodes: &[u32] = bytemuck::cast_slice(&nodes_owned);
+        let links: &[u32] = if records.links.is_empty() { &[0] } else { &records.links };
         let count = set.len();
         let (mut inputs, mut want, mut cases) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..QUERIES {
             let at = point(&mut rng, 3.0);
             let normal = unit_vector(&mut rng);
-            let two_sided = rng.next_f32() < 0.3;
+            let bits_of = rng.next_u32() % 8;
+            let takes = tequila_render_core::light::Takes { two_sided: bits_of & 1 != 0, matte: bits_of & 2 != 0, glossy: bits_of & 4 != 0 };
             let u = rng.next_f32();
+            let instance = rng.next_u32() % 5;
             inputs.extend(bits(&[at.x, at.y, at.z, normal.x, normal.y, normal.z, u]));
-            inputs.push(two_sided as u32);
-            let mut e = match set.select_at(at, normal, two_sided, u) {
+            inputs.extend([bits_of, instance]);
+            let mut e = match set.select_at(at, normal, takes, instance, u) {
                 Some((id, p)) => vec![1.0, id.0 as f32, p],
                 None => vec![0.0, 0.0, 0.0],
             };
             for id in 0..12 {
-                e.push(if id < count { set.selection_pdf_at(at, normal, two_sided, tequila_core::ids::LightId(id as u32)) } else { 0.0 });
+                e.push(if id < count { set.selection_pdf_at(at, normal, takes, instance, tequila_core::ids::LightId(id as u32)) } else { 0.0 });
             }
             want.push(e);
-            cases.push(format!("set {set_index} ({count} lamps, {:?}) at {at:?} normal {normal:?} two_sided {two_sided} u {u}", set.strategy()));
+            cases.push(format!("set {set_index} ({count} lamps, {:?}) at {at:?} normal {normal:?} {takes:?} part {instance} u {u}", set.strategy()));
         }
         let body = format!(
             "let at = vec3<f32>(inf(0u), inf(1u), inf(2u));
              let normal = vec3<f32>(inf(3u), inf(4u), inf(5u));
              let u = inf(6u);
-             let two_sided = inp(7u) != 0u;
-             let c = lamps_select_at({count}u, {hierarchy}, at, normal, two_sided, u);
+             let takes = inp(7u);
+             let instance = inp(8u);
+             let c = lamps_select_at({count}u, {hierarchy}, at, normal, takes, instance, u);
              outf(0u, select(0.0, 1.0, c.ok));
              outf(1u, select(0.0, f32(c.index), c.ok));
              outf(2u, select(0.0, c.probability, c.ok));
              for (var id = 0u; id < 12u; id++) {{
                  var p = 0.0;
-                 if (id < {count}u) {{ p = lamps_selection_pdf_at({hierarchy}, at, normal, two_sided, id); }}
+                 if (id < {count}u) {{ p = lamps_selection_pdf_at({hierarchy}, at, normal, takes, instance, id); }}
                  outf(3u + id, p);
              }}",
             hierarchy = records.hierarchy,
         );
-        let out = h.run_wgsl_with(&["lamps"], &body, &inputs, 8, 15, &[(8, lights), (9, nodes), (10, &[0u32])]);
+        let out = h.run_wgsl_with(&["lamps"], &body, &inputs, 9, 15, &[(8, lights), (9, nodes), (10, links)]);
         // The lamp chosen: where the two sides choose apart, a draw on the
         // boundary between two lamps, both chances must still agree.
         let mut words = vec![(Kind::Flag, None), (Kind::Flag, Some(0)), (Kind::Value, Some(0))];

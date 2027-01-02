@@ -1,7 +1,7 @@
 // Media that scatter (docs/07 R3 tier B): the arithmetic of integrator.rs's
 // random walk that traces nothing - Henyey-Greenstein's phase function and a
-// turn drawn by it, a flight drawn in one channel and weighed over all
-// three (walk_flight), and the walk under a surface guided back towards
+// turn drawn by it, a flight drawn in one channel and weighed over all of
+// them (walk_flight), and the walk under a surface guided back towards
 // where it came in (WalkGuide, GuidedTurn) - for transport.wgsl's walks
 // through a volume that scatters and under a surface.
 //
@@ -21,44 +21,87 @@
 const MD_PI: f32 = 3.14159265358979323846;
 const MD_TAU: f32 = 6.28318530717958647692;
 
-// 2^(yh + yl) for |yl| far under an ulp of yh (tex_powf's last steps):
-// 2^(j/16) from the table times e^g for |g| under ln 2 / 32, the rest of a
-// series in one float.
-fn md_exp2_parts(yh: f32, yl: f32) -> f32 {
+// ln 2 in two floats, and 2^(j/16) in two for j from -8 to 8: as the
+// pictures' header has them (tex_powf reads them there), but in the kernel,
+// as a walk's every step takes up to nine exponentials and waits for each
+// read of a buffer.
+const MD_LN2: f32 = 0.6931472;
+const MD_LN2_LOW: f32 = -1.9046542e-09;
+const MD_EXP2: array<vec2<f32>, 17> = array<vec2<f32>, 17>(
+    vec2<f32>(0.70710677, 1.21016175e-08),
+    vec2<f32>(0.7384131, -2.2504494e-08),
+    vec2<f32>(0.7711054, 4.0354524e-09),
+    vec2<f32>(0.80524516, 4.9181086e-09),
+    vec2<f32>(0.8408964, -1.2377663e-08),
+    vec2<f32>(0.8781261, -4.617885e-09),
+    vec2<f32>(0.91700405, -5.619639e-09),
+    vec2<f32>(0.9576033, 4.922664e-09),
+    vec2<f32>(1.0, 0.0),
+    vec2<f32>(1.0442737, 4.83347e-08),
+    vec2<f32>(1.0905077, -1.307754e-08),
+    vec2<f32>(1.1387886, 5.3862223e-08),
+    vec2<f32>(1.1892071, 3.7976353e-08),
+    vec2<f32>(1.2418578, 4.496838e-08),
+    vec2<f32>(1.2968396, -4.0189995e-08),
+    vec2<f32>(1.3542556, -1.0123349e-08),
+    vec2<f32>(1.4142135, 2.4203235e-08),
+);
+
+// tex_two_sum, lane by lane.
+struct TwoSums {
+    high: vec4<f32>,
+    low: vec4<f32>,
+};
+
+fn md_two_sums(a: vec4<f32>, b: vec4<f32>) -> TwoSums {
+    let s = cy_exact4(a + b);
+    let bb = cy_exact4(s - a);
+    return TwoSums(s, cy_exact4(a - cy_exact4(s - bb)) + cy_exact4(b - bb));
+}
+
+// expf of four numbers at once, each correctly rounded: 2^(x log2 e), the
+// product in two floats (tex_powf's last steps), as 2^n times 2^(j/16) from
+// the table times e^g for |g| under ln 2 / 32, the rest of a series in one
+// float. A walk's three colours side by side: one after another, each
+// waiting for the last, they were a third of what a deep walk took.
+fn md_exp4(x: vec4<f32>) -> vec4<f32> {
+    let yh = cy_exact4(x * 1.4426950216293335);
+    let yl = fma(x, vec4<f32>(1.4426950216293335), -yh) + x * 1.925963033500011e-8;
     let n = floor(yh + 0.5);
     let f0 = yh - n;
     let j = floor(f0 * 16.0 + 0.5);
-    let ff = tex_two_sum(f0 - j * 0.0625, yl);
-    let ln2h = bitcast<f32>(texture_header[TEX_LN2]);
-    let ln2l = bitcast<f32>(texture_header[TEX_LN2 + 1u]);
-    let gh = cy_exact(ff.x * ln2h);
-    let gl = fma(ff.x, ln2h, -gh) + (ff.x * ln2l + ff.y * ln2h);
+    let ff = md_two_sums(f0 - j * 0.0625, yl);
+    let gh = cy_exact4(ff.high * MD_LN2);
+    let gl = fma(ff.high, vec4<f32>(MD_LN2), -gh) + (ff.high * MD_LN2_LOW + ff.low * MD_LN2);
     let poly = gh * gh * (0.5 + gh * (0.16666667 + gh * (0.041666668 + gh * 0.008333334)));
     let rest = gl + poly;
-    let at = TEX_TABLE_EXP2 + 2u * u32(j + 8.0);
-    let th = bitcast<f32>(texture_header[at]);
-    let tl = bitcast<f32>(texture_header[at + 1u]);
-    let a = cy_exact(th * gh);
+    // Held inside the table where x is out of range or no number.
+    let at = vec4<u32>(clamp(j + 8.0, vec4<f32>(0.0), vec4<f32>(16.0)));
+    let e0 = MD_EXP2[at.x];
+    let e1 = MD_EXP2[at.y];
+    let e2 = MD_EXP2[at.z];
+    let e3 = MD_EXP2[at.w];
+    let th = vec4<f32>(e0.x, e1.x, e2.x, e3.x);
+    let tl = vec4<f32>(e0.y, e1.y, e2.y, e3.y);
+    let a = cy_exact4(th * gh);
     let a_err = fma(th, gh, -a);
-    let sum = tex_two_sum(th, a);
-    let r = sum.x + (sum.y + (a_err + (th * rest + tl * (1.0 + gh))));
-    return ldexp(r, i32(n));
+    let sum = md_two_sums(th, a);
+    let r = sum.high + (sum.low + (a_err + (th * rest + tl * (1.0 + gh))));
+    // Times 2^n on the exponent's bits, a result under the normal floats'
+    // in two steps, the last of them rounding, and one past 2^127 too.
+    let low = n < vec4<f32>(-125.0);
+    let high = n > vec4<f32>(126.0);
+    let by = select(select(n, n + 64.0, low), n - 1.0, high);
+    let scaled = bitcast<vec4<f32>>(bitcast<vec4<u32>>(r) + (bitcast<vec4<u32>>(vec4<i32>(clamp(by, vec4<f32>(-125.0), vec4<f32>(127.0)))) << vec4<u32>(23u)));
+    var e = select(select(scaled, scaled * 5.421010862427522e-20, low), scaled * 2.0, high);
+    e = select(e, vec4<f32>(0.0), x < vec4<f32>(-103.97209));
+    e = select(e, vec4<f32>(bitcast<f32>(0x7F800000u)), x > vec4<f32>(88.72284));
+    return select(x, e, x == x);
 }
 
-// expf, correctly rounded: 2^(x log2 e), the product in two floats.
+// expf, correctly rounded.
 fn md_exp(x: f32) -> f32 {
-    if (!(x == x)) {
-        return x;
-    }
-    if (x > 88.72284) {
-        return bitcast<f32>(0x7F800000u);
-    }
-    if (x < -103.97209) {
-        return 0.0;
-    }
-    let yh = cy_exact(x * 1.4426950216293335);
-    let yl = fma(x, 1.4426950216293335, -yh) + x * 1.925963033500011e-8;
-    return md_exp2_parts(yh, yl);
+    return md_exp4(vec4<f32>(x, 0.0, 0.0, 0.0)).x;
 }
 
 // logf, correctly rounded: log2 in two floats (tex_log2_parts) times ln 2
@@ -99,10 +142,8 @@ fn md_ln(x_in: f32) -> f32 {
         let t = tex_two_sum(l.x, -shift);
         l = vec2<f32>(t.x, t.y + l.y);
     }
-    let ln2h = bitcast<f32>(texture_header[TEX_LN2]);
-    let ln2l = bitcast<f32>(texture_header[TEX_LN2 + 1u]);
-    let p = cy_exact(l.x * ln2h);
-    let p_low = fma(l.x, ln2h, -p) + (l.x * ln2l + l.y * ln2h);
+    let p = cy_exact(l.x * MD_LN2);
+    let p_low = fma(l.x, MD_LN2, -p) + (l.x * MD_LN2_LOW + l.y * MD_LN2);
     return p + p_low;
 }
 
@@ -235,29 +276,81 @@ fn md_turned(axis: vec3<f32>, cos_theta: f32, turn: f32) -> vec3<f32> {
     return (cy_exact3(f.t * local.x) + cy_exact3(f.b * local.y)) + cy_exact3(f.n * local.z);
 }
 
+// walk_coefficients (openpbr.rs): a walk's extinction and its single-
+// scattering albedo in one channel, for a surface albedo `albedo`, a mean
+// free path `radius` and an anisotropy `g`; `fit_near` and `fit_far` are the
+// fit's six numbers for that anisotropy (WalkFit: a, b, c and d, e, f).
+fn md_walk_coefficients(albedo: f32, radius: f32, g: f32, fit_near: vec3<f32>, fit_far: vec3<f32>) -> vec2<f32> {
+    let mean_free_path = cy_exact(cy_exact(radius * 0.25) * 0.31830988618379067);
+    let extinction = tex_div(tex_div(1.0, max(mean_free_path, 1e-16)), 1.0 - g);
+    let blend = cy_sqrt(cy_sqrt(albedo));
+    var alpha = 0.0;
+    // The fit's two halves - each a weight, its angle's factor and its power -
+    // by one call of the arctangent and the power, the count opaque to the
+    // compiler.
+    for (var k = 0u; k < (2u | cy_zero); k++) {
+        let fit = select(fit_near, fit_far, k == 1u);
+        let raised = md_pow(md_atan(cy_exact(fit.y * albedo)), fit.z);
+        alpha = alpha + cy_exact(cy_exact(select(1.0 - blend, blend, k == 1u) * fit.x) * raised);
+    }
+    return vec2<f32>(extinction, clamp(alpha, 0.0, 0.999999));
+}
+
+// volume_coefficients (openpbr.rs): a clear volume's extinction and single-
+// scattering albedo in one channel - the colour it transmits reached at
+// `depth`, and its scatter in inverse depths.
+fn md_volume_coefficients(colour: f32, scatter: f32, depth: f32) -> vec2<f32> {
+    let absorption = tex_div(-md_ln(clamp(colour, 1e-4, 1.0)), depth);
+    let scattering = tex_div(max(scatter, 0.0), depth);
+    let extinction = absorption + scattering;
+    if (!(extinction > 0.0)) {
+        return vec2<f32>(extinction, 0.0);
+    }
+    return vec2<f32>(extinction, tex_div(scattering, extinction));
+}
+
+// The walk's channels are the three of an RGB path or the four wavelengths
+// of a spectral one (`four`), in four lanes either way: the fourth of an RGB
+// path carries nothing, its extinction the third's again (md_three), so the
+// one arithmetic does for both.
+fn md_three(sigma: vec3<f32>) -> vec4<f32> {
+    return vec4<f32>(sigma, sigma.z);
+}
+
+// A lane of `v`, by a select: a vector's lane chosen by a run-time index has
+// come from the wrong lane on this driver.
+fn md_lane(v: vec4<f32>, c: u32) -> f32 {
+    return select(select(v.x, v.y, c == 1u), select(v.z, v.w, c == 3u), c >= 2u);
+}
+
 // A walk's next flight (walk_flight): each channel's chance, in proportion
 // to the path's throughput there times the medium's albedo (by throughput
 // alone where that is nothing), a channel picked by `pick`, and the optical
 // depth flown in it from `along`, its extinction stretched by `stretch`.
 struct WalkFlight {
-    chance: vec3<f32>,
+    chance: vec4<f32>,
     depth: f32,
 };
 
-fn md_walk_flight(throughput: vec3<f32>, albedo: vec3<f32>, sigma: vec3<f32>, stretch: f32, pick: f32, along: f32) -> WalkFlight {
-    let scattered = max(throughput * albedo, vec3<f32>(0.0));
-    let carried = max(throughput, vec3<f32>(0.0));
+fn md_walk_flight(throughput: vec4<f32>, albedo: vec4<f32>, sigma: vec4<f32>, four: bool, stretch: f32, pick: f32, along: f32) -> WalkFlight {
+    let scattered = max(throughput * albedo, vec4<f32>(0.0));
+    let carried = max(throughput, vec4<f32>(0.0));
     var weights = scattered;
-    var total = (scattered.x + scattered.y) + scattered.z;
+    var total = ((scattered.x + scattered.y) + scattered.z) + scattered.w;
     if (!(total > 0.0)) {
         weights = carried;
-        total = (carried.x + carried.y) + carried.z;
+        total = ((carried.x + carried.y) + carried.z) + carried.w;
     }
-    var chance = vec3<f32>(1.0 / 3.0);
+    var chance = select(vec4<f32>(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0), vec4<f32>(0.25), four);
     if (total > 0.0) {
-        chance = vec3<f32>(tex_div(weights.x, total), tex_div(weights.y, total), tex_div(weights.z, total));
+        chance = vec4<f32>(tex_div(weights.x, total), tex_div(weights.y, total), tex_div(weights.z, total), 0.0);
+        if (four) {
+            chance.w = tex_div(weights.w, total);
+        }
     }
-    var s = sigma.z;
+    // The last channel where the draw is past the others': an RGB path's
+    // third, which the fourth lane repeats.
+    var s = sigma.w;
     var below = chance.x;
     if (pick < below) {
         s = sigma.x;
@@ -265,24 +358,17 @@ fn md_walk_flight(throughput: vec3<f32>, albedo: vec3<f32>, sigma: vec3<f32>, st
         below = below + chance.y;
         if (pick < below) {
             s = sigma.y;
+        } else if (pick < below + chance.z) {
+            s = sigma.z;
         }
     }
     let depth = tex_div(-md_ln(max(1.0 - along, 1e-12)), max(cy_exact(s * stretch), 1e-9));
     return WalkFlight(chance, depth);
 }
 
-// What survives `t` of a medium of extinction `sigma`, channel by channel:
-// the three by one call of the exponential, for the kernel's size (each
-// lane chosen by a select: a vector's lane written by a run-time index has
-// gone to the wrong lane on this driver).
+// What survives `t` of a medium of extinction `sigma`, channel by channel.
 fn md_survive(sigma: vec3<f32>, t: f32) -> vec3<f32> {
-    var kept = vec3<f32>(0.0);
-    for (var c = 0u; c < 3u; c++) {
-        let s = select(select(sigma.z, sigma.y, c == 1u), sigma.x, c == 0u);
-        let e = md_exp(cy_exact(-s * t));
-        kept = select(kept, vec3<f32>(e), vec3<bool>(c == 0u, c == 1u, c == 2u));
-    }
-    return kept;
+    return md_exp4(cy_exact4(vec4<f32>(-sigma * t, 0.0))).xyz;
 }
 
 // ---- The guided walk (WalkGuide) -----------------------------------------
@@ -358,8 +444,8 @@ fn md_guide_new(solid: u32, entry: vec3<f32>, normal: vec3<f32>, albedo: vec3<f3
 
 // WalkGuide::look: how far the first flight looks for the surface opposite,
 // ten mean free paths in the channel that travels furthest.
-fn md_guide_look(sigma: vec3<f32>) -> f32 {
-    return tex_div(10.0, max(min(min(sigma.x, sigma.y), sigma.z), 1e-9));
+fn md_guide_look(sigma: vec4<f32>) -> f32 {
+    return tex_div(10.0, max(min(min(sigma.x, sigma.y), min(sigma.z, sigma.w)), 1e-9));
 }
 
 // WalkGuide::stretch: what the next flight's extinction is multiplied by.
@@ -383,7 +469,7 @@ fn md_dwivedi(guide: WalkGuide, mu: f32) -> f32 {
 // (u0, u1) and, guided, the cosine to the normal; the guide keeps which.
 // Its numbers drawn first, in the processor's order (the coin for a guided
 // turn, the coin across where there is a surface opposite, the turn's
-// two), then its two exponentials by one call, in a loop that draws none.
+// two), then its two exponentials by one call.
 fn md_guide_pick(guide: ptr<function, WalkGuide>, at: vec3<f32>, s: ptr<function, Sampler>) -> vec3<f32> {
     (*guide).flown = true;
     let opposite = (*guide).opposite;
@@ -399,12 +485,7 @@ fn md_guide_pick(guide: ptr<function, WalkGuide>, at: vec3<f32>, s: ptr<function
     let x = clamp(md_dot(at - (*guide).entry, -(*guide).normal), 0.0, opposite);
     // e^((d - 2x) / v) for the share across, e^(-u0 ln((v + 1) / (v - 1)))
     // for the guided cosine.
-    var e = vec2<f32>(0.0);
-    for (var k = 0u; k < 2u; k++) {
-        let across = k == 0u;
-        let r = md_exp(select(cy_exact(-u0 * (*guide).phase_log), tex_div(opposite - 2.0 * x, v), across));
-        e = select(vec2<f32>(e.x, r), vec2<f32>(r, e.y), across);
-    }
+    let e = md_exp4(vec4<f32>(tex_div(opposite - 2.0 * x, v), cy_exact(-u0 * (*guide).phase_log), 0.0, 0.0)).xy;
     var backward_fraction = 0.0;
     var backward = false;
     if (has_opposite) {
@@ -465,10 +546,19 @@ fn md_guide_turn(guide: ptr<function, WalkGuide>, at: vec3<f32>, forward: vec3<f
     return next;
 }
 
-// A flight's own density in one channel of extinction `s`, from what
+// A flight's own density in each channel of extinction `s`, from what
 // survives it (`past`): of a collision at its end, or of flying past it.
-fn md_flight(s: f32, past: f32, collided: bool) -> f32 {
-    return select(past, cy_exact(s * past), collided);
+fn md_flight(s: vec4<f32>, past: vec4<f32>, collided: bool) -> vec4<f32> {
+    return select(past, cy_exact4(s * past), collided);
+}
+
+// The sum of an RGB path's three channels, or a spectral one's four.
+fn md_channels(v: vec4<f32>, four: bool) -> f32 {
+    let three = v.x + v.y + v.z;
+    if (four) {
+        return three + v.w;
+    }
+    return three;
 }
 
 // GuidedTurn::density: the density with which the flight after the turn
@@ -476,53 +566,34 @@ fn md_flight(s: f32, past: f32, collided: bool) -> f32 {
 // and the extinction as it is (`kept`, what survives `t` of it), or guided
 // out or across with the extinction stretched - in each channel, over the
 // channels' chances (md_walk_end has the kernel's).
-fn md_guided_density(guide: WalkGuide, chance: vec3<f32>, sigma: vec3<f32>, kept: vec3<f32>, t: f32, collided: bool) -> f32 {
-    return md_walk_end(guide, true, chance, sigma, t, collided).w;
+fn md_guided_density(guide: WalkGuide, chance: vec4<f32>, sigma: vec4<f32>, four: bool, t: f32, collided: bool) -> f32 {
+    return md_walk_end(guide, true, chance, sigma, four, t, collided).density;
 }
 
-// Where a flight ends, at `t`: what survives it in each channel (xyz), and
-// the density of ending there (w) - a collision (`collided`) or the surface
+// Where a flight ends: what survives it in each channel, and the density of
+// ending there.
+struct FlightEnd {
+    kept: vec4<f32>,
+    density: f32,
+};
+
+// Where a flight ends, at `t` - a collision (`collided`) or the surface
 // reached - after a plain turn (the phase function's, the extinction as it
-// is) or a guided one (`turned`, GuidedTurn::density). Every exponential
-// by one call, in one loop: each channel's flight as it is, then
-// stretched out and across.
-fn md_walk_end(guide: WalkGuide, turned: bool, chance: vec3<f32>, sigma: vec3<f32>, t: f32, collided: bool) -> vec4<f32> {
-    let across_too = turned && guide.backward_fraction > 0.0;
-    var kept = vec3<f32>(0.0);
-    var total = 0.0;
-    var out_flight = 0.0;
-    for (var k = 0u; k < 9u; k++) {
-        let c = k / 3u;
-        let kind = k - 3u * c;
-        if ((kind == 1u && !turned) || (kind == 2u && !across_too)) {
-            continue;
-        }
-        let s = select(select(sigma.z, sigma.y, c == 1u), sigma.x, c == 0u);
-        let stretched = select(cy_exact(s * select(guide.forward_stretch, guide.backward_stretch, kind == 2u)), s, kind == 0u);
-        let past = md_exp(cy_exact(-stretched * t));
-        if (kind == 0u) {
-            kept = select(kept, vec3<f32>(past), vec3<bool>(c == 0u, c == 1u, c == 2u));
-            if (turned) {
-                continue;
-            }
-        } else if (kind == 1u) {
-            out_flight = md_flight(stretched, past, collided);
-            if (across_too) {
-                continue;
-            }
-        }
-        let p = select(select(chance.z, chance.y, c == 1u), chance.x, c == 0u);
-        let plain = select(select(kept.z, kept.y, c == 1u), kept.x, c == 0u);
-        if (!turned) {
-            // The plain density, a channel at a time.
-            total += select(cy_exact(p * plain), cy_exact(cy_exact(p * s) * plain), collided);
-            continue;
-        }
-        var guided = cy_exact(guide.forward_factor * out_flight);
-        if (across_too) {
-            guided = cy_exact(guided * (1.0 - guide.backward_fraction)) + cy_exact(cy_exact(guide.backward_fraction * guide.backward_factor) * md_flight(stretched, past, collided));
-        }
-        total += cy_exact(p * (cy_exact((1.0 - guide.share) * md_flight(s, plain, collided)) + cy_exact(guide.share * guided)));
+// is) or a guided one (`turned`, GuidedTurn::density): each channel's flight
+// as it is, then stretched out and across, the channels side by side.
+fn md_walk_end(guide: WalkGuide, turned: bool, chance: vec4<f32>, sigma: vec4<f32>, four: bool, t: f32, collided: bool) -> FlightEnd {
+    let kept = md_exp4(cy_exact4(-sigma * t));
+    if (!turned) {
+        let plain = select(cy_exact4(chance * kept), cy_exact4(cy_exact4(chance * sigma) * kept), collided);
+        return FlightEnd(kept, md_channels(plain, four));
     }
-    return vec4<f32>(kept, total);
+    let out = cy_exact4(sigma * guide.forward_stretch);
+    var guided = cy_exact4(guide.forward_factor * md_flight(out, md_exp4(cy_exact4(-out * t)), collided));
+    if (guide.backward_fraction > 0.0) {
+        let across = cy_exact4(sigma * guide.backward_stretch);
+        let back = md_flight(across, md_exp4(cy_exact4(-across * t)), collided);
+        guided = cy_exact4(guided * (1.0 - guide.backward_fraction)) + cy_exact4(cy_exact(guide.backward_fraction * guide.backward_factor) * back);
+    }
+    let either = cy_exact4((1.0 - guide.share) * md_flight(sigma, kept, collided)) + cy_exact4(guide.share * guided);
+    return FlightEnd(kept, md_channels(cy_exact4(chance * either), four));
 }

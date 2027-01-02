@@ -131,6 +131,9 @@ const MASK_SHADOW: u32 = 1 << 1;
 /// occlusion ray but the sky's where it sees past such floors
 /// (`Intersector::occluded_past_floors`).
 const MASK_FLOOR: u32 = 1 << 2;
+/// The bit such a floor answers whether or not it casts a shadow itself:
+/// for the query that looks for it alone (`Intersector::floor_along`).
+const MASK_PASSED: u32 = 1 << 3;
 
 /// The CPU backend: an Embree two-level BVH over a scene snapshot.
 #[derive(Debug)]
@@ -254,7 +257,7 @@ impl EmbreeIntersector {
                         (true, false) => MASK_SHADOW,
                         (true, true) => MASK_FLOOR,
                     };
-                    sys::rtcSetGeometryMask(geom, MASK_SURFACE | shadow);
+                    sys::rtcSetGeometryMask(geom, MASK_SURFACE | shadow | if floor { MASK_PASSED } else { 0 });
                 }
                 sys::rtcCommitGeometry(geom);
                 let geom_id = sys::rtcAttachGeometry(tlas, geom);
@@ -708,8 +711,13 @@ unsafe extern "C" fn leave_the_fibre(args: *const sys::RTCFilterFunctionNArgumen
 impl EmbreeIntersector {
     /// The closest hit, before any cutaway has had its say.
     fn raw_intersect(&self, ray: &Ray) -> Option<Hit> {
+        self.raw_intersect_among(ray, MASK_SURFACE)
+    }
+
+    /// One closest-hit query among the instances answering `mask`.
+    fn raw_intersect_among(&self, ray: &Ray, mask: u32) -> Option<Hit> {
         let mut rh = sys::RTCRayHit {
-            ray: Self::to_embree_ray(ray, MASK_SURFACE),
+            ray: Self::to_embree_ray(ray, mask),
             hit: sys::RTCHit::default(),
         };
         // SAFETY: `rh` is a correctly-laid-out, initialized RTCRayHit, and the
@@ -765,6 +773,14 @@ impl Intersector for EmbreeIntersector {
             });
         }
         self.raw_occluded(from, from_normal, to, to_normal, MASK_SHADOW)
+    }
+
+    fn floor_along(&self, ray: &Ray) -> Option<Hit> {
+        if self.walk_shadows {
+            return tequila_render_core::intersect::walk_to_floor(&self.scene, ray, |r| self.raw_intersect(r));
+        }
+        // Cutters cut parts and no floor.
+        self.raw_intersect_among(ray, MASK_PASSED)
     }
 
     fn scene(&self) -> &SceneSnapshot {

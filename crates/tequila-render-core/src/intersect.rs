@@ -109,8 +109,27 @@ pub trait Intersector: Send + Sync {
         }
     }
 
+    /// The first shadow-catching floor the bounces pass along `ray`
+    /// ([`SceneSnapshot::floor_passes`]), whatever else is in the way: asked
+    /// once a shadow ray has gone by it ([`Self::occluded_past_floors`]).
+    fn floor_along(&self, ray: &Ray) -> Option<Hit> {
+        walk_to_floor(self.scene(), ray, |ray| self.intersect(ray))
+    }
+
     /// The scene this intersector was built for.
     fn scene(&self) -> &SceneSnapshot;
+}
+
+/// [`Intersector::floor_along`], hit by hit through `raw`, a closest-hit query.
+pub fn walk_to_floor(scene: &SceneSnapshot, ray: &Ray, raw: impl Fn(&Ray) -> Option<Hit>) -> Option<Hit> {
+    let mut ray = *ray;
+    loop {
+        let hit = raw(&ray)?;
+        if scene.floor_passes(hit.instance) {
+            return Some(hit);
+        }
+        ray.t_min = crate::cutaway::step_past(&ray, hit.t);
+    }
 }
 
 /// A shadow ray from `from` to just short of `to`, so it neither meets the

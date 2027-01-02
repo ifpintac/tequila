@@ -14,40 +14,25 @@
       {
         "from": 3,
         "socket": "input:2",
-        "to": 9
+        "to": 7
       },
       {
         "from": 4,
         "socket": "input:0",
-        "to": 5
-      },
-      {
-        "from": 4,
-        "socket": "input:0",
-        "to": 9
+        "to": 7
       },
       {
         "from": 5,
-        "socket": "input:2",
-        "to": 7
+        "socket": "input:0",
+        "to": 6
       },
       {
         "from": 6,
-        "socket": "input:0",
-        "to": 7
-      },
-      {
-        "from": 7,
-        "socket": "input:0",
-        "to": 8
-      },
-      {
-        "from": 8,
         "socket": "param:bump",
         "to": 1
       },
       {
-        "from": 9,
+        "from": 7,
         "socket": "param:specular_roughness",
         "to": 1
       }
@@ -125,34 +110,25 @@
         "kind": "procedural",
         "position": [0, 0],
         "procedural": {
-          "density": 0.25,
-          "frequency": 110,
-          "kind": "scratches",
-          "spread": 0.25,
-          "width": 0.012
+          "bend": 0.15,
+          "density": 0.5,
+          "depth_variation": 0.8,
+          "direction": "random",
+          "fade": 0.4,
+          "frequency": 70,
+          "kind": "wear_scratches",
+          "layers": 1,
+          "length": 0.8,
+          "length_variation": 0.6,
+          "spread": 0.3,
+          "taper": 0.7,
+          "width": 0.004,
+          "wobble": 0.15
         },
         "seed": 11
       },
       {
         "id": 5,
-        "kind": "node",
-        "literals": [
-          {
-            "socket": "input:1",
-            "value": {
-              "float": -1
-            }
-          }
-        ],
-        "position": [0, 0],
-        "settings": {
-          "clamp": false,
-          "operation": "multiply"
-        },
-        "type": "math"
-      },
-      {
-        "id": 6,
         "kind": "node",
         "literals": [
           {
@@ -183,37 +159,19 @@
         "type": "noise_texture"
       },
       {
+        "depth": 0.000012,
+        "id": 6,
+        "kind": "bump",
+        "position": [0, 0]
+      },
+      {
         "id": 7,
         "kind": "node",
         "literals": [
           {
             "socket": "input:1",
             "value": {
-              "float": 30
-            }
-          }
-        ],
-        "position": [0, 0],
-        "settings": {
-          "clamp": false,
-          "operation": "multiply_add"
-        },
-        "type": "math"
-      },
-      {
-        "depth": 0.0000004,
-        "id": 8,
-        "kind": "bump",
-        "position": [0, 0]
-      },
-      {
-        "id": 9,
-        "kind": "node",
-        "literals": [
-          {
-            "socket": "input:1",
-            "value": {
-              "float": 0.12
+              "float": 0.2
             }
           }
         ],

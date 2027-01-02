@@ -1058,6 +1058,22 @@ impl OpenPbrBsdf {
         }
         total
     }
+
+    /// The density [`Bsdf::pdf`] gives `wi` from every lobe that shows what
+    /// lies that way, sharply or blurred: all but the matte ones - the
+    /// diffuse substrate, the fuzz and the walk's doorway. The density of
+    /// [`Self::sample_reflection`] leaving by `wi` with neither
+    /// [`BsdfFlags::DIFFUSE`] nor [`BsdfFlags::FUZZ`].
+    pub fn pdf_shown(&self, wo: Vec3, wi: Vec3) -> f32 {
+        let mut total = 0.0;
+        for (index, (lobe, depth, _, _)) in self.active() {
+            let p = self.probabilities[index];
+            if p > 0.0 && !matches!(lobe, Lobe::Diffuse(_) | Lobe::Fuzz(_) | Lobe::Subsurface(_)) {
+                total += p * self.lobe_pdf(lobe, *depth, wo, wi);
+            }
+        }
+        total
+    }
 }
 
 impl Bsdf for OpenPbrBsdf {

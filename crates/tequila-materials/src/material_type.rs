@@ -1469,6 +1469,11 @@ impl Param {
                  most 6 million, all its parts together; past that every part thins alike, its fibres widened \
                  to cover.",
             ),
+            Param::Abbe => Some(
+                "How far the glass spreads white light into a rainbow, at its edges and in the light it \
+                 throws: the lower, the more. 0 none, 64 a camera lens, 59 a window, 47 cut crystal, 26 a \
+                 dense prism glass, 12 more than any real glass has.",
+            ),
             Param::FuzzLength => Some("How long each fibre is, give or take a third."),
             Param::FuzzThickness => Some("How wide each fibre is at its root; it tapers to a fifth of that at its tip."),
             Param::FuzzLean => Some("How far the fibres lean over, 0 standing straight up."),

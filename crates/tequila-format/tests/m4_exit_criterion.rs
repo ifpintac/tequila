@@ -132,6 +132,13 @@ fn twelve_passes() -> AovSet {
 }
 
 fn render(width: usize, height: usize, samples: u32) -> (Framebuffer, AovBuffers, AovSet) {
+    render_settling(width, height, samples, None)
+}
+
+/// [`render`], and where `threshold` is given, as the queue renders with
+/// adaptive sampling on: two samples a pass, a pixel left alone once its
+/// noise has fallen under it.
+fn render_settling(width: usize, height: usize, samples: u32, threshold: Option<f32>) -> (Framebuffer, AovBuffers, AovSet) {
     let set = twelve_passes();
     let device = Device::shared().expect("an Embree device");
     let intersector = EmbreeIntersector::build(&device, scene()).expect("builds");
@@ -141,7 +148,7 @@ fn render(width: usize, height: usize, samples: u32) -> (Framebuffer, AovBuffers
         &OBJECTS.map(String::from),
         &MATERIALS.map(String::from),
     );
-    let context = RenderContext {
+    let mut context = RenderContext {
         camera: Camera::look_at(vec3(0.0, 1.6, 3.6), vec3(0.0, 0.5, 0.0), Vec3::Y),
         // The criterion is an energy identity, and firefly rejection removes
         // energy on purpose. Auditing that removal is the Clamped Energy pass's
@@ -149,15 +156,18 @@ fn render(width: usize, height: usize, samples: u32) -> (Framebuffer, AovBuffers
         reject_fireflies: false,
         ..RenderContext::default()
     };
-    render_pass_with_aovs(
-        &intersector,
-        &mut framebuffer,
-        Some((&mut aovs, &set)),
-        &context,
-        &ProgressiveSchedule::default(),
-        samples,
-    );
-    aovs.finish(framebuffer.min_samples());
+    let mut schedule = ProgressiveSchedule::default();
+    let mut passes = vec![samples];
+    if let Some(threshold) = threshold {
+        context.config.adaptive_sampling_threshold = threshold;
+        // Never interactive, as the queue has it: settling is on.
+        schedule.update(60_000);
+        passes = vec![2; samples as usize / 2];
+    }
+    for samples in passes {
+        render_pass_with_aovs(&intersector, &mut framebuffer, Some((&mut aovs, &set)), &context, &schedule, samples);
+    }
+    aovs.finish();
     (framebuffer, aovs, set)
 }
 
@@ -274,6 +284,47 @@ fn beauty_is_the_sum_of_its_components_in_the_written_file() {
         worst < 5e-3,
         "the components differ from the beauty pass by {worst} of it at worst"
     );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The same with adaptive sampling on, as a render has it unless it is
+/// turned off: some pixels settle at 16 samples and the rest go on to 128.
+/// Every pass was divided by the samples of the pixels that went on, so
+/// where a pixel had settled its passes were up to eight times too dark, and
+/// its mattes covered an eighth of it.
+#[test]
+fn passes_are_right_where_pixels_settled_early() {
+    let (framebuffer, aovs, set) = render_settling(160, 120, 128, Some(0.05));
+    let counts: Vec<u32> = framebuffer.pixels().iter().map(|p| p.samples).collect();
+    let early = counts.iter().filter(|n| **n <= 32).count();
+    let late = counts.iter().filter(|n| **n >= 100).count();
+    assert!(early > 1000 && late > 1000, "{early} pixels settled early and {late} went on: nothing to tell apart");
+
+    let path = scratch("settled.exr");
+    exr_from_render(&framebuffer, Some(&aovs), &set).write(&path).expect("the EXR is written");
+    let channels = read_channels(&path);
+    let of = |name: &str| channels.get(name).unwrap_or_else(|| panic!("no {name} in the file"));
+    let (mut worst, mut worst_matte, mut lit) = (0.0f32, 0.0f32, 0);
+    for i in 0..counts.len() {
+        let whole = of("R")[i];
+        let sum: f32 = ["Diffuse.R", "Reflection.R", "Refraction.R", "Glossy.R"].iter().map(|name| of(name)[i]).sum();
+        lit += (whole > 0.05 && counts[i] <= 32) as usize;
+        worst = worst.max((whole - sum).abs() / whole.abs().max(1e-3));
+        // What the mattes cover of a pixel is what is not background: its alpha.
+        let covered: f32 = OBJECTS.iter().map(|name| matte_from_file(&channels, "CryptoObject", name, i)).sum();
+        worst_matte = worst_matte.max((covered - of("A")[i]).abs());
+    }
+    assert!(lit > 100, "only {lit} of the pixels that settled early are lit");
+    assert!(worst < 5e-3, "the components differ from the beauty pass by {worst} of it at worst");
+    assert!(worst_matte < 5e-3, "the mattes cover {worst_matte} more or less of a pixel than its alpha at worst");
+    // Where the first surface is, a distance and a place the camera sees.
+    let near = (0..counts.len()).filter(|i| of("A")[*i] > 0.999).map(|i| {
+        let at = vec3(of("Position.X")[i], of("Position.Y")[i], of("Position.Z")[i]);
+        ((at - vec3(0.0, 1.6, 3.6)).length() / of("Depth")[i] - 1.0).abs()
+    });
+    let worst_place = near.fold(0.0f32, f32::max);
+    assert!(worst_place < 0.05, "a place is {worst_place} of its distance from where the depth has it");
 
     let _ = std::fs::remove_file(&path);
 }

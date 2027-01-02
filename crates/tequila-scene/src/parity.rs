@@ -104,8 +104,9 @@ pub const SET: &[ParityScene] = &[ParityScene {
     covers: "R3 tier A, the floor: product_materials standing on the environment's ground, a shadow catcher with \
              the Headphones' settings - shadows in black, reflections at 0.35, 3 m across - its shadow drawn from \
              the sky's light onto a floor facing up, its mirror reflection a path of its own (three bounces, the \
-             same sampler), the backdrop behind it and the coverage it takes, the catcher's view through mirrors \
-             and near mirrors (a draw of the open stream), and a floor a bounce meets passed straight through",
+             same sampler), the backdrop behind it and the coverage it takes, the catcher's view through every \
+             reflection, by its bounces and by the sky's light samples, and a floor a matte bounce meets passed \
+             straight through",
     width: 320,
     height: 180,
     samples: 256,
@@ -140,12 +141,23 @@ pub const SET: &[ParityScene] = &[ParityScene {
 }, ParityScene {
     name: "product_floor_lit",
     covers: "R3 tier A, ground illumination: the default ground's shadow, with the floor a bounce meets shaded as \
-             the unassigned grey rather than passed",
+             its own white rather than passed",
     width: 320,
     height: 180,
     samples: 256,
     seed: 7,
     build: product_floor_lit,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
+    name: "looks_over_a_lit_floor",
+    covers: "ground illumination, which paths the floor lights: satin metal and glass, clear and frosted, see the \
+             backdrop in it, and felt, wax and milk have its light, the milk through a clear surface",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: looks_over_a_lit_floor,
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
@@ -190,7 +202,7 @@ pub const SET: &[ParityScene] = &[ParityScene {
     pictures: no_pictures,
 }, ParityScene {
     name: "rough_glass_floor",
-    covers: "R3 tier B, rough glass: product_floor and a block of rough (0.25) tinted glass on the floor under a              mirror-smooth coat, a tenth of it diffuse - the rough transmission lobe's evaluation, density and              sampling from both sides, compensated by the interface's table; the coat over glass trapping light              against the transmission colour; the interface and the diffuse sharing what the transmission leaves;              light sampled from both sides of a surface that transmits, the whole sky and the shadow rays leaving              from the side the light is on; the catcher's view through the reflections and not through the              refractions; no clear glass, so shadow rays stop at it",
+    covers: "R3 tier B, rough glass: product_floor and a block of rough (0.25) tinted glass on the floor under a              mirror-smooth coat, a tenth of it diffuse - the rough transmission lobe's evaluation, density and              sampling from both sides, compensated by the interface's table; the coat over glass trapping light              against the transmission colour; the interface and the diffuse sharing what the transmission leaves;              light sampled from both sides of a surface that transmits, the whole sky and the shadow rays leaving              from the side the light is on; the catcher's view through the reflections and the refractions; no clear glass, so shadow rays stop at it",
     width: 320,
     height: 180,
     samples: 256,
@@ -329,6 +341,46 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "perforated_sheets",
+    covers: "R3 tier A, cutouts drawn by sums, as every perforated sheet, grille and mesh of the library is: a \
+             sheet lying over the product's screen and another standing on the floor in front of it, rows of \
+             round holes with soft edges in both, every other row half a hole along, their roughness and their \
+             bump by the same sums - the opacity worked out by the walks that cross them, the camera's coverage, \
+             the sky's shadow rays and the floor's shadow through one and through both",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: perforated_sheets,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
+    name: "mixed_cutouts",
+    covers: "R3 tier A, both kinds of driven cutout along one ray: cutout_grille, its checker asked of its program, \
+             behind the standing sheet of perforated_sheets, its holes worked out where they are crossed - a walk \
+             run again for the one keeping its count of the other",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: mixed_cutouts,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
+    name: "half_there",
+    covers: "R3 tier B, holes in what light goes into: subsurface_product with its wax half there and glass_ball's \
+             ball on the floor before it 0.55 there and deeply tinted, a liquid 0.7 there poking out of its side - \
+             a path that comes in by a hole in nothing the part is made of, the far side a skin to it; a walk under \
+             the wax meeting the surface from inside whatever its holes; a glowing ball in the wax, which lights \
+             the walk and not the surface before it",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: half_there,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
     name: "cut_glass",
     covers: "R3 tier A/B, glass with a cutout's holes: glass_ball_floor's ball 0.55 opaque - the path crossing its \
              holes without entering it, refracting where it meets the glass, no split at the first glass that is \
@@ -371,6 +423,19 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "deep_relief",
+    covers: "R3 tier A, relief as steep as a fleece's on balls of a few flat sides each (integrator.rs's LitSide): lit \
+             from the side the curve faces rather than the triangle, a light or a bounce under the triangle met along \
+             it; a matt cloth, a wax whose walks set out through the relief, a polished metal whose bounces see lamps \
+             and glass; between them a glowing ball and one of clear glass, under a panel and a dim sky",
+    width: 320,
+    height: 180,
+    samples: 512,
+    seed: 7,
+    build: deep_relief,
+    lens: framed,
+    pictures: relief_pictures,
+}, ParityScene {
     name: "driven_film",
     covers: "R3 tier B, glass whose transmission a program drives: the product on its modelled ground under the \
              environment, a thin-walled, frosted film standing in front of it whose program draws a checker into \
@@ -385,8 +450,41 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "glass_before_a_backdrop",
+    covers: "What stands behind the product seen through glass (past_the_scene): glass_ball_floor, a frosted block, \
+             three clear plates one behind another and a mirror-smooth chrome ball, before a warm dark backdrop only \
+             the camera sees and a bright strip only the lighting has, listed before it - the camera's image straight \
+             on through the plates, the backdrop with the strip before it where the ball bends the view, the image \
+             that lights past the backdrop's edge and in the chrome; the frosted block's light samples and bounces \
+             finding the same; no regularization on the view through six faces; the floor's reflection a view of \
+             its own",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: glass_before_a_backdrop,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
+    name: "straw_in_a_drink",
+    covers: "Parts that stand in a liquid (the scene's media.rs): liquid_in_glass with a straw of rough red plastic \
+             leaning through its glass and down into the liquid and a ball of clear ice under its surface, each left at \
+             Priority 0 and put over the liquid by the snapshot - three media along one path, and the liquid met \
+             from inside the straw and the ice",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: straw_in_a_drink,
+    lens: framed,
+    pictures: no_pictures,
+}, ParityScene {
     name: "background_colour",
-    covers: "R3 tier A, a background colour: glass_ball_floor and a mirror-smooth chrome ball beside the glass, the              camera seeing a flat blue past the parts where its ray escapes, through the glass and in the chrome              (the specular chain), the floor standing in front of the colour with its shadow and its reflection on              it, the floor's reflection seeing the colour through the glass; every other path still lit by the              environment (past_the_scene)",
+    covers: "R3 tier A, a background colour: glass_ball_floor and a mirror-smooth chrome ball beside the glass, the \
+             camera seeing a flat blue past the parts where its ray escapes and through the glass as far as a \
+             backdrop reaches, the floor standing in front of the colour with its shadow and its reflection on it, \
+             the floor's reflection seeing the colour through the glass; the chrome and every other path lit by the \
+             environment (past_the_scene)",
     width: 320,
     height: 180,
     samples: 256,
@@ -396,7 +494,10 @@ pub const SET: &[ParityScene] = &[ParityScene {
     pictures: no_pictures,
 }, ParityScene {
     name: "backplate",
-    covers: "R3 tier A, a backplate: background_colour's parts in front of a picture made here (a gradient under a              grid, 96 by 54 texels, stretched over the frame and read bilinearly at each sample's film point), seen              past the parts, through the glass and in the chrome at the film point the camera's sample set out from,              behind the floor, and through the glass in the floor's reflection at the film's corner, as the              processor's floor reflection traces it",
+    covers: "R3 tier A, a backplate: background_colour's parts in front of a picture made here (a gradient under a \
+             grid, 96 by 54 texels, stretched over the frame and read bilinearly at each sample's film point), seen \
+             past the parts, through the glass where the glass bends the view to (PictureView), behind the \
+             floor, and through the glass in the floor's reflection",
     width: 320,
     height: 180,
     samples: 256,
@@ -699,6 +800,21 @@ pub const SET: &[ParityScene] = &[ParityScene {
     lens: framed,
     pictures: no_pictures,
 }, ParityScene {
+    name: "spectral_media",
+    covers: "R3 tier B, media that scatter in a render by wavelength: scattering_volumes with a cloudy liquid in a glass \
+             shell, a waxy ball whose colour under the surface a picture drives and a small gem that disperses light, \
+             so Auto renders it by wavelength - each of a path's four walking its own medium, the extinction and the \
+             albedo made from the colours' spectra at it (walk_coefficients, volume_coefficients), a flight drawn in \
+             one of the four and weighed over them, the lights at a collision read at them, and the hero walking \
+             alone past the gem",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: spectral_media,
+    lens: framed,
+    pictures: parity_pictures,
+}, ParityScene {
     name: "subsurface_product",
     covers: "R3 tier B, subsurface scattering: the bench's subsurface_product, simple_product with a translucent body \
              - the stack's subsurface lobe beside the diffuse, the walk's doorway: a path that takes it starts a \
@@ -762,7 +878,183 @@ pub const SET: &[ParityScene] = &[ParityScene {
     build: cutaways,
     lens: framed,
     pictures: no_pictures,
+}, ParityScene {
+    name: "mixed_product",
+    covers: "R3 tier B, Mix and Add Shader: glass_ball with every part a mix - the body plastic and metal by a noise, \
+             bumped by its own grain on both and rounded by a radius each; the bezel metal under a paint itself mixed \
+             with felt by a checker; the screen black plastic with a glow added to it; the buttons two plain surfaces \
+             by a number; the lens plastic and skin; the glass ball with a film of opaque paint in patches, a label on \
+             it; the trim two metals brushed across one another; and the ground with a normal map, half polished",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: mixed_product,
+    lens: framed,
+    pictures: parity_pictures,
+}, ParityScene {
+    name: "labelled_product",
+    covers: "R3 tier B, labels: glass_ball with artwork printed on its parts - the body's front two deep and one-sided, a \
+             turned logo under a foil sticker, and one round the back; the bezel's in a coloured ink over a driven \
+             roughness; the screen's tri-planar over a placed checker, which moves the checker and not the label; a \
+             button's round its side; the lens's through its UVs; the glass ball's, which lets no light through \
+             where it prints; and the ground's of half floats, blended between its levels",
+    width: 320,
+    height: 180,
+    samples: 256,
+    seed: 7,
+    build: labelled_product,
+    lens: framed,
+    pictures: parity_pictures,
 }];
+
+/// Material `name` of `document` mixed with `other` by a Mix Shader (an Add
+/// Shader with `add`), by the number `factor` or the node `by` puts in the
+/// graph; `wired` wires what it likes into the other surface, whose node it
+/// is given.
+fn mixed(document: &mut SceneDocument, name: &str, other: Material, add: bool, by: Result<f32, GraphKind>, wired: &dyn Fn(&mut tequila_materials::graph::MaterialGraph, tequila_materials::graph::NodeId)) {
+    let key = document.materials.iter().find(|(_, m)| m.name == name).map(|(k, _)| k).expect("the material");
+    let graph = &mut document.materials.get_mut(key).expect("the material").graph;
+    let shader = graph.add_node(Node::new(GraphKind::Shader(Box::new(other))));
+    let mut mix = Node::new(GraphKind::MixShader { add });
+    if let Ok(factor) = by {
+        mix.literals.insert(Socket::Input(0), Value::Float(factor));
+    }
+    let mix = graph.add_node(mix);
+    if let Err(kind) = by {
+        let mut pattern = Node::new(kind);
+        pattern.literals.insert(Socket::Input(2), Value::Float(9.0));
+        let pattern = graph.add_node(pattern);
+        graph.connect(pattern, mix, Socket::Input(0));
+    }
+    graph.connect(shader, mix, Socket::Input(1));
+    graph.connect(mix, graph.output(), tequila_materials::graph::LAYER_INPUT);
+    wired(graph, shader);
+}
+
+/// glass_ball, each part's material mixed with another.
+fn mixed_product() -> SceneDocument {
+    use tequila_materials::decal::Decal;
+    use tequila_materials::fresnel::metals;
+    use tequila_materials::graph::{MaterialGraph, NodeId};
+    use tequila_materials::nodes::ShaderNode;
+    let mut document = glass_ball();
+    store_pictures(&mut document);
+    let nothing = |_: &mut MaterialGraph, _: NodeId| {};
+    let noise = || GraphKind::Node(ShaderNode::Noise { dims: 3, fractal: tequila_texture::cycles::noise::FractalKind::Fbm, normalize: true });
+    // The body: grained by its own program's height, its edges rounded, and
+    // the metal's by a wider radius.
+    repainted(&mut document, "Body", &|m| {
+        m.edge_radius = 0.01;
+        m.edge_samples = 4.0;
+    });
+    {
+        let key = document.materials.iter().find(|(_, m)| m.name == "Body").map(|(k, _)| k).expect("the body");
+        let graph = &mut document.materials.get_mut(key).expect("the body").graph;
+        let output = graph.output();
+        let mut grain = Node::new(noise());
+        grain.literals.insert(Socket::Input(2), Value::Float(45.0));
+        let grain = graph.add_node(grain);
+        let bump = graph.add_node(Node::new(GraphKind::Bump { depth: 0.0015 }));
+        graph.connect(grain, bump, Socket::Input(0));
+        graph.connect(bump, output, Socket::Param(Param::Bump));
+    }
+    let copper = Material { edge_radius: 0.03, edge_samples: 8.0, ..Material::metal(metals::COPPER, 0.3) };
+    mixed(&mut document, "Body", copper, false, Err(noise()), &|graph, shader| {
+        let mut rough = Node::new(noise());
+        rough.literals.insert(Socket::Input(2), Value::Float(6.0));
+        let rough = graph.add_node(rough);
+        graph.connect(rough, shader, Socket::Param(Param::SpecularRoughness));
+    });
+    // The bezel: a paint over it, felt on the paint.
+    let paint = Material { coat_weight: 1.0, coat_roughness: 0.05, ..Material::plastic(Spectrum { r: 0.1, g: 0.3, b: 0.12 }, 0.5) };
+    mixed(&mut document, "Bezel", paint, false, Ok(0.6), &|graph, paint| {
+        let felt = Material { fuzz_weight: 1.0, fuzz_color: Spectrum { r: 0.9, g: 0.7, b: 0.3 }, ..Material::diffuse(Spectrum { r: 0.3, g: 0.1, b: 0.05 }) };
+        let felt = graph.add_node(Node::new(GraphKind::Shader(Box::new(felt))));
+        let mut checker = Node::new(GraphKind::Node(ShaderNode::Checker));
+        checker.literals.insert(Socket::Input(3), Value::Float(7.0));
+        checker.literals.insert(Socket::Input(1), Value::Color(Spectrum::splat(0.85)));
+        checker.literals.insert(Socket::Input(2), Value::Color(Spectrum::splat(0.1)));
+        let checker = graph.add_node(checker);
+        let mix = graph.add_node(Node::new(GraphKind::MixShader { add: false }));
+        graph.connect_output(checker, 1, mix, Socket::Input(0));
+        graph.connect(felt, mix, Socket::Input(1));
+        graph.connect(mix, paint, tequila_materials::graph::LAYER_INPUT);
+    });
+    let glow = Material { emission_color: Spectrum { r: 0.4, g: 0.7, b: 1.0 }, emission_luminance: 0.6, ..Material::plastic(Spectrum::ZERO, 0.4) };
+    mixed(&mut document, "Screen", glow, true, Ok(1.0), &nothing);
+    mixed(&mut document, "Button", Material::metal(metals::GOLD, 0.2), false, Ok(0.35), &nothing);
+    let skin = Material { subsurface_weight: 1.0, subsurface_color: Spectrum { r: 0.9, g: 0.5, b: 0.35 }, subsurface_radius: Spectrum { r: 0.02, g: 0.008, b: 0.004 }, ..Material::plastic(Spectrum { r: 0.9, g: 0.5, b: 0.35 }, 0.4) };
+    mixed(&mut document, "Lens", skin, false, Ok(0.7), &nothing);
+    mixed(&mut document, "Glass Ball", Material::plastic(Spectrum { r: 0.7, g: 0.12, b: 0.08 }, 0.25), false, Err(noise()), &nothing);
+    {
+        let key = document.materials.iter().find(|(_, m)| m.name == "Glass Ball").map(|(k, _)| k).expect("the ball");
+        let mapping = Mapping { projection: Projection::Spherical, scale: vec3(2.0, 1.0, 1.0), offset: vec2(-0.8, 0.0), ..Mapping::default() };
+        document.materials.get_mut(key).expect("the ball").graph.decals = vec![Decal { mapping, ..Decal::new("Print", TextureId(4)) }];
+    }
+    let brushed = |m: Material, rotation: f32| Material { specular_roughness_anisotropy: 0.8, specular_rotation: rotation, ..m };
+    repainted(&mut document, "Trim", &|m| *m = brushed(m.clone(), 0.0));
+    mixed(&mut document, "Trim", Material { thin_film_weight: 1.0, ..brushed(Material::metal(metals::ALUMINIUM, 0.3), 0.5) }, false, Ok(0.5), &nothing);
+    texture_material(&mut document, "Ground", &[wire(6, Some(uv_repeats(12.0, 12.0)), Param::Bump)]);
+    mixed(&mut document, "Ground", Material { base_metalness: 1.0, ..Material::plastic(Spectrum::splat(0.5), 0.12) }, false, Err(GraphKind::Node(ShaderNode::Checker)), &nothing);
+    document
+}
+
+/// glass_ball, its parts printed with labels.
+fn labelled_product() -> SceneDocument {
+    use tequila_materials::decal::{Decal, DecalSide};
+    let mut document = glass_ball();
+    store_pictures(&mut document);
+    texture_material(&mut document, "Bezel", &[wire(2, Some(uv_repeats(2.0, 2.0)), Param::SpecularRoughness)]);
+    let mut print = |name: &str, labels: Vec<Decal>| {
+        let key = document.materials.iter().find(|(_, m)| m.name == name).map(|(k, _)| k).expect("the material");
+        document.materials.get_mut(key).expect("the material").graph.decals = labels;
+    };
+    // Artwork `width` by `height` about (`x`, `y`) of a plane.
+    let flat = |axis: Axis, (width, height): (f32, f32), (x, y): (f32, f32)| Mapping {
+        projection: Projection::Planar,
+        axis,
+        rigid: true,
+        scale: vec3(1.0 / width, 1.0 / height, 1.0),
+        offset: vec2(0.5 - x / width, 0.5 - y / height),
+        ..Mapping::default()
+    };
+    let label = |texture: u32, mapping: Mapping| Decal { mapping, ..Decal::new("Print", TextureId(texture)) };
+    print(
+        "Body",
+        vec![
+            Decal { side: DecalSide::Positive, opacity: 0.9, ..label(4, Mapping { rotation: 0.02, ..flat(Axis::Z, (0.5, 0.22), (-0.35, 0.0)) }) },
+            Decal { side: DecalSide::Positive, metallic: true, roughness: 0.2, opacity: 0.8, ..label(1, flat(Axis::Z, (0.16, 0.16), (-0.2, 0.0))) },
+            Decal { side: DecalSide::Negative, ..label(1, flat(Axis::Z, (1.0, 0.25), (0.0, 0.0))) },
+        ],
+    );
+    let ink = Spectrum { r: 0.9, g: 0.25, b: 0.12 };
+    print("Bezel", vec![Decal { ink, ..label(4, Mapping { real_world_units: true, scale: vec3(0.3, 0.05, 1.0), offset: vec2(0.0, 1.0), ..flat(Axis::Z, (1.0, 1.0), (0.0, 0.0)) }) }]);
+    let tri_planar = Mapping { projection: Projection::TriPlanar, scale: vec3(1.6, 1.6, 1.0), offset: vec2(0.5, 0.5), blend_sharpness: 4.0, ..Mapping::default() };
+    print("Screen", vec![Decal { opacity: 0.6, ..label(4, tri_planar) }]);
+    let around = Mapping { projection: Projection::Cylindrical, axis: Axis::Y, scale: vec3(3.0, 25.0, 1.0), offset: vec2(-1.0, 0.5), ..Mapping::default() };
+    print("Button", vec![label(1, around)]);
+    print("Lens", vec![label(4, uv_repeats(1.0, 1.0))]);
+    print(
+        "Glass Ball",
+        vec![
+            label(4, Mapping { projection: Projection::Spherical, scale: vec3(2.0, 1.0, 1.0), offset: vec2(-0.8, 0.0), ..Mapping::default() }),
+            // On its back alone, seen and lit through the ball.
+            Decal { side: DecalSide::Negative, ..label(1, flat(Axis::Z, (0.12, 0.12), (0.05, 0.08))) },
+        ],
+    );
+    print("Ground", vec![Decal { opacity: 0.7, ..label(3, flat(Axis::Y, (1.2, 0.9), (-0.7, 1.2))) }]);
+    // The screen's checker, moved and turned on the part, its label not.
+    let key = document.materials.iter().find(|(_, m)| m.name == "Screen").map(|(k, _)| k).expect("the screen");
+    let graph = &mut document.materials.get_mut(key).expect("the screen").graph;
+    let output = graph.output();
+    let mut checker = Node::new(GraphKind::Node(tequila_materials::nodes::ShaderNode::Checker));
+    checker.literals.insert(Socket::Input(3), Value::Float(6.0));
+    let checker = graph.add_node(checker);
+    graph.connect(checker, output, Socket::Param(Param::BaseColor));
+    graph.placement = tequila_materials::placement::Placement { offset: vec3(0.1, 0.05, 0.02), turn: vec3(0.0, 20.0, 0.0), scale: 1.5 };
+    document
+}
 
 /// glass_ball_floor and a block of plastic before the product, cut by a box,
 /// a cylinder, a sphere, a plane and a ball of the Cutaway material. Where
@@ -1251,6 +1543,41 @@ fn product_floor_lit() -> SceneDocument {
     on_the_environments_ground_with(&[], Some(IntegratorConfig { ground_illumination: true, ..IntegratorConfig::product() }))
 }
 
+/// [`product_floor_lit`] with a row of balls before the product: satin metal,
+/// clear and frosted glass, felt, wax and milk.
+fn looks_over_a_lit_floor() -> SceneDocument {
+    let mut document = product_floor_lit();
+    let mut bus = crate::command::CommandBus::new();
+    let frosted = Material { specular_roughness: 0.4, ..MaterialType::GlassSolid.defaults() };
+    let felt = Material { fuzz_weight: 1.0, fuzz_color: Spectrum { r: 0.9, g: 0.7, b: 0.3 }, ..Material::diffuse(Spectrum { r: 0.3, g: 0.1, b: 0.05 }) };
+    let wax = Material {
+        subsurface_weight: 1.0,
+        subsurface_color: Spectrum { r: 0.9, g: 0.75, b: 0.55 },
+        subsurface_radius: Spectrum::splat(0.01),
+        ..Material::plastic(Spectrum::splat(0.8), 0.3)
+    };
+    let milk = Material {
+        transmission_color: Spectrum { r: 0.96, g: 0.9, b: 0.75 },
+        transmission_depth: 0.05,
+        transmission_scatter: Spectrum { r: 4.0, g: 5.0, b: 6.0 },
+        ..MaterialType::Liquid.defaults()
+    };
+    let at = |i: usize| Transform::translation(vec3(-0.55 + 0.22 * i as f32, 0.1, 0.85));
+    add_parts(
+        &mut document,
+        &mut bus,
+        vec![
+            ("Satin", ball(0.1), MaterialType::Metal, Material::metal(tequila_materials::fresnel::metals::SILVER, 0.35), at(0)),
+            ("Frosted", ball(0.1), MaterialType::GlassSolid, frosted, at(1)),
+            ("Clear", ball(0.1), MaterialType::GlassSolid, MaterialType::GlassSolid.defaults(), at(5)),
+            ("Felt", ball(0.1), MaterialType::Velvet, felt, at(2)),
+            ("Wax", ball(0.1), MaterialType::Translucent, wax, at(3)),
+            ("Milk", ball(0.1), MaterialType::Liquid, milk, at(4)),
+        ],
+    );
+    document
+}
+
 /// `simple_product` under the environment and lamp_lit's key, with two lamps
 /// in the camera's view: a softbox behind the product facing the camera,
 /// up to its right, and a disc up to its left turned away from it.
@@ -1419,6 +1746,31 @@ fn glass_ball_floor() -> SceneDocument {
     document
 }
 
+/// glass_ball_floor, a frosted block, three clear plates and a chrome ball
+/// before a dark backdrop that lights nothing, a strip light in front of it
+/// the camera does not see.
+fn glass_before_a_backdrop() -> SceneDocument {
+    use tequila_render_core::pins::{strip, Pin};
+    let mut document = glass_ball_floor();
+    let mut bus = crate::command::CommandBus::new();
+    let chrome = Material::metal(tequila_materials::fresnel::metals::ALUMINIUM, 0.0);
+    let clear = Material { transmission_color: Spectrum::ONE, ..MaterialType::GlassSolid.defaults() };
+    let frosted = Material { specular_roughness: 0.2, ..clear.clone() };
+    let plate = || crate::bench::rounded_box(vec3(0.09, 0.09, 0.01), 0.002, 4);
+    add_parts(&mut document, &mut bus, vec![
+        ("Chrome Ball", ball(0.1), MaterialType::Metal, chrome, Transform::translation(vec3(-0.35, 0.101, 0.8))),
+        ("Frosted Block", crate::bench::rounded_box(vec3(0.07, 0.07, 0.07), 0.02, 12), MaterialType::GlassSolid, frosted, Transform::translation(vec3(-0.1, 0.071, 1.05))),
+        ("Front Plate", plate(), MaterialType::GlassSolid, clear.clone(), Transform::translation(vec3(0.62, 0.35, 0.9))),
+        ("Middle Plate", plate(), MaterialType::GlassSolid, clear.clone(), Transform::translation(vec3(0.62, 0.35, 0.84))),
+        ("Back Plate", plate(), MaterialType::GlassSolid, clear, Transform::translation(vec3(0.62, 0.35, 0.78))),
+    ]);
+    let mut lamp = strip("Strip", 160.0, 20.0, 12.0);
+    lamp.show_in_background = false;
+    let backdrop = Pin::backdrop_gradient(Spectrum { r: 0.03, g: 0.015, b: 0.008 }, Spectrum { r: 0.12, g: 0.05, b: 0.02 });
+    bus.apply(&mut document, Command::SetEnvironmentPins { pins: vec![lamp, backdrop] }).expect("the pins go in");
+    document
+}
+
 /// glass_ball_floor, a mirror-smooth chrome ball beside the glass, and a
 /// flat blue past the parts.
 fn background_colour() -> SceneDocument {
@@ -1572,6 +1924,34 @@ fn liquid_in_glass() -> SceneDocument {
         vec![
             ("Glass Shell", hollow_ball(0.15, 0.14), MaterialType::GlassSolid, glass, at),
             ("Liquid", ball(0.142), MaterialType::Liquid, liquid, at),
+        ],
+    );
+    document
+}
+
+/// liquid_in_glass with a straw and a ball of ice in its liquid.
+fn straw_in_a_drink() -> SceneDocument {
+    let mut document = liquid_in_glass();
+    let mut bus = crate::command::CommandBus::new();
+    let plastic = Material {
+        transmission_weight: 0.9,
+        transmission_color: Spectrum { r: 0.9, g: 0.2, b: 0.15 },
+        transmission_depth: 0.03,
+        specular_ior: 1.5,
+        specular_roughness: 0.12,
+        ..MaterialType::PlasticTransparent.defaults()
+    };
+    let ice = Material { specular_ior: 1.31, specular_roughness: 0.0, transmission_depth: 1.0, ..MaterialType::GlassSolid.defaults() };
+    // A ball drawn out into a rod, through the liquid's middle and out of
+    // the glass above it.
+    let thin = Transform::from_matrix(tequila_core::math::Mat4::scale(vec3(0.1, 1.0, 0.1))).expect("it can be undone");
+    let straw = Transform::translation(vec3(0.33, 0.24, 0.87)) * Transform::rotation(vec3(0.0, 0.0, 1.0), -0.35) * thin;
+    add_parts(
+        &mut document,
+        &mut bus,
+        vec![
+            ("Straw", ball(0.17), MaterialType::PlasticTransparent, plastic, straw),
+            ("Ice", ball(0.045), MaterialType::GlassSolid, ice, Transform::translation(vec3(0.24, 0.17, 0.9))),
         ],
     );
     document
@@ -1992,6 +2372,140 @@ fn cutout_grille() -> SceneDocument {
     document
 }
 
+/// Rows of round holes `pitch` apart in the material named, seen along the
+/// part's `along` (1 its y, 2 its z), every other row half a hole along: the
+/// opacity by sums on the position, soft over a tenth of the pitch, one row
+/// in it a wave (a sine, which no chain of sums holds); the roughness and a
+/// bump by the distance to a hole's middle.
+fn perforate(document: &mut SceneDocument, name: &str, pitch: f32, along: u8) {
+    use tequila_materials::nodes::ShaderNode;
+    use tequila_texture::cycles::ops::{MapRangeKind, MathOp};
+    let key = document.materials.iter().find(|(_, m)| m.name == name).map(|(k, _)| k).expect("the material");
+    let graph = &mut document.materials.get_mut(key).expect("the material").graph;
+    let output = graph.output();
+    let place = graph.add_node(Node::new(GraphKind::Node(ShaderNode::TextureCoordinate)));
+    let axes = graph.add_node(Node::new(GraphKind::Node(ShaderNode::SeparateXyz)));
+    graph.connect_output(place, 3, axes, Socket::Input(0));
+    // A sum of what is wired in, its other inputs numbers.
+    let mut sum = |op: MathOp, wired: &[(tequila_materials::graph::NodeId, u8)], numbers: &[f32]| {
+        let mut node = Node::new(GraphKind::Node(ShaderNode::Math { op, clamp: false }));
+        for (i, n) in numbers.iter().enumerate() {
+            node.literals.insert(Socket::Input((wired.len() + i) as u8), Value::Float(*n));
+        }
+        let node = graph.add_node(node);
+        for (i, (from, out)) in wired.iter().enumerate() {
+            graph.connect_output(*from, *out, node, Socket::Input(i as u8));
+        }
+        (node, 0u8)
+    };
+    let v = sum(MathOp::Divide, &[(axes, 3 - along)], &[pitch]);
+    let row = sum(MathOp::Floor, &[v], &[]);
+    let half = sum(MathOp::Multiply, &[row], &[0.5]);
+    let shift = sum(MathOp::Fraction, &[half], &[]);
+    let u = sum(MathOp::MultiplyAdd, &[(axes, 0)], &[1.0 / pitch, 0.0]);
+    let u = sum(MathOp::Add, &[u, shift], &[]);
+    let u = sum(MathOp::Fraction, &[u], &[]);
+    let v = sum(MathOp::Fraction, &[v], &[]);
+    let u = sum(MathOp::Subtract, &[u], &[0.5]);
+    let v = sum(MathOp::Subtract, &[v], &[0.5]);
+    let uu = sum(MathOp::Multiply, &[u, u], &[]);
+    let far = sum(MathOp::MultiplyAdd, &[v, v, uu], &[]);
+    let far = sum(MathOp::Sqrt, &[far], &[]);
+    let wave = sum(MathOp::Sine, &[row], &[]);
+    let radius = sum(MathOp::MultiplyAdd, &[wave], &[0.03, 0.0]);
+    let edge = sum(MathOp::Subtract, &[far, radius], &[]);
+    let mut range = |from: (tequila_materials::graph::NodeId, u8), numbers: [f32; 4]| {
+        let mut node = Node::new(GraphKind::Node(ShaderNode::MapRange { kind: MapRangeKind::Linear, clamp: true }));
+        for (i, n) in numbers.iter().enumerate() {
+            node.literals.insert(Socket::Input(i as u8 + 1), Value::Float(*n));
+        }
+        let node = graph.add_node(node);
+        graph.connect_output(from.0, from.1, node, Socket::Input(0));
+        node
+    };
+    let opacity = range(edge, [0.27, 0.37, 0.0, 1.0]);
+    let roughness = range(far, [0.3, 0.6, 0.15, 0.5]);
+    let height = range(far, [0.3, 0.45, 0.0, 1.0]);
+    graph.connect(opacity, output, Socket::Param(Param::Opacity));
+    graph.connect(roughness, output, Socket::Param(Param::SpecularRoughness));
+    let bump = graph.add_node(Node::new(GraphKind::Bump { depth: 0.001 }));
+    graph.connect(height, bump, Socket::Input(0));
+    graph.connect(bump, output, Socket::Param(Param::Bump));
+}
+
+/// A sheet standing in front of the product, for its holes; a hair off the
+/// floor, as its underside, holes and all, in the floor's own plane is met
+/// before the floor by one ray tracer and after it by the other.
+fn standing_sheet(document: &mut SceneDocument) {
+    use tequila_core::math::Vec3;
+    let metal = Material::plastic(Spectrum { r: 0.55, g: 0.57, b: 0.6 }, 0.25);
+    let at = Transform::translation(vec3(0.45, 0.205, 1.0)) * Transform::rotation(Vec3::Y, 0.4);
+    add_parts(document, &mut crate::command::CommandBus::new(), vec![("Perforated", crate::bench::rounded_box(vec3(0.42, 0.2, 0.006), 0.002, 8), MaterialType::Plastic, metal, at)]);
+    perforate(document, "Perforated", 0.06, 2);
+}
+
+/// The Headphones' floor and the product on it, a perforated sheet lying
+/// over its screen and another standing in front.
+fn perforated_sheets() -> SceneDocument {
+    let mut document = product_floor();
+    let lid = Material::plastic(Spectrum { r: 0.7, g: 0.68, b: 0.62 }, 0.3);
+    let at = Transform::translation(vec3(0.0, 0.42, 0.0));
+    add_parts(&mut document, &mut crate::command::CommandBus::new(), vec![("Lid", crate::bench::rounded_box(vec3(0.8, 0.004, 0.46), 0.002, 8), MaterialType::Plastic, lid, at)]);
+    perforate(&mut document, "Lid", 0.09, 1);
+    standing_sheet(&mut document);
+    document
+}
+
+/// `cutout_grille` behind the standing sheet of `perforated_sheets`.
+fn mixed_cutouts() -> SceneDocument {
+    let mut document = cutout_grille();
+    standing_sheet(&mut document);
+    document
+}
+
+/// `subsurface_product` with its wax half there and a glowing ball in it,
+/// and before it a deeply tinted ball of glass 0.55 there, with a ball of
+/// liquid 0.7 there in its side.
+fn half_there() -> SceneDocument {
+    let (mut document, mut bus) = simple_product_mapped(&|(name, kind, material)| match name {
+        "Body" => (name, MaterialType::Translucent, Material { geometry_opacity: 0.5, ..MaterialType::Translucent.defaults() }),
+        _ => (name, kind, material),
+    });
+    // The body lies in the floor's plane, and the bezel in its top's. A path
+    // through a hole of the one starts again past the other, or meets it, as
+    // the ray tracer happens to order the two: a body a little lower than
+    // the space between them.
+    let body = document.tree.iter().find(|n| n.material.and_then(|m| document.materials.get(m)).is_some_and(|m| m.name == "Body")).expect("the body").id;
+    let place = Transform::translation(vec3(0.0, 0.14, 0.0)) * Transform::from_matrix(tequila_core::math::Mat4::scale(vec3(1.0, 0.96, 1.0))).expect("it can be undone");
+    bus.apply(&mut document, Command::SetTransform { transforms: vec![(body, place)] }).expect("the body shrinks");
+    let glass = Material {
+        transmission_depth: 0.1,
+        transmission_color: Spectrum { r: 0.9, g: 0.45, b: 0.3 },
+        specular_ior: 1.5,
+        geometry_opacity: 0.55,
+        ..MaterialType::GlassSolid.defaults()
+    };
+    // A liquid that outranks the glass, not all there either, half in the
+    // ball and half out of its side: into each from the other.
+    let liquid = Material {
+        transmission_depth: 0.05,
+        transmission_color: Spectrum { r: 0.35, g: 0.7, b: 0.95 },
+        specular_ior: 1.33,
+        geometry_opacity: 0.7,
+        medium_priority: 1.0,
+        ..MaterialType::GlassSolid.defaults()
+    };
+    // A lamp's lens set in the wax.
+    let glow = Material { emission_color: Spectrum { r: 1.0, g: 0.8, b: 0.5 }, emission_luminance: 6.0, ..MaterialType::Emissive.defaults() };
+    let ball_at = vec3(0.3, 0.151, 0.85);
+    add_parts(&mut document, &mut bus, vec![
+        ("Half Glass Ball", ball(0.15), MaterialType::GlassSolid, glass, Transform::translation(ball_at)),
+        ("Half Liquid Ball", ball(0.08), MaterialType::GlassSolid, liquid, Transform::translation(ball_at + vec3(0.12, 0.02, 0.03))),
+        ("Set In Wax", ball(0.03), MaterialType::Emissive, glow, Transform::translation(vec3(-0.45, 0.15, 0.5))),
+    ]);
+    document
+}
+
 /// The Headphones' floor and glass_ball's ball on it, 0.55 opaque.
 fn cut_glass() -> SceneDocument {
     let mut document = product_floor();
@@ -2133,6 +2647,75 @@ pub fn bevelled_product_rounded(rounded: bool) -> SceneDocument {
         let id = document.tree.iter().find(|n| n.kind.light().is_some() && !before.contains(&n.id)).expect("the lamp just added").id;
         bus.apply(&mut document, Command::set_transform(id, Transform::translation(at) * down)).expect("the lamp placed");
     }
+    document
+}
+
+/// `deep_relief`'s normals: waves both ways, their sides at up to 60 degrees.
+fn relief_pictures() -> Vec<(TextureId, Texture)> {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let turn = std::f32::consts::TAU * 8.0 / 256.0;
+    let normals: Vec<u8> = (0..256 * 256)
+        .flat_map(|i| {
+            let (x, y) = ((i % 256) as f32, (i / 256) as f32);
+            let (dx, dy) = ((x * turn).cos() * 1.3, (y * turn).cos() * 1.3);
+            let l = (dx * dx + dy * dy + 1.0).sqrt();
+            [byte(-dx / l * 0.5 + 0.5), byte(dy / l * 0.5 + 0.5), byte(1.0 / l * 0.5 + 0.5)]
+        })
+        .collect();
+    let uv = Mapping::default();
+    vec![(TextureId(1), Texture::from_linear(Image::from_raw8(256, 256, 3, &normals), MapRole::Normal, uv))]
+}
+
+/// Balls of fourteen sides round, their normals a round ball's, in relief
+/// most of it steeper than 45 degrees.
+fn deep_relief() -> SceneDocument {
+    use crate::lighting::{Intensity, LightSettings, LightShape};
+    use tequila_core::math::Vec3;
+    let mut document = SceneDocument::new();
+    let mut bus = CommandBus::new();
+    let coarse = || crate::demo::to_document_mesh(&crate::demo::uv_sphere(0.15, 14, 8));
+    let cloth = Material { base_color: Spectrum { r: 0.45, g: 0.38, b: 0.3 }, specular_weight: 0.0, ..MaterialType::Diffuse.defaults() };
+    let metal = Material::metal(tequila_materials::fresnel::metals::ALUMINIUM, 0.25);
+    let glow = Material { emission_color: Spectrum { r: 1.0, g: 0.7, b: 0.4 }, emission_luminance: 3.0, ..MaterialType::Emissive.defaults() };
+    let glass = Material { specular_ior: 1.5, ..MaterialType::GlassSolid.defaults() };
+    let at = |x: f32, y: f32, z: f32| Transform::translation(vec3(x, y, z));
+    add_parts(&mut document, &mut bus, vec![
+        ("Cloth", coarse(), MaterialType::Diffuse, cloth, at(-0.34, 0.151, 0.0)),
+        ("Wax", coarse(), MaterialType::Translucent, MaterialType::Translucent.defaults(), at(0.0, 0.151, 0.0)),
+        ("Hammered", coarse(), MaterialType::Metal, metal, at(0.34, 0.151, 0.0)),
+        ("Glow", ball(0.03), MaterialType::Emissive, glow, at(-0.17, 0.05, 0.17)),
+        ("Clear", ball(0.05), MaterialType::GlassSolid, glass, at(0.17, 0.051, 0.19)),
+        ("Ground", crate::demo::to_document_mesh(&crate::demo::ground_plane(40.0)), MaterialType::Ground, Material::plastic(Spectrum::splat(0.3), 0.5), Transform::IDENTITY),
+    ]);
+    // The cloth's from a noise; the others' from a picture of normals. A
+    // height's slope is worked out from heights a hair apart, where the last
+    // digit of a place tilts a normal by a hundredth: a matt cloth hardly
+    // shows it, a polish sends the path elsewhere.
+    {
+        let key = document.materials.iter().find(|(_, m)| m.name == "Cloth").map(|(k, _)| k).expect("the cloth");
+        let graph = &mut document.materials.get_mut(key).expect("the cloth").graph;
+        let output = graph.output();
+        let mut noise = Node::new(GraphKind::Node(tequila_materials::nodes::ShaderNode::Noise {
+            dims: 3,
+            fractal: tequila_texture::cycles::noise::FractalKind::Fbm,
+            normalize: true,
+        }));
+        noise.literals.insert(Socket::Input(2), Value::Float(400.0));
+        let noise = graph.add_node(noise);
+        let bump = graph.add_node(Node::new(GraphKind::Bump { depth: 0.009 }));
+        graph.connect(noise, bump, Socket::Input(0));
+        graph.connect(bump, output, Socket::Param(Param::Bump));
+    }
+    document.textures.insert_with_id(TextureId(1), crate::textures::TextureSource::new("parity/relief.generated".to_string(), MapRole::Normal));
+    for name in ["Wax", "Hammered"] {
+        texture_material(&mut document, name, &[wire(1, Some(uv_repeats(6.0, 3.0)), Param::Bump)]);
+    }
+    for parameter in [EnvironmentParameter::flag(EnvParam::GroundEnabled, false), EnvironmentParameter::scalar(EnvParam::Brightness, 0.4)] {
+        bus.apply(&mut document, Command::SetEnvironmentParameter { parameter }).expect("the environment is set");
+    }
+    let panel = LightShape::Area { width: 0.5, height: 0.4, disc: false, two_sided: false };
+    let settings = LightSettings { shape: panel, intensity: Intensity::Lumens(25.0), ..LightSettings::default() };
+    add_lamp(&mut document, &mut bus, "Key", settings, at(0.3, 0.9, 0.5) * Transform::rotation(Vec3::X, std::f32::consts::FRAC_PI_2));
     document
 }
 
@@ -2430,6 +3013,55 @@ fn scattering_volumes() -> SceneDocument {
             ("Wax", ball(0.1), MaterialType::TranslucentMedium, wax, Transform::translation(vec3(-0.3, 0.101, 0.95))),
         ],
     );
+    document
+}
+
+/// scattering_volumes with a cloudy liquid in a glass shell, a waxy ball
+/// whose subsurface colour a picture drives, and a gem that disperses light,
+/// which has the picture traced by wavelength.
+fn spectral_media() -> SceneDocument {
+    let mut document = scattering_volumes();
+    let mut bus = crate::command::CommandBus::new();
+    let glass = Material {
+        transmission_depth: 0.3,
+        transmission_color: Spectrum { r: 0.85, g: 0.95, b: 0.92 },
+        specular_ior: 1.5,
+        ..MaterialType::GlassSolid.defaults()
+    };
+    let milky = Material {
+        transmission_color: Spectrum { r: 0.96, g: 0.7, b: 0.45 },
+        transmission_depth: 0.05,
+        transmission_scatter: Spectrum { r: 2.0, g: 2.5, b: 3.0 },
+        transmission_scatter_anisotropy: 0.3,
+        medium_priority: 1.0,
+        ..MaterialType::Liquid.defaults()
+    };
+    let waxy = Material {
+        subsurface_radius: Spectrum { r: 0.03, g: 0.012, b: 0.006 },
+        subsurface_scatter_anisotropy: 0.4,
+        ..MaterialType::Translucent.defaults()
+    };
+    let gem = Material {
+        transmission_depth: 0.2,
+        transmission_color: Spectrum { r: 0.9, g: 0.95, b: 1.0 },
+        specular_ior: 2.0,
+        specular_roughness: 0.0,
+        transmission_dispersion_abbe: 25.0,
+        ..MaterialType::GlassSolid.defaults()
+    };
+    let cup = Transform::translation(vec3(0.02, 0.091, 1.0));
+    add_parts(
+        &mut document,
+        &mut bus,
+        vec![
+            ("Glass Shell", hollow_ball(0.09, 0.083), MaterialType::GlassSolid, glass, cup),
+            ("Milky Liquid", ball(0.085), MaterialType::Liquid, milky, cup),
+            ("Waxy", ball(0.07), MaterialType::Translucent, waxy, Transform::translation(vec3(0.2, 0.071, 1.1))),
+            ("Gem", ball(0.05), MaterialType::GlassSolid, gem, Transform::translation(vec3(-0.15, 0.051, 1.1))),
+        ],
+    );
+    store_pictures(&mut document);
+    texture_material(&mut document, "Waxy", &[wire(1, Some(uv_repeats(2.0, 2.0)), Param::SubsurfaceColor)]);
     document
 }
 

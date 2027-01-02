@@ -46,6 +46,7 @@
 //! first frame that asks for one it left out, building the wider kernel
 //! once and keeping it for the frames after.
 
+use crate::check::Known;
 use crate::lights::{FLAG_IES, FLAG_SHADOW_LINKS_ALL_BUT, FLAG_SHADOW_LINKS_ONLY};
 use crate::material::GpuMaterial;
 use crate::program::ProgramTable;
@@ -94,8 +95,8 @@ impl KernelFeatures {
     pub const ATTRIBUTES: KernelFeatures = part(11);
     /// Rounded edges: the bevel's probes at the surface a path meets first.
     pub const BEVEL: KernelFeatures = part(12);
-    /// A background colour or backplate past the parts, along a specular
-    /// chain (`past_the_scene`).
+    /// A background colour or backplate past the parts, as the camera sees
+    /// it, on its own and through glass (`past_the_scene`).
     pub const BACKGROUND: KernelFeatures = part(13);
     /// The backplate's picture, read at the film point.
     pub const BACKPLATE: KernelFeatures = part(14);
@@ -144,9 +145,19 @@ impl KernelFeatures {
     pub const PRODUCT_LIGHT: KernelFeatures = part(32);
     /// Cutaway volumes: every walk's query past what they cut, their caps.
     pub const CUTAWAYS: KernelFeatures = part(33);
+    /// A program's height bump: its runs a step along the surface.
+    pub const BUMPS: KernelFeatures = part(34);
+    /// A material mixed with another (Mix and Add Shader): the choice of
+    /// the surface a path sees.
+    pub const LAYERS: KernelFeatures = part(35);
+    /// Labels printed on clear glass: the ink a walk meets where it crosses
+    /// the glass.
+    pub const GLASS_LABELS: KernelFeatures = part(36);
+    /// Cutouts a program drives that a walk works out where it crosses them.
+    pub const CUTS_HERE: KernelFeatures = part(37);
 
     /// Each part, with its constant's name in `features.wgsl`.
-    pub const NAMED: [(KernelFeatures, &'static str); 34] = [
+    pub const NAMED: [(KernelFeatures, &'static str); 38] = [
         (Self::GLASS, "FEATURE_GLASS"),
         (Self::PANES, "FEATURE_PANES"),
         (Self::CUTOUTS, "FEATURE_CUTOUTS"),
@@ -181,6 +192,10 @@ impl KernelFeatures {
         (Self::SUBSURFACE, "FEATURE_SUBSURFACE"),
         (Self::PRODUCT_LIGHT, "FEATURE_PRODUCT_LIGHT"),
         (Self::CUTAWAYS, "FEATURE_CUTAWAYS"),
+        (Self::BUMPS, "FEATURE_BUMPS"),
+        (Self::LAYERS, "FEATURE_LAYERS"),
+        (Self::GLASS_LABELS, "FEATURE_GLASS_LABELS"),
+        (Self::CUTS_HERE, "FEATURE_CUTS_HERE"),
     ];
 
     /// The instructions' constant in `features.wgsl`.
@@ -226,8 +241,8 @@ impl KernelFeatures {
     /// The parts a scene's records reach (see the module's notes): each
     /// kept wherever a record the kernel reads could send a path into it.
     pub fn of(r: &SceneRecords) -> KernelFeatures {
-        use crate::material::{GLASS_BOUNDARY, GLASS_PANE, GLASS_SCATTERS};
-        use crate::program::{PROGRAM_AT_HIT, PROGRAM_CUTS, PROGRAM_NORMAL_PROJECTED, PROGRAM_NORMAL_UV, PROGRAM_RUNS};
+        use crate::material::{GLASS_BOUNDARY, GLASS_LABELLED, GLASS_PANE, GLASS_SCATTERS};
+        use crate::program::{PROGRAM_AT_HIT, PROGRAM_BUMPS, PROGRAM_CUTS, PROGRAM_CUTS_HERE, PROGRAM_NORMAL_PROJECTED, PROGRAM_NORMAL_UV, PROGRAM_RUNS};
         use crate::transport::{SCENE_BACKGROUND_COLOUR, SCENE_BACKPLATE, SCENE_CUTOUTS, SCENE_CUT_PROGRAMS, SCENE_FINITE_DOME, SCENE_PANES, SCENE_PRODUCT_LIGHT, SCENE_TRANSMITS};
         let mut f = KernelFeatures::NONE;
         let mut keep = |on: bool, part: KernelFeatures| {
@@ -258,9 +273,13 @@ impl KernelFeatures {
             r.glass_flags & SCENE_CUTOUTS != 0 || any_material(&|m| !(m.geometry_opacity >= 0.999)) || any_header(PROGRAM_CUTS),
             Self::CUTOUTS,
         );
-        // crossing_opacity (a header's PROGRAM_CUTS), the replays (the
-        // frame's SCENE_CUT_PROGRAMS).
-        keep(r.glass_flags & SCENE_CUT_PROGRAMS != 0 || any_header(PROGRAM_CUTS), Self::CUT_PROGRAMS);
+        // crossing_opacity (a header's PROGRAM_CUTS, one a walk cannot work
+        // out itself), the replays (the frame's SCENE_CUT_PROGRAMS); and one
+        // it can (a header's PROGRAM_CUTS_HERE).
+        keep(r.glass_flags & SCENE_CUT_PROGRAMS != 0 || headers.iter().any(|h| h.asks_to_cut()), Self::CUT_PROGRAMS);
+        keep(any_header(PROGRAM_CUTS_HERE), Self::CUTS_HERE);
+        // crossing_inked (a material's GLASS_LABELLED).
+        keep(any_material(&|m| m.glass & GLASS_LABELLED != 0), Self::GLASS_LABELS);
         // The frame's SCENE_EMITTERS, which is the tree's having leaves
         // (and a configuration's light_source_materials).
         keep(r.emitters, Self::EMITTERS);
@@ -279,6 +298,10 @@ impl KernelFeatures {
         keep(any_header(PROGRAM_RUNS) || ops.seen != 0, Self::PROGRAMS);
         // An opcode past the constant's 32 bits keeps every arm.
         keep(true, KernelFeatures { parts: 0, ops: if ops.seen >> 32 != 0 { u32::MAX } else { ops.seen as u32 } });
+        // prog_shade's bump runs (a header's PROGRAM_BUMPS).
+        keep(any_header(PROGRAM_BUMPS), Self::BUMPS);
+        // The layer a hit's material has (a header's `layer`).
+        keep(headers.iter().any(|h| h.layer != crate::program::NONE), Self::LAYERS);
         // prog_shade's and material_at's normal maps (a header's flags).
         keep(any_header(PROGRAM_NORMAL_UV | PROGRAM_NORMAL_PROJECTED), Self::TEXTURES);
         // mesh_measures (a mesh's attribute_base).
@@ -446,6 +469,17 @@ impl ProgramOps {
     }
 }
 
+/// The kernel that keeps a render's passes (`crate::shader::passes_source`),
+/// among a kernel's stages as [`KernelCache`] keeps them.
+pub const WITH_PASSES: u32 = 4;
+
+/// The kernel that reads caustic photons (`crate::shader::photons_source`),
+/// the one that reads them and keeps a render's passes, and the one that
+/// traces them.
+pub const WITH_PHOTONS: u32 = 5;
+pub const WITH_PHOTONS_AND_PASSES: u32 = 6;
+pub const TRACING_PHOTONS: u32 = 7;
+
 /// What this machine has built of the transport kernel, kept between runs
 /// (`docs/07` G1.6): one file per variant built, named for the card, its
 /// driver, the kernel's source and the variant, holding the driver's
@@ -463,6 +497,9 @@ impl ProgramOps {
 /// smallest cold compile there is, with the whole kernel built aside for
 /// the scenes after. The whole kernel is built split (`docs/07` D5,
 /// `crate::lanes`), a file for each of its pipelines.
+///
+/// Beside a kernel's stages (`crate::transport::SPLIT_TRACE` and the
+/// others) it keeps the one with a render's passes, as [`WITH_PASSES`].
 #[derive(Clone, Debug)]
 pub struct KernelCache {
     dir: std::path::PathBuf,
@@ -484,7 +521,8 @@ impl KernelCache {
     /// The cache in `dir` (made when first written) for the kernels the
     /// device `info` describes builds from this crate's source.
     pub fn new(dir: impl Into<std::path::PathBuf>, info: &wgpu::AdapterInfo) -> KernelCache {
-        let card = format!("{} / {} / {} / {:?} {} {}", info.name, info.driver, info.driver_info, info.backend, info.vendor, info.device);
+        let rays = if crate::device::tree_asked_for() { " / walking a tree" } else { "" };
+        let card = format!("{} / {} / {} / {:?} {} {}{rays}", info.name, info.driver, info.driver_info, info.backend, info.vendor, info.device);
         KernelCache::for_card(dir, &card)
     }
 
@@ -494,7 +532,22 @@ impl KernelCache {
         hash.write(card.as_bytes());
         let card = hash.0;
         let mut hash = Fnv::default();
-        hash.write(crate::shader::split_source("transport").as_bytes());
+        // The source; as it is made over for a card that walks a tree and
+        // one whose maths or compiler cannot be left to it; and as it
+        // gathers the floor's light: a change to any of them is another
+        // kernel, whose verdict the one before does not give.
+        static SOURCES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let sources = SOURCES.get_or_init(|| {
+            let source = crate::shader::split_source("transport");
+            let made_over = crate::shader::made_over(&crate::shader::walked_by_tree(&source));
+            let gathered = crate::shader::gathered_source("transport");
+            let mut hash = Fnv::default();
+            hash.write(source.as_bytes());
+            hash.write(made_over.as_bytes());
+            hash.write(gathered.as_bytes());
+            hash.0
+        });
+        hash.write(&sources.to_le_bytes());
         if let Some(salt) = cold_salt() {
             hash.write(&salt.to_le_bytes());
         }
@@ -506,10 +559,30 @@ impl KernelCache {
     }
 
     /// The file of `kernel` as one pipeline (`stage` 0), or of one of its
-    /// split pipelines (`crate::transport::SPLIT_TRACE` and the others).
+    /// split pipelines (`crate::transport::SPLIT_TRACE` and the others), or
+    /// of the one that keeps a render's passes ([`WITH_PASSES`]), named for
+    /// the code only it has.
     fn path_of(&self, kernel: KernelFeatures, stage: u32) -> std::path::PathBuf {
         match stage {
             0 => self.dir.join(format!("{}-{}.bin", self.prefix, kernel.key())),
+            WITH_PASSES => {
+                static PASSES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                let passes = PASSES.get_or_init(|| {
+                    let mut hash = Fnv::default();
+                    hash.write(crate::shader::passes_source("transport").as_bytes());
+                    hash.0
+                });
+                self.dir.join(format!("{}-{}-passes-{passes:016x}.bin", self.prefix, kernel.key()))
+            }
+            WITH_PHOTONS | WITH_PHOTONS_AND_PASSES | TRACING_PHOTONS => {
+                static PHOTONS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                let photons = PHOTONS.get_or_init(|| {
+                    let mut hash = Fnv::default();
+                    hash.write(crate::shader::photons_source("transport", true).as_bytes());
+                    hash.0
+                });
+                self.dir.join(format!("{}-{}-photons{stage}-{photons:016x}.bin", self.prefix, kernel.key()))
+            }
             _ => self.dir.join(format!("{}-{}-split{stage}.bin", self.prefix, kernel.key())),
         }
     }
@@ -523,6 +596,37 @@ impl KernelCache {
     /// its pipelines.
     pub fn knows_split(&self, kernel: KernelFeatures) -> bool {
         crate::transport::split_stages(kernel).iter().all(|&stage| self.path_of(kernel, stage).is_file())
+    }
+
+    /// What came of `kernel`'s small picture on this card
+    /// ([`crate::check`]).
+    pub fn known(&self, kernel: KernelFeatures) -> Known {
+        self.known_of(kernel, 0)
+    }
+
+    /// [`KernelCache::known`] of one of `kernel`'s pipelines, `stage`.
+    pub fn known_of(&self, kernel: KernelFeatures, stage: u32) -> Known {
+        let said = std::fs::read_to_string(self.path_of(kernel, stage).with_extension("known")).unwrap_or_default();
+        match said.trim() {
+            "right" => Known::Right,
+            "wrong" => Known::Wrong,
+            tries => Known::Untold(tries.parse().unwrap_or(0)),
+        }
+    }
+
+    /// Keep what came of it.
+    pub fn keep_known(&self, kernel: KernelFeatures, known: Known) {
+        self.keep_known_of(kernel, 0, known);
+    }
+
+    /// [`KernelCache::keep_known`] of one of `kernel`'s pipelines, `stage`.
+    pub fn keep_known_of(&self, kernel: KernelFeatures, stage: u32, known: Known) {
+        let said = match known {
+            Known::Right => "right".to_string(),
+            Known::Wrong => "wrong".to_string(),
+            Known::Untold(tries) => tries.to_string(),
+        };
+        self.write(&self.path_of(kernel, stage).with_extension("known"), said.as_bytes());
     }
 
     /// The pipeline cache to build `kernel` with on `device`: what was kept
@@ -553,13 +657,16 @@ impl KernelCache {
     /// [`KernelCache::keep`] of one of `kernel`'s pipelines, `stage`.
     pub fn keep_of(&self, kernel: KernelFeatures, stage: u32, cache: Option<&wgpu::PipelineCache>) {
         let data = cache.and_then(wgpu::PipelineCache::get_data).unwrap_or_default();
-        let path = self.path_of(kernel, stage);
+        self.write(&self.path_of(kernel, stage), &data);
+    }
+
+    fn write(&self, path: &std::path::Path, data: &[u8]) {
         if std::fs::create_dir_all(&self.dir).is_err() {
             return;
         }
         // Written aside and renamed, so no reader finds half a file.
         let aside = path.with_extension(format!("{}.part", std::process::id()));
-        if std::fs::write(&aside, &data).is_ok() && std::fs::rename(&aside, &path).is_err() {
+        if std::fs::write(&aside, data).is_ok() && std::fs::rename(&aside, path).is_err() {
             let _ = std::fs::remove_file(&aside);
         }
     }
@@ -615,7 +722,7 @@ mod tests {
     /// A program of one instruction `op` with `operands` operands, writing
     /// `writes` back.
     fn program(op: u32, writes: Vec<u32>) -> CardProgram {
-        CardProgram { main: vec![op | (0xFF << 16) | (1 << 24), 0, 0], bump: Vec::new(), constants: vec![[0.0; 4]], writes, bump_here: u32::MAX, bump_height: u32::MAX, tangent: u32::MAX, registers: 1, normal_map: 0, placement: None }
+        CardProgram { main: vec![op | (0xFF << 16) | (1 << 24), 0, 0], bump: Vec::new(), constants: vec![[0.0; 4]], writes, bump_here: u32::MAX, bump_height: u32::MAX, tangent: u32::MAX, registers: 1, normal_map: 0, placement: None, cut: None, glass_labels: None, labels: false, layer: None }
     }
 
     #[test]
@@ -693,6 +800,13 @@ mod tests {
         assert_eq!(with(program(OP_MATH, vec![opacity, 0])), base | KernelFeatures::GLOW | KernelFeatures::CUTOUTS | KernelFeatures::CUT_PROGRAMS);
         // A colour written over the opacity's float and the two after it.
         assert_eq!(with(program(OP_MATH, vec![opacity | 0x100, 0])), base | KernelFeatures::GLOW | KernelFeatures::CUTOUTS | KernelFeatures::CUT_PROGRAMS);
+        // An opacity worked out by numbers alone is the walk's own; one that
+        // reads a picture is asked for.
+        for (op, wanted) in [(OP_MATH, KernelFeatures::CUTS_HERE), (OP_TEXTURE, KernelFeatures::CUT_PROGRAMS)] {
+            let mut cut = program(op, vec![opacity, 0]);
+            cut.cut = Some((cut.main.clone(), 0));
+            assert_eq!(with(cut), KernelFeatures::PROGRAMS | KernelFeatures::op(op) | KernelFeatures::GLOW | KernelFeatures::CUTOUTS | wanted, "instruction {op}");
+        }
         // A normal map.
         let mut normal = program(OP_MATH, Vec::new());
         normal.normal_map = PROGRAM_NORMAL_UV;
@@ -735,7 +849,14 @@ mod tests {
         assert!(features.contains("override FEATURE_OPS: u32 = 0xFFFFFFFFu;"));
         // And every arm of the interpreter is the instruction's.
         let program = crate::shader::module("program").unwrap();
-        for op in 1..=28 {
+        // A picture's arm is a label's too.
+        let shared = "case 24u, 30u: { if (prog_holds(24u) || prog_holds(30u)) {";
+        assert!(program.contains(shared), "the pictures' arm is not kept by its instructions");
+        // A chain runs ahead of the arms, in the walk's interpreter too.
+        for chain in ["if (prog_holds(31u) && (head & 0xFFu) == OP_CHAIN) {", "if (prog_holds(31u) && op == OP_CHAIN) {"] {
+            assert_eq!(program.matches(chain).count(), 1, "the chains are not kept by their instruction");
+        }
+        for (_, op) in crate::program::OPCODES.iter().filter(|(_, op)| ![24, 30, 31].contains(op)) {
             assert!(program.contains(&format!("case {op}u: {{ if (prog_holds({op}u)) {{")), "arm {op} is not kept by its instruction");
         }
     }

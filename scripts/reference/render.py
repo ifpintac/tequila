@@ -80,7 +80,9 @@ class Studio:
 
     def grade(self, exposure=0.0, saturation=1.0):
         style = self.c.context()['document']['image_style']
-        style.update({'exposure': exposure, 'saturation': saturation})
+        # The look the references were matched in, whatever a new project
+        # starts with.
+        style.update({'exposure': exposure, 'saturation': saturation, 'type': 'Basic', 'display_transform': 'PBR Neutral', 'glare': 0})
         self.c.apply('image.set_style', style=style)
 
     def opaque(self):

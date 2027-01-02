@@ -1139,13 +1139,23 @@ impl ShaderNode {
                 let settings = NoiseSettings { kind: fractal, detail: f(3), roughness: f(4), lacunarity: f(5), offset: f(6), gain: f(7), distortion: f(8), normalize };
                 let p = v(0).map(|x| x * s);
                 let w = f(1) * s;
-                let (fac, col) = match dims {
-                    1 => settings.texture(w),
-                    2 => settings.texture([p[0], p[1]]),
-                    3 => settings.texture(p),
-                    _ => settings.texture([p[0], p[1], p[2], w]),
-                };
-                if index == 0 { Value::Float(fac) } else { colour(col) }
+                // The colour is the pattern twice more, elsewhere: only for
+                // the output that is the colour. Worked out for every bump
+                // as well, it was a third of a frosted glass's render.
+                if index == 0 {
+                    return Value::Float(match dims {
+                        1 => settings.value(w),
+                        2 => settings.value([p[0], p[1]]),
+                        3 => settings.value(p),
+                        _ => settings.value([p[0], p[1], p[2], w]),
+                    });
+                }
+                colour(match dims {
+                    1 => settings.texture(w).1,
+                    2 => settings.texture([p[0], p[1]]).1,
+                    3 => settings.texture(p).1,
+                    _ => settings.texture([p[0], p[1], p[2], w]).1,
+                })
             }
             ShaderNode::Voronoi { dims, feature, metric, normalize } => {
                 let s = f(2);
@@ -1338,5 +1348,27 @@ mod tests {
         let values: Vec<f32> = (0..20).map(|i| at(vec3(i as f32 * 0.013, 0.02, 0.0))).collect();
         let spread = values.iter().cloned().fold(f32::MIN, f32::max) - values.iter().cloned().fold(f32::MAX, f32::min);
         assert!(spread > 0.1, "{values:?}");
+    }
+
+    /// A Noise's Fac, worked out without its colour, is its colour's red:
+    /// in every dimension, of every fractal, distorted or not.
+    #[test]
+    fn a_noises_fac_is_its_colours_red() {
+        for dims in 1..=4u8 {
+            for fractal in FractalKind::ALL {
+                for (normalize, distortion) in [(true, 0.0), (false, 0.7)] {
+                    let node = ShaderNode::Noise { dims, fractal, normalize };
+                    let mut inputs: Vec<Value> = node.inputs().iter().map(|i| i.default).collect();
+                    inputs[8] = Value::Float(distortion);
+                    for i in 0..50 {
+                        let x = i as f32 * 0.137 - 3.0;
+                        inputs[0] = Value::Vector(vec3(x, 0.4 - x * 0.31, x * 0.77));
+                        inputs[1] = Value::Float(x * 0.53);
+                        let (fac, colour) = (node.evaluate(&inputs, 0).as_float(), node.evaluate(&inputs, 1).as_color());
+                        assert_eq!(fac.to_bits(), colour.r.to_bits(), "{dims} dimensions of {fractal:?} at {x}: {fac} and {}", colour.r);
+                    }
+                }
+            }
+        }
     }
 }

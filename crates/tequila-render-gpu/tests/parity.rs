@@ -12,9 +12,10 @@
 
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_core::scheduler::ProgressiveSchedule;
+use tequila_render_core::settings::IntegratorConfig;
 use tequila_render_cpu::{render_pass, Device, EmbreeIntersector, RenderContext};
 use tequila_render_gpu::device::{self, Needs};
-use tequila_render_gpu::transport::{FrameSettings, GpuRenderer};
+use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, Whole};
 use tequila_render_gpu::variants::KernelFeatures;
 use tequila_scene::parity;
 use tequila_scene::snapshot::{snapshot, MeshCache};
@@ -41,8 +42,14 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// does not. On an NVIDIA card the whole kernel as one pipeline compiles in
 /// 104 s and renders about a thousand times slower since main's correctly
 /// rounded square root (`docs/07` R3, the split), and four scenes at once
-/// ran past Windows' two seconds until the card dropped out.
+/// ran past Windows' two seconds until the card dropped out. On a kind of
+/// card that is never given the whole kernel (`Whole::Never`) there is no
+/// such picture, and nothing is compared.
 fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
+    if Whole::on(&renderer.gpu) == Whole::Never {
+        eprintln!("{name}: this card is never given the whole kernel; the scene's own alone is held to the processor");
+        return 0;
+    }
     // The scene's variant, widened to what the frame's camera reaches.
     let variant = renderer.kernel | renderer.frame_features(settings, card.width, card.height);
     let split = tequila_render_gpu::transport::split_fits(&renderer.gpu);
@@ -66,7 +73,14 @@ fn same_as_the_whole_kernel(name: &str, renderer: &mut GpuRenderer, card: &Frame
             p.normal_sum.x.to_bits(), p.normal_sum.y.to_bits(), p.normal_sum.z.to_bits(), p.first_instance,
         ]
     };
-    let differing = card.pixels().iter().zip(whole.pixels()).filter(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).count();
+    let differs: Vec<bool> = card.pixels().iter().zip(whole.pixels()).map(|(a, b)| bits(a) != bits(b) || a.sum_squared_luminance.to_bits() != b.sum_squared_luminance.to_bits()).collect();
+    let differing = differs.iter().filter(|d| **d).count();
+    // TEQUILA_PARITY_PNG=folder: which pixels, white.
+    if let (true, Ok(folder)) = (differing > 0, std::env::var("TEQUILA_PARITY_PNG")) {
+        let rgba = differs.iter().flat_map(|d| if *d { [255; 4] } else { [0, 0, 0, 255] }).collect();
+        let frame = tequila_texture::video::Frame { width: card.width, height: card.height, rgba, seconds: 0.0 };
+        tequila_texture::video::save_png(&frame, &std::path::Path::new(&folder).join(format!("{name}-kernels.png"))).expect("writes");
+    }
     let (mut sum, mut worst, mut mean_variant, mut mean_whole) = (0.0f64, 0.0f32, 0.0f64, 0.0f64);
     for (a, b) in card.pixels().iter().zip(whole.pixels()) {
         let (a, b) = (a.mean(), b.mean());
@@ -104,9 +118,13 @@ const SPLIT_SAMPLES: u32 = 16;
 /// many pixels are apart.
 fn same_split(name: &str, renderer: &mut GpuRenderer, card: &Framebuffer, settings: &FrameSettings, samples: u32) -> usize {
     let samples = samples.min(SPLIT_SAMPLES);
-    if !tequila_render_gpu::transport::split_fits(&renderer.gpu) {
-        eprintln!("{name}: this card does not take the split's pipelines; its whole kernel is one pipeline");
-        return 0;
+    match Whole::on(&renderer.gpu) {
+        Whole::Split => {}
+        Whole::Never => return 0,
+        Whole::One => {
+            eprintln!("{name}: this card does not take the split's pipelines; its whole kernel is one pipeline");
+            return 0;
+        }
     }
     {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -173,6 +191,11 @@ fn the_product_on_a_lit_floor_is_the_processors_picture() {
     same_picture("product_floor_lit");
 }
 
+#[test]
+fn looks_over_a_lit_floor_match() {
+    same_picture("looks_over_a_lit_floor");
+}
+
 /// The lamps: a key, a fill and a rim, chosen down the light hierarchy, two
 /// with stand-ins; the bounces that meet them, the mirrors that show them,
 /// Filter Glossy.
@@ -201,6 +224,22 @@ fn the_textured_product_is_the_processors_picture() {
 #[test]
 fn the_projected_product_is_the_processors_picture() {
     same_picture("projected_product");
+}
+
+/// Labels: planar and one-sided, one over another, in foil and in a coloured
+/// ink, over a driven surface and a placed one, tri-planar, cylindrical,
+/// spherical on glass, and through the UVs.
+#[test]
+fn the_labelled_product_is_the_processors_picture() {
+    same_picture("labelled_product");
+}
+
+/// Materials mixed with others: by a number, by a program, one on another,
+/// one added; on glass and over skin, grained, rounded, brushed and
+/// labelled.
+#[test]
+fn the_mixed_product_is_the_processors_picture() {
+    same_picture("mixed_product");
 }
 
 /// Bumps from pictures: a height map through a Bump node, a normal map
@@ -239,10 +278,194 @@ fn rough_glass_on_the_floor_is_the_processors_picture() {
     same_picture("rough_glass_floor");
 }
 
+/// Glass a little rougher than clear on the floor, as amber bottle glass is:
+/// the floor through it, shadow and all, by its light samples and by the
+/// paths that go on through it.
+#[test]
+fn glass_a_little_rough_on_the_floor_is_the_processors_picture() {
+    use tequila_materials::material_type::MaterialType;
+    let scene = parity::scene("rough_glass_floor").expect("the parity set has it");
+    let mut document = scene.document();
+    let mut blocks = 0;
+    let keys: Vec<_> = document.materials.keys().collect();
+    for key in keys.iter() {
+        let mut definition = document.materials.get(*key).expect("its own key").clone();
+        let material = definition.graph.material_mut();
+        if material.transmission_weight == 0.9 {
+            let transmission_color = material.transmission_color;
+            *material = tequila_materials::openpbr::Material { specular_roughness: 0.06, transmission_color, transmission_depth: 0.15, ..MaterialType::GlassSolid.defaults() };
+            document.materials.insert_with_key(*key, definition);
+            blocks += 1;
+        }
+    }
+    assert_eq!(blocks, 1, "the glass block is another");
+    let camera = scene.camera(&document);
+    same_shot(Shot { name: "slightly_rough_glass_floor".into(), document, camera, width: scene.width, height: scene.height, samples: scene.samples, seed: scene.seed, cache: scene.cache() });
+}
+
+/// Metal from polished to rough, gloss, frosted glass and felt on a floor
+/// that `ground` sets: what each sees of its shadow and its reflection, by a
+/// bounce and by the light sample past it, or of its glow
+/// (`integrator::floor_leaves`; `tequila-render-cpu`'s `satin_floor.rs` holds
+/// the processor's to a real floor).
+fn looks_over_a_floor(name: &str, lighting: IntegratorConfig, ground: &[tequila_scene::command::EnvironmentParameter]) {
+    looks_over(name, lighting, ground, |_| {});
+}
+
+/// [`looks_over_a_floor`], the document changed once more at the end.
+fn looks_over(name: &str, lighting: IntegratorConfig, ground: &[tequila_scene::command::EnvironmentParameter], change: impl FnOnce(&mut tequila_scene::SceneDocument)) {
+    use tequila_core::spectrum::Spectrum;
+    use tequila_materials::{fresnel::metals::ALUMINIUM, material_type::MaterialType, openpbr::Material};
+    use tequila_scene::command::{Command, CommandBus, EnvParam, EnvironmentParameter};
+    let scene = parity::scene("looks_over_a_lit_floor").expect("the parity set has it");
+    let mut document = scene.document();
+    // The set's row of balls, in other materials: no clear glass, past which
+    // the sky's light sample does not look for the floor.
+    let looks = [
+        Material::metal(ALUMINIUM, 0.0),
+        Material::metal(ALUMINIUM, 0.08),
+        Material::metal(ALUMINIUM, 0.2),
+        Material::metal(ALUMINIUM, 0.45),
+        Material { specular_roughness: 0.25, ..MaterialType::GlassSolid.defaults() },
+        Material { coat_weight: 1.0, coat_roughness: 0.05, ..Material::plastic(Spectrum { r: 0.05, g: 0.05, b: 0.06 }, 0.3) },
+    ];
+    for (ball, look) in ["Satin", "Frosted", "Clear", "Felt", "Wax", "Milk"].into_iter().zip(looks) {
+        let key = document.tree.iter().find(|n| n.name == ball).and_then(|n| n.material).expect("the row of balls has it");
+        let mut definition = document.materials.get(key).expect("its own key").clone();
+        *definition.graph.material_mut() = look;
+        document.materials.insert_with_key(key, definition);
+    }
+    let mut bus = CommandBus::new();
+    let on = [EnvironmentParameter::flag(EnvParam::GroundEnabled, true), EnvironmentParameter::flag(EnvParam::GroundShadows, true)];
+    for parameter in on.into_iter().chain(ground.iter().cloned()) {
+        bus.apply(&mut document, Command::SetEnvironmentParameter { parameter }).expect("the ground is set");
+    }
+    bus.apply(&mut document, Command::SetLightingConfig { config: Box::new(lighting) }).expect("the lighting is set");
+    let camera = scene.camera(&document);
+    change(&mut document);
+    same_shot(Shot { name: name.into(), document, camera, width: scene.width, height: scene.height, samples: scene.samples, seed: scene.seed, cache: scene.cache() });
+}
+
+#[test]
+fn satin_metal_on_the_floor_is_the_processors_picture() {
+    looks_over_a_floor("satin_floor", IntegratorConfig::product(), &[]);
+}
+
+#[test]
+fn satin_metal_on_a_glossy_floor_is_the_processors_picture() {
+    use tequila_scene::command::{EnvParam, EnvironmentParameter};
+    looks_over_a_floor("satin_floor_glossy", IntegratorConfig::product(), &[
+        EnvironmentParameter::scalar(EnvParam::GroundReflections, 0.8),
+        EnvironmentParameter::scalar(EnvParam::GroundReflectionBlur, 0.1),
+        EnvironmentParameter::scalar(EnvParam::GroundReflectionFadeDistance, 0.15),
+    ]);
+}
+
+#[test]
+fn satin_metal_on_a_studio_floor_is_the_processors_picture() {
+    use tequila_scene::command::{EnvParam, EnvironmentParameter};
+    looks_over_a_floor("satin_floor_studio", IntegratorConfig::product(), &[
+        EnvironmentParameter::flag(EnvParam::GroundOcclusion, true),
+        EnvironmentParameter::scalar(EnvParam::GroundReflections, 0.5),
+        EnvironmentParameter::scalar(EnvParam::GroundReflectionFadeDistance, 0.08),
+        EnvironmentParameter::new(EnvParam::GroundReflectionFadeBy, tequila_scene::command::EnvValue::Choice("distance")),
+    ]);
+}
+
+/// A part made to catch the shadows in the ground's place, which casts none
+/// itself: the light samples pass it as any part that casts none, and find
+/// the shadow on it.
+#[test]
+fn satin_metal_on_a_part_that_catches_shadows_is_the_processors_picture() {
+    use tequila_core::math::{vec3, Transform};
+    use tequila_scene::command::{EnvParam, EnvironmentParameter};
+    use tequila_scene::tree::{MeshKey, NodeKind, Rays};
+    looks_over("satin_floor_part", IntegratorConfig::product(), &[EnvironmentParameter::flag(EnvParam::GroundEnabled, false)], |document| {
+        let key = MeshKey(document.geometry.next_key());
+        let corners = vec![vec3(-1.5, 0.0, -1.5), vec3(1.5, 0.0, -1.5), vec3(1.5, 0.0, 1.5), vec3(-1.5, 0.0, 1.5)];
+        document.geometry.insert_with_key(key, tequila_scene::Mesh::new(corners, vec![0, 2, 1, 0, 3, 2]));
+        let roots = document.tree.roots().to_vec();
+        let mut nodes: Vec<_> = document.tree.iter().cloned().collect();
+        let table = nodes.iter_mut().find(|n| n.name == "Milk").expect("the row of balls has it");
+        (table.kind, table.transform) = (NodeKind::Part { mesh: key }, Transform::IDENTITY);
+        table.rays = Rays { catcher: true, shadow: false, ..Rays::default() };
+        document.tree.restore(nodes, roots).expect("the table is in the tree");
+    });
+}
+
+/// A floor that is lit as well, and reflects: its reflection is taken up again
+/// once the light the product throws on it is traced, whatever that path met.
+#[test]
+fn satin_metal_on_a_lit_glossy_floor_is_the_processors_picture() {
+    use tequila_scene::command::{EnvParam, EnvironmentParameter};
+    let lit = IntegratorConfig { ground_illumination: true, ..IntegratorConfig::product() };
+    looks_over_a_floor("satin_floor_lit", lit, &[EnvironmentParameter::scalar(EnvParam::GroundReflections, 0.8)]);
+}
+
 /// Thin panes, clear and frosted, in front of the product and its lamps.
 #[test]
 fn panes_in_front_of_the_lamps_are_the_processors_picture() {
     same_picture("pane_and_lamps");
+}
+
+/// The same with the lamps hidden from the camera and the panes solid: glass
+/// that bends light shows a hidden lamp, which the bare view does not.
+#[test]
+fn solid_panes_in_front_of_hidden_lamps_are_the_processors_picture() {
+    use tequila_scene::command::{Command, CommandBus};
+    let scene = parity::scene("pane_and_lamps").expect("the parity set has it");
+    let mut document = scene.document();
+    let (mut lamps, mut panes) = (0, 0);
+    let lit: Vec<_> = document.tree.iter().filter_map(|n| n.kind.light().map(|settings| (n.id, settings.clone()))).collect();
+    for (node, mut settings) in lit {
+        settings.visibility.camera = false;
+        CommandBus::new().apply(&mut document, Command::SetLight { node, settings: Box::new(settings) }).expect("the lamp hidden");
+        lamps += 1;
+    }
+    let keys: Vec<_> = document.materials.keys().collect();
+    for key in keys {
+        let mut definition = document.materials.get(key).expect("its own key").clone();
+        let material = definition.graph.material_mut();
+        if material.geometry_thin_walled && material.transmission_weight > 0.5 {
+            material.geometry_thin_walled = false;
+            document.materials.insert_with_key(key, definition);
+            panes += 1;
+        }
+    }
+    assert!(lamps >= 2 && panes == 2, "{lamps} lamps and {panes} panes");
+    let camera = scene.camera(&document);
+    same_shot(Shot { name: "solid_panes_and_hidden_lamps".into(), document, camera, width: scene.width, height: scene.height, samples: scene.samples, seed: scene.seed, cache: scene.cache() });
+}
+
+/// Milk in a glass under lamps: a panel and a small one that light all, and
+/// one linked to the milk alone, each met by the paths that leave the milk
+/// through the glass and by the light samples on its faces.
+#[test]
+fn milk_in_glass_under_lamps_is_the_processors_picture() {
+    use tequila_scene::command::{Command, CommandBus};
+    use tequila_scene::lighting::{Intensity, LightSettings, LightShape};
+    use tequila_core::math::{vec3, Transform, Vec3};
+    let scene = parity::scene("milk_in_glass").expect("the parity set has it");
+    let mut document = scene.document();
+    let milk = document.tree.iter().find(|n| n.name == "Milky Liquid").expect("the milk").id;
+    let down = Transform::rotation(Vec3::X, std::f32::consts::FRAC_PI_2);
+    for (name, size, lumens, at, links) in [
+        ("Key", 0.7, 60.0, vec3(0.55, 1.2, 0.95), None),
+        ("Small", 0.05, 15.0, vec3(0.0, 0.9, 1.2), None),
+        ("For the milk", 0.5, 40.0, vec3(0.3, 1.0, 0.6), Some(milk)),
+    ] {
+        let mut settings = LightSettings { shape: LightShape::Area { width: size, height: size, disc: false, two_sided: false }, intensity: Intensity::Lumens(lumens), ..LightSettings::default() };
+        if let Some(node) = links {
+            settings.links = Some(tequila_scene::lighting::LightLinking { exclude: false, nodes: vec![node], product: false });
+        }
+        let before: Vec<_> = document.tree.iter().map(|n| n.id).collect();
+        let mut bus = CommandBus::new();
+        bus.apply(&mut document, Command::AddLight { parent: None, name: name.into(), settings: Box::new(settings) }).expect("the lamp added");
+        let node = document.tree.iter().map(|n| n.id).find(|id| !before.contains(id)).expect("the lamp's node");
+        bus.apply(&mut document, Command::set_transform(node, Transform::translation(at) * down)).expect("the lamp placed");
+    }
+    let camera = scene.camera(&document);
+    same_shot(Shot { name: "milk_in_glass_under_lamps".into(), document, camera, width: scene.width, height: scene.height, samples: scene.samples, seed: scene.seed, cache: scene.cache() });
 }
 
 /// A liquid in a hollow glass: nested media by priority, the wall inside
@@ -250,6 +473,18 @@ fn panes_in_front_of_the_lamps_are_the_processors_picture() {
 #[test]
 fn a_liquid_in_glass_is_the_processors_picture() {
     same_picture("liquid_in_glass");
+}
+
+/// Parts drawn touching - a drink against its glass, a white filling, glass
+/// on a table - are put a hair apart before either renderer has them. A
+/// drink against its glass was there for the processor in streaks and for
+/// the card in some glasses and not in others.
+#[test]
+fn clear_parts_that_touch_are_the_processors_picture() {
+    use tequila_core::math::{vec3, Vec3};
+    let mut camera = tequila_render_core::camera::Camera::look_at(vec3(0.0, 0.23, 0.42), vec3(0.0, 0.035, 0.0), Vec3::Y);
+    camera.set_vertical_fov(0.42, 320.0 / 224.0);
+    same_shot(Shot { name: "touching_parts".into(), document: tequila_scene::demo::touching_parts(0.0), camera, width: 320, height: 224, samples: 256, seed: 7, cache: Default::default() });
 }
 
 /// Glows a program drives: a checker's colour, a picture's luminance,
@@ -281,6 +516,27 @@ fn a_cut_out_grille_is_the_processors_picture() {
     same_picture("cutout_grille");
 }
 
+/// Cutouts by sums on the position, as the library's: worked out by the
+/// walks that cross them.
+#[test]
+fn perforated_sheets_are_the_processors_picture() {
+    same_picture("perforated_sheets");
+}
+
+/// A cutout a walk works out itself and one it has to ask about, along the
+/// same rays.
+#[test]
+fn both_kinds_of_cutout_are_the_processors_picture() {
+    same_picture("mixed_cutouts");
+}
+
+/// Holes in glass and in wax: into the glass and out of it by them, and a
+/// walk under the wax that none of them lets out.
+#[test]
+fn half_there_glass_and_wax_are_the_processors_picture() {
+    same_picture("half_there");
+}
+
 /// Glass with a cutout's holes: crossed, refracted, cast through.
 #[test]
 fn cut_glass_is_the_processors_picture() {
@@ -302,16 +558,37 @@ fn the_bevelled_product_is_the_processors_picture() {
     same_picture("bevelled_product");
 }
 
-/// A background colour: seen past the parts, through glass and in chrome,
-/// behind the floor and in its reflection through the glass.
+/// Relief as steep as a fleece's on balls of a few flat sides: lit from the
+/// side their curve faces.
+#[test]
+fn deep_relief_is_the_processors_picture() {
+    same_picture("deep_relief");
+}
+
+/// A dark backdrop that lights nothing: seen through clear glass and frosted
+/// alike, through six faces of it unblurred, with the lamps before it where
+/// the view is bent, and not in chrome.
+#[test]
+fn glass_before_a_backdrop_is_the_processors_picture() {
+    same_picture("glass_before_a_backdrop");
+}
+
+/// A straw and a ball of ice in a liquid in a glass: what stands in a liquid
+/// is there, and three media are along one path.
+#[test]
+fn a_straw_in_a_drink_is_the_processors_picture() {
+    same_picture("straw_in_a_drink");
+}
+
+/// A background colour: seen past the parts and through glass, behind the
+/// floor and in its reflection through the glass; not in chrome.
 #[test]
 fn a_background_colour_is_the_processors_picture() {
     same_picture("background_colour");
 }
 
-/// A backplate: read at each sample's film point past the parts, through
-/// glass and in chrome, behind the floor; at the film's corner through the
-/// glass in the floor's reflection.
+/// A backplate: read at each sample's film point past the parts and through
+/// glass, behind the floor and in its reflection through the glass.
 #[test]
 fn a_backplate_is_the_processors_picture() {
     same_picture("backplate");
@@ -456,11 +733,12 @@ fn the_options_by_wavelength_are_the_processors_picture() {
 }
 
 /// The library's presets of glass that disperses light, every one of them,
-/// on the Headphones' parts, rendered by wavelength as Auto renders them.
+/// on the Headphones' parts, rendered by wavelength as Auto renders them: as
+/// many walls as they fill.
 #[test]
 fn a_wall_of_dispersive_presets_is_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
-    let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
+    let document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let mut pictures = tequila_render_gpu::textures::CardPictures::default();
     pictures.finish();
@@ -477,16 +755,20 @@ fn a_wall_of_dispersive_presets_is_the_processors_picture() {
         })
         .collect();
     let keys: Vec<_> = document.materials.keys().collect();
-    assert!(!dispersive.is_empty() && dispersive.len() <= keys.len(), "{} dispersive presets for {} parts", dispersive.len(), keys.len());
-    let mut names = Vec::new();
-    for (j, key) in keys.iter().enumerate() {
-        let entry = &dispersive[j % dispersive.len()];
-        names.push(entry.name.clone());
-        document.materials.insert_with_key(*key, entry.definition());
+    assert!(!dispersive.is_empty(), "no dispersive presets");
+    for wall in 0..dispersive.len().div_ceil(keys.len()) {
+        let mut document = document.clone();
+        let mut names = Vec::new();
+        for (j, key) in keys.iter().enumerate() {
+            let entry = &dispersive[(wall * keys.len() + j) % dispersive.len()];
+            names.push(entry.name.clone());
+            document.materials.insert_with_key(*key, entry.definition());
+        }
+        eprintln!("dispersive wall {wall} (of {} presets): {}", dispersive.len(), names.join(", "));
+        let camera = document.cameras.active().camera;
+        let name = if wall == 0 { "dispersive_wall".into() } else { format!("dispersive_wall_{wall}") };
+        same_shot(Shot { name, document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
     }
-    eprintln!("dispersive wall ({} presets): {}", dispersive.len(), names.join(", "));
-    let camera = document.cameras.active().camera;
-    same_shot(Shot { name: "dispersive_wall".into(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
 }
 
 /// The library's presets with metallic flakes (`flakes.rs`) on the
@@ -496,7 +778,7 @@ fn a_wall_of_dispersive_presets_is_the_processors_picture() {
 /// lobe under the coat.
 #[test]
 fn a_wall_of_flake_presets_is_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let mut pictures = tequila_render_gpu::textures::CardPictures::default();
@@ -545,7 +827,7 @@ fn a_film_a_program_drives_is_the_processors_picture() {
 #[test]
 fn a_wall_of_driven_transmission_is_the_processors_picture() {
     use tequila_materials::material_type::Param;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let driven: Vec<_> = entries
@@ -589,7 +871,7 @@ fn scattering_volumes_are_the_processors_picture() {
 /// other parts as the sample has them.
 #[test]
 fn a_wall_of_scattering_volumes_is_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let scattering: Vec<_> = entries
@@ -607,6 +889,13 @@ fn a_wall_of_scattering_volumes_is_the_processors_picture() {
     eprintln!("scattering wall ({} presets): {}", scattering.len(), names.join(", "));
     let camera = document.cameras.active().camera;
     same_shot(Shot { name: "scattering_wall".into(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
+}
+
+/// The same by wavelength, with a cloudy liquid, a waxy ball and a gem that
+/// disperses light: each of a path's four wavelengths walks its own medium.
+#[test]
+fn media_by_wavelength_are_the_processors_picture() {
+    same_picture("spectral_media");
 }
 
 /// Subsurface scattering: a translucent body walked under, guided back out.
@@ -653,7 +942,7 @@ fn cutaways_are_the_processors_picture() {
 /// camera as the other walls have them: wall `variant` of
 /// [`SUBSURFACE_WALLS`], which between them wear every one.
 fn subsurface_wall(variant: usize) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let mut pictures = tequila_render_gpu::textures::CardPictures::default();
@@ -693,7 +982,7 @@ fn subsurface_wall(variant: usize) {
 /// there (`openpbr::walk_albedo`).
 #[test]
 fn a_driven_subsurface_wall_is_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let mut pictures = tequila_render_gpu::textures::CardPictures::default();
@@ -720,7 +1009,10 @@ fn a_driven_subsurface_wall_is_the_processors_picture() {
     }
     eprintln!("driven subsurface wall: {}", names.join(", "));
     let camera = document.cameras.active().camera;
-    same_shot(Shot { name: "driven_subsurface_wall".to_string(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
+    // 512 samples, for the scatter of rounding (`preset_wall`): at 256 the
+    // cards are 51 to 58 pixels more than 0.02 apart and the processor 26 to
+    // 46 from itself, at 512 33 and 16 to 23, at 1,024 17 and 6 to 14.
+    same_shot(Shot { name: "driven_subsurface_wall".to_string(), document, camera, width: 320, height: 180, samples: 512, seed: 7, cache: MeshCache::new() });
 }
 
 /// How many walls the presets with subsurface scattering are spread over.
@@ -747,6 +1039,8 @@ fn a_third_subsurface_wall_is_the_processors_picture() {
 /// Measured on 2026-11-27 (docs/07 R3, "the processor's own floor"):
 /// - `dispersive_wall`: paths bounce ten times and more inside small curved
 ///   gems; the processor is 65 pixels (0.113%) from itself, the card 59.
+///   Since the library's clear glass disperses too (2027-01-01) there are two
+///   such walls: 78 and 73 on the first, 207 and 245 on `dispersive_wall_1`.
 /// - `subsurface_wall_2`: bumped faces lying square to z, where Duff's
 ///   frame turns over as the normal's z changes sign; the processor is 63
 ///   pixels (0.109%) from itself, the card 79.
@@ -760,7 +1054,14 @@ fn a_third_subsurface_wall_is_the_processors_picture() {
 /// unchanged. The bar still catches a real fault: before the deep-path fix
 /// the card was 621 pixels from the processor on `dispersive_wall` (about
 /// ten times the floor).
-const CHAOTIC: &[&str] = &["dispersive_wall", "subsurface_wall_2"];
+///
+/// The denoiser's guides are held the same way there, since 2026-12-28:
+/// they are taken at the first surface past the clear glass, which in a gem
+/// is as many bounces in as the light is. (Until then regularization ended
+/// the clear glass at the third surface, and the guides were the gem's own
+/// face. Taken deep they are as good or better: a wall of gems at 32
+/// samples, denoised, is 1.06% from a long render for 1.09%.)
+const CHAOTIC: &[&str] = &["dispersive_wall", "dispersive_wall_1", "subsurface_wall_2"];
 
 /// The pixels of `a` and `b` more than 0.02 apart in any channel.
 fn pixels_apart(a: &Framebuffer, b: &Framebuffer) -> usize {
@@ -961,7 +1262,8 @@ fn same_shot(mut scene: Shot) {
         return;
     }
     assert!(mean < 0.002, "{name}: the mean absolute difference is {mean:.6}, not under 0.002");
-    if share > 0.001 && CHAOTIC.contains(&name) {
+    let mut guides_floor = None;
+    if CHAOTIC.contains(&name) && (share > 0.001 || !guides.within(None)) {
         // The processor's own floor ([`CHAOTIC`]): the processor again, its
         // camera moved one unit in the last place.
         let mut moved = context.camera;
@@ -971,8 +1273,10 @@ fn same_shot(mut scene: Shot) {
         let mut itself = Framebuffer::new(scene.width, scene.height);
         render_pass(&intersector, &mut itself, &moved_context, &schedule, scene.samples);
         let floor = pixels_apart(&processor, &itself);
-        eprintln!("{name}: the processor against itself, its camera moved one unit in the last place: {floor} pixels more than 0.02 apart; the card {far}, allowed {}", 2 * floor);
-        assert!(far <= 2 * floor, "{name}: {far} pixels ({:.3}%) are more than 0.02 apart, more than twice the processor's own floor of {floor}", 100.0 * share);
+        let own = guides_apart(&itself, &processor);
+        eprintln!("{name}: the processor against itself, its camera moved one unit in the last place: {floor} pixels more than 0.02 apart; the card {far}, allowed {}; {own}", 2 * floor);
+        guides_floor = Some(own);
+        assert!(far <= pixels / 1000 || far <= 2 * floor, "{name}: {far} pixels ({:.3}%) are more than 0.02 apart, more than twice the processor's own floor of {floor}", 100.0 * share);
     } else {
         assert!(share <= 0.001, "{name}: {far} pixels ({:.3}%) are more than 0.02 apart, more than 0.1%", 100.0 * share);
     }
@@ -982,7 +1286,7 @@ fn same_shot(mut scene: Shot) {
     // drawing the shadow from another bounce's dimensions, statistically
     // the same shadow, is 0.0015 here and passes the colour's bar.
     assert!(alpha_mean < 1e-4, "{name}: the alpha's mean absolute difference is {alpha_mean:.6}, not under 0.0001");
-    guides.assert_within(name);
+    assert!(guides.within(guides_floor.as_ref()), "{name}: the denoiser's guides are apart: {guides}");
     assert_eq!(apart, 0, "{name}: the scene's variant of the kernel is not the whole kernel's picture at {apart} pixels");
     assert_eq!(split_apart, 0, "{name}: the scene's variant split into its pipelines is not its picture at {split_apart} pixels");
 }
@@ -1022,12 +1326,16 @@ fn guides_apart(card: &Framebuffer, processor: &Framebuffer) -> GuidesApart {
 impl GuidesApart {
     /// The picture's own bar (mean under 0.002, at most 0.1% of pixels
     /// more than 0.02 apart) for each guide, and at most 0.1% of pixels
-    /// meeting another part first.
-    fn assert_within(&self, name: &str) {
+    /// meeting another part first. In a scene of [`CHAOTIC`], pixels up to
+    /// twice the processor's own `floor`, as the picture's are.
+    fn within(&self, floor: Option<&GuidesApart>) -> bool {
         let most = self.pixels / 1000;
-        assert!(self.albedo_mean < 0.002 && self.albedo_far <= most, "{name}: the albedo guide is apart: {self}");
-        assert!(self.normal_mean < 0.002 && self.normal_far <= most, "{name}: the normal guide is apart: {self}");
-        assert!(self.parts <= most, "{name}: the first part met is another at {} pixels: {self}", self.parts);
+        let far = |own: fn(&GuidesApart) -> usize| floor.map_or(most, |f| most.max(2 * own(f)));
+        self.albedo_mean < 0.002
+            && self.albedo_far <= far(|g| g.albedo_far)
+            && self.normal_mean < 0.002
+            && self.normal_far <= far(|g| g.normal_far)
+            && self.parts <= most
     }
 }
 
@@ -1221,7 +1529,7 @@ fn the_card_goes_on_from_pixels_of_several_counts() {
 /// render it: its snapshot, and its camera and lighting at the parity
 /// set's seed, settling pixels at `threshold`, or at its own where none.
 fn adaptive_headphones(threshold: Option<f32>) -> (tequila_render_core::scene::SceneSnapshot, FrameSettings) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let mut environments = tequila_scene::environment::EnvironmentCache::new();
     let environment = environments.environment(&document.environment);
@@ -1482,14 +1790,16 @@ fn adaptive_sampling_on_the_card_is_the_processors() {
     let _ = every;
 }
 
-/// The Headphones sample (`assets/samples/Headphones.tequila`): its five
-/// graph materials - leather, the brushed stainless hairline that draws the
+/// The Headphones sample as it shipped until 2026-12-28, which this file's
+/// limits were measured on
+/// (`tequila-format/tests/data/first_headphones.tequila`): its five graph
+/// materials - leather, the brushed stainless hairline that draws the
 /// anisotropy's tangent, the rest grained by noise into their bump - run as
 /// programs on the card (`docs/07` R3, stage 1), from its own camera, at the
 /// parity set's size, samples and seed.
 #[test]
 fn the_headphones_are_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let loaded = tequila_format::load(&path).expect("the Headphones sample loads");
     let document = loaded.document;
     let camera = document.cameras.active().camera;
@@ -1505,13 +1815,24 @@ fn the_headphones_are_the_processors_picture() {
     same_shot(Shot { name: "headphones".into(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
 }
 
+/// The headphones that ship now (`assets/samples/Headphones.tequila`), as the
+/// first pair is: half a million triangles, fifteen materials, most of them
+/// graphs, and a floor that blurs and fades what it reflects.
+#[test]
+fn the_shipped_headphones_are_the_processors_picture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let document = tequila_format::load(&path).expect("the Headphones sample loads").document;
+    let camera = document.cameras.active().camera;
+    same_shot(Shot { name: "shipped_headphones".into(), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
+}
+
 /// A preset wall: the Headphones' parts and camera, every material of it
 /// swapped for a preset of the standard library that the card runs as a
 /// program - one opaque on the card's stack, glowing nowhere, with no
 /// cutout and no fibres - spread over the library by `variant`. Their
 /// rounded edges are taken off, as the card has no Bevel yet.
 fn preset_wall(variant: usize) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let runnable: Vec<_> = entries
@@ -1548,7 +1869,12 @@ fn preset_wall(variant: usize) {
     }
     eprintln!("preset wall {variant}: {}", names.join(", "));
     let camera = document.cameras.active().camera;
-    same_shot(Shot { name: format!("preset_wall_{variant}"), document, camera, width: 320, height: 180, samples: 256, seed: 7, cache: MeshCache::new() });
+    // 512 samples, not the set's 256, where the first wall's bumped cushions
+    // scatter by rounding alone: 66 pixels of the card's were more than 0.02
+    // apart, and 37 to 61 of the processor's from its own with the camera
+    // moved one unit in the last place. At 1,024 they are 4, and 3 to 6; a
+    // difference that is one stays, whatever the samples.
+    same_shot(Shot { name: format!("preset_wall_{variant}"), document, camera, width: 320, height: 180, samples: 512, seed: 7, cache: MeshCache::new() });
 }
 
 #[test]
@@ -1583,7 +1909,7 @@ fn worn(program: &tequila_materials::graph::CompiledGraph) -> bool {
 /// walls have them, opaque and glowing nowhere: wall `variant` of
 /// [`NEW_WALLS`], which between them wear every one of those presets.
 fn new_preset_wall(variant: usize) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let runnable: Vec<_> = entries
@@ -1643,7 +1969,7 @@ fn a_third_wall_of_the_new_presets_is_the_processors_picture() {
 /// each part in one of them in turn.
 #[test]
 fn a_worn_wall_is_the_processors_picture() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let worn: Vec<_> = entries
@@ -1675,7 +2001,7 @@ fn a_worn_wall_is_the_processors_picture() {
 #[test]
 fn worn_edges_are_the_processors_picture() {
     use tequila_materials::graph::Instruction;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let edges: Vec<_> = entries
@@ -1740,7 +2066,7 @@ fn rounding_presets() -> Vec<tequila_format::library::LibraryEntry> {
 /// ([`rounding_presets`]), spread over them by `variant` of
 /// [`BEVEL_WALLS`].
 fn bevel_wall(variant: usize) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let runnable = rounding_presets();
     assert!(!runnable.is_empty(), "no preset rounds its edges");
@@ -1783,7 +2109,7 @@ const BEVEL_WALLS: usize = 3;
 #[test]
 #[ignore]
 fn the_bevel_walls_one_by_one() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let original = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let runnable = rounding_presets();
     let keys: Vec<_> = original.materials.keys().collect();
@@ -1817,7 +2143,7 @@ fn the_bevel_walls_one_by_one() {
 fn the_measured_headphones_are_the_processors_picture() {
     use tequila_materials::graph::{CurvatureMode, MaterialGraph, Node, NodeKind, Socket, Value};
     use tequila_materials::material_type::Param;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let meshes: Vec<_> = document.geometry.keys().collect();
     for key in meshes {
@@ -1876,7 +2202,7 @@ fn the_patterned_headphones_are_the_processors_picture() {
     use tequila_materials::graph::{MaterialGraph, Node, NodeKind, Socket, Value};
     use tequila_materials::material_type::Param;
     use tequila_texture::procedural::Procedural;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let mut document = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let patterns: Vec<Procedural> = Procedural::catalog().into_iter().filter(|p| !matches!(p, Procedural::WoodAdvanced { .. }) && !p.is_wear()).collect();
     let colour = |r: f32, g: f32, b: f32| Value::Color(tequila_core::spectrum::Spectrum { r, g, b });
@@ -1920,7 +2246,7 @@ fn the_patterned_headphones_are_the_processors_picture() {
 #[test]
 #[ignore]
 fn the_preset_walls_one_by_one() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let original = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let runnable: Vec<_> = entries
@@ -1968,7 +2294,7 @@ fn the_preset_walls_one_by_one() {
 #[test]
 #[ignore]
 fn a_preset_as_program_or_surface() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     let original = tequila_format::load(&path).expect("the Headphones sample loads").document;
     let (entries, _) = tequila_format::library::read_directory(&tequila_format::library::standard_directory());
     let key = original.materials.keys().nth(12).expect("the cups' material");

@@ -181,6 +181,13 @@ impl Mesh {
         }
     }
 
+    /// This mesh with its vertices at `positions`, all else as it is.
+    pub fn with_positions(&self, positions: Vec<Vec3>) -> Self {
+        debug_assert_eq!(positions.len(), self.positions.len());
+        let Mesh { positions, bounds, .. } = Mesh::new(positions, Vec::new());
+        Mesh { positions, bounds, ..self.clone() }
+    }
+
     /// A mesh of fibres and nothing else.
     pub fn of_fibres(fibres: Fibres) -> Self {
         let bounds = fibres.bounds();
@@ -234,6 +241,12 @@ impl Mesh {
     #[inline]
     pub fn bounds(&self) -> Aabb {
         self.bounds
+    }
+
+    /// The edges only one triangle has, by their ends: none for a closed
+    /// surface, however its vertices are split for normals or UVs.
+    pub fn open_edges(&self) -> Vec<(Vec3, Vec3)> {
+        open_edges(self)
     }
 
     /// Vertex indices of triangle `i`.
@@ -547,10 +560,13 @@ pub struct SceneSnapshot {
     /// pass ([`Pane`]). Empty when there is none, which is what keeps a
     /// scene without glass on the one any-hit query per shadow ray.
     panes: PaneCache,
+    inside_out: InsideOutCache,
     /// Where the glass that bends light is ([`SceneSnapshot::bending_bounds`]).
     bending: BendingCache,
     /// Whether a part casts no shadow ([`SceneSnapshot::has_shadowless_parts`]).
     shadowless: ShadowlessCache,
+    /// Whether a floor catches shadows ([`SceneSnapshot::has_floors`]).
+    floors: ShadowlessCache,
     /// Which parts are pieces of one solid ([`SceneSnapshot::solid`]).
     solids: SolidCache,
     /// What the instances and materials are in the document
@@ -603,6 +619,17 @@ struct PaneCache(std::sync::OnceLock<Vec<Option<Pane>>>);
 impl Clone for PaneCache {
     fn clone(&self) -> Self {
         PaneCache::default()
+    }
+}
+
+/// [`SceneSnapshot::inside_out`]'s table, worked out the first time it is
+/// asked for, as [`PaneCache`] is.
+#[derive(Debug, Default)]
+struct InsideOutCache(std::sync::OnceLock<Vec<bool>>);
+
+impl Clone for InsideOutCache {
+    fn clone(&self) -> Self {
+        InsideOutCache::default()
     }
 }
 
@@ -692,7 +719,19 @@ pub struct Pane {
     /// light is the interface's Fresnel alone, which [`Pane::split`] can
     /// then do without the surface's BSDF.
     pub plain: bool,
+    /// Whether labels are printed on it. Ink stops light where it lies, so
+    /// what is at a point of this glass is the material shaded there
+    /// ([`Pane::bare`]).
+    pub labelled: bool,
+    /// The least transmission weight the material shaded at a point has
+    /// where next to no ink lies over the glass.
+    least: f32,
 }
+
+/// The most of a point of clear glass a label may cover for the glass still
+/// to be clear there ([`Pane::bare`]): less than the faintest anyone prints,
+/// and no more than an error of a few steps in a picture's alpha.
+const INK_SHOWS: f32 = 0.01;
 
 impl Pane {
     /// The glass a parameter block is, if it is glass a shadow ray can pass:
@@ -740,7 +779,18 @@ impl Pane {
             volume: has_depth.then(|| (material.transmission_color, material.volume_depth())),
             thin: material.geometry_thin_walled,
             plain,
+            labelled: false,
+            least: material.transmission_weight * (1.0 - INK_SHOWS),
         })
+    }
+
+    /// Whether a point of this glass whose shaded material lets by
+    /// `transmission_weight` is clear glass: no label's ink lies over it.
+    /// Where some does, the point is a surface like any other - what light
+    /// it lets by is its BSDF's to find, as frosted glass's is.
+    #[inline]
+    pub fn bare(&self, transmission_weight: f32) -> bool {
+        !self.labelled || transmission_weight >= self.least
     }
 
     /// The two ways light leaves plain glass ([`Self::plain`]) met from
@@ -813,7 +863,17 @@ impl Pane {
         if varies || program.layer.is_some() {
             return None;
         }
-        Pane::of(&program.constants)
+        // Clear glass still where one of these is computed per point, but
+        // not glass and nothing else.
+        let dressed = program.driven.iter().any(|(param, _)| {
+            matches!(
+                param,
+                Param::SpecularWeight | Param::SpecularColor | Param::ThinFilmWeight | Param::FuzzWeight | Param::FlakeWeight | Param::Abbe
+            )
+        });
+        let labelled = program.decals.iter().any(|decal| decal.enabled && decal.opacity > 0.0);
+        let pane = Pane::of(&program.constants)?;
+        Some(Pane { plain: pane.plain && !dressed, labelled, ..pane })
     }
 
     /// The light through the surface, met at `cos` to its normal: what the
@@ -829,11 +889,13 @@ impl Pane {
         Spectrum::splat(1.0 - self.opacity) + glass * self.opacity
     }
 
-    /// What `distance` of the volume behind the surface lets by.
+    /// What `distance` of the volume behind the surface lets by: as much of
+    /// the volume as there is of the surface, none behind one that is all
+    /// hole.
     pub fn inside(&self, distance: f32) -> Spectrum {
         match self.volume {
             Some((colour, depth)) if depth > 0.0 && distance > 0.0 => {
-                let exponent = distance / depth;
+                let exponent = distance * self.opacity / depth;
                 let survive = |c: f32| if c.is_finite() { c.clamp(0.0, 1.0).powf(exponent) } else { 0.0 };
                 Spectrum { r: survive(colour.r), g: survive(colour.g), b: survive(colour.b) }
             }
@@ -881,6 +943,16 @@ impl Pane {
     }
 }
 
+/// Whether a closed mesh's triangles, as their winding has them, look into
+/// it: the volume they enclose comes out negative.
+fn wound_inside_out(mesh: &Mesh) -> bool {
+    let bounds = mesh.bounds();
+    let middle = (bounds.min + bounds.max) * 0.5;
+    let corner = |i: u32| mesh.positions[i as usize] - middle;
+    let volume: f64 = mesh.indices.chunks_exact(3).map(|t| corner(t[0]).dot(corner(t[1]).cross(corner(t[2]))) as f64).sum();
+    volume < 0.0
+}
+
 /// The panes by material, or none at all when no material is one.
 fn panes(each: impl Iterator<Item = Option<Pane>>) -> Vec<Option<Pane>> {
     let panes: Vec<Option<Pane>> = each.collect();
@@ -901,11 +973,31 @@ fn panes(each: impl Iterator<Item = Option<Pane>>) -> Vec<Option<Pane>> {
 /// place them, to a step far finer than anything is modelled to, so pieces
 /// placed by different transforms still meet.
 fn solids(scene: &SceneSnapshot) -> Vec<InstanceId> {
-    use std::collections::hash_map::Entry;
-    use std::collections::HashMap;
     if !scene.has_transmissive() {
         return Vec::new();
     }
+    let mut open: std::collections::HashMap<usize, Arc<Vec<(Vec3, Vec3)>>> = std::collections::HashMap::new();
+    let pieces: Vec<_> = scene
+        .instances
+        .iter()
+        .map(|instance| {
+            let material = scene.materials.get(instance.material.index())?;
+            let mesh = scene.meshes.get(instance.mesh.index()).filter(|_| material.is_transmissive() && !material.geometry_thin_walled)?;
+            Some((instance.transform, open.entry(instance.mesh.index()).or_insert_with(|| Arc::new(open_edges(mesh))).clone()))
+        })
+        .collect();
+    joined_pieces(&pieces, scene.bounds.diagonal().length())
+        .map(|roots| roots.into_iter().map(|root| InstanceId(root as u32)).collect())
+        .unwrap_or_default()
+}
+
+/// Which of some parts are pieces of one solid, each named by its first
+/// piece, from where each stands and the edges its mesh leaves open
+/// ([`Mesh::open_edges`]); `None` for a part that bounds nothing, and for the
+/// whole where no two are joined. `across` is the size of the scene.
+pub fn joined_pieces(pieces: &[Option<(Transform, Arc<Vec<(Vec3, Vec3)>>)>], across: f32) -> Option<Vec<usize>> {
+    use std::collections::hash_map::Entry;
+    use std::collections::HashMap;
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
             parent[i] = parent[parent[i]];
@@ -913,24 +1005,19 @@ fn solids(scene: &SceneSnapshot) -> Vec<InstanceId> {
         }
         i
     }
-    let step = scene.bounds.diagonal().length().max(1e-6) / (1u32 << 22) as f32;
-    let mut open: HashMap<usize, Vec<(Vec3, Vec3)>> = HashMap::new();
+    let step = across.max(1e-6) / (1u32 << 22) as f32;
     let mut owner: HashMap<[i64; 6], usize> = HashMap::new();
-    let mut parent: Vec<usize> = (0..scene.instances.len()).collect();
+    let mut parent: Vec<usize> = (0..pieces.len()).collect();
     let mut joined = false;
-    for (i, instance) in scene.instances.iter().enumerate() {
-        let bounds_medium = scene
-            .materials
-            .get(instance.material.index())
-            .is_some_and(|m| m.is_transmissive() && !m.geometry_thin_walled);
-        let Some(mesh) = scene.meshes.get(instance.mesh.index()).filter(|_| bounds_medium) else {
+    for (i, piece) in pieces.iter().enumerate() {
+        let Some((transform, open)) = piece else {
             continue;
         };
         let key = |p: Vec3| {
-            let p = instance.transform.point(p);
+            let p = transform.point(p);
             [p.x, p.y, p.z].map(|c| (c / step).round() as i64)
         };
-        for &(a, b) in open.entry(instance.mesh.index()).or_insert_with(|| open_edges(mesh)).iter() {
+        for &(a, b) in open.iter() {
             let (a, b) = (key(a), key(b));
             let (a, b) = if a <= b { (a, b) } else { (b, a) };
             match owner.entry([a[0], a[1], a[2], b[0], b[1], b[2]]) {
@@ -949,10 +1036,7 @@ fn solids(scene: &SceneSnapshot) -> Vec<InstanceId> {
             }
         }
     }
-    if !joined {
-        return Vec::new();
-    }
-    (0..parent.len()).map(|i| InstanceId(root(&mut parent, i) as u32)).collect()
+    joined.then(|| (0..parent.len()).map(|i| root(&mut parent, i)).collect())
 }
 
 /// The edges of a mesh that only one of its triangles has, as their end
@@ -1027,8 +1111,10 @@ impl SceneSnapshot {
             transmissive: materials.iter().any(Material::is_transmissive),
             dispersive: DispersionCache::default(),
             panes: PaneCache::default(),
+            inside_out: InsideOutCache::default(),
             bending: BendingCache::default(),
             shadowless: ShadowlessCache::default(),
+            floors: ShadowlessCache::default(),
             solids: SolidCache::default(),
             origins: None,
             materials,
@@ -1117,6 +1203,28 @@ impl SceneSnapshot {
         self.solids.0.get_or_init(|| solids(self)).get(instance.index()).copied().unwrap_or(instance)
     }
 
+    /// Whether the part `id` is a solid wound inside out: its triangles, as
+    /// their winding has them, look into it (`Hit::is_backface` says of its
+    /// outside that it is seen from behind). Asked, and answered, of
+    /// see-through parts with a label kept to one side, whose faces the
+    /// label tells apart from inside too; false of any other.
+    #[inline]
+    pub fn inside_out(&self, id: InstanceId) -> bool {
+        let table = self.inside_out.0.get_or_init(|| {
+            let sided = |material: MaterialId| {
+                self.program(material).is_some_and(|program| {
+                    let kept = |d: &tequila_materials::decal::Decal| d.enabled && d.side != tequila_materials::decal::DecalSide::Both;
+                    program.decals.iter().any(kept) && crate::shade::see_through(program)
+                })
+            };
+            if !(0..self.materials.len()).any(|i| sided(MaterialId(i as u32))) {
+                return Vec::new();
+            }
+            self.instances.iter().map(|i| sided(i.material) && wound_inside_out(self.mesh(i.mesh))).collect()
+        });
+        table.get(id.index()).copied().unwrap_or(false)
+    }
+
     fn panes(&self) -> &[Option<Pane>] {
         self.panes.0.get_or_init(|| {
             panes(self.materials.iter().enumerate().map(|(i, material)| match self.programs.get(i).and_then(|p| p.as_ref()) {
@@ -1154,6 +1262,15 @@ impl SceneSnapshot {
         *self.shadowless.0.get_or_init(|| self.instances.iter().any(|i| !i.casts_shadows && !i.light_proxy))
     }
 
+    /// Whether one of them is something other than a floor the bounces pass
+    /// ([`Self::floor_passes`]). The sky's light samples pass such a floor
+    /// whether it casts a shadow or not, and so do its bounces, so it takes
+    /// nothing from `integrator::sky_past_floors`.
+    pub fn has_shadowless_parts_beside_floors(&self) -> bool {
+        self.has_shadowless_parts()
+            && self.instances.iter().enumerate().any(|(i, part)| !part.casts_shadows && !part.light_proxy && !self.floor_passes(InstanceId(i as u32)))
+    }
+
     /// Whether a surface of this instance stops a shadow ray. One with its
     /// shadow switched off — a light's visible stand-in, say — is passed by
     /// every query that asks what is in the way, however it asks.
@@ -1174,6 +1291,48 @@ impl SceneSnapshot {
         self.instances
             .get(instance.0 as usize)
             .is_some_and(|i| i.shadow_catcher.as_ref().is_some_and(|c| c.bounce.is_none()))
+    }
+
+    /// Whether there is a floor, or a part, the bounces pass
+    /// ([`Self::floor_passes`]).
+    pub fn has_floors(&self) -> bool {
+        *self.floors.0.get_or_init(|| self.instances.iter().any(|i| i.shadow_catcher.as_ref().is_some_and(|c| c.bounce.is_none())))
+    }
+
+    /// The height of the floor that catches shadows, not of a part made to.
+    pub fn ground_height(&self) -> Option<f32> {
+        let ground = &self.instances[self.ground()?];
+        let corner = *self.meshes.get(ground.mesh.index())?.positions.first()?;
+        Some(ground.transform.matrix.transform_point(corner).y)
+    }
+
+    /// Which instance is the floor that catches shadows, not a part made to.
+    pub fn ground(&self) -> Option<usize> {
+        self.instances.iter().position(|i| i.shadow_catcher.is_some_and(|c| !c.part))
+    }
+
+    /// How far the floor `mesh` is to be below what stands on it, for a ray to
+    /// tell the one from the other: of a floor fitted to a product a metre
+    /// across, a twentieth of a millimetre.
+    ///
+    /// Glass standing on a floor of the same height as its underside showed it
+    /// in stripes, and amber glass without its colour: from inside the glass a
+    /// ray met the one or the other as it came.
+    pub fn floor_gap(mesh: &Mesh) -> f32 {
+        Self::floor_gap_of(mesh.positions.iter().fold(0.0f32, |far, p| far.max(p.x.abs()).max(p.z.abs())))
+    }
+
+    /// [`Self::floor_gap`] of a floor that goes `extent` each way.
+    pub fn floor_gap_of(extent: f32) -> f32 {
+        extent * 1.5e-5
+    }
+
+    /// How much of [`Self::floor_gap`] the floor `mesh` is still short of: all
+    /// of it for one modelled at its own nought, and nothing for a document's
+    /// floor, which is modelled that far below it.
+    pub fn floor_to_lower(mesh: &Mesh) -> f32 {
+        let top = mesh.positions.iter().fold(f32::NEG_INFINITY, |top, p| top.max(p.y));
+        (Self::floor_gap(mesh) + top.min(0.0)).max(0.0)
     }
 
     pub fn with_lights(mut self, lights: Arc<LightSet>) -> Self {
@@ -1216,6 +1375,7 @@ impl SceneSnapshot {
             }
         });
         self.panes = PaneCache::default();
+        self.inside_out = InsideOutCache::default();
         self.bending = BendingCache::default();
         self.solids = SolidCache::default();
         self.bumps = programs
@@ -1520,6 +1680,7 @@ impl SceneSnapshot {
         // Cycles turns both normals to face the ray, as `facing_forward`
         // does; the shading normal arrives here turned already.
         point.world.backfacing = hit.is_backface(direction);
+        point.world.from_behind = point.world.backfacing != self.inside_out(hit.instance);
         point.world.true_normal = hit.facing_forward(direction).0;
         point
     }
@@ -1570,6 +1731,7 @@ impl SceneSnapshot {
                 // the ray, says otherwise.
                 incoming: shading_normal,
                 backfacing: false,
+                from_behind: false,
                 generated: self.generated_at(hit, object),
                 object_location: transform.point(Vec3::ZERO),
                 object_random: Self::object_random(hit.instance.index()),

@@ -30,6 +30,22 @@ struct GpuProgram {
     // The first of the material's placement's four constants (program.rs's
     // CardProgram::placement), PROGRAM_NONE where it is not placed.
     placement: u32,
+    // The surface it is mixed with, an entry after the scene's materials
+    // (program.rs's ProgramTable::layers), PROGRAM_NONE where it is mixed
+    // with nothing; the entry of the program whose opacity is the chance a
+    // path sees that surface, PROGRAM_NONE where it is `share`.
+    layer: u32,
+    factor: u32,
+    share: f32,
+    // Where a see-through surface's labels lie (program.rs's
+    // CardProgram::glass_labels): the first constant times 256, and how
+    // many labels; PROGRAM_NONE where it wears none.
+    labels: u32,
+    // The program restricted to the cutout's opacity (program.rs's
+    // CardProgram::cut), PROGRAM_NONE without; its one write-back pair after
+    // it.
+    cut_start: u32,
+    cut_end: u32,
 };
 
 const PROGRAM_RUNS: u32 = 1u;
@@ -43,6 +59,12 @@ const PROGRAM_NORMAL_PROJECTED: u32 = 8u;
 // (the glow, the cutout's opacity); it drives the cutout's opacity.
 const PROGRAM_AT_HIT: u32 = 16u;
 const PROGRAM_CUTS: u32 = 32u;
+// It prints labels.
+const PROGRAM_LABELS: u32 = 64u;
+// Its layer is added to it rather than mixed with it.
+const PROGRAM_ADDS: u32 = 128u;
+// It drives the cutout's opacity by instructions prog_run_here has.
+const PROGRAM_CUTS_HERE: u32 = 256u;
 const PROGRAM_NONE: u32 = 0xFFFFFFFFu;
 
 const OP_INPUT: u32 = 1u;
@@ -74,6 +96,26 @@ const OP_WAVE: u32 = 26u;
 const OP_ATTRIBUTE: u32 = 27u;
 const OP_GABOR: u32 = 28u;
 const OP_POWER: u32 = 29u;
+const OP_LABEL: u32 = 30u;
+const OP_CHAIN: u32 = 31u;
+
+// What a chain's step does with the number so far, x, and its operand, y
+// (program.rs's STEPS): those from STEP_ABS read none.
+const STEP_ADD: u32 = 0u;
+const STEP_SUB: u32 = 1u;
+const STEP_FROM: u32 = 2u;
+const STEP_MUL: u32 = 3u;
+const STEP_DIV: u32 = 4u;
+const STEP_UNDER: u32 = 5u;
+const STEP_MIN: u32 = 6u;
+const STEP_MAX: u32 = 7u;
+const STEP_LESS: u32 = 8u;
+const STEP_GREATER: u32 = 9u;
+const STEP_ABS: u32 = 10u;
+const STEP_FRACT: u32 = 11u;
+const STEP_FLOOR: u32 = 12u;
+const STEP_SQRT: u32 = 13u;
+const STEP_UNIT: u32 = 14u;
 
 // RayKind, as the Light Path node reads it.
 const RAY_CAMERA: u32 = 0u;
@@ -90,6 +132,9 @@ struct ProgPoint {
     scale: f32,
     object_normal: vec3<f32>,
     backfacing: f32,
+    // Seen from behind the face itself, whichever way the mesh is wound
+    // (PointWorld::from_behind).
+    from_behind: u32,
     uv: vec2<f32>,
     object_random: f32,
     object_number: f32,
@@ -123,6 +168,26 @@ var<private> prog_regs: array<vec4<f32>, 48>;
 var<private> prog_constants: u32;
 // The operands of the instruction being run.
 var<private> prog_operands: u32;
+// The point on the part as it is, wherever its material is placed: what a
+// label is printed by (shade.rs).
+var<private> prog_part: TexPoint;
+// Whether that point is seen from behind its face.
+var<private> prog_behind: bool;
+
+fn prog_tex_point(pt: ProgPoint) -> TexPoint {
+    return TexPoint(pt.object, pt.object_normal, pt.uv, pt.footprint, pt.scale, pt.uv_footprint, pt.has_uv_footprint != 0u);
+}
+
+// Whether a label prints on a face whose normal in the part's space, turned
+// to whoever looks, is `normal` (Decal::prints_on; program.rs's
+// settings::label): on a see-through part by the face's own (shade.rs's
+// printed_face).
+fn prog_label_prints(settings: u32, normal: vec3<f32>, behind: bool) -> bool {
+    let side = (settings >> 7u) & 3u;
+    let turned = behind && (settings & TEX_LABEL_ON_GLASS) != 0u;
+    let along = tex_across((settings >> 5u) & 3u, select(normal, -normal, turned)).z;
+    return side == 0u || (side == 1u && along > 0.5) || (side == 2u && along < -0.5);
+}
 
 // An operand (program.rs): a register or a constant, as it is, one lane in
 // every lane, or a colour's luminance in every lane.
@@ -282,6 +347,56 @@ fn prog_holds(op: u32) -> bool {
     return (FEATURE_OPS & (1u << op)) != 0u;
 }
 
+// An operand as a number: a register's or a constant's first lane, or the
+// lane it names. Never a colour's luminance, which no chain reads.
+fn prog_number(operand: u32) -> f32 {
+    let index = operand & 0xFFFu;
+    let mode = (operand >> 13u) & 7u;
+    let lane = select(0u, mode - 2u, mode >= 2u);
+    if ((operand & 0x1000u) != 0u) {
+        return program_constants[prog_constants + index][lane];
+    }
+    return prog_regs[index][lane];
+}
+
+// A chain of sums on one number (program.rs's OP_CHAIN), the instruction at
+// `pc` whose first word is `head`: its first operand, then each step's
+// operand with what the step does above it, each on the last one's result.
+// Two thirds of what the library's materials run is such sums; one by one
+// through prog_run, each reading its operands from the registers and putting
+// its result back, they took twice as long. The sums are cy_math's, each
+// rounded before the next, which is another turn of the loop.
+fn prog_chain(pc: u32, head: u32) {
+    var x = prog_number(program_words[pc + 1u]);
+    let count = head >> 24u;
+    for (var k = 0u; k < count; k++) {
+        let step = program_words[pc + 2u + k];
+        let what = step >> 16u;
+        var y = 0.0;
+        if (what < STEP_ABS) {
+            y = prog_number(step & 0xFFFFu);
+        }
+        switch what {
+            case STEP_ADD: { x = x + y; }
+            case STEP_SUB: { x = x - y; }
+            case STEP_FROM: { x = y - x; }
+            case STEP_MUL: { x = x * y; }
+            case STEP_DIV: { x = cy_safe_divide(x, y); }
+            case STEP_UNDER: { x = cy_safe_divide(y, x); }
+            case STEP_MIN: { x = min(x, y); }
+            case STEP_MAX: { x = max(x, y); }
+            case STEP_LESS: { x = select(0.0, 1.0, x < y); }
+            case STEP_GREATER: { x = select(0.0, 1.0, x > y); }
+            case STEP_ABS: { x = abs(x); }
+            case STEP_FRACT: { x = x - floor(x); }
+            case STEP_FLOOR: { x = floor(x); }
+            case STEP_SQRT: { x = cy_sqrt(max(x, 0.0)); }
+            default: { x = clamp(x, 0.0, 1.0); }
+        }
+    }
+    prog_regs[(head >> 8u) & 0xFFu] = vec4<f32>(x);
+}
+
 // Run instructions [start, end) at `pt`, into the registers. An
 // instruction's operands are read first, in one place, so every arm reads
 // plain values and the node it runs is reached from that arm alone.
@@ -296,10 +411,39 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
         prog_operands = pc + 2u;
         // No instruction has 128 operands: zero, which the compiler cannot know.
         cy_zero = head & 0x80000000u;
-        var a: array<vec4<f32>, 10>;
+        if (prog_holds(31u) && (head & 0xFFu) == OP_CHAIN) {
+            prog_chain(pc, head);
+            pc = pc + 2u + (head >> 24u);
+            continue;
+        }
+        // Ten variables, not an array: the driver keeps an array written by a
+        // place found at run time in the thread's memory, not its registers
+        // (docs/07 2.6 item 21).
+        var a0: vec4<f32>;
+        var a1: vec4<f32>;
+        var a2: vec4<f32>;
+        var a3: vec4<f32>;
+        var a4: vec4<f32>;
+        var a5: vec4<f32>;
+        var a6: vec4<f32>;
+        var a7: vec4<f32>;
+        var a8: vec4<f32>;
+        var a9: vec4<f32>;
         let count = min(head >> 24u, 10u);
         for (var k = 0u; k < count; k++) {
-            a[k] = prog_value(program_words[prog_operands + k]);
+            let v = prog_value(program_words[prog_operands + k]);
+            switch k {
+                case 0u: { a0 = v; }
+                case 1u: { a1 = v; }
+                case 2u: { a2 = v; }
+                case 3u: { a3 = v; }
+                case 4u: { a4 = v; }
+                case 5u: { a5 = v; }
+                case 6u: { a6 = v; }
+                case 7u: { a7 = v; }
+                case 8u: { a8 = v; }
+                default: { a9 = v; }
+            }
         }
         var out = vec4<f32>(0.0);
         var out2 = vec4<f32>(0.0);
@@ -318,8 +462,8 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
                 // the first, and the arctangents (the processor's atanf is
                 // the arctangent over 1), below; the rest cy_math's.
                 let op = settings & 0xFFu;
-                let x = a[0].x;
-                let k = a[1].x;
+                let x = a0.x;
+                let k = a1.x;
                 if (op == 5u && x >= 1.17549435e-38 && x <= 1.0 && k >= 1.0 && k <= 3.4e38) {
                     power = vec2<f32>(x, k);
                     wants_power = true;
@@ -327,74 +471,90 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
                     angle = vec2<f32>(x, select(1.0, k, op == 35u));
                     wants_angle = true;
                 } else {
-                    out = vec4<f32>(cy_math(op, x, k, a[2].x));
+                    out = vec4<f32>(cy_math(op, x, k, a2.x));
                 }
                 clamps = (settings & 0x100u) != 0u;
             } }
-            case 3u: { if (prog_holds(3u)) { out = cy_vector_math(settings, a[0].xyz, a[1].xyz, a[2].xyz, a[3].x); } }
-            case 4u: { if (prog_holds(4u)) { out = vec4<f32>(cy_map_range(settings, a[0].x, a[1].x, a[2].x, a[3].x, a[4].x, a[5].x)); } }
-            case 5u: { if (prog_holds(5u)) { out = cy_mix_node(settings, a[0].x, a[1], a[2]); } }
+            case 3u: { if (prog_holds(3u)) { out = cy_vector_math(settings, a0.xyz, a1.xyz, a2.xyz, a3.x); } }
+            case 4u: { if (prog_holds(4u)) { out = vec4<f32>(cy_map_range(settings, a0.x, a1.x, a2.x, a3.x, a4.x, a5.x)); } }
+            case 5u: { if (prog_holds(5u)) { out = cy_mix_node(settings, a0.x, a1, a2); } }
             case 6u: { if (prog_holds(6u)) {
-                out = cy_noise_node(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].x, a[6].x, a[7].x, a[8].x);
+                out = cy_noise_node(settings, a0.xyz, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, a7.x, a8.x);
             } }
             case 7u: { if (prog_holds(7u)) {
-                let cells = cy_voronoi_node(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].x, a[6].x, a[7].x, a[8].x);
+                let cells = cy_voronoi_node(settings, a0.xyz, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, a7.x, a8.x);
                 out = cells.a;
                 out2 = cells.b;
             } }
-            case 8u: { if (prog_holds(8u)) { out = cy_white_noise_node(settings, a[0].xyz, a[1].x); } }
-            case 9u: { if (prog_holds(9u)) { out = vec4<f32>(cy_mapping_node(settings, a[0].xyz, a[1].xyz, a[2].xyz, a[3].xyz), 0.0); } }
-            case 10u: { if (prog_holds(10u)) { out = vec4<f32>(a[0].x, a[1].x, a[2].x, 0.0); } }
-            case 11u: { if (prog_holds(11u)) { out = vec4<f32>(cy_separate_color(settings, a[0].xyz), 0.0); } }
-            case 12u: { if (prog_holds(12u)) { out = vec4<f32>(prog_gradient(settings, a[0].x), 0.0); } }
-            case 13u: { if (prog_holds(13u)) { out = prog_legacy(settings, a); } }
+            case 8u: { if (prog_holds(8u)) { out = cy_white_noise_node(settings, a0.xyz, a1.x); } }
+            case 9u: { if (prog_holds(9u)) { out = vec4<f32>(cy_mapping_node(settings, a0.xyz, a1.xyz, a2.xyz, a3.xyz), 0.0); } }
+            case 10u: { if (prog_holds(10u)) { out = vec4<f32>(a0.x, a1.x, a2.x, 0.0); } }
+            case 11u: { if (prog_holds(11u)) { out = vec4<f32>(cy_separate_color(settings, a0.xyz), 0.0); } }
+            case 12u: { if (prog_holds(12u)) { out = vec4<f32>(prog_gradient(settings, a0.x), 0.0); } }
+            case 13u: { if (prog_holds(13u)) { out = prog_legacy(settings, array<vec4<f32>, 10>(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9)); } }
             case 14u: { if (prog_holds(14u)) {
-                let lw = cy_layer_weight(a[0].x, a[1].xyz, a[2].xyz, a[3].x > 0.5);
+                let lw = cy_layer_weight(a0.x, a1.xyz, a2.xyz, a3.x > 0.5);
                 out = vec4<f32>(lw, 0.0, 0.0);
             } }
-            case 15u: { if (prog_holds(15u)) { out = vec4<f32>(cy_fresnel(a[0].x, a[1].xyz, a[2].xyz, a[3].x > 0.5)); } }
-            case 16u: { if (prog_holds(16u)) { out = vec4<f32>(cy_clamp_node(settings != 0u, a[0].x, a[1].x, a[2].x)); } }
-            case 17u: { if (prog_holds(17u)) { out = vec4<f32>(cy_combine_color(settings, vec3<f32>(a[0].x, a[1].x, a[2].x)), 0.0); } }
-            case 18u: { if (prog_holds(18u)) { out = vec4<f32>(cy_hsv_node(a[4].xyz, a[0].x, a[1].x, a[2].x, a[3].x), 0.0); } }
+            case 15u: { if (prog_holds(15u)) { out = vec4<f32>(cy_fresnel(a0.x, a1.xyz, a2.xyz, a3.x > 0.5)); } }
+            case 16u: { if (prog_holds(16u)) { out = vec4<f32>(cy_clamp_node(settings != 0u, a0.x, a1.x, a2.x)); } }
+            case 17u: { if (prog_holds(17u)) { out = vec4<f32>(cy_combine_color(settings, vec3<f32>(a0.x, a1.x, a2.x)), 0.0); } }
+            case 18u: { if (prog_holds(18u)) { out = vec4<f32>(cy_hsv_node(a4.xyz, a0.x, a1.x, a2.x, a3.x), 0.0); } }
             case 19u: { if (prog_holds(19u)) {
-                let contrast = a[2].x;
+                let contrast = a2.x;
                 let m = 1.0 + contrast;
-                let b = a[1].x - contrast * 0.5;
-                out = vec4<f32>(max(m * a[0].xyz + vec3<f32>(b), vec3<f32>(0.0)), 0.0);
+                let b = a1.x - contrast * 0.5;
+                out = vec4<f32>(max(m * a0.xyz + vec3<f32>(b), vec3<f32>(0.0)), 0.0);
             } }
-            case 20u: { if (prog_holds(20u)) { out = vec4<f32>(cy_gamma_node(a[0].xyz, a[1].x), 0.0); } }
+            case 20u: { if (prog_holds(20u)) { out = vec4<f32>(cy_gamma_node(a0.xyz, a1.x), 0.0); } }
             case 21u: { if (prog_holds(21u)) {
-                let fac = a[0].x;
-                let c = a[1].xyz;
+                let fac = a0.x;
+                let c = a1.xyz;
                 out = vec4<f32>(fac * (vec3<f32>(1.0) - c) + (1.0 - fac) * c, 0.0);
             } }
             case 22u: { if (prog_holds(22u)) {
-                let fac = cy_checker(a[0].xyz * a[3].x);
-                out = vec4<f32>(select(a[2].xyz, a[1].xyz, fac == 1.0), fac);
+                let fac = cy_checker(a0.xyz * a3.x);
+                out = vec4<f32>(select(a2.xyz, a1.xyz, fac == 1.0), fac);
             } }
             case 23u: { if (prog_holds(23u)) {
-                let fac = cy_gradient_texture(settings, a[0].xyz);
+                let fac = cy_gradient_texture(settings, a0.xyz);
                 out = vec4<f32>(vec3<f32>(fac), fac);
             } }
-            case 24u: { if (prog_holds(24u)) {
-                let tp = TexPoint(pt.object, pt.object_normal, pt.uv, pt.footprint, pt.scale, pt.uv_footprint, pt.has_uv_footprint != 0u);
-                out = tex_instruction(settings, a[0], a[1], a[2], a[3], tp);
+            // A picture; or a label printed over what is under it, the one
+            // call for both.
+            case 24u, 30u: { if (prog_holds(24u) || prog_holds(30u)) {
+                let label = prog_holds(30u) && (!prog_holds(24u) || (head & 0xFFu) == 30u);
+                var tp = prog_tex_point(pt);
+                if (label) {
+                    tp = prog_part;
+                }
+                if (!label || prog_label_prints(settings, tp.normal, prog_behind)) {
+                    out = tex_instruction(settings, label, a0, a1, a2, a3, tp);
+                }
+                if (label) {
+                    let ink = cy_exact3(cy_exact3(out.xyz * a4.xyz) * a4.w);
+                    let alpha = cy_exact(out.w * a4.w);
+                    let left = 1.0 - alpha;
+//#aov                     prog_labels = vec4<f32>(cy_exact3(prog_labels.xyz * left) + ink, cy_exact(prog_labels.w * left) + alpha);
+                    out = vec4<f32>(cy_exact3(a6.xyz * left) + ink, cy_exact(a7.x * left) + select(0.0, alpha, a5.y > 0.5));
+                    out2 = vec4<f32>(a8.x * left, cy_exact(a9.x * left) + cy_exact(a5.x * alpha), 0.0, 0.0);
+                }
             } }
-            case 25u: { if (prog_holds(25u)) { out = tq_instruction(settings, a); } }
-            case 26u: { if (prog_holds(26u)) { out = cy_wave(settings, a[0].xyz, a[1].x, a[2].x, a[3].x); } }
+            case 25u: { if (prog_holds(25u)) { out = tq_instruction(settings, array<vec4<f32>, 10>(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9)); } }
+            case 26u: { if (prog_holds(26u)) { out = cy_wave(settings, a0.xyz, a1.x, a2.x, a3.x); } }
             case 27u: { if (prog_holds(27u)) {
                 if ((settings & 3u) == 1u) {
                     // The baked occlusion's contrast, as occlusion_shape has it.
-                    power = vec2<f32>(clamp(pt.occlusion, 0.0, 1.0), a[0].y);
+                    power = vec2<f32>(clamp(pt.occlusion, 0.0, 1.0), a0.y);
                     wants_power = true;
                 } else {
-                    out = prog_attribute(settings, a[0], pt);
+                    out = prog_attribute(settings, a0, pt);
                 }
             } }
-            case 28u: { if (prog_holds(28u)) { out = cy_gabor(settings, a[0].xyz, a[1].x, a[2].x, a[3].x, a[4].x, a[5].xyz, a[6].x); } }
+            case 28u: { if (prog_holds(28u)) { out = cy_gabor(settings, a0.xyz, a1.x, a2.x, a3.x, a4.x, a5.xyz, a6.x); } }
             // A power, correctly rounded, through the one call below.
             case 29u: { if (prog_holds(29u)) {
-                power = vec2<f32>(a[0].x, a[1].x);
+                power = vec2<f32>(a0.x, a1.x);
                 wants_power = true;
             } }
             default: {}
@@ -417,8 +577,108 @@ fn prog_run(start: u32, end: u32, pt: ProgPoint) {
     }
 }
 
+// prog_run for a walk, of the few instructions program.rs's CUT_HERE_OPS
+// names: numbers and the point. Apart from it because each walk holds what
+// it runs.
+fn prog_run_here(start: u32, end: u32, pt: ProgPoint) {
+    var pc = start;
+    loop {
+        if (pc >= end) {
+            break;
+        }
+        let head = program_words[pc];
+        let settings = program_words[pc + 1u];
+        prog_operands = pc + 2u;
+        // As in prog_run.
+        cy_zero = head & 0x80000000u;
+        let op = head & 0xFFu;
+        let count = head >> 24u;
+        if (prog_holds(31u) && op == OP_CHAIN) {
+            prog_chain(pc, head);
+            pc = pc + 2u + count;
+            continue;
+        }
+        var a0: vec4<f32>;
+        var a1: vec4<f32>;
+        var a2: vec4<f32>;
+        var a3: vec4<f32>;
+        var a4: vec4<f32>;
+        var a5: vec4<f32>;
+        for (var k = 0u; k < min(count, 6u); k++) {
+            let v = prog_value(program_words[prog_operands + k]);
+            switch k {
+                case 0u: { a0 = v; }
+                case 1u: { a1 = v; }
+                case 2u: { a2 = v; }
+                case 3u: { a3 = v; }
+                case 4u: { a4 = v; }
+                default: { a5 = v; }
+            }
+        }
+        var out = vec4<f32>(0.0);
+        var power = vec2<f32>(0.0);
+        var wants_power = false;
+        var angle = vec2<f32>(0.0);
+        var wants_angle = false;
+        var clamps = false;
+        switch op {
+            case 1u: { if (prog_holds(1u)) { out = prog_point_input(settings, pt); } }
+            case 2u: { if (prog_holds(2u)) {
+                let node = settings & 0xFFu;
+                let x = a0.x;
+                let k = a1.x;
+                if (node == 5u && x >= 1.17549435e-38 && x <= 1.0 && k >= 1.0 && k <= 3.4e38) {
+                    power = vec2<f32>(x, k);
+                    wants_power = true;
+                } else if (node == 34u || node == 35u) {
+                    angle = vec2<f32>(x, select(1.0, k, node == 35u));
+                    wants_angle = true;
+                } else {
+                    out = vec4<f32>(cy_math(node, x, k, a2.x));
+                }
+                clamps = (settings & 0x100u) != 0u;
+            } }
+            case 3u: { if (prog_holds(3u)) { out = cy_vector_math(settings, a0.xyz, a1.xyz, a2.xyz, a3.x); } }
+            case 4u: { if (prog_holds(4u)) { out = vec4<f32>(cy_map_range(settings, a0.x, a1.x, a2.x, a3.x, a4.x, a5.x)); } }
+            case 5u: { if (prog_holds(5u)) { out = cy_mix_node(settings, a0.x, a1, a2); } }
+            case 9u: { if (prog_holds(9u)) { out = vec4<f32>(cy_mapping_node(settings, a0.xyz, a1.xyz, a2.xyz, a3.xyz), 0.0); } }
+            case 10u: { if (prog_holds(10u)) { out = vec4<f32>(a0.x, a1.x, a2.x, 0.0); } }
+            case 11u: { if (prog_holds(11u)) { out = vec4<f32>(cy_separate_color(settings, a0.xyz), 0.0); } }
+            case 16u: { if (prog_holds(16u)) { out = vec4<f32>(cy_clamp_node(settings != 0u, a0.x, a1.x, a2.x)); } }
+            case 29u: { if (prog_holds(29u)) {
+                power = vec2<f32>(a0.x, a1.x);
+                wants_power = true;
+            } }
+            default: {}
+        }
+        if (wants_power) {
+            out = vec4<f32>(tex_powf(power.x, power.y));
+        }
+        if (wants_angle) {
+            out = vec4<f32>(select(tex_atan2(angle.x, angle.y), 0.0, angle.x == 0.0 && angle.y == 0.0));
+        }
+        if (clamps) {
+            out = clamp(out, vec4<f32>(0.0), vec4<f32>(1.0));
+        }
+        prog_regs[(head >> 8u) & 0xFFu] = out;
+        pc = pc + 2u + count;
+    }
+}
+
+// The cutout's opacity `p` drives at `pt`, worked out in a walk.
+fn prog_cut_here(p: GpuProgram, pt: ProgPoint) -> f32 {
+    prog_constants = p.constants;
+    var at = pt;
+    if (p.placement != PROGRAM_NONE) {
+        at = prog_placed(at, p.placement);
+    }
+    prog_run_here(p.cut_start, p.cut_end, at);
+    return prog_value(program_words[p.cut_end + 1u]).x;
+}
+
 // The material as floats, GpuMaterial's members in order up to the
-// transmission's colour and weight, for writing a parameter by its offset.
+// transmission's colour and weight: how the tests hand a material over and
+// read one back.
 fn prog_material_floats(m: GpuMaterial) -> array<f32, 48> {
     return array<f32, 48>(
         m.base_color.x, m.base_color.y, m.base_color.z, m.base_color.w,
@@ -437,7 +697,7 @@ fn prog_material_floats(m: GpuMaterial) -> array<f32, 48> {
 }
 
 // The floats back into a material; the glass after them, which no program
-// writes, as `base` has it.
+// writes, as `base` has it (a label's ink over it takes its flags: prog_shade).
 fn prog_material_from(f: array<f32, 48>, base: GpuMaterial) -> GpuMaterial {
     return GpuMaterial(
         vec4<f32>(f[0], f[1], f[2], f[3]),
@@ -458,30 +718,51 @@ fn prog_material_from(f: array<f32, 48>, base: GpuMaterial) -> GpuMaterial {
 // write_param for every driven parameter of `p`: a colour as a colour, a
 // number as a number (a colour's luminance), over `base`.
 fn prog_write_back(p: GpuProgram, base: GpuMaterial) -> GpuMaterial {
-    var f = prog_material_floats(base);
-    // program.rs's WRITE_SUBSURFACE_COLOUR and WRITE_SUBSURFACE_ALBEDO: past
-    // the floats, kept aside and set below.
-    var subsurface = base.subsurface_color;
-    var albedo = base.subsurface_albedo;
+    // Each member by its name, not an array of the material's floats, which
+    // the driver keeps in the thread's memory (docs/07 2.6 item 21).
+    // program.rs's material_slot says which there are.
+    var m = base;
     for (var k = 0u; k < p.writes_count; k++) {
         let slot = program_words[p.writes_start + 2u * k];
         let v = prog_value(program_words[p.writes_start + 2u * k + 1u]);
-        let at = slot & 0xFFu;
         if ((slot & 0x200u) != 0u) {
-            subsurface = vec4<f32>(v.xyz, subsurface.w);
+            // program.rs's WRITE_SUBSURFACE_COLOUR and WRITE_SUBSURFACE_ALBEDO.
+            m.subsurface_color = vec4<f32>(v.xyz, m.subsurface_color.w);
         } else if ((slot & 0x400u) != 0u) {
-            albedo = vec4<f32>(v.xyz, albedo.w);
+            m.subsurface_albedo = vec4<f32>(v.xyz, m.subsurface_albedo.w);
         } else if ((slot & 0x100u) != 0u) {
-            f[at] = v.x;
-            f[at + 1u] = v.y;
-            f[at + 2u] = v.z;
+            switch slot & 0xFFu {
+                case 0u: { m.base_color = vec4<f32>(v.xyz, m.base_color.w); }
+                case 12u: { m.specular_color = vec4<f32>(v.xyz, m.specular_color.w); }
+                case 16u: { m.coat_color = vec4<f32>(v.xyz, m.coat_color.w); }
+                case 20u: { m.fuzz_color = vec4<f32>(v.xyz, m.fuzz_color.w); }
+                case 40u: { m.emission_color = vec4<f32>(v.xyz, m.emission_color.w); }
+                default: {}
+            }
         } else {
-            f[at] = v.x;
+            switch slot & 0xFFu {
+                case 24u: { m.base_weight = v.x; }
+                case 25u: { m.base_metalness = v.x; }
+                case 26u: { m.base_diffuse_roughness = v.x; }
+                case 27u: { m.specular_weight = v.x; }
+                case 28u: { m.specular_roughness = v.x; }
+                case 29u: { m.specular_roughness_anisotropy = v.x; }
+                case 30u: { m.specular_ior = v.x; }
+                case 31u: { m.coat_weight = v.x; }
+                case 32u: { m.coat_roughness = v.x; }
+                case 33u: { m.coat_ior = v.x; }
+                case 34u: { m.coat_darkening = v.x; }
+                case 35u: { m.fuzz_weight = v.x; }
+                case 36u: { m.fuzz_roughness = v.x; }
+                case 37u: { m.geometry_occlusion = v.x; }
+                case 38u: { m.specular_rotation = v.x; }
+                case 39u: { m.geometry_opacity = v.x; }
+                case 43u: { m.emission_color.w = v.x; }
+                case 47u: { m.transmission_color.w = v.x; }
+                default: {}
+            }
         }
     }
-    var m = prog_material_from(f, base);
-    m.subsurface_color = subsurface;
-    m.subsurface_albedo = albedo;
     return m;
 }
 
@@ -584,8 +865,14 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
     let from_origin = cy_sqrt(cy_exact(cy_exact(o.x * o.x) + cy_exact(o.y * o.y)) + cy_exact(o.z * o.z));
     let finest = cy_exact(cy_exact(from_origin * pt.scale) * 8e-6);
     let step = max(max(cy_exact(cy_exact(s.footprint * pt.scale) * 0.001), finest), 1e-8);
-    let runs = select(1u, 3u, (p.flags & PROGRAM_BUMPS) != 0u);
+    let bumps = FEATURE_BUMPS && (p.flags & PROGRAM_BUMPS) != 0u;
+    let runs = select(1u, 3u, bumps);
     prog_constants = p.constants;
+    if (prog_holds(30u)) {
+        prog_part = prog_tex_point(pt);
+        prog_behind = pt.from_behind != 0u;
+//#aov         prog_labels = vec4<f32>(0.0);
+    }
     var heights = vec2<f32>(0.0);
     for (var run = 0u; run < runs; run++) {
         var at = pt;
@@ -612,6 +899,10 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
         prog_run(start, end, at);
         if (run == 0u) {
             shaded.material = prog_write_back(p, base);
+            // Pane::bare: no clear glass where a label's ink lies over it.
+            if (FEATURE_PANES && (base.glass & GLASS_LABELLED) != 0u && !(shaded.material.transmission_color.w >= base.transmission_color.w * (1.0 - INK_SHOWS))) {
+                shaded.material.glass = base.glass & ~(GLASS_PANE | GLASS_PLAIN);
+            }
             if (p.bump_here != PROGRAM_NONE) {
                 shaded.here = prog_value(p.bump_here).x;
             }
@@ -650,16 +941,16 @@ fn prog_shade(p: GpuProgram, pt: ProgPoint, base: GpuMaterial, s: ProgSurface) -
             let unit = tex_normalized(world);
             bumped = select(n, unit.xyz, unit.w != 0.0);
         }
-        if (tex_dot(bumped, s.geometric) <= 1e-4) {
+        if (tex_dot(bumped, n) <= 1e-4) {
             bumped = n;
         }
         shaded.normal = bumped;
     }
-    if (runs == 3u) {
+    if (bumps) {
         let along_t = cy_quot(heights.x - shaded.here, step);
         let along_b = cy_quot(heights.y - shaded.here, step);
         var bumped = prog_unit(n - cy_exact3(tangent * along_t) - cy_exact3(bitangent * along_b), n);
-        if (cy_dot3x(bumped, s.geometric) <= 1e-4) {
+        if (cy_dot3x(bumped, n) <= 1e-4) {
             bumped = n;
         }
         shaded.normal = bumped;

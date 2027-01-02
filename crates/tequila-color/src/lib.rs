@@ -35,12 +35,19 @@ pub enum DisplayTransform {
     /// ACES 1.3 sRGB output transform, via the Narkowicz fit. Punchier than
     /// AgX and the industry default for film work.
     Aces,
-    /// Khronos PBR Neutral, the default. Preserves material colour more
+    /// Khronos PBR Neutral, the default: what a picture with no look of its
+    /// own is shown through. A new project starts with [`Camera`](Self::Camera)
+    /// ([`ImageStyle::starting`]). Preserves material colour more
     /// faithfully than either of the above — a black stays black and a base
     /// colour renders as the colour it is — compressing only the highlights.
     /// Designed for product and e-commerce work, which is what Tequila is.
     #[default]
     PbrNeutral,
+    /// PBR Neutral with a camera's highlights: every colour that fits the
+    /// screen is Neutral's to the bit, and light too bright for it goes the
+    /// way it does on film and on a sensor - amber to gold to white, where
+    /// Neutral, which holds the hue, makes it salmon pink.
+    Camera,
     /// Plain sRGB with hard clipping. For technical and QA work, where you
     /// want to *see* what is out of range rather than have it handled.
     Srgb,
@@ -49,10 +56,11 @@ pub enum DisplayTransform {
 }
 
 impl DisplayTransform {
-    pub const ALL: [DisplayTransform; 5] = [
+    pub const ALL: [DisplayTransform; 6] = [
         DisplayTransform::AgX,
         DisplayTransform::Aces,
         DisplayTransform::PbrNeutral,
+        DisplayTransform::Camera,
         DisplayTransform::Srgb,
         DisplayTransform::Raw,
     ];
@@ -62,6 +70,7 @@ impl DisplayTransform {
             DisplayTransform::AgX => "AgX",
             DisplayTransform::Aces => "ACES",
             DisplayTransform::PbrNeutral => "PBR Neutral",
+            DisplayTransform::Camera => "Camera",
             DisplayTransform::Srgb => "sRGB",
             DisplayTransform::Raw => "Raw",
         }
@@ -74,6 +83,7 @@ impl DisplayTransform {
             DisplayTransform::AgX => encode_srgb(agx(linear)),
             DisplayTransform::Aces => encode_srgb(aces(linear)),
             DisplayTransform::PbrNeutral => encode_srgb(pbr_neutral(linear)),
+            DisplayTransform::Camera => encode_srgb(camera(linear)),
             DisplayTransform::Srgb => encode_srgb(linear.clamp(0.0, 1.0)),
             DisplayTransform::Raw => linear.clamp(0.0, 1.0),
         }
@@ -94,6 +104,7 @@ impl DisplayTransform {
             DisplayTransform::AgX => agx(linear),
             DisplayTransform::Aces => aces(linear),
             DisplayTransform::PbrNeutral => pbr_neutral(linear),
+            DisplayTransform::Camera => camera(linear),
             DisplayTransform::Srgb | DisplayTransform::Raw => linear.clamp(0.0, 1.0),
         }
     }
@@ -241,29 +252,77 @@ fn aces(linear: Vec3) -> Vec3 {
 /// matters when the render is meant to show what a product actually looks
 /// like.
 fn pbr_neutral(linear: Vec3) -> Vec3 {
-    const START_COMPRESSION: f32 = 0.8 - 0.04;
-    const DESATURATION: f32 = 0.15;
-
-    let mut color = linear;
-    // Lift the darkest channel out of negatives introduced by the wide-gamut
-    // working space.
-    let x = color.min_component_value();
-    let offset = if x < 0.08 { x - 6.25 * x * x } else { 0.04 };
-    color -= Vec3::splat(offset);
-
+    let color = neutral_base(linear);
     let peak = color.max_component();
     if peak < START_COMPRESSION {
         return color;
     }
+    neutral_shoulder(color, peak)
+}
 
+/// Where PBR Neutral begins to compress.
+const START_COMPRESSION: f32 = 0.8 - 0.04;
+
+/// PBR Neutral up to its shoulder.
+fn neutral_base(linear: Vec3) -> Vec3 {
+    // Lift the darkest channel out of negatives introduced by the wide-gamut
+    // working space.
+    let x = linear.min_component_value();
+    let offset = if x < 0.08 { x - 6.25 * x * x } else { 0.04 };
+    linear - Vec3::splat(offset)
+}
+
+/// How far up the screen's range a value past the shoulder's start goes.
+#[inline]
+fn shoulder(v: f32) -> f32 {
     let d = 1.0 - START_COMPRESSION;
-    let new_peak = 1.0 - d * d / (peak + d - START_COMPRESSION);
-    color *= new_peak / peak;
+    1.0 - d * d / (v + d - START_COMPRESSION)
+}
+
+/// PBR Neutral's shoulder, for a colour whose brightest channel, `peak`, is
+/// past [`START_COMPRESSION`]: the colour scaled down whole, then faded to
+/// white.
+fn neutral_shoulder(color: Vec3, peak: f32) -> Vec3 {
+    const DESATURATION: f32 = 0.15;
+    let new_peak = shoulder(peak);
+    let color = color * (new_peak / peak);
 
     // Desaturate towards white as the peak approaches 1, which is what stops
     // a bright saturated surface from clipping to a flat primary.
     let g = 1.0 - 1.0 / (DESATURATION * (peak - new_peak) + 1.0);
     color.lerp(Vec3::splat(new_peak), g)
+}
+
+/// PBR Neutral's colours with a camera's highlights.
+///
+/// Film and sensors record red, green and blue apart, so an amber light too
+/// bright for the picture fills red first, then green, then blue: gold, then
+/// cream, then white. Neutral brings the three down together and fades to
+/// white, which keeps the hue - what a shop wants of a red shoe - but a hue
+/// halfway to white is a pastel, and the glow through a bottle of whisky or
+/// scent came out salmon pink. Here the bright end is mostly each channel's
+/// own ([`APART`](self)), with a little of the light spilling into the other
+/// two, as it does through a sensor's colour filters; without the spill a
+/// pure red lamp stays flat red however bright it is. The rest is Neutral's,
+/// so that a hue bends towards its neighbour and does not become it.
+///
+/// Greys, and everything below the shoulder, are Neutral's own.
+fn camera(linear: Vec3) -> Vec3 {
+    /// How much of the highlight is each channel's own.
+    const APART: f32 = 0.6;
+    /// How much of the light past the shoulder's start spills over.
+    const SPILL: f32 = 0.03;
+    let color = neutral_base(linear);
+    let peak = color.max_component();
+    if peak < START_COMPRESSION {
+        return color;
+    }
+    let spill = SPILL * (peak - START_COMPRESSION);
+    // The brightest channel keeps its own, so greys gain nothing.
+    let color = color + (Vec3::ONE - color / peak) * spill;
+    let own = |v: f32| if v < START_COMPRESSION { v } else { shoulder(v) };
+    let own = vec3(own(color.x), own(color.y), own(color.z));
+    neutral_shoulder(color, peak).lerp(own, APART)
 }
 
 trait MinComponent {
@@ -465,6 +524,10 @@ pub struct ImageStyle {
     pub bloom: f32,
     /// Radius of that glare, as a fraction of the image's smaller side.
     pub bloom_radius: f32,
+    /// A lens's own glare, 0 to 1: a little of all the light spread softly
+    /// over the picture, most of it close by. A clean modern lens is about a
+    /// quarter ([`ImageStyle::add_glare`]).
+    pub glare: f32,
     /// Unsharp masking, 0 to 1.
     pub sharpening: f32,
     /// Lateral chromatic aberration: radial separation of the red and blue
@@ -490,6 +553,7 @@ impl Default for ImageStyle {
             vignette: 0.0,
             bloom: 0.0,
             bloom_radius: 0.03,
+            glare: 0.0,
             sharpening: 0.0,
             chromatic_aberration: 0.0,
             display: DisplayTransform::default(),
@@ -502,13 +566,41 @@ impl Default for ImageStyle {
 const MIDDLE_GREY: f32 = 0.18;
 
 impl ImageStyle {
+    /// What a new project looks like: as a camera would take it, [`Camera`]
+    /// for the light too bright for the screen and a clean lens's glare.
+    ///
+    /// Apart from [`default`](Self::default), which is no look at all. That
+    /// is what a field missing from a file means, and what a thumbnail or a
+    /// test develops through; were they one, every project saved before
+    /// would have changed the day a new one did.
+    ///
+    /// [`Camera`]: DisplayTransform::Camera
+    pub fn starting() -> ImageStyle {
+        ImageStyle { mode: ToneMode::Photographic, glare: 0.25, display: DisplayTransform::Camera, ..ImageStyle::default() }
+    }
+
+    /// `display` with nothing adjusted: for a new project's own, all of what
+    /// it starts with; for any other, that and nothing else, so that a
+    /// colour asked for through a plain curve is not under a lens's glare.
+    pub fn unadjusted(display: DisplayTransform) -> ImageStyle {
+        let starting = ImageStyle::starting();
+        if display == starting.display { starting } else { ImageStyle { display, ..ImageStyle::default() } }
+    }
+
+    /// This look through another tone map. What somebody adjusted stays; a
+    /// look nobody has touched, a new project's, makes way for
+    /// [`unadjusted`](Self::unadjusted).
+    pub fn through(self, display: DisplayTransform) -> ImageStyle {
+        if self == ImageStyle::starting() { ImageStyle::unadjusted(display) } else { ImageStyle { display, ..self } }
+    }
+
     /// Whether any enabled control needs to see more than one pixel at a time.
     ///
     /// The per-pixel path is the one that runs on every viewport frame, so it
     /// is worth knowing when the expensive path can be skipped entirely.
     pub fn needs_neighbourhood(&self) -> bool {
         self.mode == ToneMode::Photographic
-            && (self.bloom > 0.0 || self.sharpening > 0.0 || self.chromatic_aberration > 0.0)
+            && (self.bloom > 0.0 || self.glare > 0.0 || self.sharpening > 0.0 || self.chromatic_aberration > 0.0)
     }
 
     /// The scene-linear grade, before any display transform.
@@ -710,7 +802,7 @@ impl ImageStyle {
         // The intermediates exist only so the spatial effects have a
         // neighbourhood to work over, so when none is enabled there is nothing
         // for them to hold.
-        if !self.needs_neighbourhood() && self.vignette <= 0.0 {
+        if !self.needs_neighbourhood() && !(self.mode == ToneMode::Photographic && self.vignette > 0.0) {
             // Written into a buffer that already exists rather than collected.
             // That is not a style preference: a parallel `collect` into a
             // `Vec<u8>` cannot know each worker's share in advance, so it
@@ -735,6 +827,41 @@ impl ImageStyle {
                         pixel[2] = quantize_dithered(encoded.z, threshold);
                     }
                 });
+            return out;
+        }
+
+        // Glare and the vignette on their own, in one pass too: a new
+        // project has a little glare, so this is what a live view runs on
+        // every frame. What the glare spreads is worked out first, small,
+        // straight from the rows; no whole picture is held.
+        if !(self.bloom > 0.0 || self.chromatic_aberration > 0.0 || self.sharpening > 0.0) {
+            let exposure_scale = f32::exp2(self.exposure);
+            let graded = |y: usize, row: &mut [Spectrum]| {
+                for (out, color) in row.iter_mut().zip(&scene_linear[y * width..(y + 1) * width]) {
+                    *out = self.grade_scaled(color.sanitized(), exposure_scale);
+                }
+            };
+            let glare = if self.glare > 0.0 { self.spread_light(width, height, graded) } else { None };
+            let mut out = vec![255u8; count * 4];
+            out.par_chunks_mut(width * 4).enumerate().for_each_init(
+                || (vec![Spectrum::ZERO; width], Vec::new()),
+                |(row, scratch), (y, pixels)| {
+                    graded(y, row);
+                    if let Some(glare) = &glare {
+                        glare.mix_into(row, y, scratch);
+                    }
+                    if self.vignette > 0.0 {
+                        self.darken_corners(row, y, height);
+                    }
+                    for (x, (pixel, color)) in pixels.chunks_exact_mut(4).zip(row.iter()).enumerate() {
+                        let encoded = display.apply(*color);
+                        let threshold = dither_threshold(x, y);
+                        pixel[0] = quantize_dithered(encoded.x, threshold);
+                        pixel[1] = quantize_dithered(encoded.y, threshold);
+                        pixel[2] = quantize_dithered(encoded.z, threshold);
+                    }
+                },
+            );
             return out;
         }
 
@@ -770,19 +897,14 @@ impl ImageStyle {
             if self.bloom > 0.0 {
                 self.add_bloom(width, height, &mut graded);
             }
+            if self.glare > 0.0 {
+                self.add_glare(width, height, &mut graded);
+            }
             if self.chromatic_aberration > 0.0 {
                 graded = self.separate_channels(width, height, &graded);
             }
             if self.vignette > 0.0 {
-                for y in 0..height {
-                    // Sampled at pixel centres: the corner pixel of a small
-                    // image is not at the corner of the image.
-                    let v = (y as f32 + 0.5) / height as f32;
-                    for x in 0..width {
-                        let u = (x as f32 + 0.5) / width as f32;
-                        graded[y * width + x] = graded[y * width + x] * self.vignette_at(u, v);
-                    }
-                }
+                graded.par_chunks_mut(width).enumerate().for_each(|(y, row)| self.darken_corners(row, y, height));
             }
         }
 
@@ -860,6 +982,95 @@ impl ImageStyle {
         let strength = self.bloom.clamp(0.0, 1.0);
         for (out, add) in image.iter_mut().zip(blurred) {
             *out = *out + add * strength;
+        }
+    }
+
+    /// The glare of a real lens, which is light scattered and reflected on
+    /// its way through the glass: a few hundredths of every point's light
+    /// end up somewhere else in the picture.
+    ///
+    /// Unlike [`add_bloom`](Self::add_bloom) it has no threshold - a lens
+    /// does not know what is bright - and no size: measured, a lens's glare
+    /// falls off about as the square of the distance, which is as much light
+    /// in each doubling of it. So the picture is halved and halved again, and
+    /// an equal share spread at each size, from a four-hundredth of the
+    /// picture's height to a third of it. What is spread is taken from where
+    /// it came from: the light is moved, not added to.
+    fn add_glare(&self, width: usize, height: usize, image: &mut [Spectrum]) {
+        let Some(glare) = self.spread_light(width, height, |y, row| row.copy_from_slice(&image[y * width..(y + 1) * width])) else {
+            return;
+        };
+        image
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each_init(Vec::new, |scratch, (y, row)| glare.mix_into(row, y, scratch));
+    }
+
+    /// The light [`add_glare`](Self::add_glare) spreads over a picture whose
+    /// graded rows `line` writes; `None` for one too small to have any.
+    fn spread_light(&self, width: usize, height: usize, line: impl Fn(usize, &mut [Spectrum]) + Sync) -> Option<SpreadLight> {
+        /// The share of the light scattered at the slider's top.
+        const MOST: f32 = 0.12;
+        /// Doublings of the distance the glare covers.
+        const SIZES: usize = 8;
+        /// One pixel's part in it, at most: the sun in a chrome edge is a
+        /// star, not a white picture.
+        const BRIGHTEST: f32 = 100.0;
+        if width < 4 || height < 4 {
+            return None;
+        }
+        let share = self.glare.clamp(0.0, 1.0) * MOST;
+        // The halving whose pixels are a four-hundredth of the height.
+        let first = (height as f32 / 400.0).log2().round().max(1.0) as usize;
+        // The sizes too small for this picture's pixels stay where they are:
+        // a small picture is a large one made smaller.
+        let missing = (1.0 - (height as f32 / 400.0).log2().round()).max(0.0) as usize;
+        let wanted = SIZES.saturating_sub(missing);
+        // The picture halved, `levels[0]`, and that halved, and so on.
+        let mut levels = Vec::new();
+        while levels.len() + 1 < first + wanted {
+            let next = match levels.last() {
+                None => halved(width, height, |y, row| {
+                    line(y, row);
+                    for c in row.iter_mut() {
+                        let most = c.r.max(c.g).max(c.b);
+                        if most > BRIGHTEST {
+                            *c = *c * (BRIGHTEST / most);
+                        }
+                    }
+                }),
+                Some(Small { width, height, .. }) if (*width).min(*height) < 4 => break,
+                Some(from) => halved(from.width, from.height, |y, row| row.copy_from_slice(from.row(y))),
+            };
+            levels.push(next);
+        }
+        let sizes = (levels.len() + 1).saturating_sub(first);
+        if sizes == 0 {
+            return None;
+        }
+        // Back up from the smallest, each size added on the way.
+        let mut sum = levels.pop()?;
+        while let Some(mut into) = levels.pop() {
+            // A size below the first is only passed through.
+            let own = levels.len() + 1 >= first;
+            let width = into.width;
+            into.pixels.par_chunks_mut(width).enumerate().for_each_init(Vec::new, |scratch, (y, row)| {
+                sum.doubled_row(y, width, scratch, |x, spread| row[x] = if own { spread + row[x] } else { spread });
+            });
+            sum = into;
+        }
+        let each = share / SIZES as f32;
+        Some(SpreadLight { sum, kept: 1.0 - each * sizes as f32, each })
+    }
+
+    /// The vignette on row `y` of a picture `height` rows high.
+    fn darken_corners(&self, row: &mut [Spectrum], y: usize, height: usize) {
+        // Sampled at pixel centres: the corner pixel of a small image is not
+        // at the corner of the image.
+        let v = (y as f32 + 0.5) / height as f32;
+        let width = row.len() as f32;
+        for (x, pixel) in row.iter_mut().enumerate() {
+            *pixel = *pixel * self.vignette_at((x as f32 + 0.5) / width, v);
         }
     }
 
@@ -943,6 +1154,110 @@ impl ImageStyle {
     }
 }
 
+/// A picture made smaller on the way to a lens's glare.
+struct Small {
+    width: usize,
+    height: usize,
+    pixels: Vec<Spectrum>,
+}
+
+/// What [`ImageStyle::spread_light`] found: the glare's light at half the
+/// picture's size, and how much of it and of the picture's own a pixel gets.
+struct SpreadLight {
+    sum: Small,
+    kept: f32,
+    each: f32,
+}
+
+impl SpreadLight {
+    /// The glare on the picture's row `y`.
+    fn mix_into(&self, row: &mut [Spectrum], y: usize, scratch: &mut Vec<Spectrum>) {
+        self.sum.doubled_row(y, row.len(), scratch, |x, spread| row[x] = row[x] * self.kept + spread * self.each);
+    }
+}
+
+impl Small {
+    fn row(&self, y: usize) -> &[Spectrum] {
+        &self.pixels[y * self.width..(y + 1) * self.width]
+    }
+
+    /// Row `y` of the picture this one was [`halved`] from, `into_w` wide,
+    /// bilinear: each pixel's value given to `put`.
+    #[inline]
+    fn doubled_row(&self, y: usize, into_w: usize, scratch: &mut Vec<Spectrum>, mut put: impl FnMut(usize, Spectrum)) {
+        // Half the size is rounded up, so the scale is two, not the ratio.
+        debug_assert!(self.width == into_w.div_ceil(2));
+        // A pixel lies a quarter of the way from the small one it is in to
+        // that one's neighbour on its own side.
+        let near = |at: usize, size: usize| (at / 2, if at % 2 == 0 { (at / 2).saturating_sub(1) } else { (at / 2 + 1).min(size - 1) });
+        let (own, beside) = near(y, self.height);
+        scratch.clear();
+        scratch.extend(self.row(own).iter().zip(self.row(beside)).map(|(a, b)| *a * 0.75 + *b * 0.25));
+        let (first, last) = (scratch[0], scratch[self.width - 1]);
+        put(0, first);
+        for (x, pair) in scratch.windows(2).enumerate() {
+            put(2 * x + 1, pair[0] * 0.75 + pair[1] * 0.25);
+            put(2 * x + 2, pair[1] * 0.75 + pair[0] * 0.25);
+        }
+        if into_w % 2 == 0 {
+            put(into_w - 1, last);
+        }
+    }
+}
+
+/// A picture whose rows `line` writes, at half its size: each pixel the
+/// tent-weighted mean of the sixteen around it. A box of four shows its
+/// corners once it is doubled.
+///
+/// Across first and then down, a few rows at a time: the whole picture is
+/// read row by row and never held.
+fn halved(width: usize, height: usize, line: impl Fn(usize, &mut [Spectrum]) + Sync) -> Small {
+    const NEAR: f32 = 0.375;
+    const FAR: f32 = 0.125;
+    /// Rows a task makes at once; the three it shares with its neighbours
+    /// are read twice.
+    const ROWS: usize = 16;
+    let (half_w, half_h) = (width.div_ceil(2), height.div_ceil(2));
+    let mut pixels = vec![Spectrum::ZERO; half_w * half_h];
+    pixels.par_chunks_mut(half_w * ROWS).enumerate().for_each_init(
+        || (vec![Spectrum::ZERO; width], Vec::new()),
+        |(full, across), (chunk, rows)| {
+            let start = chunk * ROWS;
+            let count = rows.len() / half_w;
+            // The rows from one above the first pixel's two to one below the
+            // last's, each halved across; past the edge, the edge again.
+            across.clear();
+            across.resize((2 * count + 2) * half_w, Spectrum::ZERO);
+            let mut read = usize::MAX;
+            for i in 0..2 * count + 2 {
+                let y = (2 * start + i).saturating_sub(1).min(height - 1);
+                if y == read {
+                    across.copy_within((i - 1) * half_w..i * half_w, i * half_w);
+                    continue;
+                }
+                line(y, full);
+                read = y;
+                let out = &mut across[i * half_w..(i + 1) * half_w];
+                let at = |x: usize| full[x.min(width - 1)];
+                let one = |x: usize| (at((2 * x).saturating_sub(1)) + at(2 * x + 2)) * FAR + (at(2 * x) + at(2 * x + 1)) * NEAR;
+                out[0] = one(0);
+                for (pixel, four) in out[1..].iter_mut().zip(full[1..].windows(4).step_by(2)) {
+                    *pixel = (four[0] + four[3]) * FAR + (four[1] + four[2]) * NEAR;
+                }
+                out[half_w - 1] = one(half_w - 1);
+            }
+            for (y, row) in rows.chunks_exact_mut(half_w).enumerate() {
+                let line = |j: usize| &across[(2 * y + j) * half_w..(2 * y + j + 1) * half_w];
+                let (a, b, c, d) = (line(0), line(1), line(2), line(3));
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    *pixel = (a[x] + d[x]) * FAR + (b[x] + c[x]) * NEAR;
+                }
+            }
+        },
+    );
+    Small { width: half_w, height: half_h, pixels }
+}
+
 fn encode_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
@@ -1003,19 +1318,23 @@ fn srgb_thresholds() -> &'static [f32; 255] {
 /// threads, in any order.
 ///
 /// The matrix is the Bayer 8x8, which distributes its thresholds as evenly as
-/// an 8x8 grid allows. Its cross-hatch texture is the reason larger dithers
-/// use blue noise instead, but at a sixteenth of one code the texture is far
+/// an 8x8 grid allows: half way between two codes it is a checkerboard, the
+/// finest texture a screen can show. Its cross-hatch is the reason larger
+/// dithers use blue noise instead, but at one code in 255 the texture is far
 /// below anything visible and the pattern's evenness is worth more.
 #[inline]
 fn dither_threshold(x: usize, y: usize) -> f32 {
     // Generated rather than tabulated: the Bayer matrix is the bit interleave
-    // of `y` with `x ^ y`, most significant bit first, and writing the
-    // sixty-four numbers out by hand invites a typo nothing would catch.
+    // of `x ^ y` with `y`, *least* significant bit first, and writing the
+    // sixty-four numbers out by hand invites a typo nothing would catch. The
+    // lowest bits decide the most, so that neighbours differ the most: until
+    // 2026-12-28 the highest did, the matrix's low half was its top four
+    // rows, and every dark gradient was drawn in stripes four pixels tall.
     let (xc, yc) = ((x as u32 ^ y as u32) & 7, y as u32 & 7);
     let mut value = 0u32;
-    for bit in (0..3).rev() {
-        value = (value << 1) | ((yc >> bit) & 1);
+    for bit in 0..3 {
         value = (value << 1) | ((xc >> bit) & 1);
+        value = (value << 1) | ((yc >> bit) & 1);
     }
     // 64 levels, centred so the mean perturbation is zero and the image does
     // not drift brighter or darker.
@@ -1276,6 +1595,36 @@ mod dither_tests {
         );
     }
 
+    /// The thresholds are spread out, not only all there: a flat colour
+    /// between two codes is a fine even texture and not a pattern the eye
+    /// finds. In every two-by-two square one, two and three pixels round up
+    /// at a quarter, a half and three quarters of the way, and no row or
+    /// column is brighter than the one beside it by more than half a code.
+    /// With the matrix's bits taken the wrong way round, a colour half
+    /// way was four rows of one code over four of the next.
+    #[test]
+    fn a_flat_colour_between_two_codes_is_an_even_texture() {
+        let up = |x: usize, y: usize, value: f32| (quantize_dithered(value / 255.0, dither_threshold(x, y)) - 30) as usize;
+        for quarters in 1..4usize {
+            let value = 30.0 + quarters as f32 / 4.0;
+            for y in 0..16 {
+                for x in 0..16 {
+                    let square = up(x, y, value) + up(x + 1, y, value) + up(x, y + 1, value) + up(x + 1, y + 1, value);
+                    assert_eq!(square, quarters, "{quarters} quarters of the way, the square at ({x}, {y})");
+                }
+            }
+        }
+        for step in 1..64 {
+            let value = 30.0 + step as f32 / 64.0;
+            let rows: Vec<usize> = (0..9).map(|y| (0..8).map(|x| up(x, y, value)).sum()).collect();
+            let columns: Vec<usize> = (0..9).map(|x| (0..8).map(|y| up(x, y, value)).sum()).collect();
+            for (which, lines) in [("rows", rows), ("columns", columns)] {
+                let most = lines.windows(2).map(|w| w[0].abs_diff(w[1])).max().unwrap();
+                assert!(most <= 4, "{step}/64 of the way, neighbouring {which} differ by {most} of 8 pixels: {lines:?}");
+            }
+        }
+    }
+
     /// A value that lands exactly on a code is left exactly on it.
     ///
     /// Dither exists to represent values *between* codes; where a value needs
@@ -1349,6 +1698,181 @@ mod tests {
         assert!(bright.x > 0.85 && bright.x <= 1.0, "{bright:?}");
         let black = DisplayTransform::AgX.apply(Spectrum::splat(0.0));
         assert!(black.x < 0.05, "{black:?}");
+    }
+
+    /// Camera is PBR Neutral wherever the colour fits the screen, and for
+    /// every grey however bright: it changes the highlights of coloured
+    /// light and nothing else, so a product's own colours stay as they are.
+    #[test]
+    fn camera_is_neutral_below_the_highlights_and_in_greys() {
+        for i in 0..400 {
+            let v = i as f32 * 0.05;
+            let (neutral, camera) = (DisplayTransform::PbrNeutral.apply(grey(v)), DisplayTransform::Camera.apply(grey(v)));
+            assert!((neutral - camera).max_component().abs() < 1e-5, "a grey of {v} is {neutral:?} in Neutral and {camera:?} in Camera");
+        }
+        for colour in [vec3(0.7, 0.1, 0.02), vec3(0.03, 0.4, 0.75), vec3(0.6, 0.45, 0.2), vec3(0.0, 0.0, 0.0)] {
+            let c = Spectrum::from_linear_srgb(colour);
+            assert_eq!(DisplayTransform::PbrNeutral.apply(c), DisplayTransform::Camera.apply(c), "{colour:?}");
+        }
+    }
+
+    /// The light through amber goes gold and then white as it gets brighter,
+    /// and not pink: gold's green is nearer its red than its blue, a pink's
+    /// is not.
+    #[test]
+    fn bright_amber_is_gold_in_camera_and_not_pink() {
+        let amber = vec3(1.0, 0.33, 0.06);
+        let shown = |transform: DisplayTransform, stops: f32| transform.apply(Spectrum::from_linear_srgb(amber * stops.exp2()));
+        let golden = |c: Vec3| (c.y - c.z) - (c.x - c.y);
+        for stops in [2.0, 2.5, 3.0] {
+            let (pink, gold) = (shown(DisplayTransform::PbrNeutral, stops), shown(DisplayTransform::Camera, stops));
+            assert!(golden(pink) < 0.0, "Neutral's amber {stops} stops over is not the pink this is for: {pink:?}");
+            assert!(golden(gold) > 0.05, "Camera's amber {stops} stops over is {gold:?}");
+        }
+        let white = shown(DisplayTransform::Camera, 9.0);
+        assert!(white.min_component_value() > 0.9, "a blinding amber light is {white:?}, not white");
+    }
+
+    /// More light is never a darker channel, and nothing jumps where the
+    /// shoulder begins.
+    #[test]
+    fn camera_rises_smoothly_with_the_light() {
+        for colour in [vec3(1.0, 0.33, 0.06), vec3(1.0, 0.0, 0.0), vec3(0.05, 0.1, 1.0), vec3(0.2, 1.0, 0.3), vec3(1.0, 0.98, 0.1)] {
+            let mut before = DisplayTransform::Camera.apply(Spectrum::from_linear_srgb(colour * 0.02));
+            for i in 1..1200 {
+                let light = 0.02 * (i as f32 * 0.01).exp2();
+                let now = DisplayTransform::Camera.apply(Spectrum::from_linear_srgb(colour * light));
+                for (was, is) in [(before.x, now.x), (before.y, now.y), (before.z, now.z)] {
+                    assert!(is > was - 2e-3 && is < was + 0.02, "{colour:?} at {light}: {before:?} to {now:?}");
+                }
+                before = now;
+            }
+        }
+    }
+
+    /// A lens's glare moves light and makes none: an even picture is left as
+    /// it was, a bright dot's light is all still there, and away from the dot
+    /// there is less the further one looks.
+    #[test]
+    fn glare_spreads_the_light_and_adds_none() {
+        let style = ImageStyle { mode: ToneMode::Photographic, glare: 0.5, ..ImageStyle::default() };
+        let (w, h) = (640usize, 512usize);
+        let mut even = vec![Spectrum::splat(0.4); w * h];
+        style.add_glare(w, h, &mut even);
+        assert!(even.iter().all(|c| (c.g - 0.4).abs() < 1e-4), "an even picture changed");
+
+        let mut dot = vec![Spectrum::ZERO; w * h];
+        for y in 252..260 { for x in 316..324 { dot[y * w + x] = Spectrum::splat(50.0); } }
+        let total = |image: &[Spectrum]| image.iter().map(|c| c.g as f64).sum::<f64>();
+        let before = total(&dot);
+        style.add_glare(w, h, &mut dot);
+        assert!((total(&dot) / before - 1.0).abs() < 0.02, "{} of the light is left", total(&dot) / before);
+        let at = |away: usize| dot[256 * w + 324 + away].g;
+        let line: Vec<f32> = [2, 6, 14, 30, 62, 126, 190].map(at).to_vec();
+        assert!(line.windows(2).all(|p| p[0] > p[1]) && line[6] > 1e-5, "the glare does not fall away from the light: {line:?}");
+        // It gives up 6%, and the smallest sizes of its glare land on it.
+        let left = dot[256 * w + 320].g / 50.0;
+        assert!(left > 0.94 && left < 0.98, "{left} of the light is left where it was");
+    }
+
+    /// A picture twice the size has the same glare, in the same places.
+    #[test]
+    fn glare_is_the_same_at_any_size() {
+        let style = ImageStyle { mode: ToneMode::Photographic, glare: 1.0, ..ImageStyle::default() };
+        let spread = |scale: usize| {
+            let (w, h) = (400 * scale, 300 * scale);
+            let mut image = vec![Spectrum::ZERO; w * h];
+            for y in 140 * scale..160 * scale { for x in 190 * scale..210 * scale { image[y * w + x] = Spectrum::splat(10.0); } }
+            style.add_glare(w, h, &mut image);
+            [220, 240, 280, 340].map(|x| image[150 * scale * w + x * scale].g)
+        };
+        let (small, large) = (spread(1), spread(4));
+        for (a, b) in small.iter().zip(&large) {
+            assert!((a / b - 1.0).abs() < 0.3, "glare at one size {small:?}, at four times it {large:?}");
+        }
+    }
+
+    /// Glare is off unless asked for, and only in Photographic, as the other
+    /// lens effects are.
+    #[test]
+    fn a_picture_with_no_look_has_no_glare() {
+        assert!(!ImageStyle { mode: ToneMode::Photographic, ..ImageStyle::default() }.needs_neighbourhood());
+        assert!(!ImageStyle { glare: 0.5, ..ImageStyle::default() }.needs_neighbourhood());
+        assert!(ImageStyle { mode: ToneMode::Photographic, glare: 0.5, ..ImageStyle::default() }.needs_neighbourhood());
+    }
+
+    /// A new project looks through a camera, and no look is still no look:
+    /// Neutral with nothing done, which every saved project counts on.
+    #[test]
+    fn a_new_project_looks_through_a_camera() {
+        let (starting, none) = (ImageStyle::starting(), ImageStyle::default());
+        assert_eq!((starting.mode, starting.glare, starting.display), (ToneMode::Photographic, 0.25, DisplayTransform::Camera));
+        assert_eq!((none.mode, none.glare, none.display), (ToneMode::Basic, 0.0, DisplayTransform::PbrNeutral));
+        // Nothing else is adjusted.
+        assert_eq!(ImageStyle { mode: none.mode, glare: none.glare, display: none.display, ..starting }, none);
+        assert_eq!(ImageStyle::unadjusted(DisplayTransform::Camera), starting);
+        for display in DisplayTransform::ALL.into_iter().filter(|d| *d != DisplayTransform::Camera) {
+            assert_eq!(ImageStyle::unadjusted(display), ImageStyle { display, ..none });
+            assert_eq!(starting.through(display), ImageStyle { display, ..none });
+            let adjusted = ImageStyle { contrast: 1.1, ..starting };
+            assert_eq!(adjusted.through(display), ImageStyle { display, ..adjusted });
+        }
+    }
+
+    /// A picture whose light differs from pixel to pixel, with small very
+    /// bright spots in it.
+    fn sparkling(width: usize, height: usize) -> Vec<Spectrum> {
+        (0..width * height)
+            .map(|i| {
+                let (x, y) = (i % width, i / width);
+                let grain = ((x * 7919 + y * 104_729) % 97) as f32 / 97.0;
+                let spot = if (x / 9 + y / 11) % 23 == 0 { 140.0 * grain } else { 0.0 };
+                Spectrum { r: x as f32 / width as f32 * 2.0 * grain + spot, g: y as f32 / height as f32 * grain + 0.6 * spot, b: 0.02 + 0.2 * spot }
+            })
+            .collect()
+    }
+
+    /// Glare and the vignette in one pass, as a live view develops them, are
+    /// the picture the general path makes, at even sizes and odd.
+    #[test]
+    fn glare_in_one_pass_is_the_general_paths_picture() {
+        let display = DisplayPipeline::Builtin(DisplayTransform::Camera);
+        for (width, height) in [(640, 360), (637, 411), (97, 55), (33, 801), (5, 4), (3, 9)] {
+            let pixels = sparkling(width, height);
+            for (glare, vignette) in [(0.25, 0.0), (1.0, 0.5), (0.0, 0.4)] {
+                let style = ImageStyle { glare, vignette, exposure: 0.3, saturation: 1.1, ..ImageStyle::starting() };
+                let once = style.develop_through(width, height, &pixels, &display);
+                for (i, v) in style.encoded(width, height, &pixels, &display).into_iter().enumerate() {
+                    let threshold = dither_threshold(i % width, i / width);
+                    let general = [v.x, v.y, v.z].map(|c| quantize_dithered(c, threshold));
+                    assert_eq!(once[i * 4..i * 4 + 3], general, "{width}x{height}, glare {glare}, vignette {vignette}, pixel {i}");
+                }
+            }
+        }
+    }
+
+    /// What a new project's look costs a live view on every frame. Measured
+    /// 2026-12-28 on an i9-14900HX at 1920 x 1080: 9.8 ms with no look and
+    /// 16.4 with it, where holding whole pictures for the glare took 24.8.
+    #[test]
+    #[ignore = "a measurement: run by hand, alone, with --release"]
+    fn a_new_projects_look_costs_under_twice_no_look() {
+        let (width, height) = (1920, 1080);
+        let pixels = sparkling(width, height);
+        let middle = |style: ImageStyle| {
+            let mut times: Vec<f64> = (0..41)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(style.develop(width, height, &pixels));
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            times[20]
+        };
+        let (none, starting) = (middle(ImageStyle::default()), middle(ImageStyle::starting()));
+        println!("{width}x{height}: no look {none:.1} ms, a new project's {starting:.1} ms");
+        assert!(starting < 2.0 * none, "{starting:.1} ms against {none:.1}");
     }
 
     #[test]

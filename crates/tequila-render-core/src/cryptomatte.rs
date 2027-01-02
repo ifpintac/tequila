@@ -181,18 +181,27 @@ impl Cryptomatte {
         entries.push((id, coverage));
     }
 
+    /// A pixel as nothing had touched it.
+    pub fn clear_at(&mut self, x: usize, y: usize) {
+        if x < self.width && y < self.height {
+            self.pixels[y * self.width + x].clear();
+        }
+    }
+
     /// Normalize by the sample count and sort each pixel's ranks.
     ///
     /// Called once before writing. Sorting is not cosmetic: a compositor reads
     /// rank 0 first and stops when the coverage it has gathered reaches one, so
     /// unsorted ranks give a matte that is missing its largest contributor.
     pub fn finish(&mut self, samples: u32) {
-        let scale = if samples == 0 {
-            0.0
-        } else {
-            1.0 / samples as f32
-        };
-        for entries in &mut self.pixels {
+        self.finish_each(&vec![samples; self.pixels.len()]);
+    }
+
+    /// [`Cryptomatte::finish`] where each pixel has a count of its own, as
+    /// adaptive sampling leaves them.
+    pub fn finish_each(&mut self, samples: &[u32]) {
+        for (entries, samples) in self.pixels.iter_mut().zip(samples) {
+            let scale = if *samples == 0 { 0.0 } else { 1.0 / *samples as f32 };
             for entry in entries.iter_mut() {
                 entry.1 *= scale;
             }

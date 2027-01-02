@@ -4,6 +4,8 @@
 //! the lights' and, for the shadow catcher, the floor's. And a backplate's
 //! picture, after the camera's image in its buffer.
 
+use std::sync::{Arc, Weak};
+
 use tequila_render_core::environment::{Background, Environment, EnvironmentTables};
 use tequila_texture::Image;
 use wgpu::util::DeviceExt;
@@ -40,6 +42,9 @@ pub struct EnvLayout {
     pub plate_offset: u32,
     pub plate_width: u32,
     pub plate_height: u32,
+    /// Where the backdrop with the lamps before it starts there
+    /// (`Environment::glass_image`), as large as the environment; 0 for none.
+    pub glass_offset: u32,
 }
 
 pub struct GpuEnvironment {
@@ -48,6 +53,63 @@ pub struct GpuEnvironment {
     /// The tables and the tiles, as 32-bit words (`env_words`).
     pub words: wgpu::Buffer,
     pub layout: EnvLayout,
+    /// The images these were made from, held weakly, as `Shapes` holds its
+    /// meshes.
+    made_of: Images,
+}
+
+/// The images an environment's buffers are made from: the one that lights,
+/// the camera's and clear glass's where those are others, and a backplate's. The sampling
+/// tables are the first one's alone (`Environment::new`): a turned sky, a
+/// brighter one and a dome of another size have the same.
+struct Images {
+    light: Weak<Image>,
+    camera: Option<Weak<Image>>,
+    glass: Option<Weak<Image>>,
+    plate: Option<Weak<Image>>,
+}
+
+fn plate(background: &Background) -> Option<&Arc<Image>> {
+    match background {
+        Background::Backplate { image } => Some(image),
+        _ => None,
+    }
+}
+
+impl Images {
+    fn of(environment: &Environment, background: &Background) -> Images {
+        Images {
+            light: Arc::downgrade(environment.image()),
+            camera: environment.camera_image().map(Arc::downgrade),
+            glass: environment.glass_image().map(Arc::downgrade),
+            plate: plate(background).map(Arc::downgrade),
+        }
+    }
+
+    fn are(&self, environment: &Environment, background: &Background) -> bool {
+        let same = |made_of: &Weak<Image>, image: &Arc<Image>| std::ptr::eq(made_of.as_ptr(), Arc::as_ptr(image));
+        let either = |made_of: &Option<Weak<Image>>, image: Option<&Arc<Image>>| match (made_of, image) {
+            (Some(made_of), Some(image)) => same(made_of, image),
+            (None, None) => true,
+            _ => false,
+        };
+        same(&self.light, environment.image())
+            && either(&self.camera, environment.camera_image())
+            && either(&self.glass, environment.glass_image())
+            && either(&self.plate, plate(background))
+    }
+}
+
+/// The bytes [`GpuEnvironment::upload`] makes of `environment`'s tables.
+pub fn table_bytes(environment: &Environment) -> u64 {
+    let t = environment.tables();
+    let floats = t.luminance.len() + t.conditional_cdf.len() + t.power.len() + t.rows.len() + t.choice.len() + t.marginal_cdf.len() + t.upward_cdf.len();
+    let words = t.tile_of_column.len() + t.tile_of_row.len() + t.row_start.len();
+    ((floats + words).max(1) * 4) as u64
+}
+
+fn rows(m: &tequila_core::math::Mat4) -> [[f32; 4]; 3] {
+    [m.m[0], m.m[1], m.m[2]]
 }
 
 /// An image as RGBA, one `vec4` a texel.
@@ -66,6 +128,43 @@ fn texels(image: &Image) -> Vec<[f32; 4]> {
 }
 
 impl GpuEnvironment {
+    /// The bytes it takes on the card.
+    pub fn bytes(&self) -> u64 {
+        self.image.size() + self.camera_image.size() + self.words.size()
+    }
+
+    /// Whether these are `environment`'s images and tables, and
+    /// `background`'s: all that is left to change is how it is turned, how
+    /// bright it is and its dome.
+    pub fn holds(&self, environment: &Environment, background: &Background) -> bool {
+        self.made_of.are(environment, background)
+    }
+
+    /// The environment turned, dimmed and set in its dome as `environment`
+    /// is, whose images and tables these are: numbers of the frame's.
+    pub fn turn(&mut self, environment: &Environment) {
+        let t = environment.tables();
+        self.layout.intensity = t.intensity;
+        self.layout.infinite = t.infinite;
+        self.layout.rotation = rows(&t.rotation);
+        self.layout.inverse_rotation = rows(&t.inverse_rotation);
+    }
+
+    /// [`GpuEnvironment::upload`], taking `before`'s images and tables where
+    /// they are the same ([`GpuEnvironment::holds`]).
+    pub fn upload_after(device: &wgpu::Device, environment: &Environment, background: &Background, before: Option<GpuEnvironment>) -> GpuEnvironment {
+        match before {
+            Some(mut kept) if kept.holds(environment, background) => {
+                kept.turn(environment);
+                kept
+            }
+            before => {
+                drop(before);
+                GpuEnvironment::upload(device, environment, background)
+            }
+        }
+    }
+
     /// `environment`'s images and tables, and `background`'s backplate if
     /// it is one.
     pub fn upload(device: &wgpu::Device, environment: &Environment, background: &Background) -> GpuEnvironment {
@@ -97,7 +196,6 @@ impl GpuEnvironment {
         if words.is_empty() {
             words.push(0);
         }
-        let rows = |m: &tequila_core::math::Mat4| [m.m[0], m.m[1], m.m[2]];
         let mut layout = EnvLayout {
             width: t.width as u32,
             height: t.height as u32,
@@ -122,6 +220,7 @@ impl GpuEnvironment {
             plate_offset: 0,
             plate_width: 0,
             plate_height: 0,
+            glass_offset: 0,
         };
         let storage = wgpu::BufferUsages::STORAGE;
         let init = |label: &str, contents: &[u8]| {
@@ -129,6 +228,10 @@ impl GpuEnvironment {
         };
         let lit = texels(t.image);
         let mut seen = texels(t.camera_image);
+        if let Some(image) = t.glass_image {
+            layout.glass_offset = seen.len() as u32;
+            seen.extend(texels(image));
+        }
         if let Background::Backplate { image } = background {
             layout.plate_offset = seen.len() as u32;
             layout.plate_width = image.width as u32;
@@ -140,6 +243,7 @@ impl GpuEnvironment {
             camera_image: init("environment, seen", bytemuck::cast_slice(&seen)),
             words: init("environment tables", bytemuck::cast_slice(&words)),
             layout,
+            made_of: Images::of(environment, background),
         }
     }
 }

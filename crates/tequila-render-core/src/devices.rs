@@ -65,9 +65,12 @@ pub struct Card {
     /// on it.
     pub cycles: Vec<CyclesDevice>,
     /// What Tequila's own graphics-card renderer reaches it through
-    /// ("Vulkan", "Metal"), where that was asked; empty in the application,
-    /// which does not render on the card itself yet (`docs/07` R4).
+    /// ("Vulkan", "Metal"), where that was asked.
     pub gpu_backends: Vec<String>,
+    /// What that renderer's driver calls it, where that is another name than
+    /// the system's: Windows' "Intel(R) UHD Graphics" is Vulkan's "Intel(R)
+    /// RaptorLake-S Mobile Graphics Controller".
+    pub adapter: Option<String>,
 }
 
 impl Card {
@@ -105,6 +108,12 @@ impl Card {
     pub fn short_name(&self) -> String {
         short(&self.name)
     }
+}
+
+/// Who made a card, from its name's first word: "intel" of "Intel(R) UHD
+/// Graphics".
+fn maker(name: &str) -> String {
+    name.chars().take_while(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase()
 }
 
 /// A card as the system lists it, before Cycles' devices are matched to it.
@@ -182,6 +191,7 @@ impl Catalogue {
                 shared_memory: card.shared_memory,
                 cycles: Vec::new(),
                 gpu_backends: Vec::new(),
+                adapter: None,
             })
             .collect();
         for (kind, description, id) in cycles {
@@ -202,6 +212,7 @@ impl Catalogue {
                     shared_memory: name.starts_with("Apple "),
                     cycles: vec![device],
                     gpu_backends: Vec::new(),
+                    adapter: None,
                 }),
             }
         }
@@ -226,15 +237,35 @@ impl Catalogue {
 
     /// Add what Tequila's own graphics-card renderer reaches each card
     /// through: (adapter name, backend), as wgpu lists them. An adapter
-    /// goes to the card of its name, as Cycles' devices do; one the list
-    /// has no card for (a card only Vulkan sees) gets a card of its own.
+    /// goes to the card of its name, as Cycles' devices do; one no card has
+    /// the name of, to the only card of its maker's that none has gone to;
+    /// and one the list has no card for (a card only Vulkan sees) gets a
+    /// card of its own.
     pub fn add_gpu_backends(&mut self, adapters: &[(String, String)]) {
         let mut taken: Vec<(usize, String)> = Vec::new();
-        for (name, backend) in adapters {
+        let named = |cards: &[Card], name: &str| cards.iter().any(|c| c.name.eq_ignore_ascii_case(name));
+        // Those with a card of their name first, so that what is left over
+        // is told by its maker.
+        let (known, strange): (Vec<_>, Vec<_>) = adapters.iter().partition(|(name, _)| named(&self.cards, name.trim()));
+        for (name, backend) in known.iter().chain(&strange).copied() {
             let name = name.trim();
             let found = (0..self.cards.len()).find(|&i| self.cards[i].name.eq_ignore_ascii_case(name) && !taken.contains(&(i, backend.clone())));
-            let index = match found {
-                Some(i) => i,
+            let by_maker = || {
+                let maker = maker(name);
+                let alone = strange.iter().filter(|(n, b)| b == backend && self::maker(n.trim()) == maker).count() == 1;
+                let mut left = (0..self.cards.len()).filter(|&i| self::maker(&self.cards[i].name) == maker && !taken.iter().any(|(t, _)| *t == i));
+                match (alone, left.next(), left.next()) {
+                    (true, Some(i), None) => Some(i),
+                    _ => None,
+                }
+            };
+            let index = match found.or_else(by_maker) {
+                Some(i) => {
+                    if !self.cards[i].name.eq_ignore_ascii_case(name) {
+                        self.cards[i].adapter = Some(name.to_string());
+                    }
+                    i
+                }
                 None => {
                     self.cards.push(Card {
                         key: String::new(),
@@ -243,6 +274,7 @@ impl Catalogue {
                         shared_memory: name.starts_with("Apple "),
                         cycles: Vec::new(),
                         gpu_backends: Vec::new(),
+                        adapter: None,
                     });
                     self.cards.len() - 1
                 }
@@ -253,6 +285,15 @@ impl Catalogue {
             }
         }
         self.name_keys();
+    }
+
+    /// The card with this key as Tequila's renderer finds it: the name its
+    /// driver gives it, and which of that name, from 0.
+    pub fn adapter(&self, key: &str) -> Option<(String, usize)> {
+        let name = |c: &Card| c.adapter.clone().unwrap_or_else(|| c.name.clone());
+        let card = self.card(key)?;
+        let before = self.cards.iter().take_while(|c| c.key != card.key).filter(|c| name(c) == name(card)).count();
+        Some((name(card), before))
     }
 
     /// The card with this key.
@@ -473,6 +514,31 @@ mod tests {
             out.push(("OPTIX".into(), name.to_string(), format!("CUDA_{name}_0000:{bus:02x}:00_OptiX")));
         }
         out
+    }
+
+    /// A chip Vulkan knows by another name than Windows is still that chip,
+    /// and is asked for by Vulkan's; of two it might be, neither is guessed.
+    #[test]
+    fn a_card_its_driver_names_otherwise_is_found_by_its_maker() {
+        let vulkan = |names: &[&str]| names.iter().map(|n| (n.to_string(), "Vulkan".to_string())).collect::<Vec<_>>();
+        let chip = "Intel(R) RaptorLake-S Mobile Graphics Controller";
+        let mut list = Catalogue::assemble(cpu(), vec![system("Intel(R) UHD Graphics", 0), system("NVIDIA GeForce RTX 4070 Laptop GPU", 8)], &[]);
+        list.add_gpu_backends(&vulkan(&[chip, "NVIDIA GeForce RTX 4070 Laptop GPU"]));
+        assert_eq!(list.cards.len(), 2);
+        assert!(list.cards.iter().all(|c| c.gpu_backends == ["Vulkan"]));
+        assert_eq!(list.adapter("gpu:Intel(R) UHD Graphics"), Some((chip.to_string(), 0)));
+        assert_eq!(list.adapter("gpu:NVIDIA GeForce RTX 4070 Laptop GPU"), Some(("NVIDIA GeForce RTX 4070 Laptop GPU".to_string(), 0)));
+
+        // Beside a card of the same maker that has its own name, still told.
+        let mut list = Catalogue::assemble(cpu(), vec![system("Intel(R) UHD Graphics", 0), system("Intel(R) Arc(TM) A770 Graphics", 16)], &[]);
+        list.add_gpu_backends(&vulkan(&[chip, "Intel(R) Arc(TM) A770 Graphics"]));
+        assert_eq!((list.cards.len(), list.adapter("gpu:Intel(R) UHD Graphics")), (2, Some((chip.to_string(), 0))));
+
+        // Two that neither name tells apart: each a card of its own.
+        let mut list = Catalogue::assemble(cpu(), vec![system("AMD Radeon A", 4), system("AMD Radeon B", 4)], &[]);
+        list.add_gpu_backends(&vulkan(&["AMD one", "AMD other"]));
+        assert_eq!(list.cards.len(), 4);
+        assert_eq!(list.adapter("gpu:AMD Radeon A"), Some(("AMD Radeon A".to_string(), 0)));
     }
 
     #[test]

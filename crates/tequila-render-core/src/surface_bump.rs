@@ -130,8 +130,9 @@ impl BumpSource {
 /// `main` holds the registers the material's own program just filled at
 /// `point`; `registers` and `scratch` are for evaluating the height either
 /// side of it. Falls back to the unbumped normal wherever the answer would
-/// face away from the geometry — a bump that turns a surface inside out is
-/// the shading-normal leak §3.1 guards against, made worse.
+/// face away from it — a bump that turns a surface inside out is the
+/// shading-normal leak §3.1 guards against, made worse. From the curve, not
+/// the triangle standing for it: that showed each triangle's own band.
 #[allow(clippy::too_many_arguments)]
 pub fn bumped_normal(
     source: &BumpSource,
@@ -139,7 +140,6 @@ pub fn bumped_normal(
     hit: &Hit,
     point: &SurfacePoint,
     shading_normal: Vec3,
-    geometric_normal: Vec3,
     main: &Registers,
     registers: &mut Registers,
     scratch: &mut Material,
@@ -248,7 +248,7 @@ pub fn bumped_normal(
                 .unwrap_or(n)
         }
     };
-    if bumped.dot(geometric_normal) <= 1e-4 {
+    if bumped.dot(n) <= 1e-4 {
         n
     } else {
         bumped
@@ -360,7 +360,6 @@ mod tests {
             scene,
             &hit,
             &point,
-            Vec3::Z,
             Vec3::Z,
             &main,
             &mut Registers::new(),

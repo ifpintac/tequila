@@ -10,10 +10,13 @@ use tequila_render_core::camera::Camera;
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_core::aov::AovSet;
 use tequila_render_core::framebuffer::AovBuffers;
+use crate::{Device, EmbreeIntersector};
 use tequila_render_core::integrator::caustics::{self, CausticMap};
+use tequila_render_core::integrator::floor_light::{self, FloorLight};
 use tequila_render_core::integrator::{trace_path_with_caustics, PathAovs, PathResult};
 use tequila_render_core::intersect::Intersector;
 use tequila_render_core::preview;
+use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::scheduler::{tiles, tiles_of, ProgressiveSchedule, Tile, TILE_SIZE};
 use tequila_render_core::settings::IntegratorConfig;
 use rayon::prelude::*;
@@ -203,6 +206,7 @@ fn pass(
         },
         clamp_indirect,
         clamp_direct,
+        picture: context.camera.picture_view(aspect, intersector.scene().ground_height()),
         ..context.config.clone()
     };
     let context = &RenderContext {
@@ -257,7 +261,7 @@ fn pass(
     // This pass's caustic photons (§6.5), numbered by how far the image has
     // got, so each pass reads a fresh set with a smaller radius.
     let caustic_map = if context.config.photon_caustics() {
-        build_caustics(intersector, &context.config, framebuffer.max_samples(), context.scene_seed)
+        build_caustics(intersector, &context.config, framebuffer.pixels().len(), framebuffer.max_samples(), context.scene_seed)
     } else {
         None
     };
@@ -379,17 +383,19 @@ fn pass(
 }
 
 /// Trace a pass's caustic photons and index them: `None` where the scene
-/// has nothing mirror-smooth or nothing to light it. In chunks across the
+/// has nothing mirror-smooth or nothing to light it. As many as the picture's
+/// `pixels` call for (`caustics::photons_per_pass`), in chunks across the
 /// pool, gathered in chunk order, so the map is the same on any number of
 /// threads.
 pub fn build_caustics(
     intersector: &dyn Intersector,
     config: &IntegratorConfig,
+    pixels: usize,
     pass: u32,
     seed: u32,
 ) -> Option<CausticMap> {
     let plan = caustics::plan(intersector)?;
-    let total = caustics::PHOTONS_PER_PASS;
+    let total = caustics::photons_per_pass(pixels);
     const CHUNK: u32 = 2048;
     let chunks: Vec<Vec<caustics::Photon>> = (0..total.div_ceil(CHUNK))
         .into_par_iter()
@@ -401,6 +407,28 @@ pub fn build_caustics(
         })
         .collect();
     Some(CausticMap::build(intersector, chunks.concat(), plan.radius(pass)))
+}
+
+/// `scene` as the light its glass and metal throw on its floor is traced in
+/// ([`floor_light::stage`]), with the meshes `like` has as they are there:
+/// `None` where there is none to trace. `rough` as for [`floor_light::throws`].
+pub fn floor_stage(scene: &SceneSnapshot, rough: bool, like: Option<&EmbreeIntersector>) -> Result<Option<EmbreeIntersector>, String> {
+    floor_light::stage(scene, rough).map(|stage| EmbreeIntersector::build_from(&Device::shared()?, stage, like)).transpose()
+}
+
+/// The light `scene`'s glass and metal throw on its floor
+/// ([`FloorLight`]), in a ray-tracing structure of its own: `None` where
+/// there is none, or `stop` said so. `rough` as for [`floor_light::throws`].
+pub fn floor_light(
+    scene: &SceneSnapshot,
+    config: &IntegratorConfig,
+    rough: bool,
+    detail: floor_light::Detail,
+    clean: Option<floor_light::Clean>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<FloorLight>, String> {
+    let Some(intersector) = floor_stage(scene, rough, None)? else { return Ok(None) };
+    Ok(FloorLight::trace(scene, &intersector, config, rough, detail, 0, clean, stop))
 }
 
 /// Fill `framebuffer` with [`tequila_render_core::preview`]'s fast shading.
@@ -513,6 +541,8 @@ fn result_from(sample: preview::PreviewSample) -> PathResult {
         coverage: if sample.escaped { 0.0 } else { 1.0 },
         clamped_energy: 0.0,
         position: sample.position,
+        facing: sample.normal,
+        magnitude: 0.0,
         object_id: sample.object_id,
         material_id: sample.material_id,
         direct_unshadowed: sample.radiance,
@@ -545,10 +575,10 @@ fn ambient_occlusion(
     radius: f32,
     sampler: &mut Sampler,
 ) -> f32 {
-    if !result.depth.is_finite() || result.normal.length_squared() < 1e-6 {
+    if !result.depth.is_finite() || result.facing.length_squared() < 1e-6 {
         return 0.0;
     }
-    let normal = result.normal.normalize();
+    let normal = result.facing.normalize();
     let onb = tequila_core::math::Onb::from_normal(normal);
     let direction = onb.to_world(tequila_core::sampling::sample_cosine_hemisphere(
         sampler.light_sample(),
@@ -557,10 +587,8 @@ fn ambient_occlusion(
     // reach the whole scene turns a contact mask into a second, wrong shadow.
     let reach = radius.max(1e-4);
     let target = result.position + direction * reach;
-    // Off the surface first: a shadow ray starts where it is put. The pass
-    // keeps the first hit's place, not what it was worked out from, so the
-    // step is the one for its coordinates.
-    let from = tequila_core::math::offset_ray_origin(result.position, normal);
+    // Off the surface first: a shadow ray starts where it is put.
+    let from = tequila_core::math::offset_ray_origin_at(result.position, normal, result.magnitude);
     if intersector.occluded(from, normal, target, -direction) {
         1.0
     } else {

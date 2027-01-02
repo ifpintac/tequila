@@ -19,7 +19,8 @@
 //!   ln 2, high and low halves, for powf;
 //! - from [`PYRAMIDS`]: per pyramid [`PYRAMID_WORDS`] words, its first
 //!   level's record (a word index into the header), its level count, its
-//!   resolution (`max(width, height) as f32`, bits) and nought;
+//!   resolution (`max(width, height) as f32`, times the share of a pixel's
+//!   footprint one lookup averages, `LOOKUP_SHARE`; bits) and nought;
 //! - then per level [`LEVEL_WORDS`]: its first word in the texel buffer,
 //!   width, height, and its encoding with its stored channels above bit 8.
 //!
@@ -28,11 +29,12 @@
 //! in the low bits.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use tequila_materials::graph::{Instruction, TextureId};
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_texture::level::{Level, RawTexels};
 use tequila_texture::mip::MipPyramid;
-use tequila_texture::texture::MapRole;
+use tequila_texture::texture::{MapRole, Texture};
 
 /// `textures.wgsl`'s encodings, by [`Level`]'s.
 pub const ENCODING_SRGB8: u32 = 0;
@@ -60,6 +62,23 @@ pub struct CardTexture {
     pub normal: bool,
 }
 
+/// A picture as a label reads it: its levels premultiplied, its alpha in
+/// their last channel (`Texture::decal_pyramid`), and whether its colour is
+/// one to bring into the rendering space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardLabel {
+    pub pyramid: u32,
+    pub colour_managed: bool,
+}
+
+/// What of a picture a program reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    Colour,
+    Alpha,
+    Label,
+}
+
 /// What the lowering of a program knows of the scene's pictures.
 #[derive(Clone, Copy, Debug)]
 pub enum Pictures<'a> {
@@ -83,6 +102,56 @@ pub struct CardPictures {
     /// Each pyramid's (first level index into `levels`, count, resolution).
     records: Vec<[u32; 3]>,
     textures: HashMap<TextureId, CardTexture>,
+    labels: HashMap<TextureId, CardLabel>,
+    /// The words of texels there are, `texels`' own until they are let go
+    /// of ([`CardPictures::let_go_of_texels`]) or were only measured
+    /// ([`CardPictures::measured`]).
+    words: usize,
+}
+
+/// The pictures `scene`'s programs read, in the order they are met: each by
+/// its id and what of it is read, once.
+fn wanted(scene: &SceneSnapshot) -> Vec<(TextureId, Read, &Arc<Texture>)> {
+    let mut wanted: Vec<(TextureId, Read, &Arc<Texture>)> = Vec::new();
+    // Each material's program, then what it is mixed with: a mix's factor,
+    // its other surface, and that one's own mix.
+    let programs = scene.programs.iter().flatten().flat_map(|program| {
+        let layers = std::iter::successors(program.layer.as_deref(), |layer| layer.shader.layer.as_deref());
+        std::iter::once(program.as_ref()).chain(layers.flat_map(|layer| [&layer.factor, &layer.shader]))
+    });
+    for program in programs {
+        let sampled = program.instructions.iter().filter_map(|instruction| match instruction {
+            Instruction::Sample { texture, .. } => Some((*texture, Read::Colour)),
+            Instruction::SampleAlpha { texture, .. } => Some((*texture, Read::Alpha)),
+            _ => None,
+        });
+        let printed = program.decals.iter().filter(|label| crate::program::prints(label)).map(|label| (label.texture, Read::Label));
+        for (id, read) in sampled.chain(printed) {
+            let Some(loaded) = scene.textures.get(id) else { continue };
+            if !wanted.iter().any(|(i, r, _)| (*i, *r) == (id, read)) {
+                wanted.push((id, read, loaded));
+            }
+        }
+    }
+    wanted
+}
+
+/// Which pictures some buffers were made from, held weakly, as `Shapes`
+/// holds its meshes.
+pub struct MadeOf(Vec<(TextureId, Read, Weak<Texture>)>);
+
+impl MadeOf {
+    pub fn of(scene: &SceneSnapshot) -> MadeOf {
+        MadeOf(wanted(scene).into_iter().map(|(id, read, picture)| (id, read, Arc::downgrade(picture))).collect())
+    }
+
+    /// Whether `scene`'s programs read these very pictures, met in this
+    /// order: packed, they are word for word the same.
+    pub fn are(&self, scene: &SceneSnapshot) -> bool {
+        let wanted = wanted(scene);
+        wanted.len() == self.0.len()
+            && wanted.iter().zip(&self.0).all(|((id, read, picture), (i, r, made_of))| id == i && read == r && std::ptr::eq(made_of.as_ptr(), Arc::as_ptr(picture)))
+    }
 }
 
 /// The header's fixed tables: the sRGB curve, eight-bit numbers, and the
@@ -119,30 +188,37 @@ pub fn header_tables() -> Vec<u32> {
 impl CardPictures {
     /// The pictures `scene`'s programs sample: each picture's colour levels
     /// where an image texture reads it, its alpha's where an image's alpha
-    /// does. A picture not loaded has nothing to upload (the program takes
-    /// its fallback).
+    /// does, its premultiplied ones where a label does. A picture not loaded
+    /// has nothing to upload (the program takes its fallback; the label is
+    /// not there).
     pub fn of(scene: &SceneSnapshot) -> CardPictures {
+        CardPictures::gathered(scene, true)
+    }
+
+    /// [`CardPictures::of`] without the texels: how much there is of the
+    /// pictures and where each would be, which is all that says whether the
+    /// card takes them and what a program's lowering asks.
+    pub fn measured(scene: &SceneSnapshot) -> CardPictures {
+        CardPictures::gathered(scene, false)
+    }
+
+    fn gathered(scene: &SceneSnapshot, packed: bool) -> CardPictures {
         let mut pictures = CardPictures::default();
-        let mut alpha_wanted: Vec<TextureId> = Vec::new();
-        for program in scene.programs.iter().flatten() {
-            for instruction in &program.instructions {
-                let (id, alpha) = match instruction {
-                    Instruction::Sample { texture, .. } => (*texture, false),
-                    Instruction::SampleAlpha { texture, .. } => (*texture, true),
-                    _ => continue,
-                };
-                let Some(loaded) = scene.textures.get(id) else { continue };
-                if !pictures.textures.contains_key(&id) {
-                    let colour = pictures.add(loaded.pyramid());
-                    let colour_managed = loaded.role == MapRole::Color && loaded.source_color_space != tequila_texture::image::ColorSpace::Raw;
-                    pictures.textures.insert(id, CardTexture { colour, alpha: None, colour_managed, normal: loaded.role == MapRole::Normal });
-                }
-                if alpha && !alpha_wanted.contains(&id) {
-                    alpha_wanted.push(id);
-                    if let Some(levels) = loaded.alpha_pyramid() {
-                        let index = pictures.add(levels);
-                        pictures.textures.get_mut(&id).expect("added above").alpha = Some(index);
-                    }
+        for (id, read, loaded) in wanted(scene) {
+            let colour_managed = loaded.role == MapRole::Color && loaded.source_color_space != tequila_texture::image::ColorSpace::Raw;
+            if read == Read::Label {
+                let pyramid = pictures.gather(loaded.decal_pyramid(), packed);
+                pictures.labels.insert(id, CardLabel { pyramid, colour_managed });
+                continue;
+            }
+            if !pictures.textures.contains_key(&id) {
+                let colour = pictures.gather(loaded.pyramid(), packed);
+                pictures.textures.insert(id, CardTexture { colour, alpha: None, colour_managed, normal: loaded.role == MapRole::Normal });
+            }
+            if read == Read::Alpha {
+                if let Some(levels) = loaded.alpha_pyramid() {
+                    let index = pictures.gather(levels, packed);
+                    pictures.textures.get_mut(&id).expect("added above").alpha = Some(index);
                 }
             }
         }
@@ -152,15 +228,27 @@ impl CardPictures {
 
     /// One pyramid's levels into the texel words, and its index.
     pub fn add(&mut self, pyramid: &MipPyramid) -> u32 {
+        self.gather(pyramid, true)
+    }
+
+    fn gather(&mut self, pyramid: &MipPyramid, packed: bool) -> u32 {
         let first = self.levels.len() as u32;
         for i in 0..pyramid.levels() {
             let level = pyramid.level(i);
-            let offset = self.texels.len() as u32;
-            let encoding = pack(level, &mut self.texels);
+            let offset = self.words as u32;
+            let encoding = if packed {
+                let encoding = pack(level, &mut self.texels);
+                self.words = self.texels.len();
+                encoding
+            } else {
+                let (encoding, words) = packs_into(level);
+                self.words += words;
+                encoding
+            };
             self.levels.push([offset, level.width as u32, level.height as u32, encoding | (level.stored_channels() as u32) << 8]);
         }
         let base = pyramid.base();
-        self.records.push([first, pyramid.levels() as u32, (base.width.max(base.height) as f32).to_bits()]);
+        self.records.push([first, pyramid.levels() as u32, (base.width.max(base.height) as f32 * tequila_texture::projection::LOOKUP_SHARE).to_bits()]);
         self.pyramids += 1;
         self.pyramids as u32 - 1
     }
@@ -177,14 +265,26 @@ impl CardPictures {
         }
         self.header = header;
         // A buffer may not be empty.
-        if self.texels.is_empty() {
+        if self.words == 0 {
             self.texels.push(0);
+            self.words = 1;
         }
+    }
+
+    /// The texels let go of, once they are on the card.
+    pub fn let_go_of_texels(&mut self) {
+        self.texels = Vec::new();
     }
 
     /// How the card reads picture `id`, or `None` where it is not loaded.
     pub fn texture(&self, id: TextureId) -> Option<CardTexture> {
         self.textures.get(&id).copied()
+    }
+
+    /// How the card reads picture `id` as a label, or `None` where it is not
+    /// loaded.
+    pub fn label(&self, id: TextureId) -> Option<CardLabel> {
+        self.labels.get(&id).copied()
     }
 
     /// How many pyramids there are.
@@ -194,12 +294,23 @@ impl CardPictures {
 
     /// Bytes the texels take on the card.
     pub fn texel_bytes(&self) -> u64 {
-        self.texels.len() as u64 * 4
+        self.words as u64 * 4
     }
 
     /// Bytes the header takes on the card.
     pub fn header_bytes(&self) -> u64 {
         self.header.len() as u64 * 4
+    }
+}
+
+/// What [`pack`] makes of a level: its encoding, and how many words.
+fn packs_into(level: &Level) -> (u32, usize) {
+    match level.raw() {
+        RawTexels::Srgb8(v) => (ENCODING_SRGB8, v.len().div_ceil(4)),
+        RawTexels::Unorm8(v) => (ENCODING_UNORM8, v.len().div_ceil(4)),
+        RawTexels::Unorm16(v) => (ENCODING_UNORM16, v.len().div_ceil(2)),
+        RawTexels::Half(v) => (ENCODING_HALF, v.len().div_ceil(2)),
+        RawTexels::Float(v) => (ENCODING_FLOAT, v.len()),
     }
 }
 
@@ -243,24 +354,11 @@ fn pack(level: &Level, words: &mut Vec<u32>) -> u32 {
 /// What of `scene`'s pictures the card renders otherwise than the processor
 /// does under `config`, one sentence each. The pictures themselves are the
 /// processor's; what is not on the card yet each material says, as a
-/// program refusal (labels, normal maps). `config` is for symmetry with the
+/// program refusal. `config` is for symmetry with the
 /// other `*_limits`: nothing here depends on it.
 pub fn texture_limits(scene: &SceneSnapshot, _config: &tequila_render_core::settings::IntegratorConfig) -> Vec<&'static str> {
     let mut limits = Vec::new();
-    let mut wanted: Vec<(TextureId, bool)> = Vec::new();
-    for program in scene.programs.iter().flatten() {
-        for instruction in &program.instructions {
-            let want = match instruction {
-                Instruction::Sample { texture, .. } => (*texture, false),
-                Instruction::SampleAlpha { texture, .. } => (*texture, true),
-                _ => continue,
-            };
-            if scene.textures.get(want.0).is_some() && !wanted.contains(&want) {
-                wanted.push(want);
-            }
-        }
-    }
-    if wanted.len() > MAX_PYRAMIDS {
+    if wanted(scene).len() > MAX_PYRAMIDS {
         limits.push("past the card's 16,384 pictures, a material renders as its constants");
     }
     limits
@@ -270,6 +368,34 @@ pub fn texture_limits(scene: &SceneSnapshot, _config: &tequila_render_core::sett
 mod tests {
     use super::*;
     use crate::program::*;
+
+    /// A level measured without packing it takes as many words, in the same
+    /// format, as packing it makes: what a scene's pictures are said to take
+    /// before they are uploaded, and where each is, is what they do.
+    #[test]
+    fn a_level_measured_is_the_level_packed() {
+        use tequila_texture::image::{ColorSpace, Image};
+        use tequila_texture::mip::MipPyramid;
+        use tequila_texture::texture::MapRole;
+        for role in [MapRole::Color, MapRole::Data, MapRole::Normal, MapRole::Height] {
+            for channels in [1usize, 3] {
+                for (width, height) in [(1usize, 1usize), (7, 5), (16, 16), (33, 2)] {
+                    let data = (0..width * height * channels).map(|i| (i * 37 % 101) as f32 / 100.0).collect();
+                    let image = Image { width, height, channels, data, color_space: ColorSpace::LinearSrgb };
+                    let pyramid = MipPyramid::build_with(image, role.precision());
+                    let (mut packed, mut measured) = (CardPictures::default(), CardPictures::default());
+                    packed.add(&pyramid);
+                    measured.gather(&pyramid, false);
+                    packed.finish();
+                    measured.finish();
+                    assert_eq!(measured.header, packed.header, "{role:?}, {channels} of {width} by {height}");
+                    assert_eq!(measured.texel_bytes(), packed.texel_bytes(), "{role:?}, {channels} of {width} by {height}");
+                    assert_eq!(packed.texel_bytes(), packed.texels.len() as u64 * 4);
+                    assert!(measured.texels.is_empty());
+                }
+            }
+        }
+    }
 
     /// `textures.wgsl` reads the header and the settings word by the same
     /// numbers this file and `program.rs` write them by.

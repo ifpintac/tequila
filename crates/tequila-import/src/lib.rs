@@ -352,7 +352,7 @@ impl SceneLighting {
             }
         }
         if let Some((display, exposure)) = self.look {
-            let style = tequila_color::ImageStyle { display, exposure, ..document.image_style };
+            let style = tequila_color::ImageStyle { exposure, ..document.image_style.through(display) };
             if style != document.image_style {
                 out.push(Command::SetImageStyle { style: Box::new(style) });
             }

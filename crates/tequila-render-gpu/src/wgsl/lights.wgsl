@@ -96,6 +96,13 @@ struct GpuLightNode {
     centre: vec4<f32>,
     // The emission axis; w the power.
     axis: vec4<f32>,
+    // The power of the lamps kept out of reflections (x), and of those kept
+    // to them (y).
+    kept: vec2<f32>,
+    // A root's next root, and a light whose light links are its tree's;
+    // LIGHT_LEAF for none.
+    next: u32,
+    links_of: u32,
     cos_o: f32,
     sin_o: f32,
     cos_e: f32,
@@ -103,13 +110,20 @@ struct GpuLightNode {
     // The children, LIGHT_LEAF for a leaf.
     left: u32,
     right: u32,
-    // The node above, LIGHT_LEAF at the root.
+    // The node above, LIGHT_LEAF at a root.
     parent: u32,
     // A leaf's light (LightSet::order[first]).
     light: u32,
 };
 
 const LIGHT_LEAF: u32 = 0xFFFFFFFFu;
+
+// light.rs's Takes: which of the lamps' light a surface can take.
+const TAKES_BOTH_SIDES: u32 = 1u;
+const TAKES_MATTE: u32 = 2u;
+const TAKES_GLOSSY: u32 = 4u;
+const TAKES_ALL: u32 = 6u;
+const GLOSS_OVER_MATTE: f32 = 0.1;
 
 fn light_has(l: GpuLight, flag: u32) -> bool {
     return (l.flags & flag) != 0u;
@@ -176,6 +190,30 @@ fn light_face_at(l: GpuLight, point: vec3<f32>) -> f32 {
     }
     let offset = point - l.position.xyz;
     return light_face(l, dot(offset, l.half_u.xyz) / l.half_u.w, dot(offset, l.half_v.xyz) / l.half_v.w);
+}
+
+// shown_of_lamp (ic:3805): how bright a lamp's stand-in shows at `point`,
+// seen from `origin` along `direction`, against its radiance - a panel's
+// AreaLight::shown_at, a bulb's its sphere where the ray meets it.
+fn light_shown_at(l: GpuLight, origin: vec3<f32>, point: vec3<f32>, direction: vec3<f32>) -> f32 {
+    if (l.kind == LIGHT_POINT) {
+        return select(0.0, 1.0, bulb_reach(l, origin, direction) >= 0.0);
+    }
+    if (l.kind != LIGHT_AREA) {
+        return 1.0;
+    }
+    let along = -dot(direction, l.normal.xyz);
+    let cos_light = select(along, abs(along), light_has(l, LF_TWO_SIDED));
+    if (cos_light <= 1e-6) {
+        return 0.0;
+    }
+    let offset = point - l.position.xyz;
+    let su = dot(offset, l.half_u.xyz) / l.half_u.w;
+    let sv = dot(offset, l.half_v.xyz) / l.half_v.w;
+    if (light_has(l, LF_DISC) && su * su + sv * sv > 1.0) {
+        return 0.0;
+    }
+    return light_spread_attenuation(l, cos_light) * light_face(l, su, sv);
 }
 
 // SphericalRectangle [Urena et al. 2013] from `from`.
@@ -373,6 +411,39 @@ fn spot_falloff(l: GpuLight, cos_angle: f32) -> f32 {
     return pow(smoothed, exponent);
 }
 
+// PointLight::cone: the way from `at` to a round bulb's middle, and one less
+// the cosine of the angle about it the sphere fills - two, every direction,
+// from inside.
+fn bulb_cone(l: GpuLight, at: vec3<f32>) -> vec4<f32> {
+    let offset = l.position.xyz - at;
+    let distance_squared = dot(offset, offset);
+    var axis = vec3<f32>(0.0, 1.0, 0.0);
+    if (distance_squared > 0.0 && lt_finite(distance_squared)) {
+        axis = offset * (1.0 / sqrt(distance_squared));
+    }
+    let sine_squared = l.position.w * l.position.w / max(distance_squared, 1e-30);
+    if (sine_squared < 1.0) {
+        return vec4<f32>(axis, sine_squared / (1.0 + sqrt(1.0 - sine_squared)));
+    }
+    return vec4<f32>(axis, 2.0);
+}
+
+// PointLight::reach_along: how far from `at` along `direction` a round
+// bulb's sphere is met, its near side or from inside its far one; below
+// nought where it is not.
+fn bulb_reach(l: GpuLight, at: vec3<f32>, direction: vec3<f32>) -> f32 {
+    let offset = l.position.xyz - at;
+    let middle = dot(offset, direction);
+    let off = offset - direction * middle;
+    let inside = l.position.w * l.position.w - dot(off, off);
+    if (inside < 0.0) {
+        return -1.0;
+    }
+    let half = sqrt(inside);
+    let t = select(middle + half, middle - half, middle - half > 1e-6);
+    return select(-1.0, t, t > 1e-6);
+}
+
 // Light::sample, by kind.
 fn light_sample(l: GpuLight, at: vec3<f32>, u: vec2<f32>) -> LightDraw {
     if (!light_has(l, LF_ENABLED)) {
@@ -383,19 +454,19 @@ fn light_sample(l: GpuLight, at: vec3<f32>, u: vec2<f32>) -> LightDraw {
             return area_sample(l, at, u);
         }
         case 1u, 2u: {
-            var offset = l.position.xyz - at;
+            let offset = l.position.xyz - at;
             if (l.kind == LIGHT_POINT && l.position.w > 0.0) {
-                // A point on the sphere's surface, facing the shading point.
-                let away = at - l.position.xyz;
-                let len2 = dot(away, away);
-                if (!(len2 > 0.0 && lt_finite(len2))) {
-                    return no_light_draw();
-                }
-                let basis = frame_of(away * (1.0 / sqrt(len2)));
-                let z = 1.0 - 2.0 * u.x;
-                let r = sqrt(max(1.0 - z * z, 0.0));
+                // A round bulb, evenly over the directions its sphere fills.
+                let cone = bulb_cone(l, at);
+                let away = u.x * cone.w;
+                let s = sqrt(max(away * (2.0 - away), 0.0));
                 let phi = LT_TAU * u.y;
-                offset = l.position.xyz + to_world(basis, vec3<f32>(r * cos(phi), r * sin(phi), z)) * l.position.w - at;
+                let direction = to_world(frame_of(cone.xyz), vec3<f32>(s * cos(phi), s * sin(phi), 1.0 - away));
+                var distance = bulb_reach(l, at, direction);
+                if (distance < 0.0) {
+                    distance = sqrt(max(dot(offset, offset) - l.position.w * l.position.w, 0.0));
+                }
+                return LightDraw(true, direction, l.radiance.xyz * l.radiance.w, distance, false, 1.0 / (LT_TAU * cone.w), false);
             }
             let distance_squared = dot(offset, offset);
             if (distance_squared < 1e-12) {
@@ -404,7 +475,7 @@ fn light_sample(l: GpuLight, at: vec3<f32>, u: vec2<f32>) -> LightDraw {
             let distance = sqrt(distance_squared);
             let direction = offset * (1.0 / distance);
             if (l.kind == LIGHT_POINT) {
-                return LightDraw(true, direction, l.radiance.xyz * (1.0 / distance_squared), distance, false, 1.0, !(l.position.w > 0.0));
+                return LightDraw(true, direction, l.radiance.xyz * (1.0 / distance_squared), distance, false, 1.0, true);
             }
             let falloff = spot_falloff(l, dot(-direction, l.normal.xyz));
             if (falloff <= 0.0) {
@@ -474,6 +545,16 @@ fn light_met_along(l: GpuLight, at: vec3<f32>, direction: vec3<f32>) -> LightMet
         }
         return LightMet(true, l.radiance.xyz * spread, t, false);
     }
+    if (l.kind == LIGHT_POINT) {
+        if (!(l.position.w > 0.0)) {
+            return none;
+        }
+        let t = bulb_reach(l, at, direction);
+        if (t < 0.0) {
+            return none;
+        }
+        return LightMet(true, l.radiance.xyz * l.radiance.w, t, false);
+    }
     if (l.kind == LIGHT_DISTANT) {
         if (light_has(l, LF_DELTA) || dot(-l.normal.xyz, direction) < l.cos_a) {
             return none;
@@ -483,7 +564,8 @@ fn light_met_along(l: GpuLight, at: vec3<f32>, direction: vec3<f32>) -> LightMet
     return none;
 }
 
-// Light::density_along: AreaLight::pdf, a sun's over its disc, else none.
+// Light::density_along: AreaLight::pdf, a bulb's over the directions its
+// sphere fills, a sun's over its disc, else none.
 fn light_density_along(l: GpuLight, at: vec3<f32>, direction: vec3<f32>) -> f32 {
     if (l.kind == LIGHT_AREA) {
         let normal = l.normal.xyz;
@@ -519,6 +601,12 @@ fn light_density_along(l: GpuLight, at: vec3<f32>, direction: vec3<f32>) -> f32 
         }
         return (t * t) / (cos_light * max(l.normal.w, 1e-12));
     }
+    if (l.kind == LIGHT_POINT) {
+        if (!(l.position.w > 0.0) || bulb_reach(l, at, direction) < 0.0) {
+            return 0.0;
+        }
+        return 1.0 / (LT_TAU * bulb_cone(l, at).w);
+    }
     if (l.kind == LIGHT_DISTANT) {
         if (light_has(l, LF_DELTA) || dot(-l.normal.xyz, direction) < l.cos_a) {
             return 0.0;
@@ -528,10 +616,18 @@ fn light_density_along(l: GpuLight, at: vec3<f32>, direction: vec3<f32>) -> f32 
     return 0.0;
 }
 
+// LightNode::power_for: the power of the lamps that can light a surface by
+// what it takes.
+fn light_node_power(n: GpuLightNode, takes: u32) -> f32 {
+    let matte = (takes & TAKES_MATTE) != 0u;
+    let gloss = select(0.0, select(1.0, GLOSS_OVER_MATTE, matte), (takes & TAKES_GLOSSY) != 0u);
+    return n.axis.w + select(0.0, n.kept.x, matte) + n.kept.y * gloss;
+}
+
 // LightNode::importance: how much a subtree is worth sampling from `point`,
 // by cosines as the processor works it.
-fn light_node_importance(n: GpuLightNode, point: vec3<f32>, normal: vec3<f32>, two_sided: bool) -> f32 {
-    let power = n.axis.w;
+fn light_node_importance(n: GpuLightNode, point: vec3<f32>, normal: vec3<f32>, takes: u32) -> f32 {
+    let power = light_node_power(n, takes);
     if (power <= 0.0) {
         return 0.0;
     }
@@ -561,7 +657,7 @@ fn light_node_importance(n: GpuLightNode, point: vec3<f32>, normal: vec3<f32>, t
         distance_squared = kept * kept;
     }
     var cos_i = clamp(dot(direction, normal), -1.0, 1.0);
-    if (two_sided) {
+    if ((takes & TAKES_BOTH_SIDES) != 0u) {
         cos_i = abs(cos_i);
     }
     var cos_incident = 1.0;

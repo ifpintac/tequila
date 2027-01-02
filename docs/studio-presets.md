@@ -32,6 +32,9 @@ gradient and not one flat tone. The lights are in nits and grow and move
 with the product (`cameras_and_lights`), and every view frames the
 product's own outline to four fifths of the picture (`fill`), so a mixer is
 lit and framed as a pedal is. Each renders 16-bit PNGs at 3000 by 2250.
+The Catalogue Studio, White Seamless and Flat Lay show true colours through
+the plain sRGB curve; the others look as a new project does, through the
+Camera tone map with a clean lens's glare.
 
 | Studio | For | Views | Picture |
 |---|---|---|---|

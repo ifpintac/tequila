@@ -190,3 +190,41 @@ fn a_lamps_photons_land_only_on_what_it_lights() {
     println!("the floor the lamp does not light, with caustics: {on:.3?}");
     assert!(brightest < 0.02, "the lamp lights no floor, and its caustic does: {brightest:.3}");
 }
+
+/// A black plate inside the glass ball that casts no shadow - none at all,
+/// or none of this lamp's - leaves the light the ball focuses on the floor
+/// as it is without the plate. It stood in the photons' way all the same:
+/// they passed such a part only until the first glass had bent them.
+#[test]
+fn a_part_in_the_glass_that_casts_no_shadow_casts_none_in_its_caustic() {
+    // On the floor where the ball's axis from the lamp meets it.
+    let camera = tequila_render_core::camera::Camera::look_at(vec3(-2.6, 0.9, 0.0), vec3(-0.8, -0.75, 0.0), Vec3::Y);
+    let caustic = |plate: Option<&str>| {
+        let mut lamp = caustic_lamp();
+        if plate == Some("out of the lamp's shadow links") {
+            lamp.shadow_links = LightLinks::AllBut(Arc::from(vec![2u32]));
+        }
+        let mut scene = ball_and_floor(Instance::new(InstanceId(0), MeshId(0), MaterialId(0)), lamp);
+        if let Some(case) = plate {
+            let mut black = MaterialType::Diffuse.defaults();
+            black.base_color = Spectrum::ZERO;
+            black.specular_weight = 0.0;
+            let mut instance = Instance::new(InstanceId(2), MeshId(2), MaterialId(2));
+            instance.casts_shadows = case != "casts no shadow";
+            let (mut meshes, mut instances, mut materials) = (scene.meshes.to_vec(), scene.instances.to_vec(), scene.materials.to_vec());
+            meshes.push(Arc::new(quad(Vec3::ZERO, vec3(1.0, 1.0, 0.0).normalize(), 0.3)));
+            instances.push(instance);
+            materials.push(black);
+            scene = SceneSnapshot::new(meshes, instances, materials, Arc::new(Environment::uniform(Spectrum::ZERO))).with_lights(scene.lights.clone());
+        }
+        luminance_box(&render(scene, IntegratorConfig { caustics: true, ..IntegratorConfig::product() }, camera, 256), 13, 19)
+    };
+    let clear = caustic(None);
+    let blocked = caustic(Some("casts a shadow"));
+    assert!(blocked < 0.8 * clear, "the plate casting shadows hid little of the caustic: {blocked:.3} against {clear:.3}");
+    for case in ["casts no shadow", "out of the lamp's shadow links"] {
+        let passed = caustic(Some(case));
+        println!("{case}: the caustic {passed:.3}, without the plate {clear:.3}, with it casting shadows {blocked:.3}");
+        assert!((passed / clear - 1.0).abs() < 0.08, "{case}: the caustic is {passed:.3}, without the plate {clear:.3}");
+    }
+}

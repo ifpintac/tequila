@@ -292,3 +292,106 @@ fn a_caustic_is_in_the_caustics_pass() {
     assert!(caustic > 0.5 * (beauty - plain), "the Caustics pass holds {caustic} of the {} the photons brought", beauty - plain);
     assert!((parts - beauty).abs() < 1e-3 * beauty, "the components add up to {parts}, the picture to {beauty}");
 }
+
+/// Two glass balls side by side over the floor, for a beam onto one of them.
+fn two_balls(lights: Vec<Light>) -> SceneSnapshot {
+    let mut scene = scene(Environment::uniform(Spectrum::ZERO), lights);
+    for (index, x) in [(0, -1.4), (2, 1.4)] {
+        let ball = Instance::new(InstanceId(index), MeshId(0), MaterialId(0)).with_transform(Transform::translation(vec3(x, 0.0, 0.0)));
+        if index == 0 {
+            scene.instances[0] = ball;
+        } else {
+            scene.instances.push(ball);
+        }
+    }
+    scene
+}
+
+/// The light a floor gets through the glass, summed over the picture from
+/// above: what caustics add to it.
+fn through_the_glass(lights: Vec<Light>) -> f32 {
+    let camera = tequila_render_core::camera::Camera::look_at(vec3(0.0, 7.0, 0.6), vec3(0.0, -0.75, 0.0), Vec3::Y);
+    let sum = |caustics: bool| {
+        let picture = render_from(two_balls(lights.clone()), caustics, 64, camera);
+        (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| (x, y))).map(|(x, y)| luminance(&picture, x, y)).sum::<f32>()
+    };
+    sum(true) - sum(false)
+}
+
+/// A spotlight onto one ball of two, past the middle of all the glass there
+/// is, throws that ball's caustic. What a lamp sends to that middle alone was
+/// what its photons were given by: a beam that missed it was sent none, and
+/// a rainbow through a prism at one side of the picture was not there. As
+/// bright as a beam wide enough to take in the middle too, which was right.
+#[test]
+fn a_beam_past_the_middle_of_the_glass_throws_its_caustic() {
+    let beam = |outer: f32| {
+        let position = vec3(-1.4, 6.0, 0.0);
+        Light::new(LightKind::Spot(tequila_render_core::light::SpotLight {
+            position,
+            direction: -Vec3::Y,
+            intensity: Spectrum::splat(200.0),
+            inner_angle: outer,
+            outer_angle: outer,
+            falloff: 1.0,
+        }))
+    };
+    // Onto the whole of the one ball and none of the other, which a beam to
+    // the middle of the two and past it takes in.
+    let (narrow, wide) = (through_the_glass(vec![beam(0.101)]), through_the_glass(vec![beam(0.235)]));
+    assert!(wide > 1.0, "the wide beam throws no caustic: {wide}");
+    assert!((narrow / wide - 1.0).abs() < 0.05, "the narrow beam's caustic is {narrow} against the wide one's {wide}");
+}
+
+/// A lamp that shows in reflections and lights nothing diffusely throws no
+/// light on a matte floor through glass either, as it throws none straight on
+/// it (`docs/01` §5.4).
+#[test]
+fn a_lamp_kept_to_reflections_throws_no_caustic() {
+    let planned = |diffuse: bool| {
+        let mut lamp = lamp();
+        lamp.visibility.diffuse = diffuse;
+        let device = Device::shared().expect("an Embree device");
+        let intersector = EmbreeIntersector::build(&device, scene(Environment::uniform(Spectrum::ZERO), vec![lamp])).expect("builds");
+        tequila_render_core::integrator::caustics::plan(&intersector).is_some()
+    };
+    assert!(planned(true), "the lamp throws no caustic at all");
+    assert!(!planned(false), "a lamp kept to reflections sends photons");
+}
+
+/// Photons strewn evenly over a floor read as even light however thick they
+/// lie: a reading is narrower where there are many, for a sharp edge, and
+/// must be neither brighter nor darker for it.
+#[test]
+fn a_reading_narrowed_to_the_photons_it_needs_is_as_bright() {
+    use tequila_render_core::integrator::caustics::{CausticMap, Photon};
+    let device = Device::shared().expect("an Embree device");
+    let intersector = EmbreeIntersector::build(&device, scene(Environment::uniform(Spectrum::ZERO), Vec::new())).expect("builds");
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let radius = 0.1;
+    // How many a reading as wide as the pass's radius would find.
+    for found in [2.0f32, 8.0, 16.0, 24.0, 40.0, 100.0, 400.0, 2000.0] {
+        let per_area = found / (std::f32::consts::PI * radius * radius);
+        let side = (300_000.0 / per_area).sqrt().clamp(2.0, 40.0);
+        let count = (per_area * side * side) as usize;
+        let power = Spectrum::splat(1.0 / per_area);
+        let photons = (0..count).map(|_| Photon { position: vec3(random() * side, 0.0, random() * side), normal: Vec3::Y, from: Vec3::Y, power }).collect();
+        let map = CausticMap::build(&intersector, photons, radius);
+        const READINGS: usize = 20_000;
+        let mean = (0..READINGS)
+            .map(|_| {
+                let at = vec3(radius + random() * (side - 2.0 * radius), 0.0, radius + random() * (side - 2.0 * radius));
+                map.estimate(at, Vec3::Y, |_| Spectrum::ONE).g as f64
+            })
+            .sum::<f64>()
+            / READINGS as f64;
+        println!("{found} photons within the radius: read at {mean:.4} of the light there");
+        assert!((mean - 1.0).abs() < 0.03, "{found} photons within the radius read as {mean:.4} of the light there");
+    }
+}

@@ -6,6 +6,7 @@
 //! [`caustics`] traces from the lights when caustics are on.
 
 pub mod caustics;
+pub mod floor_light;
 pub mod manifold;
 
 use crate::intersect::{Hit, Intersector};
@@ -54,6 +55,13 @@ pub struct PathResult {
     /// World position of the first hit, for §12's Position pass. Compositors
     /// want it and it costs a copy.
     pub position: Vec3,
+    /// How large the numbers `position` was worked out from were (its
+    /// [`Hit::magnitude`]), for a ray that starts from it.
+    pub magnitude: f32,
+    /// The way the first hit's own surface faces, as it is shaded, for the
+    /// occlusion pass. Not `normal`, a guide: at clear glass or a mirror
+    /// that is the way what shows in it faces.
+    pub facing: Vec3,
     /// The instance and material the camera ray landed on, for the ID passes
     /// and for Cryptomatte. `u32::MAX` where the ray hit nothing.
     pub object_id: u32,
@@ -289,7 +297,12 @@ fn enclosing_media(intersector: &dyn Intersector, ray: &Ray) -> MediumStack {
 
     for (instance, material, n) in &counts[..used] {
         if n % 2 == 1 {
-            media.push(Medium::with_field(*instance, scene.material(*material), scene.density(*instance)));
+            // One that is all hole has nothing in it.
+            media.push(if scene.opacity_of(*material).is_some_and(|opacity| opacity <= 0.0) {
+                Medium::hollow(*instance)
+            } else {
+                Medium::with_field(*instance, scene.material(*material), scene.density(*instance))
+            });
         }
     }
     media
@@ -300,6 +313,36 @@ fn enclosing_media(intersector: &dyn Intersector, ray: &Ray) -> MediumStack {
 #[inline]
 fn is_boundary(material: &crate::material::Material) -> bool {
     material.is_transmissive() && !material.geometry_thin_walled
+}
+
+/// Whether a part has an inside a path can be in by a hole of its surface
+/// ([`MediumStack`]): glass, whose surface is a `boundary`, and what light
+/// walks under the surface of. Anything else is its surface alone.
+#[inline]
+fn has_inside(material: &crate::material::Material, boundary: bool) -> bool {
+    boundary || (material.subsurface_weight > 1e-4 && !material.geometry_thin_walled)
+}
+
+/// What a surface is to a path that went in by a hole of it and meets it
+/// from inside: a thin wall of the same, with nothing behind it. The colour
+/// glass with a depth takes on in that depth is not its skin's.
+fn skin(material: &crate::material::Material) -> crate::material::Material {
+    let deep = !material.geometry_thin_walled && material.transmission_depth > 0.0;
+    crate::material::Material {
+        geometry_thin_walled: true,
+        transmission_color: if deep { Spectrum::ONE } else { material.transmission_color },
+        ..material.clone()
+    }
+}
+
+/// Whether a path crossing a surface of `solid` that is no interface, its
+/// medium outranked by the one present, goes into it by a hole: by the draw
+/// a cutout takes, of the opacity it has all over; one a map drives counts
+/// as whole.
+fn enters_by_hole(scene: &crate::scene::SceneSnapshot, hit: &Hit, media: &MediumStack, solid: InstanceId, sampler: &mut Sampler) -> bool {
+    scene.has_cutouts()
+        && media.position(solid).is_none()
+        && scene.opacity_of(hit.material).is_some_and(|opacity| opacity < 0.999 && sampler.next_unstructured() >= opacity)
 }
 
 /// How many steps a random walk may take before it is taken as absorbed.
@@ -505,6 +548,27 @@ impl Medium {
         }
     }
 
+    /// The inside of a part the path went into by a hole of its surface
+    /// (`geometry_opacity`): empty, whatever the part is made of. Known by
+    /// its priority, below any medium's.
+    fn hollow(instance: InstanceId) -> Medium {
+        Medium {
+            instance,
+            priority: f32::NEG_INFINITY,
+            ior: 1.0,
+            volume: None,
+            scattering: None,
+            doorway: false,
+            density: None,
+            index_matched: false,
+            recipe: None,
+        }
+    }
+
+    fn is_hollow(&self) -> bool {
+        self.priority == f32::NEG_INFINITY
+    }
+
     /// The medium under a subsurface material's surface, which a path enters
     /// through its subsurface lobe.
     fn walk(instance: InstanceId, material: &crate::material::Material) -> Option<Medium> {
@@ -570,6 +634,15 @@ pub(crate) fn valid_for_reflection(geometric: Vec3, wo: Vec3, shading: Vec3) -> 
 /// be with one medium — and a surface that does not change which medium is
 /// present is not an interface at all: the glass's inner wall, inside the
 /// liquid, is crossed without scattering.
+///
+/// A path that went into a part by a hole of its surface, rather than
+/// through the surface, is in the part and in none of what it is made of:
+/// the part is hollow to it ([`Medium::hollow`]). It is in the stack so that
+/// its way out is known for one, and is never the medium present. So a part
+/// half there is what it is made of to the half of the light that meets it
+/// and a skin round nothing to the rest, whose far side is a thin wall of
+/// it ([`skin`]); one that is all hole is not there at all, and what lies
+/// inside it is as it would be without it.
 #[derive(Clone, Default)]
 struct MediumStack {
     media: [Option<Medium>; MAX_MEDIA],
@@ -583,12 +656,34 @@ impl MediumStack {
             .position(|m| m.as_ref().is_some_and(|m| m.instance == instance))
     }
 
+    /// Whether the path is in `instance` by a hole of its surface.
+    fn hollow_in(&self, instance: InstanceId) -> bool {
+        self.position(instance).is_some_and(|i| self.media[i].as_ref().is_some_and(Medium::is_hollow))
+    }
+
+    /// Record crossing a surface of `instance` by a hole of it: out of what
+    /// the path was in, or into the part and nothing it is made of.
+    fn cross_hole(&mut self, instance: InstanceId) {
+        match self.position(instance) {
+            Some(i) => self.leave(i),
+            None => self.push(Medium::hollow(instance)),
+        }
+    }
+
+    fn leave(&mut self, at: usize) {
+        for j in at..self.len - 1 {
+            self.media[j] = self.media[j + 1].take();
+        }
+        self.len -= 1;
+        self.media[self.len] = None;
+    }
+
     /// The medium present, leaving out the entry at `skip`.
     fn top(&self, skip: Option<usize>) -> Option<&Medium> {
         let mut best: Option<&Medium> = None;
         for (i, medium) in self.media[..self.len].iter().enumerate() {
             let Some(medium) = medium else { continue };
-            if Some(i) != skip && best.map_or(true, |b| medium.priority >= b.priority) {
+            if !medium.is_hollow() && Some(i) != skip && best.map_or(true, |b| medium.priority >= b.priority) {
                 best = Some(medium);
             }
         }
@@ -597,9 +692,11 @@ impl MediumStack {
 
     /// The medium present on the far side of a surface of `instance`, whose
     /// priority is `priority`: crossing it enters the instance if the path
-    /// is outside it and leaves it if the path is in it.
+    /// is outside it and leaves it if the path is in it. Of a part hollow to
+    /// the path, the part: its skin is an interface, unless what the path is
+    /// in outranks it.
     fn beyond(&self, instance: InstanceId, priority: f32) -> Option<InstanceId> {
-        match self.position(instance) {
+        match self.position(instance).filter(|_| !self.hollow_in(instance)) {
             Some(i) => self.top(Some(i)).map(|m| m.instance),
             None => match self.top(None) {
                 Some(top) if top.priority > priority => Some(top.instance),
@@ -632,17 +729,8 @@ impl MediumStack {
         field: Option<&std::sync::Arc<crate::density::DensityField>>,
     ) {
         match self.position(instance) {
-            Some(i) => {
-                for j in i..self.len - 1 {
-                    self.media[j] = self.media[j + 1].take();
-                }
-                self.len -= 1;
-                self.media[self.len] = None;
-            }
-            None if self.len < MAX_MEDIA => {
-                self.media[self.len] = Some(Medium::with_field(instance, material, field));
-                self.len += 1;
-            }
+            Some(i) => self.leave(i),
+            None if self.len < MAX_MEDIA => self.push(Medium::with_field(instance, material, field)),
             None => {}
         }
     }
@@ -656,11 +744,7 @@ impl MediumStack {
     /// surface through the subsurface lobe.
     fn cross_walk(&mut self, instance: InstanceId, material: &crate::material::Material) {
         if let Some(at) = self.position(instance) {
-            for j in at..self.len - 1 {
-                self.media[j] = self.media[j + 1].take();
-            }
-            self.len -= 1;
-            self.media[self.len] = None;
+            self.leave(at);
         } else if let Some(medium) = Medium::walk(instance, material) {
             self.push(medium);
         }
@@ -735,11 +819,28 @@ pub fn trace_path_with_caustics(
             return PathResult { escaped: true, ..unmet() };
         }
     }
+    trace_path_from(intersector, config, ray, None, film, sampler, aovs, caustic_map)
+}
+
+/// The path along `ray`, whose nearest hit is `first` where it has been found
+/// already: a floor asks whether its ray meets anything before a path is set
+/// up for it, and the path then sets out from what it met.
+#[allow(clippy::too_many_arguments)]
+fn trace_path_from(
+    intersector: &dyn Intersector,
+    config: &IntegratorConfig,
+    ray: Ray,
+    first: Option<Hit>,
+    film: Vec2,
+    sampler: &mut Sampler,
+    aovs: &mut PathAovs,
+    caustic_map: Option<&caustics::CausticMap>,
+) -> PathResult {
     if config.spectral.resolve(intersector.scene()) {
         let wavelengths = crate::spectral::Wavelengths::new(sampler.wavelength());
-        trace(intersector, config, ray, film, sampler, aovs, caustic_map, &wavelengths)
+        trace(intersector, config, ray, first, film, sampler, aovs, caustic_map, &wavelengths)
     } else {
-        trace(intersector, config, ray, film, sampler, aovs, caustic_map, &crate::spectral::Rgb)
+        trace(intersector, config, ray, first, film, sampler, aovs, caustic_map, &crate::spectral::Rgb)
     }
 }
 
@@ -759,9 +860,11 @@ fn unmet() -> PathResult {
 /// stops at that part (`lamps_past`, `light_past`): a part that casts no
 /// shadow, a lamp whose shadows leave some parts out, or that casts none.
 pub fn passes_parts(scene: &crate::scene::SceneSnapshot, config: &IntegratorConfig) -> bool {
-    config.shadows
-        && (scene.has_shadowless_parts()
-            || scene.lights.lights().iter().any(|light| light.can_be_met() && (!light.visibility.shadow || !light.shadow_links.is_all())))
+    config.shadows && (scene.has_shadowless_parts() || lamps_pass_parts(scene))
+}
+
+fn lamps_pass_parts(scene: &crate::scene::SceneSnapshot) -> bool {
+    scene.lights.lights().iter().any(|light| light.can_be_met() && (!light.visibility.shadow || !light.shadow_links.is_all()))
 }
 
 /// Whether the sky's light sample sees past the shadow-catching floors the
@@ -782,16 +885,18 @@ pub fn passes_parts(scene: &crate::scene::SceneSnapshot, config: &IntegratorConf
 /// Held to where the sky's weighting past the floor is the plain MIS weight
 /// on either side: shadows on (without them nothing stops the light sample
 /// at all), the floor not shaded as a surface (ground illumination), no
-/// light past parts that cast no shadow ([`passes_parts`]), no glass a
+/// light past parts that cast no shadow ([`passes_parts`], but for a floor
+/// that casts none, which is passed as any floor is), no glass a
 /// shadow ray lets by (which a bounce past the floor would meet as glass
 /// passed), and a sky infinitely far away (a dome of a size weighs a
 /// direction by where it is seen from, which the floor moves).
 pub fn sky_past_floors(scene: &crate::scene::SceneSnapshot, config: &IntegratorConfig) -> bool {
-    sky_past_floors_of(config, passes_parts(scene, config), scene.has_panes(), scene.environment.dome().is_infinite())
+    let passes_parts = config.shadows && (scene.has_shadowless_parts_beside_floors() || lamps_pass_parts(scene));
+    sky_past_floors_of(config, passes_parts, scene.has_panes(), scene.environment.dome().is_infinite())
 }
 
 /// [`sky_past_floors`] from what it reads of the scene: whether light passes
-/// parts ([`passes_parts`]), whether there is clear glass a shadow ray can
+/// parts that are no floors, whether there is clear glass a shadow ray can
 /// pass, and whether the sky is infinitely far away.
 pub fn sky_past_floors_of(config: &IntegratorConfig, passes_parts: bool, panes: bool, infinite_dome: bool) -> bool {
     config.shadows && !config.ground_illumination && !passes_parts && !(config.shadow_glass() != ShadowGlass::Solid && panes) && infinite_dome
@@ -809,6 +914,8 @@ fn trace<C: PathColour>(
     intersector: &dyn Intersector,
     config: &IntegratorConfig,
     mut ray: Ray,
+    // What `ray` meets first, where that is known (`trace_path_from`).
+    mut first: Option<Hit>,
     // Where on the film this path started, in `[0, 1]`. Needed only by a
     // backplate, which is mapped to the frame rather than to a direction.
     film: Vec2,
@@ -820,6 +927,7 @@ fn trace<C: PathColour>(
     aovs.passes.clear();
     aovs.matcher.begin();
     let scene = intersector.scene();
+    let began = ray.origin;
     let mut out = unmet();
     // Reused across every vertex of this path, so shading a graph allocates
     // nothing after the first bounce that needs it. The materials are made
@@ -913,19 +1021,29 @@ fn trace<C: PathColour>(
     // from wherever a cutout last let the ray through.
     let mut emitters_from: Option<crate::emitters::Receiver> = None;
     let mut specular_chain = true;
-    // Whether a shadow catcher met next is seen as the camera would see it
-    // (see `catcher_view_through`): through mirrors always, through near
-    // mirrors fading out with their roughness.
+    // What the camera sees along the path, through glass (`Sight`). Light
+    // gathered for a floor is on its way to the floor and not to the camera.
+    let mut sight = Sight { view: config.view.unwrap_or(ray.direction), clear: !config.gathering_for_floor, through: false };
+    // Whether a shadow catcher met next is seen as the camera would see it,
+    // its shadow on it: along a path of reflections and of ways through
+    // glass, however blurred, and never past a matte bounce.
     let mut catcher_view = !config.in_floor_reflection;
+    // Whether the path has been reflected, and sees what the product sees of
+    // a floor that glows for it (`ShadowCatcher::bounce`).
+    let mut mirrored = config.reflected.is_some();
     // What kind of ray this is, for the parts some rays do not see
     // (`Instance::seen_by_diffuse` and the rest).
     let mut seen_as = if config.in_floor_reflection {
         Seen::FloorMirror
-    } else if config.reflected {
+    } else if config.reflected.is_some() {
         Seen::Glossy
     } else {
         Seen::Camera
     };
+    // Whether the path has met something matte: a diffuse surface, fuzz, the
+    // inside of wax or milk. Since then it is light on its way to that, and no
+    // view in a reflection or through glass.
+    let mut met_matte = false;
     // What the reflection split off the first glass the camera sees brings,
     // added to the film with the rest (see "Splitting" below).
     let mut split_light = Spectrum::ZERO;
@@ -936,7 +1054,6 @@ fn trace<C: PathColour>(
     // survivors carry the share of the paths it ended. The clamps judge
     // the light a path finds without it (`light_ceiling`).
     let mut roulette = 1.0f32;
-    let mut roughness_floor = 0.0f32;
     // The smallest density any bounce so far left by, a diffuse one's or a
     // rough reflection's, for blurring what is sharper past it
     // (`filtered_roughness`).
@@ -969,6 +1086,10 @@ fn trace<C: PathColour>(
     // on from it straight, or through mirror-smooth glass, alone
     // (`SeenFrom`).
     let mut seen_from: Option<SeenFrom> = None;
+    // The cloudy part the path last scattered in, while it has met nothing
+    // since but clear parts, which light that part's light goes through
+    // (`SeenFrom::cloud`).
+    let mut scattered: Option<InstanceId> = None;
     // Which way the surface the path last sampled the sky from faced, where
     // it drew only what it could see (`Environment::sample_facing`): what a
     // bounce that meets the sky is weighed against. `None` is the whole sky,
@@ -993,18 +1114,21 @@ fn trace<C: PathColour>(
     // Without the lamps lighting the scene, a stand-in shows as it always
     // did, wherever the camera sees along.
     let lamps_in_mirrors = config.direct_lighting
-        && scene.lights.lights().iter().any(|light| light.can_be_met() && (light.visibility.specular || light.visibility.camera));
+        && scene.lights.lights().iter().any(|light| light.can_be_met());
     // The reflection split off the first glass the camera sees is a
-    // reflection from its start, and shows the lamps as one.
-    if config.reflected && lamps_in_mirrors {
+    // reflection from its start, and shows the lamps as one: those that
+    // light the glass. Off a floor it goes on to, all of them.
+    if config.reflected.is_some() && lamps_in_mirrors {
         seen_from = Some(SeenFrom {
             position: ray.origin,
             magnitude: ray.origin.abs().max_component(),
             normal: ray.direction,
-            two_sided: false,
+            takes: crate::light::Takes::ALL,
             direction: ray.direction,
-            instance: None,
+            instance: config.reflected.filter(|_| !config.in_floor_reflection),
+            cloud: false,
             camera: false,
+            bent: false,
             sees_glass: false,
             density: f32::INFINITY,
             glossy: Spectrum::ONE,
@@ -1062,8 +1186,12 @@ fn trace<C: PathColour>(
         let flight = drawn.as_ref().map(|d| d.reach);
         let hit = match flight {
             Some(reach) => intersector.intersect(&Ray { t_max: reach, ..ray }),
-            None => intersector.intersect(&ray),
+            None => match first.take() {
+                Some(met) => Some(met),
+                None => intersector.intersect(&ray),
+            },
         };
+        first = None;
 
         // The lamps a seeing bounce meets (`SeenFrom`): no geometry, they are
         // looked for along the ray - straight on from the surface, past
@@ -1306,12 +1434,15 @@ fn trace<C: PathColour>(
                 // turn, and what a guided one is weighed against.
                 lit_phase_pdf = henyey_greenstein(ray.direction.dot(next), walk.anisotropy);
                 least_pdf = least_pdf.min(lit_phase_pdf);
+                met_matte = true;
+                scattered = media.top(None).filter(|m| !m.doorway).map(|m| m.instance);
                 ray = Ray::new(at, next);
                 // The sky this reaches straight out of a lit medium is
                 // weighted against the direct sample above; anything else it
                 // meets is found by this path alone.
                 prev_pdf_solid_angle = f32::INFINITY;
                 specular_chain = false;
+                sight.clear = false;
                 read_caustics = false;
                 focused_chain = false;
                 through_glass = ShadowGlass::Solid;
@@ -1328,12 +1459,12 @@ fn trace<C: PathColour>(
             // from a sky that nothing in it can see.
             //
             // A background mode replaces this only on a path the camera can
-            // still see along — directly, or through glass and mirrors. Every
-            // other path is carrying light *to* a surface, and a solid colour
-            // or a backplate must not light anything (§1.5). Which is which
+            // still see along — directly, or through glass. Every other path
+            // is carrying light *to* a surface or to a mirror, and a solid
+            // colour or a backplate must light nothing (§1.5). Which is which
             // is `past_the_scene`'s, shared with what a shadow catcher shows
             // behind it.
-            let emitted = past_the_scene(scene, config, &ray, film, bounce, specular_chain);
+            let emitted = past_the_scene(scene, config, &ray, film, bounce, &sight);
             // Light reached through mirror-smooth surfaces after reading the
             // photons: theirs, not this path's.
             let emitted = if read_caustics && smooth_since > 0 { Spectrum::ZERO } else { emitted };
@@ -1392,8 +1523,9 @@ fn trace<C: PathColour>(
         // Whether a light's stand-in shows here: where the camera sees it
         // straight on. Past the first surface the camera sees, through glass
         // and in mirrors, the lamp itself shows (`SeenFrom`), and the
-        // stand-in is passed as by every other path.
-        let stand_in_shows = specular_chain && (!lamps_in_mirrors || (bounce == 0 && !config.reflected));
+        // stand-in is passed as by every other path, and by the one that
+        // looks for light on the camera's floor (`light_from_the_product`).
+        let stand_in_shows = specular_chain && !config.gathering_for_floor && (!lamps_in_mirrors || (bounce == 0 && config.reflected.is_none()));
         // The density with which a lit medium's last event sent the path
         // here, if it did: what the sky past a part that casts no shadow is
         // weighed by (`light_past`).
@@ -1424,7 +1556,10 @@ fn trace<C: PathColour>(
             Seen::Glossy => !i.seen_by_glossy,
             Seen::Transmission => !i.seen_by_transmission,
         };
-        if crossings < MAX_CUTOUT_CROSSINGS && scene.instances.get(hit.instance.0 as usize).is_some_and(unseen) {
+        // So is a lamp's stand-in where the lamp sends no light this way:
+        // seen from behind, outside its beam, past a disc's edge.
+        let unlit = |i: &crate::scene::Instance| i.light_proxy && stand_in_shows && !(shown_of_lamp(scene, i, &hit, &ray) > 0.0);
+        if crossings < MAX_CUTOUT_CROSSINGS && scene.instances.get(hit.instance.0 as usize).is_some_and(|i| unseen(i) || unlit(i)) {
             crossings += 1;
             let (geometric, _) = hit.facing_forward(ray.direction);
             ray = Ray::new(
@@ -1435,9 +1570,14 @@ fn trace<C: PathColour>(
         }
 
         if bounce == 0 {
-            out.depth = hit.t;
+            // From the camera, past any hole on the way, whose crossing
+            // starts the ray again. A floor's reflection fades by the
+            // distance it always had (`floor_reflection`).
+            out.depth = if crossings == 0 || config.in_floor_reflection { hit.t } else { (hit.position - began).length() };
             out.coverage = settled_coverage.unwrap_or(1.0);
             out.position = hit.position;
+            out.magnitude = hit.magnitude;
+            out.facing = hit.facing_forward(ray.direction).1;
             out.object_id = hit.instance.0;
             out.material_id = hit.material.0;
             // Held out: a hole in the picture where the camera sees it,
@@ -1459,7 +1599,11 @@ fn trace<C: PathColour>(
             .get(hit.instance.0 as usize)
             .and_then(|i| i.shadow_catcher)
         {
-            if catcher_view {
+            // (Out of milk through its clear surface is no view of a floor
+            // that lights it; and a floor that glows for the product does so
+            // in its reflections, below.)
+            let glows = mirrored && catcher.bounce.is_some() && !config.floor_reflection_only;
+            if catcher_view && !(met_matte && config.ground_illumination) && !glows {
                 // What the catcher stands in front of, which is what the
                 // camera would have seen through it: what this path would
                 // have met had the floor not been there, by the rule an
@@ -1469,7 +1613,18 @@ fn trace<C: PathColour>(
                 // floor, below the horizon, showed one sky and the open sky
                 // above it another, and a hard band ran through the glass
                 // where the refracted view crossed from one to the other.
-                let behind = past_the_scene(scene, config, &ray, film, bounce, specular_chain);
+                let behind = past_the_scene(scene, config, &ray, film, bounce, &sight);
+                // What is this path's of the sky behind the floor, as where
+                // it escapes: all of it, unless the light sample where the
+                // path last scattered sees past the floor too, and has found
+                // its share there, less the same shadow (`floor_leaves`).
+                let own = if read_caustics && smooth_since > 0 {
+                    0.0
+                } else if specular_chain || !config.direct_lighting || !sky_past_floors || catcher.bounce.is_some() {
+                    1.0
+                } else {
+                    mis_power(prev_pdf_solid_angle, scene.environment.pdf_facing(ray.origin, ray.direction, sky_facing))
+                };
                 let caught = catch_shadow(
                     intersector,
                     config,
@@ -1477,7 +1632,9 @@ fn trace<C: PathColour>(
                     &catcher,
                     ray.direction,
                     behind,
+                    own,
                     bounce,
+                    film,
                     sampler,
                 );
                 // A caustic on the floor: the photons' light against what
@@ -1511,6 +1668,12 @@ fn trace<C: PathColour>(
                     _ => Spectrum::ZERO,
                 };
                 let contribution = throughput * colour.unbounded(caught.radiance + caustic);
+                // Held to the ceiling the sky beside the floor is held to.
+                let contribution = if bounce == 0 {
+                    contribution
+                } else {
+                    clamp_light(colour, contribution, light_ceiling(config, specular_chain, bounce - 1, roulette), &mut out.clamped_energy)
+                };
                 radiance += contribution;
                 if bounce == 0 {
                     // What shows of the backdrop where the shadow does not.
@@ -1572,8 +1735,12 @@ fn trace<C: PathColour>(
             }
             // Unless ground illumination is on, in which case the floor is
             // deliberately a real diffuse surface bouncing light back into the
-            // product, and shading falls through to it.
-            if !config.ground_illumination {
+            // product, and shading falls through to it. Not in a reflection
+            // or through glass, however blurred: the floor the picture shows
+            // is the backdrop, and over a dark one satin metal and frosted
+            // glass were as white as the sheet that lights the product
+            // (Cycles: `translate::floor`).
+            if !config.ground_illumination || !(met_matte || catcher.part) {
                 if crossings >= MAX_CUTOUT_CROSSINGS {
                     break;
                 }
@@ -1621,7 +1788,11 @@ fn trace<C: PathColour>(
             // wavelength, and it narrows a dye's spectrum the deeper it goes,
             // so a coloured liquid came out dE 6 from its RGB render — and
             // an Auto render would recolour the liquid whenever a gem was
-            // added to the scene beside it.
+            // added to the scene beside it. Over several stretches, a wall of
+            // amber glass and the oil behind it, the spectra still multiply,
+            // and the deepest ambers come out more golden than in RGB, as a
+            // dye with a soft edge does; RGB has them redder, as one with a
+            // sharp edge would be (docs/07 §2.6).
             throughput *= colour.reflectance(volume.transmittance_over(hit.t));
             if !throughput.is_finite() || throughput.is_black() {
                 break;
@@ -1668,7 +1839,13 @@ fn trace<C: PathColour>(
             && media.beyond(solid, base.medium_priority) == media.top(None).map(|m| m.instance)
         {
             crossings += 1;
-            media.cross_with(solid, base, scene.density(hit.instance));
+            // Into one that is not all there, as at a surface that is an
+            // interface: by a hole of it or not.
+            if enters_by_hole(scene, &hit, &media, solid, sampler) {
+                media.cross_hole(solid);
+            } else {
+                media.cross_with(solid, base, scene.density(hit.instance));
+            }
             let (geometric, _) = hit.facing_forward(ray.direction);
             ray = Ray::new(hit.offset(-geometric), ray.direction);
             continue;
@@ -1698,6 +1875,9 @@ fn trace<C: PathColour>(
         // stays above it, where a coarse mesh's smoothed normal would send
         // it in.
         let shading_normal = valid_for_reflection(geometric_normal, wo_world, shading_normal);
+        // The curve the triangle stands for, before its edges are rounded
+        // and it is bumped (`LitSide`).
+        let curve_normal = shading_normal;
 
         // A material with a graph is evaluated here; one without is used as it
         // stands. Most materials in most scenes have no graph — fasteners,
@@ -1770,18 +1950,30 @@ fn trace<C: PathColour>(
         // Bump and normal maps (§02 §5.4) bend the normal the BSDF is built
         // around; the geometric one, which offsets rays and guards against
         // leaks, stays as it was.
+        // A mixed material's is its own surface's, whichever of them the path
+        // sees, as Cycles' translation bumps them all: its height here is
+        // read from its own program, not from the one that shaded, whose
+        // registers hold other things.
         let shading_normal = match (scene.bump(hit.material), &point) {
-            (Some(bump), Some(point)) => crate::surface_bump::bumped_normal(
-                bump,
-                scene,
-                &hit,
-                point,
-                shading_normal,
-                geometric_normal,
-                &shading_registers,
-                &mut bump_registers,
-                bump_scratch.get_or_insert_with(Default::default),
-            ),
+            (Some(bump), Some(point)) => {
+                let bump_scratch = bump_scratch.get_or_insert_with(Default::default);
+                let own = scene.program(hit.material).filter(|own| !program.is_some_and(|shaded| std::ptr::eq(shaded, own.as_ref())));
+                let own_registers = own.map(|own| {
+                    let mut registers = shade::Registers::new();
+                    shade::shade(own, &scene.textures, point, &mut registers, bump_scratch);
+                    registers
+                });
+                crate::surface_bump::bumped_normal(
+                    bump,
+                    scene,
+                    &hit,
+                    point,
+                    shading_normal,
+                    own_registers.as_ref().unwrap_or(&shading_registers),
+                    &mut bump_registers,
+                    bump_scratch,
+                )
+            }
             _ => shading_normal,
         };
         // Turned again, now it is bent: Cycles makes its reflection valid on
@@ -1791,8 +1983,13 @@ fn trace<C: PathColour>(
         // surface, where the leak guard below ends the path: the highlight
         // went and the part darkened, a translucent print by half. One that
         // already reflects above the surface is left exactly as it was.
-        let shading_normal = if scene.bump(hit.material).is_some() || material.edge_radius > 0.0 {
-            valid_for_reflection(geometric_normal, wo_world, shading_normal)
+        //
+        // Relief on what light does not go through stands on the curve, not
+        // the triangle (`LitSide`): turned to the triangle it showed it.
+        let bumps = scene.bump(hit.material).is_some();
+        let on_curve = bumps && material.transmission_weight <= 0.0 && !(material.geometry_thin_walled && material.subsurface_weight > 0.0);
+        let shading_normal = if bumps || material.edge_radius > 0.0 {
+            valid_for_reflection(if on_curve { curve_normal } else { geometric_normal }, wo_world, shading_normal)
         } else {
             shading_normal
         };
@@ -1808,7 +2005,11 @@ fn trace<C: PathColour>(
         // `next_unstructured` rather than a numbered dimension, for the reason
         // its own documentation gives: the number of crossings along a ray is
         // unbounded, so it cannot have a fixed place in the sample sequence.
-        if scene.has_cutouts() && material.geometry_opacity < 0.999 {
+        //
+        // A random walk under the surface meets it from inside whatever its
+        // holes, as Cycles' does: let out by one, it would wander on in the
+        // air.
+        if scene.has_cutouts() && material.geometry_opacity < 0.999 && !media.walking_in(hit.instance) {
             // The pixel's coverage, from the first cutout the camera sees:
             // the light through every surface along the ray, averaged
             // rather than sampled, as a shadow ray's is.
@@ -1823,6 +2024,12 @@ fn trace<C: PathColour>(
                 && sampler.next_unstructured() >= material.geometry_opacity
             {
                 crossings += 1;
+                // Out of what the part is made of, or into the part and none
+                // of it (`MediumStack`). It went on being in the glass it had
+                // left by a hole, tinted all the way to what it met next.
+                if fibre.is_none() && (has_inside(material, boundary) || media.hollow_in(solid)) {
+                    media.cross_hole(solid);
+                }
                 // Offset along the ray, past the surface just crossed. The
                 // geometric normal points back towards where the ray came
                 // from, so the offset is away from it.
@@ -1838,6 +2045,17 @@ fn trace<C: PathColour>(
             }
         }
 
+        // What a path that came in by a hole meets from inside: a skin.
+        let hollow = media.hollow_in(solid) && fibre.is_none();
+        let boundary = boundary && !hollow;
+        let of_skin;
+        let material = if hollow {
+            of_skin = skin(material);
+            &of_skin
+        } else {
+            material
+        };
+
         // ---- Light past a part its shadow rays pass --------------------
         //
         // The path stops here, at a part that lets some light by to a shadow
@@ -1850,7 +2068,7 @@ fn trace<C: PathColour>(
         if passes_parts {
             let passed_pane = scene
                 .pane(hit.material)
-                .filter(|_| !media.walking_in(hit.instance) && fibre.is_none())
+                .filter(|pane| pane.bare(material.transmission_weight) && !media.walking_in(hit.instance) && fibre.is_none())
                 .is_some_and(|pane| pane.passes(through_glass) || (through_glass == ShadowGlass::Unbent && !scene.casts_shadows(hit.instance)));
             if !passed_pane {
                 if let Some(from) = &seen_from {
@@ -1876,7 +2094,7 @@ fn trace<C: PathColour>(
                     if !scene.casts_shadows(hit.instance) {
                         let receiver = emitters_from.filter(|_| from_medium.is_none());
                         let facing = if from_medium.is_some() { None } else { sky_facing };
-                        let (sky, glow) = light_past(intersector, &hit, &ray, through_glass, (pdf, pass_pdf), receiver, facing, !(read_caustics && smooth_since > 0));
+                        let (sky, glow) = light_past(intersector, &hit, &ray, through_glass, (pdf, pass_pdf), receiver, facing, !(read_caustics && smooth_since > 0), sight.past_glass().then_some(sight.onwards(config, film)));
                         let ceiling = light_ceiling(config, specular_chain, bounce.saturating_sub(1), roulette);
                         let sky = clamp_light(colour, throughput * colour.unbounded(sky), ceiling, &mut out.clamped_energy);
                         let glow = clamp_light(colour, throughput * colour.unbounded(glow), ceiling, &mut out.clamped_energy);
@@ -1898,7 +2116,10 @@ fn trace<C: PathColour>(
         // With Light source materials off, a glowing surface lights nothing
         // round it: met by a diffuse bounce, its light is left out. Seen
         // directly, through glass or in a reflection it still glows.
-        if material.is_emissive() && fibre.is_none() && !hit.is_backface(ray.direction) && (config.light_source_materials || seen_as != Seen::Diffuse) {
+        // A stand-in glows on both its sides: from behind it is passed above,
+        // but for a lamp that lights both ways.
+        let glows_this_way = !hit.is_backface(ray.direction) || is_light_proxy(scene, hit.instance);
+        if material.is_emissive() && fibre.is_none() && glows_this_way && (config.light_source_materials || seen_as != Seen::Diffuse) {
             // A glow the last vertex also aimed a light sample at
             // (`sample_emissive_surfaces`) is weighed against it. Any other is
             // found by bounces alone: a glow seen straight on, through
@@ -1923,14 +2144,8 @@ fn trace<C: PathColour>(
                 _ => 1.0,
             };
             // A softbox's stand-in shows its face as the softbox lights,
-            // falling off to its edges.
-            let face = match scene.instances.get(hit.instance.0 as usize).and_then(|i| i.light) {
-                Some(light) => match scene.lights.lights().get(light as usize).map(|l| &l.kind) {
-                    Some(crate::light::LightKind::Area(area)) => area.face_at(hit.position),
-                    _ => 1.0,
-                },
-                None => 1.0,
-            };
+            // falling off to its edges, and into its beam.
+            let face = scene.instances.get(hit.instance.0 as usize).map_or(1.0, |i| shown_of_lamp(scene, i, &hit, &ray));
             let contribution = clamp_light(
                 colour,
                 throughput * colour.unbounded(material.emission()) * (weight * face),
@@ -1958,8 +2173,9 @@ fn trace<C: PathColour>(
         } else if material.specular_roughness_anisotropy > 0.0 {
             // The graph's own direction where it draws one, in the part's
             // space: read from the registers the material was just shaded
-            // into.
-            let drawn = match (scene.program(hit.material), &point) {
+            // into, by the program that shaded it - of a mixed material's
+            // surfaces, the one the path sees.
+            let drawn = match (program, &point) {
                 (Some(program), Some(_)) => program
                     .driven
                     .iter()
@@ -2056,6 +2272,21 @@ fn trace<C: PathColour>(
         } else {
             shaded
         };
+        // A flake that leans so far that it would mirror the way it is seen
+        // into the paint is turned just far enough not to, as a surface's
+        // smoothed normal is above and as Cycles turns a flake's: in real
+        // paint what one flake throws down the next ones throw back, where
+        // here it was lost, and white flakes over white came out grey.
+        let turned;
+        let material = if material.flake_weight > 1e-4 && material.flake_coverage > 0.0 {
+            turned = crate::material::Material {
+                flake_normal: valid_for_reflection(Vec3::Z, wo, material.flake_normal),
+                ..material.clone()
+            };
+            &turned
+        } else {
+            material
+        };
         // A walk that reaches its own part's surface from inside leaves
         // through it, spread over the hemisphere outside: the doorway it came
         // in by, turned round. What the part is made of has already been
@@ -2064,8 +2295,9 @@ fn trace<C: PathColour>(
         // Clear glass the last light sample was taken through, met on the
         // way on from there by a bounce that passes it. A bounce that sees
         // glass passes what casts no shadow, which the light sample passed
-        // as if it were not there.
-        let pane = scene.pane(hit.material).filter(|_| !exiting_walk && fibre.is_none());
+        // as if it were not there. Not where a label's ink lies over it,
+        // which stopped the light sample too.
+        let pane = scene.pane(hit.material).filter(|pane| pane.bare(shaded.transmission_weight) && !exiting_walk && fibre.is_none());
         let passing = pane.is_some_and(|pane| {
             pane.passes(through_glass) || (through_glass == ShadowGlass::Unbent && !scene.casts_shadows(hit.instance))
         });
@@ -2078,7 +2310,7 @@ fn trace<C: PathColour>(
         // Glass met as glass by a seeing bounce (`SeenFrom`).
         let seeing = meets_glass && seen_from.is_some_and(|from| from.sees_glass) && pane.is_some() && !passing;
         // Glass that bends light, met on the way on from a manifold sample.
-        let bent = after_manifold && !exiting_walk && fibre.is_none() && scene.pane(hit.material).is_some_and(|pane| pane.bends());
+        let bent = after_manifold && pane.is_some_and(|pane| pane.bends());
         // Past the photons, glass stays glass: roughened by the floor it
         // would stop being mirror-smooth, and light through it would be
         // counted here as well as by the photons. So too past a light sample
@@ -2088,7 +2320,23 @@ fn trace<C: PathColour>(
         // bounce meeting them too they were counted twice. Its far side
         // sampling them alone, through a lobe the floor makes 0.09 rough,
         // found them in specks or not at all.
-        let floor = if read_caustics || passing || seeing { 0.0 } else { roughness_floor };
+        // ---- Path regularization (§3.5) --------------------------------
+        // A bounded, deliberate bias: imposing a roughness floor on deep
+        // vertices removes most specular-adjacent fireflies, which persist
+        // visually far longer than uniform noise and break denoisers. Not on
+        // a chain of mirrors and clear glass from the camera, which is what
+        // the picture shows and has no such fireflies.
+        // The cloudy part whose light this clear part lets out: the white
+        // heart of an ice cube, milk in a glass. The lamps met from here
+        // light that part, by its light links, and the bounces here meet
+        // them (`SeenFrom::cloud`).
+        let clear_part = fibre.is_none() && !exiting_walk && lets_light_through(material);
+        if !clear_part {
+            scattered = None;
+        }
+        let cloud = scattered.filter(|_| !(passing || seeing || bent));
+        let regularized = (bounce >= config.regularization_start_bounce && !specular_chain) || cloud.is_some();
+        let floor = if read_caustics || passing || seeing || !regularized { 0.0 } else { config.regularization_roughness };
         let scattering = |floor: f32| {
             if let Some(fibre) = &fibre {
                 Scattering::Fibre(crate::material::fibre_bsdf(material, fibre, floor))
@@ -2112,7 +2360,7 @@ fn trace<C: PathColour>(
         // it (`filtered_roughness`). Only one with a mirror-smooth lobe, so
         // a glossy surface the bounce meets is as it always was.
         // A regularization as §3.5's floor is, off with it.
-        let blur = if lamps_in_mirrors && config.regularization_roughness > 0.0 && !(read_caustics || passing || seeing) {
+        let blur = if lamps_in_mirrors && config.regularization_roughness > 0.0 && !(read_caustics || passing || seeing || cloud.is_some()) {
             filtered_roughness(least_pdf)
         } else {
             0.0
@@ -2120,6 +2368,9 @@ fn trace<C: PathColour>(
         let bsdf = if blur > floor && bsdf.flags().contains(BsdfFlags::DELTA) { scattering(blur) } else { bsdf };
         let smooth_here = caustic_map.is_some() && caustics::caustic_surface(material, &bsdf);
 
+        if bounce == 0 {
+            out.facing = shading_normal;
+        }
         if !guides_captured && !bsdf.flags().is_pure_delta() {
             out.albedo = bsdf.albedo(wo);
             out.normal = shading_normal;
@@ -2138,10 +2389,25 @@ fn trace<C: PathColour>(
         // MIS weight each against BSDF sampling costs one extra shadow ray on
         // a lit surface and removes an entire class of "the HDRI stopped
         // contributing when I added a lamp".
+        //
+        // Relief is lit from the side its curve faces (`LitSide`), but not
+        // where light goes through the surface other than by a walk's
+        // doorway.
+        let doorway_only = !material.geometry_thin_walled && material.transmission_weight <= 0.0;
+        let one_sided = !bsdf.flags().contains(BsdfFlags::TRANSMISSION) || (doorway_only && !exiting_walk);
+        let side = if on_curve && fibre.is_none() && one_sided {
+            LitSide { face: geometric_normal, curve: curve_normal }
+        } else {
+            LitSide::of(geometric_normal)
+        };
         // Past the photons, a focusing surface's direct light is theirs too.
         // Glass being passed samples none either: the light through it is
         // the last sample's, which keeps its say over the bounce.
         let samples_lights = config.direct_lighting && !bsdf.flags().is_pure_delta() && !(read_caustics && smooth_here) && !passing;
+        // Whether light goes through here as it does through glass, clear or
+        // frosted, rather than scattered on its way as through paper or wax:
+        // the camera sees on through it (`Sight`).
+        let glassy = fibre.is_none() && !exiting_walk && material.transmission_weight > 0.0 && material.subsurface_weight <= 0.0;
         if !passing {
             emitters_from = None;
         }
@@ -2150,20 +2416,28 @@ fn trace<C: PathColour>(
         // for a direction: the share of what the light samples below find
         // through glass that bends light, and of the lamps such bounces can
         // meet, that the samples leave to them.
-        let seen_density = |wi: Vec3| bsdf.pdf_reflection(wo, wi, seeing_share);
-        let seen: Option<&dyn Fn(Vec3) -> f32> = (meets_glass || meets_lamps).then_some(&seen_density);
+        // All of them where a cloudy part's light comes out.
+        let seen_density = |wi: Vec3| if cloud.is_some() { bsdf.pdf(wo, wi) } else { bsdf.pdf_reflection(wo, wi, seeing_share) };
+        let seen: Option<&dyn Fn(Vec3) -> f32> = (meets_glass || meets_lamps || cloud.is_some()).then_some(&seen_density);
+        // The same of the lobes whose bounces see a floor with the shadow on
+        // it (`catcher_view`): every reflection, and every way through glass.
+        let floor_density = |wi: Vec3| match wi.z < 0.0 {
+            true if glassy => f32::INFINITY,
+            true => 0.0,
+            false => bsdf.pdf_shown(wo, wi),
+        };
+        let floored = (catcher_view && sky_past_floors && scene.has_floors()).then_some(Floored { density: &floor_density, bounce });
         if samples_lights {
             // Lit from one side, it draws only the sky it can see: a surface
             // that only reflects; one whose only way through is a walk's
             // doorway, behind which is the part itself; and a walk's way
             // out, whose light comes from outside alone.
-            let doorway_only = !material.geometry_thin_walled && material.transmission_weight <= 0.0;
             sky_facing = if !sky_facing_on() {
                 None
             } else if exiting_walk {
                 Some(-geometric_normal)
             } else if !bsdf.flags().contains(BsdfFlags::TRANSMISSION) || doorway_only {
-                Some(geometric_normal)
+                Some(side.curve)
             } else {
                 None
             };
@@ -2174,7 +2448,7 @@ fn trace<C: PathColour>(
                 &bsdf,
                 &onb,
                 wo,
-                geometric_normal,
+                side,
                 sky_facing,
                 sampler,
                 &mut out,
@@ -2182,6 +2456,8 @@ fn trace<C: PathColour>(
                 passes,
                 seen,
                 sky_past_floors,
+                floored,
+                (sight.clear && glassy).then_some(sight.onwards(config, film)),
             );
             let (analytic_direct, layer) = if bent {
                 (Lit::default(), 0)
@@ -2193,12 +2469,14 @@ fn trace<C: PathColour>(
                     &bsdf,
                     &onb,
                     wo,
-                    geometric_normal,
+                    side,
                     sampler,
                     &mut out,
                     colour.rgb(throughput),
                     passes,
                     seen,
+                    sky_facing,
+                    cloud,
                 )
             };
             // The glowing surfaces too, unless light source materials are
@@ -2207,7 +2485,7 @@ fn trace<C: PathColour>(
                 emitters_from = Some(crate::emitters::Receiver {
                     position: hit.position,
                     magnitude: hit.magnitude,
-                    normal: geometric_normal,
+                    normal: side.curve,
                     two_sided: bsdf.flags().contains(BsdfFlags::TRANSMISSION),
                 });
             }
@@ -2224,6 +2502,8 @@ fn trace<C: PathColour>(
                     colour.rgb(throughput),
                     passes,
                     seen,
+                    sky_facing,
+                    side.face,
                 ),
                 None => Lit::default(),
             };
@@ -2235,8 +2515,11 @@ fn trace<C: PathColour>(
             // over: a walk costs tens of rays where a shadow ray costs one,
             // and the caustic a bounce carries is dim beside the one the
             // camera sees.
+            // Not where a cloudy part's light comes out, which the bounces
+            // follow through the next glass themselves.
             let manifold_here = config.manifold_caustics()
                 && !bent
+                && cloud.is_none()
                 && (specular_chain || sampler.next_unstructured() * MANIFOLD_PAST_BOUNCE < 1.0);
             let (manifold_direct, manifold_layer, crossed) = if manifold_here {
                 let (lit, layer, crossed) = manifold::sample_caustic(
@@ -2362,7 +2645,8 @@ fn trace<C: PathColour>(
         // followed, each weighted by its share - the reflection as a path of
         // its own, the camera's carrying on through - which is how a product
         // renderer shows the glass in front of it. Not while passes are kept,
-        // which the reflection's path does not route.
+        // which the reflection's path does not route; nor at a label on the
+        // glass, whose ink is what the camera sees there.
         // What the path carries to here, as a filter on the reflection's RGB:
         // the RGB itself, or for wavelengths the one weight they all share,
         // since the reflection's own wavelengths are these and a filter read
@@ -2374,7 +2658,7 @@ fn trace<C: PathColour>(
             Some(colour.rgb(throughput))
         };
         let split = if bounce == 0
-            && !config.reflected
+            && config.reflected.is_none()
             && !config.in_floor_reflection
             && !config.floor_reflection_only
             && aovs.is_off()
@@ -2383,7 +2667,7 @@ fn trace<C: PathColour>(
             && fibre.is_none()
         {
             let eta = if from_inside { 1.0 / relative_ior } else { relative_ior };
-            carried.and_then(|carried| scene.pane(hit.material).and_then(|pane| pane.split(wo, eta)).map(|split| (carried, split)))
+            carried.and_then(|carried| pane.and_then(|pane| pane.split(wo, eta)).map(|split| (carried, split)))
         } else {
             None
         };
@@ -2391,7 +2675,8 @@ fn trace<C: PathColour>(
             let mirrored = onb.to_world(Vec3 { x: -wo.x, y: -wo.y, z: wo.z });
             if share > 0.0 && mirrored.dot(geometric_normal) > 0.0 {
                 let reflection = IntegratorConfig {
-                    reflected: true,
+                    reflected: Some(hit.instance),
+                    view: Some(sight.view),
                     max_bounces: config.max_bounces.saturating_sub(1),
                     ..config.clone()
                 };
@@ -2416,6 +2701,11 @@ fn trace<C: PathColour>(
         } else {
             Seen::Glossy
         };
+        let matte = sample.flags.intersects(BsdfFlags::DIFFUSE | BsdfFlags::FUZZ);
+        met_matte |= matte;
+        // Whether it goes on by a lobe that shows what is there, sharply or
+        // blurred (`Scattering::pdf_shown`).
+        let shows = !matte && !matches!(bsdf, Scattering::Fibre(_));
         // What the photons cover from here on. A mirror-smooth lobe of this
         // surface (a clear coat) was not in their estimate, which reads the
         // BSDF, so a path leaving by one is still this path's to count.
@@ -2436,10 +2726,13 @@ fn trace<C: PathColour>(
 
         // Guard the shading-normal energy leak (§3.1): a reflection lobe must
         // not accept a direction that is above the shading horizon but below
-        // the geometric one, or light leaks through solid geometry.
-        if !sample.is_transmission && wi_world.dot(geometric_normal) <= 0.0 {
+        // the geometric one, or light leaks through solid geometry. On
+        // relief the curve's horizon, and along the triangle where the way
+        // goes under it.
+        if !sample.is_transmission && wi_world.dot(side.curve) <= 0.0 {
             break;
         }
+        let wi_world = if sample.is_transmission { wi_world } else { side.clear(wi_world) };
 
         let weight = sample.throughput_weight();
         throughput *= match C::SPECTRAL.then(|| glass_pass(material, &sample, weight)).flatten() {
@@ -2486,7 +2779,7 @@ fn trace<C: PathColour>(
                     .top(None)
                     .filter(|m| m.doorway && m.instance == hit.instance)
                     .and_then(|m| WalkGuide::new(hit.instance, hit.position, geometric_normal, &m.scattering?));
-            } else if boundary {
+            } else if boundary || hollow {
                 media.cross_with(solid, shaded, scene.density(hit.instance));
             }
         }
@@ -2508,6 +2801,7 @@ fn trace<C: PathColour>(
             && !onward
             && seen.is_some()
             && match reflection {
+                _ if cloud.is_some() => true,
                 Some(_) if sample.is_delta => true,
                 Some(roughness) => {
                     let share = seeing_share(roughness);
@@ -2536,11 +2830,15 @@ fn trace<C: PathColour>(
             Some(SeenFrom {
                 position: hit.position,
                 magnitude: hit.magnitude,
-                normal: geometric_normal,
-                two_sided: bsdf.flags().contains(BsdfFlags::TRANSMISSION),
+                // The side it left by: for a bounce that sees, the way
+                // through too where a cloudy part's light comes out.
+                normal: if sample.is_transmission { -side.curve } else { side.curve },
+                takes: takes_from(bsdf.flags(), cloud),
                 direction: wi_world,
-                instance: Some(hit.instance),
+                instance: Some(cloud.unwrap_or(hit.instance)),
+                cloud: cloud.is_some(),
                 camera: false,
+                bent: false,
                 sees_glass: true,
                 density: if sample.is_delta { f32::INFINITY } else { seen_density(sample.wi) },
                 glossy: if lamps_for_reflections && !sample.is_delta {
@@ -2562,14 +2860,17 @@ fn trace<C: PathColour>(
         } else {
             // A mirror's view, which no light sample stands in for, and the
             // camera's through glass: the lamps they meet are theirs whole.
+            let refracts = sample.is_transmission && !shaded.geometry_thin_walled && shaded.specular_ior > 1.0 + 1e-3;
             let view = |instance: Option<InstanceId>, camera: bool| SeenFrom {
                 position: hit.position,
                 magnitude: hit.magnitude,
                 normal: geometric_normal,
-                two_sided: false,
+                takes: crate::light::Takes::ALL,
                 direction: wi_world,
                 instance,
+                cloud: false,
                 camera,
+                bent: refracts,
                 sees_glass: false,
                 density: f32::INFINITY,
                 glossy: Spectrum::ONE,
@@ -2578,12 +2879,14 @@ fn trace<C: PathColour>(
                 met: false,
             };
             match seen_from {
+                // Out of a cloudy part through a mirror-smooth clear one.
+                _ if cloud.is_some() => Some(SeenFrom { cloud: true, ..view(cloud, false) }),
                 // Off a mirror-smooth reflection - a mirror, chrome, the face
                 // of a glass - which shows the lamps this surface's light
                 // links let light it.
                 _ if !sample.is_transmission => Some(view(Some(hit.instance), false)),
                 // On through smooth glass, a mirror's view or the camera's.
-                Some(from) if !from.sees_glass => Some(from),
+                Some(from) if !from.sees_glass => Some(SeenFrom { bent: from.bent || refracts, ..from }),
                 // The camera's view through its first glass.
                 None if specular_chain => Some(view(None, true)),
                 _ => None,
@@ -2598,10 +2901,12 @@ fn trace<C: PathColour>(
         } else {
             config.shadow_glass()
         };
-        after_manifold = bent || (samples_lights && config.manifold_caustics());
+        after_manifold = bent || (samples_lights && config.manifold_caustics() && cloud.is_none());
         specular_chain = specular_chain && sample.is_delta;
-        catcher_view = catcher_view
-            && (sample.is_delta || (!sample.is_transmission && sampler.next_unstructured() < catcher_view_through(shaded)));
+        sight.clear = sight.clear && (sample.is_delta || (sample.is_transmission && glassy));
+        sight.through |= sample.is_transmission;
+        catcher_view = catcher_view && (sample.is_delta || if sample.is_transmission { glassy } else { shows });
+        mirrored |= !sample.is_transmission;
 
         // The event the path just made, for the light path expressions. Taken
         // from the sample rather than from the material, because what an
@@ -2636,14 +2941,6 @@ fn trace<C: PathColour>(
             time: ray.time,
         };
         bounce += 1;
-
-        // ---- Path regularization (§3.5) --------------------------------
-        // A bounded, deliberate bias: imposing a roughness floor on deep
-        // vertices removes most specular-adjacent fireflies, which persist
-        // visually far longer than uniform noise and break denoisers.
-        if bounce >= config.regularization_start_bounce {
-            roughness_floor = roughness_floor.max(config.regularization_roughness);
-        }
 
         // ---- Russian roulette (§3.4) -----------------------------------
         if bounce >= config.russian_roulette_start_bounce {
@@ -2749,11 +3046,13 @@ struct SeenFrom {
     position: Vec3,
     /// Its hit's [`Hit::magnitude`].
     magnitude: f32,
-    /// Its geometric normal, on the side the bounce left by.
+    /// The normal of the side the bounce left by: its triangle's, or its
+    /// curve's where relief stands on that ([`LitSide`]).
     normal: Vec3,
     /// Whether the surface lets light through, so the light sample there
-    /// chose lamps on both sides of it (`LightSet::select_at`).
-    two_sided: bool,
+    /// chose lamps on both sides of it, and which of their light it takes
+    /// (`LightSet::select_at`).
+    takes: crate::light::Takes,
     /// The way the bounce left.
     direction: Vec3,
     /// The surface that reflects what the path meets, whose light links
@@ -2761,10 +3060,27 @@ struct SeenFrom {
     /// glass, and for the reflection split off the first glass the camera
     /// sees, which starts a path of its own.
     instance: Option<InstanceId>,
+    /// Whether `instance` is not a surface but a cloudy part the path last
+    /// scattered in, which it left through clear parts alone: what it meets
+    /// lights the cloud. So it meets the lamps that light that part, as a
+    /// matte surface's light samples take them, at every clear part on the
+    /// way, by the bounce as by the light sample there.
+    ///
+    /// Only the light sample had them, past a surface 0.09 rough (the
+    /// regularization), which sends on towards a lamp one path in hundreds
+    /// and that one hundreds of times over: specks, cut as fireflies. A
+    /// cloudy ball in glass had a thirtieth of the light a glowing panel in
+    /// the lamp's place gave it, and the white heart of an ice cube was
+    /// black.
+    cloud: bool,
     /// Whether the path is the camera's view through glass alone, which
-    /// shows a lamp as the camera sees it - by its own visibility, and
-    /// only a lamp a stand-in would show - rather than as a reflection.
+    /// shows a lamp as the camera sees it - only a lamp a stand-in would
+    /// show - rather than as a reflection.
     camera: bool,
+    /// Whether that view has gone through glass that bends light: what it
+    /// shows then is the glass's picture of the studio, a lamp hidden from
+    /// the camera too, as a mirror shows one.
+    bent: bool,
     /// Whether it sees glass that bends light as glass (`seeing_share`):
     /// a bounce off a surface that sampled the lights, whose light samples
     /// share with it what lies past such glass. A mirror's view, or the
@@ -2827,6 +3143,7 @@ impl SeenFrom {
         };
         let scene = intersector.scene();
         let mut ray = Ray::new(offset_ray_origin_at(self.position, self.normal, self.magnitude), self.direction);
+        let mut scratch = None;
         for _ in 0..MAX_CUTOUT_CROSSINGS {
             let Some(hit) = intersector.intersect(&ray) else {
                 return 1.0;
@@ -2834,7 +3151,7 @@ impl SeenFrom {
             // Past what a shadow ray passes: what casts no shadow, clear
             // glass, a cutout.
             let passed = !scene.casts_shadows(hit.instance)
-                || scene.pane(hit.material).is_some()
+                || scene.pane(hit.material).is_some_and(|pane| bare_at(scene, pane, &hit, self.direction, &mut scratch))
                 || scene.opacity_of(hit.material).is_none_or(|opacity| opacity < 0.999);
             if passed {
                 ray = carried_past(&hit, &ray);
@@ -2857,7 +3174,7 @@ impl SeenFrom {
 
 /// Whether a seeing bounce off `instance` looks for `light`, and the light
 /// samples there share it with such bounces (`left_to_bounces`): a light a
-/// ray can meet (a panel, a sun with a disc), which lights `instance` and
+/// ray can meet (a panel, a bulb, a sun with a disc), which lights `instance` and
 /// shows in reflections. The bounce passes what the light's shadow rays
 /// pass (`lamps_past`): a part that casts no shadow, one its shadows are
 /// linked away from, everything for a lamp that casts none. A point, a spot
@@ -2867,16 +3184,49 @@ fn met_by_bounces(light: &crate::light::Light, instance: InstanceId) -> bool {
     light.can_be_met() && light.visibility.specular && light.links.lights(instance.0)
 }
 
+/// The same of the light a cloudy part's own scattering takes, met through
+/// the clear parts round it ([`SeenFrom::cloud`]): what would light it there
+/// if nothing stood in the way (`medium_direct_light`).
+fn lights_cloud(light: &crate::light::Light, instance: InstanceId) -> bool {
+    light.can_be_met() && light.visibility.diffuse && light.links.lights(instance.0)
+}
+
+/// Which lamps' light a surface of these lobes takes: where a cloudy part's
+/// light comes out through it, what that part takes.
+fn takes_from(flags: BsdfFlags, cloud: Option<InstanceId>) -> crate::light::Takes {
+    let takes = crate::light::Takes::of(flags);
+    match cloud {
+        Some(_) => crate::light::Takes { two_sided: takes.two_sided, ..crate::light::Takes::MATTE },
+        None => takes,
+    }
+}
+
+/// Whether a part is clear: all that comes through it goes on as through
+/// glass, nearly smooth, and nothing of it is a surface of its own.
+fn lets_light_through(material: &crate::material::Material) -> bool {
+    material.transmission_weight >= 0.999
+        && material.base_metalness <= 0.0
+        && material.subsurface_weight <= 0.0
+        && material.fuzz_weight <= 0.0
+        && material.specular_roughness <= caustics::FOCUSING_ROUGHNESS
+}
+
 impl SeenFrom {
     /// Whether this view meets `light`: as the bounce or the mirror it
     /// is ([`met_by_bounces`]), or as the camera sees a lamp through glass
-    /// - one it sees at all, and a panel, which is what a stand-in shows; a
-    /// sun the camera does not see straight on, and does not through glass.
+    /// - a panel or a bulb, which is what a stand-in shows; a sun the camera
+    /// does not see straight on, and does not through glass. Through a
+    /// window one hidden from the camera is hidden still; through glass that
+    /// bends light it shows, as it does in the real bottle beside it and in
+    /// Cycles: without it the glass had only what its faces reflect, a
+    /// twentieth of the studio's light, and the softboxes of the studio kit
+    /// are all hidden.
     fn meets(&self, light: &crate::light::Light) -> bool {
         if self.camera {
-            return light.can_be_met() && light.visibility.camera && matches!(light.kind, crate::light::LightKind::Area(_));
+            return light.can_be_met() && (light.visibility.camera || self.bent) && !matches!(light.kind, crate::light::LightKind::Distant(_));
         }
         match self.instance {
+            Some(instance) if self.cloud => lights_cloud(light, instance),
             Some(instance) => met_by_bounces(light, instance),
             None => light.can_be_met() && light.visibility.specular,
         }
@@ -2894,7 +3244,7 @@ impl SeenFrom {
         // Not past glass it saw, the way it left is the way it met the
         // lamp, which nothing on it stopped.
         let scene = intersector.scene();
-        let chosen = scene.lights.selection_pdf_at(self.position, self.normal, self.two_sided, tequila_core::ids::LightId(index as u32));
+        let chosen = scene.lights.selection_pdf_at(self.position, self.normal, self.takes, self.instance.map_or(u32::MAX, |i| i.0), tequila_core::ids::LightId(index as u32));
         let straight = light.density_along(self.position, self.direction) * chosen;
         if self.met {
             let along = light.met_along(self.position, self.direction).map_or(f32::INFINITY, |(_, t)| t);
@@ -2905,56 +3255,166 @@ impl SeenFrom {
     }
 }
 
+/// What the camera sees along a path: whether it still does, and through
+/// glass or not.
+struct Sight {
+    /// The way the path set out. Of a reflection split off the first glass,
+    /// the camera's own way there ([`IntegratorConfig::view`]).
+    view: Vec3,
+    /// Whether the path has only gone through glass, clear or frosted, or
+    /// off mirrors, so that what it meets is what the camera sees there. Not
+    /// off a rough surface: what that shows is what lights it, and the light
+    /// samples taken there say the same.
+    clear: bool,
+    /// Whether it has gone through any glass.
+    through: bool,
+}
+
+impl Sight {
+    /// Whether what the path meets past the scene is seen through glass.
+    fn past_glass(&self) -> bool {
+        self.clear && self.through
+    }
+
+    fn onwards(&self, config: &IntegratorConfig, film: Vec2) -> Onwards {
+        Onwards { view: self.view, film, picture: config.picture }
+    }
+}
+
+/// What it takes to know what a path the camera set out on sees past glass,
+/// wherever that is found out.
+#[derive(Clone, Copy)]
+struct Onwards {
+    view: Vec3,
+    film: Vec2,
+    picture: Option<crate::camera::PictureView>,
+}
+
+impl Onwards {
+    /// What is seen from `origin` in `direction`.
+    fn sees(&self, scene: &crate::scene::SceneSnapshot, origin: Vec3, direction: Vec3) -> Spectrum {
+        let film = match (&scene.background, self.picture) {
+            (crate::environment::Background::Backplate { .. }, Some(picture)) => picture.past_glass(self.film, self.view, origin, direction),
+            _ => self.film,
+        };
+        scene.background.past_glass(&scene.environment, origin, direction, film, self.view)
+    }
+}
+
 /// What a path sees past the scene along `ray`: where it escapes, and behind
 /// a shadow catcher it meets as the camera would see it. One rule for both,
 /// so that a floor seen through glass or in a mirror has the same sky behind
 /// it below the horizon as the path sees above it.
 ///
-/// Two different rules within it, for two different things. A solid colour
-/// or a backplate replaces the view along the whole specular chain, because
-/// §1.5 wants a backplate photograph to appear in a chrome surface — without
-/// it the product looks pasted onto the picture rather than standing in it.
-/// A pin marked not to show in the background is the opposite: it leaves the
-/// *primary* ray's view and stays everywhere else, so the backdrop is clean
-/// while chrome goes on reflecting the softbox. That is the arrangement a
-/// product photographer sets up, and neither background mode can produce it
-/// on its own.
+/// One rule, whatever the backdrop is - pins only the camera sees, a solid
+/// colour, a backplate. It stands behind the product: the camera sees it
+/// beside the product and through glass ([`Background::past_glass`]). What
+/// lights the product stands round it and in front, so that is what every
+/// reflection shows. A photographer's studio is arranged so, and a bottle
+/// shot against black is black where it is clear and lit along its edges.
+///
+/// It was two rules. Glass showed the lighting whatever stood behind it, so
+/// a clear bottle on a dark backdrop was filled with grey. And a colour or a
+/// backplate replaced the view along the whole chain of mirrors too, so a
+/// solid backdrop took the softboxes out of chrome and a mirror showed the
+/// piece of the photograph it covered, as if it were not there.
+///
+/// A photograph is seen through glass where the glass bends the view to
+/// ([`crate::camera::PictureView`]).
+///
+/// [`Background::past_glass`]: crate::environment::Background::past_glass
 fn past_the_scene(
     scene: &crate::scene::SceneSnapshot,
     config: &IntegratorConfig,
     ray: &Ray,
     film: Vec2,
     bounce: u32,
-    specular_chain: bool,
+    sight: &Sight,
 ) -> Spectrum {
-    if specular_chain && !scene.background.is_environment() {
+    if sight.past_glass() {
+        sight.onwards(config, film).sees(scene, ray.origin, ray.direction)
+    } else if bounce == 0 && config.reflected.is_none() {
         scene.background.radiance(&scene.environment, ray.origin, ray.direction, film)
-    } else if bounce == 0 && !config.reflected {
-        scene.environment.background_radiance_from(ray.origin, ray.direction)
     } else {
         scene.environment.radiance_from(ray.origin, ray.direction)
     }
 }
 
-/// The chance that a path reflected off `material` still sees a shadow
-/// catcher as the camera would: the backdrop with the floor's shadow on it,
-/// rather than a floor lit as a surface.
+/// A surface whose reflections, or what is seen through it, show a
+/// shadow-catching floor with the shadow on it, to the sky's light sample
+/// there: that sees past the floor ([`sky_past_floors`]) and has to find it
+/// as dark as those bounces do.
 ///
-/// A perfect mirror always does - it shows what the camera would see
-/// through it. A lobe a hair rougher than the mirror threshold
-/// (`microfacet::SMOOTH_ALPHA_THRESHOLD`, a roughness of about 0.032) used
-/// never to, so the floor in a polished part changed abruptly across that
-/// line, and a roughness pattern on polished metal drew hard-edged patches
-/// of a different floor. The view now fades from one to the other as the
-/// reflection blurs, by roughness 0.15, so what the floor looks like in a
-/// reflection changes as smoothly as the reflection does.
-fn catcher_view_through(material: &crate::material::Material) -> f32 {
-    let mut roughness = material.specular_roughness;
-    if material.coat_weight > 0.0 {
-        roughness = roughness.min(material.coat_roughness);
+/// A mirror always showed the shadow. A reflection a little blurred showed
+/// it by a draw, fading out by a roughness of 0.15, and past that not at
+/// all: satin metal stood in its own shadow and reflected a floor with none
+/// (`tests/satin_floor.rs`). And what it showed counted in full beside what
+/// the light sample had found behind the floor already: glossy black plastic
+/// over a bright band below the horizon was 30% too bright.
+#[derive(Clone, Copy)]
+struct Floored<'a> {
+    /// The density of the lobes whose bounces see it so, for a direction.
+    density: &'a dyn Fn(Vec3) -> f32,
+    /// The vertex's bounce, whose dimensions the light samples draw from.
+    bounce: u32,
+}
+
+/// How much of the sky's light along `ray`, which passes the floors the
+/// bounces pass, a light sample at a surface keeps, `share` of whose bounces
+/// along it see the floor there as the camera would: less what its shadow
+/// takes of the sky behind it, and what its reflection does (`catch_shadow`).
+/// The other bounces see it as if it were not there.
+///
+/// Left to the bounces alone, that light had up to twenty times the grain in
+/// satin metal over a bright floor, and the firefly rejection took a fifth
+/// of it for specks.
+///
+/// Drawn on the dimensions of the next vertex, this one's having chosen the
+/// way here, by a sampler of its own: the path's goes on as if this had not
+/// been asked.
+fn floor_leaves(intersector: &dyn Intersector, config: &IntegratorConfig, ray: &Ray, share: f32, bounce: u32, sampler: &Sampler) -> f32 {
+    let Some(hit) = intersector.floor_along(ray) else {
+        return 1.0;
+    };
+    let Some(catcher) = intersector.scene().instances.get(hit.instance.0 as usize).and_then(|i| i.shadow_catcher) else {
+        return 1.0;
+    };
+    let mut sampler = sampler.clone();
+    sampler.begin_bounce(bounce + 1);
+    if share < 1.0 && sampler.russian_roulette() >= share {
+        return 1.0;
     }
-    let t = ((roughness - 0.0316) / (0.15 - 0.0316)).clamp(0.0, 1.0);
-    1.0 - t * t * (3.0 - 2.0 * t)
+    let normal = hit.facing_forward(ray.direction).0;
+    let mut left = 1.0 - floor_coverage(intersector, config, &hit, &catcher, normal, bounce + 1, &mut sampler);
+    if catcher.reflections > 0.0 && left > 0.0 {
+        let mirrored = floor_mirror(intersector, &hit, &catcher, ray.direction, normal, true, &mut sampler)
+            .and_then(|mirror| floor_mirror_share(&catcher, &mirror, mirror.first, ray.direction, normal));
+        left *= 1.0 - mirrored.unwrap_or(0.0);
+    }
+    left
+}
+
+/// How much of the light onto a floor at `hit` the scene takes away, by a
+/// cast shadow or by occlusion, as the catcher has it.
+fn floor_coverage(
+    intersector: &dyn Intersector,
+    config: &IntegratorConfig,
+    hit: &Hit,
+    catcher: &ShadowCatcher,
+    normal: Vec3,
+    bounce: u32,
+    sampler: &mut Sampler,
+) -> f32 {
+    let coverage = if !catcher.shadows {
+        0.0
+    } else if catcher.occlusion_only {
+        occlusion_at(intersector, hit, normal, catcher.occlusion_radius, sampler)
+    } else {
+        let coverage = shadow_at(intersector, config, hit, normal, bounce, sampler);
+        sampler.begin_bounce(bounce);
+        coverage
+    };
+    coverage.clamp(0.0, 1.0)
 }
 
 /// What a shadow catcher contributes at one hit.
@@ -2986,7 +3446,10 @@ fn catch_shadow(
     catcher: &ShadowCatcher,
     view: Vec3,
     behind: Spectrum,
+    // How much of `behind` is the path's to count, and not a light sample's.
+    own: f32,
     bounce: u32,
+    film: Vec2,
     sampler: &mut Sampler,
 ) -> CaughtShadow {
     let normal = if hit.geometric_normal.dot(-view) > 0.0 {
@@ -3000,23 +3463,16 @@ fn catch_shadow(
     // Cycles' picture, whose shadow is its own: traced at every floor pixel
     // and sample, it was thrown away below. The sampler is left where the
     // shadow would have left it, so the reflection is the same.
-    let coverage = if !catcher.shadows {
-        0.0
-    } else if config.floor_reflection_only {
+    let mut coverage = if catcher.shadows && config.floor_reflection_only {
         sampler.begin_bounce(bounce);
         0.0
-    } else if catcher.occlusion_only {
-        occlusion_at(intersector, hit, normal, catcher.occlusion_radius, sampler)
     } else {
-        let coverage = shadow_at(intersector, config, hit, normal, bounce, sampler);
-        sampler.begin_bounce(bounce);
-        coverage
+        floor_coverage(intersector, config, hit, catcher, normal, bounce, sampler)
     };
-    let mut coverage = coverage.clamp(0.0, 1.0);
 
     // The shadow is a *darkening of what is behind the floor*, so it mixes
     // towards the shadow colour rather than replacing the picture with it.
-    let mut radiance = behind.lerp(catcher.shadow_color, coverage);
+    let mut radiance = (behind * own).lerp(catcher.shadow_color, coverage);
     if config.floor_reflection_only {
         // The shadow is Cycles' own, in the image this goes over.
         radiance = Spectrum::ZERO;
@@ -3032,7 +3488,7 @@ fn catch_shadow(
 
     let mut guide = (radiance, hit.shading_normal);
     if catcher.reflections > 0.0 {
-        if let Some((seen, share)) = floor_reflection(intersector, config, hit, catcher, view, normal, sampler) {
+        if let Some((seen, share)) = floor_reflection(intersector, config, hit, catcher, view, normal, film, sampler) {
             let reflected_normal = (hit.shading_normal * (1.0 - share) + seen.normal * share).try_normalize().unwrap_or(hit.shading_normal);
             let reflected_albedo = seen.albedo;
             let seen = seen.radiance;
@@ -3063,7 +3519,11 @@ fn catch_shadow(
 /// One direction from the floor in proportion to its cosine; where it meets
 /// the product, the light coming back along it is a path of its own, traced
 /// as the floor's reflection's is. A direction that meets the sky or the
-/// floor brings nothing here: that light is the shadow's to account for.
+/// floor brings nothing here: that light is the shadow's to account for. So
+/// is a lamp's, whose stand-in for the camera is passed, and the sky's
+/// through a cutout's holes. Taken for a part that glows, a softbox the
+/// camera sees lit the floor a second time, with the hard edges of what
+/// stood in the way of these rays.
 ///
 /// Smooth glass is left out: what passes it straight on is already the
 /// shadow's transmittance (a pane, `Pane::of`), and what it focuses is the
@@ -3083,14 +3543,25 @@ fn light_from_the_product(
     }
     let local = tequila_core::sampling::sample_cosine_hemisphere(sampler.next_unstructured2());
     let direction = Onb::from_normal(normal).to_world(local);
-    let ray = Ray::new(hit.offset(normal), direction);
-    let Some(seen) = intersector.intersect(&ray) else {
-        return Spectrum::ZERO;
+    let mut ray = Ray::new(hit.offset(normal), direction);
+    let mut passed = 0;
+    let seen = loop {
+        let Some(seen) = intersector.intersect(&ray) else {
+            return Spectrum::ZERO;
+        };
+        if !is_light_proxy(scene, seen.instance) {
+            break seen;
+        }
+        if passed >= MAX_CUTOUT_CROSSINGS {
+            return Spectrum::ZERO;
+        }
+        passed += 1;
+        ray = carried_past(&seen, &ray);
     };
     if scene.instances.get(seen.instance.0 as usize).is_some_and(|i| i.shadow_catcher.is_some()) {
         return Spectrum::ZERO;
     }
-    if scene.pane(seen.material).is_some() {
+    if scene.pane(seen.material).is_some_and(|pane| bare_at(scene, pane, &seen, direction, &mut None)) {
         return Spectrum::ZERO;
     }
     let material = scene.material(seen.material);
@@ -3103,9 +3574,17 @@ fn light_from_the_product(
     child.max_bounces = config.max_bounces.min(4);
     child.in_floor_reflection = true;
     child.floor_reflection_only = false;
-    let back = trace_path(intersector, &child, ray, Vec2::ZERO, sampler).radiance;
+    child.gathering_for_floor = true;
+    child.view = None;
+    // Drawn from a copy: the floor's reflection goes on from here as if this
+    // path had not been, so a card may trace it later (`gather.wgsl`).
+    let back = trace_path_from(intersector, &child, ray, Some(seen), Vec2::ZERO, &mut sampler.clone(), &mut PathAovs::default(), None);
+    // Out through a hole of what it met: the open light again.
+    if back.escaped {
+        return Spectrum::ZERO;
+    }
     // Irradiance from a cosine-weighted draw is pi times the radiance.
-    back * (std::f32::consts::PI / open)
+    back.radiance * (std::f32::consts::PI / open)
 }
 
 /// The light, as luminance, the environment and the lamps bring onto a
@@ -3149,8 +3628,53 @@ fn floor_reflection(
     catcher: &ShadowCatcher,
     view: Vec3,
     normal: Vec3,
+    film: Vec2,
     sampler: &mut Sampler,
 ) -> Option<(PathResult, f32)> {
+    let mirror = floor_mirror(intersector, hit, catcher, view, normal, false, sampler)?;
+    // One bounce, not a recursion: a floor reflecting a floor reflecting a
+    // floor is a hall of mirrors nobody asked for, and the second bounce is
+    // below the noise floor of a render anyone would ship.
+    let mut mirror_config = config.clone();
+    mirror_config.max_bounces = config.max_bounces.min(3);
+    mirror_config.in_floor_reflection = true;
+    mirror_config.floor_reflection_only = false;
+    mirror_config.view = None;
+    // From the floor's own point on the film, whose piece of a backplate is
+    // the one the glass in the reflection stands before.
+    let ray = Ray::new(hit.offset(normal), mirror.direction);
+    let seen = trace_path_from(intersector, &mirror_config, ray, mirror.met, film, sampler, &mut PathAovs::default(), None);
+    if seen.escaped {
+        return None;
+    }
+    let share = floor_mirror_share(catcher, &mirror, seen.depth, view, normal)?;
+    Some((seen, share))
+}
+
+/// Which way a floor's reflection looks at one point, off a facet of it.
+struct FloorMirror {
+    direction: Vec3,
+    /// How much the product closes in on the floor there, where the
+    /// reflection fades by that.
+    near: f32,
+    /// How far off the first thing it meets is, where that was asked; and
+    /// that hit, for the reflection's path to set out from.
+    first: f32,
+    met: Option<Hit>,
+}
+
+/// The way a floor's reflection looks from `hit`, or `None` where it meets
+/// nothing, as far as that is known before its path is traced; for certain
+/// where the way to what it meets is `asked` for.
+fn floor_mirror(
+    intersector: &dyn Intersector,
+    hit: &Hit,
+    catcher: &ShadowCatcher,
+    view: Vec3,
+    normal: Vec3,
+    asked: bool,
+    sampler: &mut Sampler,
+) -> Option<FloorMirror> {
     let roughness = catcher.reflection_roughness.clamp(0.0, 1.0);
     let facet = if roughness > 1e-3 {
         let frame = Onb::from_normal(normal);
@@ -3174,45 +3698,37 @@ fn floor_reflection(
     // in on it within the fade, sampled as ambient occlusion is: most of the
     // floor has nothing near and is done with in one short ray.
     let mut near = 1.0;
-    match catcher.reflection_fade {
+    let met = match catcher.reflection_fade {
         Some(fade) if catcher.reflection_fade_by_distance => {
             near = nearness_at(intersector, hit, normal, fade, sampler);
             if near <= 0.0 {
                 return None;
             }
+            if asked { Some(intersector.intersect(&Ray::new(origin, reflected))?) } else { None }
         }
         Some(fade) => match intersector.intersect(&Ray::new(origin, reflected)) {
             None => return None,
             Some(first) if first.t * reflected.dot(normal) >= fade => return None,
-            Some(_) => {}
+            first => first,
         },
         // A reflection that never fades: the mirror ray still meets nothing
         // over most of the floor, which one intersection says as surely as
         // the path traced to find it - a path that meets nothing has
         // escaped, whatever it is - for less than the path's setup.
-        None => {
-            if intersector.intersect(&Ray::new(origin, reflected)).is_none() {
-                return None;
-            }
-        }
-    }
-    // One bounce, not a recursion: a floor reflecting a floor reflecting a
-    // floor is a hall of mirrors nobody asked for, and the second bounce is
-    // below the noise floor of a render anyone would ship.
-    let mut mirror_config = config.clone();
-    mirror_config.max_bounces = config.max_bounces.min(3);
-    mirror_config.in_floor_reflection = true;
-    mirror_config.floor_reflection_only = false;
-    let seen = trace_path(intersector, &mirror_config, Ray::new(origin, reflected), Vec2::ZERO, sampler);
-    if seen.escaped {
-        return None;
-    }
-    let mut share = catcher.reflections.clamp(0.0, 1.0) * near;
+        None => Some(intersector.intersect(&Ray::new(origin, reflected))?),
+    };
+    Some(FloorMirror { direction: reflected, near, first: met.map_or(0.0, |met| met.t), met })
+}
+
+/// How much of what the floor shows is its reflection, which met something
+/// `depth` along the way it looks: `None` where that has faded out.
+fn floor_mirror_share(catcher: &ShadowCatcher, mirror: &FloorMirror, depth: f32, view: Vec3, normal: Vec3) -> Option<f32> {
+    let mut share = catcher.reflections.clamp(0.0, 1.0) * mirror.near;
     // A short reflection: fading with how high above the floor what it shows
     // is, as a photographer's faded reflection does, so it meets the product
     // at the floor and is gone further up.
     if let Some(fade) = catcher.reflection_fade.filter(|_| !catcher.reflection_fade_by_distance) {
-        let height = seen.depth * reflected.dot(normal);
+        let height = depth * mirror.direction.dot(normal);
         let t = (height / fade.max(1e-6)).clamp(0.0, 1.0);
         share *= 1.0 - t * t * (3.0 - 2.0 * t);
         if share <= 0.0 {
@@ -3223,7 +3739,7 @@ fn floor_reflection(
         let cos = (-view).dot(normal).abs().clamp(0.0, 1.0);
         share *= 0.04 + 0.96 * (1.0 - cos).powi(5);
     }
-    Some((seen, share))
+    Some(share)
 }
 
 /// How many directions [`shadow_at`] draws before it keeps the one it has.
@@ -3572,6 +4088,30 @@ fn shadow_transmittance_through(
     cutout_transmittance(intersector, glass, from, from_normal, to, to_normal, blockers, past_floors)
 }
 
+/// Shading scratch a walk along a shadow ray makes once, where a surface on
+/// it needs its program run.
+type WalkScratch = Option<(shade::Registers, crate::material::Material)>;
+
+/// Whether the clear glass `pane` a shadow ray going `direction` meets at
+/// `hit` is clear there ([`crate::scene::Pane::bare`]): its labels read as
+/// the ray's program reads a cutout, and nothing read where it has none.
+#[inline]
+pub(crate) fn bare_at(scene: &crate::scene::SceneSnapshot, pane: &crate::scene::Pane, hit: &Hit, direction: Vec3, scratch: &mut WalkScratch) -> bool {
+    !pane.labelled || pane.bare(shaded_past(scene, hit, direction, scratch).transmission_weight)
+}
+
+/// The material a shadow ray going `direction` meets at `hit`, its program
+/// run there as that ray sees it.
+#[inline(never)]
+fn shaded_past<'a>(scene: &'a crate::scene::SceneSnapshot, hit: &Hit, direction: Vec3, scratch: &'a mut WalkScratch) -> &'a crate::material::Material {
+    let (registers, material) = scratch.get_or_insert_with(|| (shade::Registers::new(), crate::material::Material::default()));
+    let (_, shading_normal) = hit.facing_forward(direction);
+    let mut point = scene.shading_point_along(hit, shading_normal, crate::settings::DEFAULT_PIXEL_SPREAD, direction);
+    point.world.ray = tequila_texture::projection::RayKind::Shadow;
+    let program = scene.program(hit.material).expect("what varies over a surface comes from a program");
+    shade::shade(program, &scene.textures, &point, registers, material)
+}
+
 /// [`shadow_transmittance`] in a scene with cutouts or glass: every surface
 /// on the segment visited, and the light through their holes and panes
 /// multiplied up.
@@ -3607,7 +4147,7 @@ fn cutout_transmittance(
     // it. A material whose opacity is a number rather than a map — which is
     // every cutout until someone wires one in the editor — is answered from
     // the parameter block, so the usual walk allocates nothing.
-    let mut scratch: Option<(shade::Registers, crate::material::Material)> = None;
+    let mut scratch: WalkScratch = None;
 
     for _ in 0..MAX_CUTOUT_CROSSINGS {
         let mut segment = Ray::new(origin, ray.direction);
@@ -3622,7 +4162,7 @@ fn cutout_transmittance(
         // where this ray passes them too.
         let open = !scene.casts_shadows(hit.instance) || !blockers.lights(hit.instance.0) || (past_floors && scene.floor_passes(hit.instance));
         let at = along + hit.t;
-        if let Some(pane) = scene.pane(hit.material).filter(|pane| pane.passes(glass) && !open) {
+        if let Some(pane) = scene.pane(hit.material).filter(|pane| pane.passes(glass) && !open && bare_at(scene, pane, &hit, segment.direction, &mut scratch)) {
             through *= pane.crossing(ray.direction.dot(hit.geometric_normal));
             bent |= pane.bends();
             if pane.has_volume() {
@@ -3654,22 +4194,7 @@ fn cutout_transmittance(
         let opacity = match scene.opacity_of(hit.material) {
             _ if open => 0.0,
             Some(constant) => constant,
-            None => {
-                let (registers, material) = scratch.get_or_insert_with(|| {
-                    (
-                        shade::Registers::new(),
-                        crate::material::Material::default(),
-                    )
-                });
-                let (_, shading_normal) = hit.facing_forward(segment.direction);
-                let mut point = scene.shading_point_along(&hit, shading_normal, crate::settings::DEFAULT_PIXEL_SPREAD, segment.direction);
-                point.world.ray = tequila_texture::projection::RayKind::Shadow;
-                let program = scene
-                    .program(hit.material)
-                    .expect("a varying opacity comes from a program");
-                shade::shade(program, &scene.textures, &point, registers, material)
-                    .geometry_opacity
-            }
+            None => shaded_past(scene, &hit, segment.direction, &mut scratch).geometry_opacity,
         };
 
         // Transmittance is what is *not* solid. `geometry_opacity` is the
@@ -3718,7 +4243,7 @@ fn camera_coverage(intersector: &dyn Intersector, start: Vec3, direction: Vec3, 
     let scene = intersector.scene();
     let mut through = 1.0 - first.clamp(0.0, 1.0);
     let mut origin = start;
-    let mut scratch: Option<(shade::Registers, crate::material::Material)> = None;
+    let mut scratch: WalkScratch = None;
     for _ in 0..MAX_CUTOUT_CROSSINGS {
         if through < 1e-4 {
             return (1.0, false);
@@ -3730,7 +4255,7 @@ fn camera_coverage(intersector: &dyn Intersector, start: Vec3, direction: Vec3, 
         if instance.is_some_and(|i| i.shadow_catcher.is_some()) {
             return (1.0 - through, true);
         }
-        let (geometric, shading_normal) = hit.facing_forward(direction);
+        let (geometric, _) = hit.facing_forward(direction);
         let next = hit.offset(-geometric);
         if instance.is_some_and(|i| !i.visible_to_camera) {
             origin = next;
@@ -3738,15 +4263,7 @@ fn camera_coverage(intersector: &dyn Intersector, start: Vec3, direction: Vec3, 
         }
         let opacity = match scene.opacity_of(hit.material) {
             Some(constant) => constant,
-            None => {
-                let (registers, material) = scratch.get_or_insert_with(|| {
-                    (shade::Registers::new(), crate::material::Material::default())
-                });
-                let mut point = scene.shading_point_along(&hit, shading_normal, crate::settings::DEFAULT_PIXEL_SPREAD, direction);
-                point.world.ray = tequila_texture::projection::RayKind::Shadow;
-                let program = scene.program(hit.material).expect("a varying opacity comes from a program");
-                shade::shade(program, &scene.textures, &point, registers, material).geometry_opacity
-            }
+            None => shaded_past(scene, &hit, direction, &mut scratch).geometry_opacity,
         };
         through *= 1.0 - opacity.clamp(0.0, 1.0);
         origin = next;
@@ -3762,6 +4279,18 @@ fn is_light_proxy(scene: &crate::scene::SceneSnapshot, instance: InstanceId) -> 
         .instances
         .get(instance.0 as usize)
         .is_some_and(|i| i.light_proxy)
+}
+
+/// How bright the lamp `instance` stands in for shows at `hit`, seen along
+/// `ray`, against its radiance ([`crate::light::AreaLight::shown_at`]); a
+/// bulb's is its sphere, whole, where the ray meets it and not only the
+/// facets that stand round it. One for what is no lamp's stand-in.
+fn shown_of_lamp(scene: &crate::scene::SceneSnapshot, instance: &crate::scene::Instance, hit: &Hit, ray: &Ray) -> f32 {
+    match instance.light.and_then(|light| scene.lights.lights().get(light as usize)).map(|light| &light.kind) {
+        Some(crate::light::LightKind::Area(area)) => area.shown_at(hit.position, ray.direction),
+        Some(crate::light::LightKind::Point(bulb)) => f32::from(u8::from(bulb.met_along(ray.origin, ray.direction).is_some())),
+        _ => 1.0,
+    }
 }
 
 /// The same ray carried on past the surface it just met, undeviated.
@@ -3833,7 +4362,7 @@ fn walk_past(
     // the glass with a volume the walk is inside, and where it went in.
     let mut along = 0.0f32;
     let mut inside: Option<(InstanceId, f32)> = None;
-    let mut scratch: Option<(shade::Registers, crate::material::Material)> = None;
+    let mut scratch: WalkScratch = None;
     for _ in 0..MAX_CUTOUT_CROSSINGS {
         let mut segment = Ray::new(origin, direction);
         segment.t_max = remaining;
@@ -3845,7 +4374,7 @@ fn walk_past(
         }
         let open = !scene.casts_shadows(next.instance) || !blockers.lights(next.instance.0);
         let at = along + next.t;
-        if let Some(pane) = scene.pane(next.material).filter(|pane| pane.passes(glass) && !open) {
+        if let Some(pane) = scene.pane(next.material).filter(|pane| pane.passes(glass) && !open && bare_at(scene, pane, &next, direction, &mut scratch)) {
             through *= pane.crossing(direction.dot(next.geometric_normal));
             bent |= pane.bends();
             if pane.has_volume() {
@@ -3861,14 +4390,7 @@ fn walk_past(
         } else if !open {
             let opacity = match scene.opacity_of(next.material) {
                 Some(constant) => constant,
-                None => {
-                    let (registers, material) = scratch.get_or_insert_with(|| (shade::Registers::new(), crate::material::Material::default()));
-                    let (_, shading_normal) = next.facing_forward(direction);
-                    let mut point = scene.shading_point_along(&next, shading_normal, crate::settings::DEFAULT_PIXEL_SPREAD, direction);
-                    point.world.ray = tequila_texture::projection::RayKind::Shadow;
-                    let program = scene.program(next.material).expect("a varying opacity comes from a program");
-                    shade::shade(program, &scene.textures, &point, registers, material).geometry_opacity
-                }
+                None => shaded_past(scene, &next, direction, &mut scratch).geometry_opacity,
             };
             if opacity >= 0.999 {
                 return (Spectrum::ZERO, Some(next), bent);
@@ -3969,6 +4491,7 @@ fn light_past(
     receiver: Option<crate::emitters::Receiver>,
     sky_facing: Option<Vec3>,
     sky: bool,
+    sees_past: Option<Onwards>,
 ) -> (Spectrum, Spectrum) {
     let scene = intersector.scene();
     let emitters = scene.emitters();
@@ -3980,7 +4503,10 @@ fn light_past(
     let pdf = if bent { pdf.min(pass_pdf) } else { pdf };
     match (stop, receiver) {
         (None, _) if sky => {
-            let emitted = scene.environment.radiance_from(ray.origin, ray.direction);
+            let emitted = match sees_past {
+                Some(onwards) => onwards.sees(scene, ray.origin, ray.direction),
+                None => scene.environment.radiance_from(ray.origin, ray.direction),
+            };
             let pdf_light = scene.environment.pdf_facing(ray.origin, ray.direction, sky_facing);
             (emitted * through * mis_power(pdf, pdf_light), Spectrum::ZERO)
         }
@@ -4550,7 +5076,7 @@ fn sample_environment_light(
     bsdf: &impl Bsdf,
     onb: &Onb,
     wo: Vec3,
-    geometric_normal: Vec3,
+    side: LitSide,
     facing: Option<Vec3>,
     sampler: &mut Sampler,
     out: &mut PathResult,
@@ -4558,6 +5084,8 @@ fn sample_environment_light(
     passes: bool,
     seen: Option<&dyn Fn(Vec3) -> f32>,
     past_floors: bool,
+    floored: Option<Floored>,
+    sees_past: Option<Onwards>,
 ) -> Lit {
     let scene = intersector.scene();
     // An environment turned down to nothing lights nothing, wherever the
@@ -4567,20 +5095,25 @@ fn sample_environment_light(
     if scene.environment.intensity() <= 0.0 {
         return Lit::default();
     }
-    let Some(light) = scene
+    let Some(mut light) = scene
         .environment
         .sample_facing(hit.position, facing, sampler.light_sample())
     else {
         return Lit::default();
     };
+
+    // Which side of the surface the light is on. `side` has been turned to
+    // face the incoming ray, so "below" means the far side: through the
+    // surface rather than in front of it.
+    let below = light.direction.dot(side.curve) <= 0.0;
+    // Through frosted glass the camera sees, what a path that goes on
+    // through it would find there (`past_the_scene`).
+    if let Some(onwards) = sees_past.filter(|_| below) {
+        light.radiance = onwards.sees(scene, hit.position, light.direction);
+    }
     if light.pdf <= 0.0 || light.radiance.is_black() {
         return Lit::default();
     }
-
-    // Which side of the surface the light is on. `geometric_normal` has
-    // been turned to face the incoming ray, so "below" means the far side:
-    // through the surface rather than in front of it.
-    let below = light.direction.dot(geometric_normal) <= 0.0;
 
     // A surface that only reflects cannot be lit from behind, and refusing
     // those directions here saves the most expensive operation in the loop.
@@ -4641,16 +5174,13 @@ fn sample_environment_light(
         } else {
             scene.bounds().bounding_radius().max(1.0) * 1e4
         };
-        let target = hit.position + light.direction * far;
+        let towards = if below { light.direction } else { side.clear(light.direction) };
+        let target = hit.position + towards * far;
         // Offset to the side the ray is leaving from. Pushing a shadow ray
         // out along the normal it is heading *away* from starts it inside
         // the surface, where it hits its own geometry at once and reports
         // every transmitted direction as being in shadow.
-        let leaving = if below {
-            -geometric_normal
-        } else {
-            geometric_normal
-        };
+        let leaving = if below { -side.face } else { side.face };
         let bent;
         (visibility, bent) = shadow_transmittance_through(
             intersector,
@@ -4658,12 +5188,23 @@ fn sample_environment_light(
             hit.offset(leaving),
             leaving,
             target,
-            -light.direction,
+            -towards,
             &LightLinks::All,
             past_floors,
         );
         if visibility.is_black() {
             return Lit::default();
+        }
+        // The shadow on a floor it went by, for the bounces that see it.
+        if let Some(floored) = floored {
+            let share = if pdf_bsdf > 0.0 { ((floored.density)(wi) / pdf_bsdf).min(1.0) } else { 0.0 };
+            if share > 0.0 {
+                let ray = crate::intersect::shadow_ray(hit.offset(leaving), leaving, target, -towards);
+                visibility = visibility * floor_leaves(intersector, config, &ray, share, floored.bounce, sampler);
+                if visibility.is_black() {
+                    return Lit::default();
+                }
+            }
         }
         out.direct_visible += throughput * unshadowed * visibility;
         // Through glass that bends light, shared with the bounces that pass
@@ -4709,6 +5250,55 @@ fn left_to_bounces(pdf: f32, seen: f32) -> (f32, f32, f32) {
     ((pdf - seen) / pdf, pdf - seen, seen)
 }
 
+/// The side a surface is lit from: its triangle's, and that of the curve
+/// the triangle stands for where relief stands on it.
+///
+/// What light comes from under a triangle is refused, and on a smooth curve
+/// that is next to nothing: it comes at a glance. A bump leans normals into
+/// it, and each triangle refused another share of it, so that a rounded edge
+/// in deep relief was a band to each triangle, an eighth brighter on one
+/// side of the line between two than on the other. Relief is lit from the
+/// side its curve faces, its normals held to that side alone, and a ray
+/// that would leave under the triangle leaves along it: sixteen flat sides
+/// are then within 2% of a round bar where they were 4 to 7% from it
+/// (`tests/bumped_facets.rs`; a metal near a mirror 5%, for 7). All three
+/// or none: relief turned to the curve and still refused by the triangle,
+/// or the other way about, is further from the bar in a polished metal than
+/// neither.
+#[derive(Clone, Copy)]
+struct LitSide {
+    face: Vec3,
+    curve: Vec3,
+}
+
+impl LitSide {
+    fn of(face: Vec3) -> LitSide {
+        LitSide { face, curve: face }
+    }
+
+    /// The way a ray towards `direction`, above the curve, leaves the
+    /// triangle.
+    #[inline]
+    fn clear(&self, direction: Vec3) -> Vec3 {
+        let up = direction.dot(self.face);
+        if up > 0.0 {
+            return direction;
+        }
+        (direction + self.face * (0.01 - up)).normalize()
+    }
+}
+
+/// Whether a surface is lit from the side it faces alone, by where it draws
+/// the sky from (`sky_facing`): so is one whose only way through is a walk's
+/// doorway. What lies behind that lights the walk, not the surface. The
+/// part's own far side stood between the two, but not where that has holes,
+/// nor before a lamp set in the part: its light came straight through the
+/// doorway as well as by the walk.
+#[inline]
+fn faces_alone(facing: Option<Vec3>, geometric_normal: Vec3) -> bool {
+    facing.is_some_and(|facing| facing.dot(geometric_normal) > 0.0)
+}
+
 /// One next-event-estimation sample against the scene's glowing surfaces
 /// ([`crate::emitters`]) from `from`: a point on one, weighed by MIS against
 /// the bounce that could hit the same point, as the environment's sample is.
@@ -4727,12 +5317,14 @@ fn sample_emissive_surfaces(
     throughput: Spectrum,
     passes: bool,
     seen: Option<&dyn Fn(Vec3) -> f32>,
+    facing: Option<Vec3>,
+    face: Vec3,
 ) -> Lit {
     let scene = intersector.scene();
     let Some(light) = scene.emitters().sample(scene, from, sampler.light_select(), sampler.light_sample()) else {
         return Lit::default();
     };
-    let geometric_normal = from.normal;
+    let side = LitSide { face, curve: from.normal };
     let to_light = light.position - from.position;
     let distance_squared = to_light.length_squared();
     if !(distance_squared > 0.0 && distance_squared.is_finite()) {
@@ -4752,8 +5344,8 @@ fn sample_emissive_surfaces(
 
     // Lit from behind only through a surface that transmits, as in
     // `sample_environment_light`.
-    let below = direction.dot(geometric_normal) <= 0.0;
-    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION);
+    let below = direction.dot(side.curve) <= 0.0;
+    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION) && !faces_alone(facing, side.curve);
     if below && !transmissive {
         return Lit::default();
     }
@@ -4776,10 +5368,11 @@ fn sample_emissive_surfaces(
 
     let mut visibility = Spectrum::ONE;
     if config.shadows {
-        let leaving = if below {
-            -geometric_normal
+        let leaving = if below { -side.face } else { side.face };
+        let target = if below || direction.dot(side.face) > 0.0 {
+            light.position
         } else {
-            geometric_normal
+            from.position + side.clear(direction) * distance_squared.sqrt()
         };
         // The far end is moved off the glowing surface along its normal,
         // which faces this point, so the ray stops short of the surface it
@@ -4790,7 +5383,7 @@ fn sample_emissive_surfaces(
             config.shadow_glass(),
             offset_ray_origin_at(from.position, leaving, from.magnitude),
             leaving,
-            light.position,
+            target,
             light.normal,
             &LightLinks::All,
             false,
@@ -4824,14 +5417,19 @@ fn sample_analytic_lights(
     bsdf: &impl Bsdf,
     onb: &Onb,
     wo: Vec3,
-    geometric_normal: Vec3,
+    side: LitSide,
     sampler: &mut Sampler,
     out: &mut PathResult,
     throughput: Spectrum,
     passes: bool,
     seen: Option<&dyn Fn(Vec3) -> f32>,
+    facing: Option<Vec3>,
+    cloud: Option<InstanceId>,
 ) -> (Lit, crate::lpe::LightGroup) {
     let scene = intersector.scene();
+    // The part whose light this is, for the lamps' links: the cloudy one it
+    // comes out of here (`SeenFrom::cloud`), or this.
+    let lit = cloud.unwrap_or(hit.instance);
     if scene.lights.is_empty() {
         return (Lit::default(), 0);
     }
@@ -4842,7 +5440,7 @@ fn sample_analytic_lights(
     let Some((id, p_select)) =
         scene
             .lights
-            .select_at(hit.position, geometric_normal, bsdf.flags().contains(BsdfFlags::TRANSMISSION), sampler.light_select())
+            .select_at(hit.position, side.curve, takes_from(bsdf.flags(), cloud), lit.0, sampler.light_select())
     else {
         return (Lit::default(), 0);
     };
@@ -4850,7 +5448,7 @@ fn sample_analytic_lights(
         return (Lit::default(), 0);
     };
     // Light linking: a light kept to other parts lights nothing here.
-    if !light.links.lights(hit.instance.0) {
+    if !light.links.lights(lit.0) {
         return (Lit::default(), 0);
     }
 
@@ -4876,8 +5474,8 @@ fn sample_analytic_lights(
     // flip rather than giving up, and the probability it returns is divided
     // out — so such a light is chosen rarely and weighted heavily, which is
     // noisy but not dark.
-    let below = sample.direction.dot(geometric_normal) <= 0.0;
-    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION);
+    let below = sample.direction.dot(side.curve) <= 0.0;
+    let transmissive = bsdf.flags().contains(BsdfFlags::TRANSMISSION) && !faces_alone(facing, side.curve);
     if below && !transmissive {
         return (Lit::default(), 0);
     }
@@ -4891,7 +5489,13 @@ fn sample_analytic_lights(
     // not wash the product out diffusely, a fill that casts no shadow. They
     // restrict which *lobes* the light reaches, not whether the light is
     // sampled — refusing the whole light would be a cruder feature.
-    let f = bsdf.eval_selective(wo, wi, light.visibility.diffuse, light.visibility.specular);
+    // A cloudy part's light, coming out here, is lit as that part is: whole by
+    // a lamp that lights diffusely, by no other.
+    let (diffuse, specular) = match cloud {
+        Some(_) => (light.visibility.diffuse, light.visibility.diffuse),
+        None => (light.visibility.diffuse, light.visibility.specular),
+    };
+    let f = bsdf.eval_selective(wo, wi, diffuse, specular);
     if f.is_black() {
         return (Lit::default(), 0);
     }
@@ -4930,20 +5534,17 @@ fn sample_analytic_lights(
         } else {
             scene.bounds().bounding_radius().max(1.0) * 1e4
         };
-        let target = hit.position + sample.direction * reach;
+        let towards = if below { sample.direction } else { side.clear(sample.direction) };
+        let target = hit.position + towards * reach;
         // As above: out of the side the ray actually leaves by.
-        let leaving = if below {
-            -geometric_normal
-        } else {
-            geometric_normal
-        };
+        let leaving = if below { -side.face } else { side.face };
         visibility = shadow_transmittance(
             intersector,
             config.shadow_glass(),
             hit.offset(leaving),
             leaving,
             target,
-            -sample.direction,
+            -towards,
             &light.shadow_links,
         );
         if visibility.is_black() {
@@ -4953,7 +5554,7 @@ fn sample_analytic_lights(
     // Shared whether it casts shadows or not: the bounces meet a lamp past
     // what its shadow rays pass (`lamps_past`), everything for one that
     // casts none.
-    if let Some(seen) = seen.filter(|_| config.shadows && !sample.is_delta && met_by_bounces(light, hit.instance)) {
+    if let Some(seen) = seen.filter(|_| config.shadows && !sample.is_delta && if cloud.is_some() { lights_cloud(light, lit) } else { met_by_bounces(light, hit.instance) }) {
         // The sample's own density is the lamp's along that way
         // (`Light::density_along` must agree with `Light::sample`).
         let (passing, _, seen_pdf) = left_to_bounces(pdf_bsdf, seen(wi));
@@ -5015,6 +5616,7 @@ pub fn supports_next_event_estimation(flags: BsdfFlags) -> bool {
 #[doc(hidden)]
 pub mod walk_twins {
     use super::*;
+    use crate::spectral::Sampled;
     pub use tequila_materials::openpbr::SubsurfaceMedium;
 
     /// `henyey_greenstein`.
@@ -5025,6 +5627,12 @@ pub mod walk_twins {
     /// `walk_flight` on an RGB path: each channel's chance, and the optical
     /// depth flown.
     pub fn walk_flight(throughput: Spectrum, albedo: Spectrum, sigma: Spectrum, stretch: f32, draws: (f32, f32)) -> (Spectrum, f32) {
+        super::walk_flight(throughput, albedo, sigma, stretch, draws)
+    }
+
+    /// The same on a path carrying wavelengths, its four in place of the
+    /// three.
+    pub fn walk_flight_by_wavelength(throughput: Sampled, albedo: Sampled, sigma: Sampled, stretch: f32, draws: (f32, f32)) -> (Sampled, f32) {
         super::walk_flight(throughput, albedo, sigma, stretch, draws)
     }
 
@@ -5067,6 +5675,11 @@ pub mod walk_twins {
 
         /// `GuidedTurn::density` of the turn last taken; none before one.
         pub fn density(&self, chance: Spectrum, sigma: Spectrum, t: f32, collided: bool) -> Option<f32> {
+            self.0.turn.map(|turn| turn.density(chance, sigma, t, collided))
+        }
+
+        /// The same over a path's four wavelengths.
+        pub fn density_by_wavelength(&self, chance: Sampled, sigma: Sampled, t: f32, collided: bool) -> Option<f32> {
             self.0.turn.map(|turn| turn.density(chance, sigma, t, collided))
         }
 
@@ -6864,7 +7477,7 @@ mod tests {
             let mut total = 0.0;
             for i in 0..2000 {
                 let mut sampler = Sampler::new(1, 1, i, 3);
-                if let Some((_, share)) = floor_reflection(&intersector, &IntegratorConfig::product(), &hit, &catcher, view, Vec3::Y, &mut sampler) {
+                if let Some((_, share)) = floor_reflection(&intersector, &IntegratorConfig::product(), &hit, &catcher, view, Vec3::Y, Vec2::ZERO, &mut sampler) {
                     total += share;
                 }
             }

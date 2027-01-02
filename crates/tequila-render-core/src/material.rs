@@ -63,6 +63,15 @@ impl Scattering {
             Scattering::Fibre(_) => 0.0,
         }
     }
+
+    /// The density of every lobe that shows what lies that way
+    /// ([`MaterialBsdf::pdf_shown`]). A fibre's shine is of its light alone.
+    pub fn pdf_shown(&self, wo: tequila_core::math::Vec3, wi: tequila_core::math::Vec3) -> f32 {
+        match self {
+            Scattering::Surface(b) => b.pdf_shown(wo, wi),
+            Scattering::Fibre(_) => 0.0,
+        }
+    }
 }
 
 impl tequila_materials::Bsdf for Scattering {

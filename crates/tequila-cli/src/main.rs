@@ -287,8 +287,8 @@ usage: tequila [project] [options]
       --sky NAME        light with a physical sky: midday | afternoon |
                         golden hour | overcast
   -e, --exposure F      exposure in stops (default 0)
-  -t, --tonemap NAME    agx | aces | neutral | srgb | raw (default: the
-                        project's look, else the application's)
+  -t, --tonemap NAME    agx | aces | neutral | camera | srgb | raw
+                        (default: the project's look, else the application's)
       --no-denoise      skip the denoiser
       --alpha           keep the background transparent
       --engine NAME     tequila or cycles: render with Blender's Cycles,
@@ -580,6 +580,7 @@ fn parse_args() -> Result<Options, String> {
                     "agx" => DisplayTransform::AgX,
                     "aces" => DisplayTransform::Aces,
                     "neutral" => DisplayTransform::PbrNeutral,
+                    "camera" => DisplayTransform::Camera,
                     "srgb" => DisplayTransform::Srgb,
                     "raw" => DisplayTransform::Raw,
                     _ => return Err(format!("unknown tone map {name:?}")),
@@ -1400,11 +1401,11 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
         config.adaptive_sampling_threshold = 0.0;
     }
     let mut style = document.image_style.clone();
+    if let Some(display) = options.display {
+        style = style.through(display);
+    }
     if let Some(exposure) = options.exposure {
         style.exposure = exposure;
-    }
-    if let Some(display) = options.display {
-        style.display = display;
     }
     let denoise = options.denoise && (!project || settings.denoise);
     let denoise_strength = if project { settings.denoise_strength } else { 1.0 };
@@ -1522,7 +1523,7 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
             tequila_render_core::devices::Choice::Chosen(keys) if keys.iter().all(|k| k == tequila_render_core::devices::PROCESSOR) => {
                 Err("Preferences › Rendering has final renders on the processor".to_string())
             }
-            choice => Ok(devices::card_for(&devices::with_cards_renderer(false), &choice)),
+            choice => Ok(devices::card_for(&devices::with_cards_renderer(true), &choice)),
         }
     } else {
         Ok(None)
@@ -1572,7 +1573,7 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
     });
     let card = if let Some(gpu) = opened {
         println!(
-            "  on the graphics card, {}: materials, glass among them, volumes that scatter, subsurface scattering, their patterns, pictures and bumps, rounded edges, glowing parts and cut-outs, the floor and the light the product sends onto it, the lamps, background colours and backplates, depth of field, shifted, orthographic and 360-degree cameras, pixel filters, a dome of a size, parts hidden from some rays and held out, shadow links, parts and lamps that cast no shadow, IES lamps, the floor's shadows from the lamps, direct lighting off, metallic flakes, thin films, dispersion, rendering by wavelength, cutaways; caustics, fibres and Volume Maps are still to come (docs/07 R3)",
+            "  on the graphics card, {}: materials, glass among them, volumes that scatter, subsurface scattering, their patterns, pictures and bumps, rounded edges, glowing parts and cut-outs, the floor and the light the product sends onto it, the lamps, background colours and backplates, depth of field, shifted, orthographic and 360-degree cameras, pixel filters, a dome of a size, parts hidden from some rays and held out, shadow links, parts and lamps that cast no shadow, IES lamps, the floor's shadows from the lamps, direct lighting off, metallic flakes, thin films, dispersion, rendering by wavelength, cutaways, photon caustics; manifold caustics, fibres and Volume Maps are still to come (docs/07 R3)",
             gpu.describe()
         );
         let settings = tequila_render_gpu::transport::FrameSettings {
@@ -1583,7 +1584,26 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
             clamp_direct: context.clamp_direct,
             clamp_indirect: context.clamp_indirect,
         };
-        Some((tequila_render_gpu::transport::GpuRenderer::new(gpu, tequila_render_core::intersect::Intersector::scene(&intersector)), settings))
+        let kernels = tequila_render_gpu::variants::KernelCache::new(tequila_format::library::cache_directory().join("kernels"), &gpu.info);
+        let renderer = tequila_render_gpu::transport::GpuRenderer::new(gpu, tequila_render_core::intersect::Intersector::scene(&intersector));
+        // Caustic photons have kernels of their own.
+        if let Some(photons) = renderer.photons_to_build(&settings, width, height, false) {
+            photons.build(&kernels);
+        }
+        // On a kind of card Tequila has not been tried on, a small picture
+        // first, drawn by the processor too.
+        let agrees = tequila_render_gpu::check::agrees(&renderer, &kernels, &settings, &|small, samples| {
+            let context = RenderContext { region: None, ..context.clone() };
+            render_pass(&intersector, small, &context, &schedule, samples);
+        });
+        match agrees {
+            Ok(()) => Some((renderer, settings)),
+            Err(why) if project_card => {
+                println!("  {why}, so the processor renders");
+                None
+            }
+            Err(why) => return Err(why),
+        }
     } else {
         None
     };
@@ -1790,6 +1810,19 @@ fn engine_choice(
     }
 }
 
+/// The light glass and metal throw on the floor of `scene`, for a renderer
+/// that is told of it: `None` without caustics, or where nothing throws any.
+fn thrown_on_the_floor(
+    scene: &tequila_render_core::scene::SceneSnapshot,
+    lighting: &tequila_render_core::settings::IntegratorConfig,
+) -> Result<Option<tequila_render_core::integrator::floor_light::FloorLight>, String> {
+    use tequila_render_core::integrator::floor_light::{shows_rough, Detail};
+    if !lighting.photon_caustics() {
+        return Ok(None);
+    }
+    tequila_render_cpu::floor_light(scene, lighting, shows_rough(scene), Detail::FINAL, Some(&tequila_denoise::clean_light), &|| false)
+}
+
 /// The same image through Cycles: the scene translated, rendered, and then
 /// developed exactly as Tequila's own render is.
 #[allow(clippy::too_many_arguments)]
@@ -1812,6 +1845,10 @@ fn render_with_cycles(
     use std::io::Write;
 
     let start = Instant::now();
+    let thrown = thrown_on_the_floor(scene, lighting)?;
+    if thrown.is_some() {
+        println!("  the light glass and metal throw on the floor: {:.1} s", start.elapsed().as_secs_f64());
+    }
     let mut session = Session::new(device, 0, std::env::var_os("TEQUILA_CYCLES_KERNELS").map(std::path::PathBuf::from).as_deref())?;
     let view = translate::View {
         camera,
@@ -1823,10 +1860,15 @@ fn render_with_cycles(
         light_groups: false,
         shadow_glass: lighting.shadow_glass(),
         manifold_caustics: lighting.manifold_caustics(),
+        bounces: translate::BounceLimits::of(lighting),
     };
-    let translation = translate::build(&mut session, scene, &view)?;
+    let images = &mut translate::Images::default();
+    let translation = translate::build_with(&mut session, scene, &view, images)?;
     for warning in &translation.warnings {
         println!("  cycles: {warning}");
+    }
+    if let Some(light) = &thrown {
+        translate::lay_floor_light(&mut session, scene, &view, images, light)?;
     }
     let under = translation.background_under.then(|| translate::background(scene, &camera, width, height));
     // A project's adaptive sampling, time limit, clamping and prefilter, as

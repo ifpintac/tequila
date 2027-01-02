@@ -34,11 +34,17 @@ use tequila_texture::projection::{Mapping, Projection as TextureProjection};
 
 use crate::{ffi, Node, Session, Shader};
 
+mod backdrop;
+mod floor;
 mod held;
 mod lamps;
+mod rainbow;
+mod thrown;
 mod wear;
 
 pub use held::{Held, Plan};
+pub use rainbow::follow as follow_glass;
+pub use thrown::{lay_floor_light, Thrown};
 use held::LookOf;
 
 /// Tequila world (Y up) to Cycles world (Z up): x stays, y becomes z, and z
@@ -74,12 +80,17 @@ pub struct View {
     /// glowing parts `Emissive`.
     pub light_groups: bool,
     /// The clear glass shadow rays pass, as the lighting has Tequila's
-    /// renderer pass it (`IntegratorConfig::shadow_glass`).
+    /// renderer pass it (`IntegratorConfig::shadow_glass`). `Solid`, which is
+    /// how it is with caustics as photons, only the floor's stop at glass, and
+    /// the light thrown on it is to be laid over it ([`lay_floor_light`]).
     pub shadow_glass: tequila_render_core::settings::ShadowGlass,
     /// The lighting's manifold caustics: Cycles' own manifold next event
     /// estimation, from every lamp through the glass that bends light onto
     /// everything else (`IntegratorConfig::manifold_caustics`).
     pub manifold_caustics: bool,
+    /// How far the lighting has paths go: a reflection at its last bounce
+    /// has none left to find the shadow on the floor with.
+    pub bounces: BounceLimits,
 }
 
 /// How many steps a channel of a part's colour is carried in.
@@ -193,11 +204,25 @@ impl Quality {
 
 /// Cycles' bounce limits for a render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BounceLimits {
+pub struct BounceLimits {
     total: i32,
     diffuse: i32,
     glossy: i32,
     transmission: i32,
+}
+
+impl BounceLimits {
+    /// Those `config` asks for.
+    pub fn of(config: &tequila_render_core::settings::IntegratorConfig) -> BounceLimits {
+        bounce_limits(&Quality::with_lighting(false, false, None, config))
+    }
+}
+
+/// The Product preset's.
+impl Default for BounceLimits {
+    fn default() -> BounceLimits {
+        BounceLimits::of(&tequila_render_core::settings::IntegratorConfig::product())
+    }
 }
 
 /// Never fewer bounces than Blender's defaults, and more where the lighting
@@ -509,6 +534,15 @@ pub struct Translation {
     lamps: lamps::Lamps,
     /// The world, likewise.
     world: Option<World>,
+    /// The ground's shader, where reflections see its shadow ([`floor`]).
+    floor: Option<floor::Floor>,
+    /// What glass shows behind the scene ([`backdrop`]).
+    backdrop: backdrop::Behind,
+    /// The height the floor's own rays start below, where it is told of the
+    /// light thrown on it ([`thrown`]).
+    floor_line: Option<f32>,
+    /// Whether the floor is told of that light at all.
+    told: bool,
 }
 
 /// The world in the session: its shader, and the light Cycles samples it by.
@@ -600,8 +634,8 @@ pub fn build_with(session: &mut Session, scene: &SceneSnapshot, view: &View, ima
 }
 
 /// [`build`], its objects and materials named for Cryptomatte.
-pub fn build_named(session: &mut Session, scene: &SceneSnapshot, view: &View, names: &Names) -> Result<Translation, String> {
-    build_inner(session, scene, view, &mut Images::default(), Some(names))
+pub fn build_named(session: &mut Session, scene: &SceneSnapshot, view: &View, images: &mut Images, names: &Names) -> Result<Translation, String> {
+    build_inner(session, scene, view, images, Some(names))
 }
 
 fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images: &mut Images, names: Option<&Names>) -> Result<Translation, String> {
@@ -622,7 +656,8 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
         turned: HashMap::new(),
         light_materials: view.light_materials,
         light_groups: view.light_groups,
-        shadow_glass: view.shadow_glass,
+        shadow_glass: thrown::shadow_glass(view),
+        floor_line: thrown::line(scene, view),
         manifold_caustics: view.manifold_caustics,
         placement: None,
     };
@@ -696,6 +731,12 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
             Some(catcher) if catcher.shadows && catcher.occlusion_only => {
                 (usize::MAX - 1, builder.occlusion_shader(catcher.shadow_color, catcher.occlusion_radius)?)
             }
+            Some(catcher) if floor::mirrored(instance) => {
+                if catcher.shadow_color != tint {
+                    builder.out.warn("ground shadows of different colours all take the first one's colour in Cycles");
+                }
+                (usize::MAX - 3, builder.floor_shader(instance_index, view, None)?)
+            }
             Some(catcher) => {
                 if catcher.shadows && catcher.shadow_color != tint {
                     builder.out.warn("ground shadows of different colours all take the first one's colour in Cycles");
@@ -732,7 +773,7 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
             continue;
         }
         // An occlusion-only floor's shader is its own, and a bouncing one's.
-        let cycles_mesh = match (media.get(&instance_index), meshes.get(&key).filter(|_| material != usize::MAX - 1 && material != usize::MAX - 2)) {
+        let cycles_mesh = match (media.get(&instance_index), meshes.get(&key).filter(|_| !(usize::MAX - 3..usize::MAX).contains(&material))) {
             // A clear solid modelled as several parts: theirs together, in
             // this first part's space, with one shader.
             _ if parts.is_some() => {
@@ -774,10 +815,13 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
                 builder.session.set_string(object, "lightgroup", &format!("LightLayer{layer}"))?;
             } else if glows {
                 builder.session.set_string(object, "lightgroup", "Emissive")?;
+            } else if floor::mirrored(instance) {
+                // What it gives off is the environment past it.
+                builder.session.set_string(object, "lightgroup", "Environment")?;
             }
         }
         // As long as the objects before it, whose own were left out.
-        let shared = (material < usize::MAX - 2 && parts.is_none() && !media.contains_key(&instance_index)).then_some(cycles_mesh);
+        let shared = (material < usize::MAX - 3 && parts.is_none() && !media.contains_key(&instance_index)).then_some(cycles_mesh);
         builder.out.meshes.resize(builder.out.objects.len(), None);
         builder.out.meshes.push(shared);
         builder.out.objects.push(Some(object));
@@ -799,9 +843,13 @@ fn build_inner(session: &mut Session, scene: &SceneSnapshot, view: &View, images
         let film = builder.session.scene_node("film")?;
         builder.session.set_bool(film, "use_approximate_shadow_catcher", true)?;
     }
+    builder.out.floor_line = builder.floor_line;
+    builder.out.told = thrown::wanted(view);
     builder.lights()?;
     builder.surroundings(view, None)?;
+    builder.backdrop(view, None)?;
     builder.camera(view)?;
+    follow_glass(builder.session, scene, &builder.out.objects)?;
     builder.images.sweep(builder.session);
     Ok(out)
 }
@@ -1084,7 +1132,7 @@ fn solids(scene: &SceneSnapshot, media: &HashMap<usize, crate::media::Outside>) 
         (has_volume && plain).then(|| {
             (
                 m.transmission_depth,
-                m.volume_density,
+                m.volume_density * scene.opacity_of(instance.material).unwrap_or(1.0).clamp(0.0, 1.0),
                 m.transmission_color,
                 m.transmission_scatter,
                 m.transmission_scatter_anisotropy,
@@ -1208,6 +1256,7 @@ pub fn parts_came_or_went(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
 /// ([`crate::media`]), and moved alone, bent light where the other had been.
 pub fn only_moved(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
     same_stage(old, new, true)
+        && old.has_dispersion() == new.has_dispersion()
         && changed_materials_of(old, new).is_some_and(|changed| changed.is_empty())
         && !moved_a_joined_part(old, new)
         && !crate::media::meet_otherwise(old, new)
@@ -1216,9 +1265,10 @@ pub fn only_moved(old: &SceneSnapshot, new: &SceneSnapshot) -> bool {
 /// The materials `new` changed from `old`, when nothing else differs - a
 /// label resized, a colour picked - for [`update_materials`] to build again
 /// in place; `None` when anything else changed too, the parts' places among
-/// them.
+/// them, or where the first glass that spreads light into its colours came or
+/// the last one went: every other clear glass is another with it (`rainbow`).
 pub fn changed_materials(old: &SceneSnapshot, new: &SceneSnapshot) -> Option<Vec<usize>> {
-    if !same_stage(old, new, false) {
+    if !same_stage(old, new, false) || old.has_dispersion() != new.has_dispersion() {
         return None;
     }
     changed_materials_of(old, new)
@@ -1252,8 +1302,7 @@ pub fn update_materials(
     shaders: &[Node],
     changed: &[usize],
     images: &mut Images,
-    light_materials: bool,
-    shadow_glass: tequila_render_core::settings::ShadowGlass,
+    view: &View,
 ) -> Result<bool, String> {
     if !session.can_reopen() || changed.iter().any(|&i| i >= shaders.len()) {
         return Ok(false);
@@ -1262,20 +1311,7 @@ pub fn update_materials(
         return Ok(false);
     }
     let mut out = Translation::default();
-    let mut builder = Builder {
-        session,
-        scene,
-        out: &mut out,
-        images,
-        nodes: HashMap::new(),
-        points: HashMap::new(),
-        turned: HashMap::new(),
-        light_materials,
-        light_groups: false,
-        shadow_glass,
-        manifold_caustics: false,
-        placement: None,
-    };
+    let mut builder = Builder::changing(session, scene, view, images, &mut out);
     for &index in changed {
         builder.material(index, Some(shaders[index]))?;
     }
@@ -1338,7 +1374,7 @@ pub fn move_objects(session: &mut Session, scene: &SceneSnapshot, objects: &[Opt
             session.set_float3(*object, "color", object_colour(instance))?;
         }
     }
-    Ok(())
+    follow_glass(session, scene, objects)
 }
 
 /// Move the camera alone, for a view whose scene has not changed. Cheap: no
@@ -1346,21 +1382,7 @@ pub fn move_objects(session: &mut Session, scene: &SceneSnapshot, objects: &[Opt
 pub fn set_camera(session: &mut Session, scene: &SceneSnapshot, view: &View) -> Result<Translation, String> {
     let mut out = Translation::default();
     let mut images = Images::default();
-    let mut builder = Builder {
-        session,
-        scene,
-        out: &mut out,
-        images: &mut images,
-        nodes: HashMap::new(),
-        points: HashMap::new(),
-        turned: HashMap::new(),
-        light_materials: view.light_materials,
-        light_groups: false,
-        shadow_glass: view.shadow_glass,
-        manifold_caustics: view.manifold_caustics,
-        placement: None,
-    };
-    builder.camera(view)?;
+    Builder::changing(session, scene, view, &mut images, &mut out).camera(view)?;
     Ok(out)
 }
 
@@ -1388,8 +1410,11 @@ struct Builder<'a> {
     light_materials: bool,
     /// [`View::light_groups`].
     light_groups: bool,
-    /// [`View::shadow_glass`].
+    /// The clear glass shadow rays pass ([`View::shadow_glass`]), and the
+    /// height a ray that stops at it all the same starts below, the floor's
+    /// (`thrown`).
     shadow_glass: tequila_render_core::settings::ShadowGlass,
+    floor_line: Option<f32>,
     /// [`View::manifold_caustics`]: read only while a whole scene is built,
     /// where its objects and lights are made.
     manifold_caustics: bool,
@@ -1412,8 +1437,9 @@ impl<'a> Builder<'a> {
             points: HashMap::new(),
             turned: HashMap::new(),
             light_materials: view.light_materials,
-            light_groups: false,
-            shadow_glass: view.shadow_glass,
+            light_groups: view.light_groups,
+            shadow_glass: thrown::shadow_glass(view),
+            floor_line: thrown::line(scene, view),
             manifold_caustics: view.manifold_caustics,
             placement: None,
         }
@@ -1521,8 +1547,16 @@ impl Builder<'_> {
         self.session.connect(shader, ao, "AO", mix, "Fac")?;
         self.session.connect(shader, shade, "Emission", mix, "Closure1")?;
         self.session.connect(shader, clear, "BSDF", mix, "Closure2")?;
+        // The camera sees it, and what mirrors it to the camera; past a matte
+        // surface it is not there (`floor`). Nor is it ever a lamp.
+        self.session.set_string(shader.0, "emission_sampling_method", "none")?;
+        let path = self.session.node(shader, "light_path")?;
+        let look = self.session.node(shader, "mix_closure")?;
+        self.session.connect(shader, path, "Diffuse Depth", look, "Fac")?;
+        self.session.connect(shader, mix, "Closure", look, "Closure1")?;
+        self.session.connect(shader, clear, "BSDF", look, "Closure2")?;
         let output = self.session.node(shader, "output")?;
-        self.session.connect(shader, mix, "Closure", output, "Surface")?;
+        self.session.connect(shader, look, "Closure", output, "Surface")?;
         self.session.commit(shader)
     }
 
@@ -1532,15 +1566,22 @@ impl Builder<'_> {
     /// both. The coefficients are Tequila's own medium's
     /// (`Material::transmittance_over`, `Material::volume_scattering`), each
     /// as a Cycles volume whose colour and density multiply to it.
-    fn volume(&mut self, shader: Shader, output: Node, m: &Material, textured: bool) -> Result<(), String> {
+    ///
+    /// Thinned by `there`, the surface's opacity where it is the same all
+    /// over. Cycles is in the volume behind a transparent surface as behind
+    /// a glass one, so glass faded out all the way was still a ball of its
+    /// colour. Tequila's renderer keeps the light that came in by the
+    /// surface apart from the light that came past it, which Cycles cannot:
+    /// partly faded glass is a little deeper in colour here than there.
+    fn volume(&mut self, shader: Shader, output: Node, m: &Material, textured: bool, there: f32) -> Result<(), String> {
         if textured {
             self.out.warn("a textured colour inside a volume is not translated; its constant colour fills it");
         }
         let depth = m.transmission_depth / m.volume_density.max(1e-6);
         let c = m.transmission_color;
-        let absorption = [c.r, c.g, c.b].map(|v| -v.clamp(1e-4, 1.0).ln() / depth);
+        let absorption = [c.r, c.g, c.b].map(|v| -v.clamp(1e-4, 1.0).ln() * there / depth);
         let s = m.transmission_scatter;
-        let scattering = [s.r, s.g, s.b].map(|v| v.max(0.0) / depth);
+        let scattering = [s.r, s.g, s.b].map(|v| v.max(0.0) * there / depth);
         let mut filled: Option<(Node, &str)> = None;
         let strongest = absorption.iter().copied().fold(0.0f32, f32::max);
         if strongest > 0.0 {
@@ -1567,10 +1608,10 @@ impl Builder<'_> {
         }
         // A glow inside: an emission on the volume output is Cycles' volume
         // emission, radiance per metre, as Blender's Emission there is.
-        if m.volume_emission_strength > 0.0 {
+        if m.volume_emission_strength * there > 0.0 {
             let glow = self.session.node(shader, "emission")?;
             self.session.set_float3(glow, "Color", rgb(m.volume_emission_color))?;
-            self.session.set_float(glow, "Strength", m.volume_emission_strength)?;
+            self.session.set_float(glow, "Strength", m.volume_emission_strength * there)?;
             filled = Some(match filled {
                 Some((medium, socket)) => {
                     let both = self.session.node(shader, "add_closure")?;
@@ -1829,7 +1870,8 @@ impl Builder<'_> {
         // unless the ground is meant to light the product: Cycles' floor
         // would otherwise show in every reflection and through every glass,
         // and the edge of a floor fitted to the product drew a line across
-        // a light bulb. It still stops light from below, as Tequila's does.
+        // a light bulb. It still stops shadow rays, and what stands on it
+        // has the light from below by the bounces (below).
         if instance.shadow_catcher.is_some() && !ground_illumination {
             visibility &= ffi::VISIBLE_CAMERA | ffi::VISIBLE_SHADOW;
         }
@@ -1847,13 +1889,27 @@ impl Builder<'_> {
         if occlusion {
             visibility = ffi::VISIBLE_CAMERA;
         }
+        // And reflections see the shadow on either kind, over what is past
+        // the floor; that is all a matte surface sees of one that stops light
+        // (`floor`).
+        if floor::mirrored(instance) {
+            if instance.seen_by_glossy {
+                visibility |= ffi::VISIBLE_GLOSSY;
+            }
+            if instance.seen_by_transmission {
+                visibility |= ffi::VISIBLE_TRANSMISSION;
+            }
+            if instance.seen_by_diffuse && instance.casts_shadows && !occlusion {
+                visibility |= ffi::VISIBLE_DIFFUSE | ffi::VISIBLE_SCATTER;
+            }
+        }
         // A bouncing floor is a surface to what the product sends out - its
         // reflections, the light it bounces, what passes through its glass -
         // which see the glow; the camera's view of it is left as above.
         if instance.shadow_catcher.is_some_and(|c| c.bounce.is_some()) {
             visibility |= ffi::VISIBLE_DIFFUSE | ffi::VISIBLE_GLOSSY | ffi::VISIBLE_TRANSMISSION;
         }
-        let matrix = Y_UP_TO_Z_UP * instance.transform.matrix;
+        let matrix = floor::placed(instance, mesh);
         let catches = instance.shadow_catcher.is_some_and(|c| c.shadows) && !occlusion;
         let object = self.session.object(cycles_mesh, &rows(&matrix), visibility, catches)?;
         number(self.session, object, instance)?;
@@ -2079,8 +2135,11 @@ impl Builder<'_> {
 
     /// Where a planar label keeps to one side: one on faces whose object-space
     /// normal looks that way along its axis, else none. `None` for a label
-    /// on both sides, which needs nothing.
-    fn label_side(&mut self, shader: Shader, decal: &tequila_materials::decal::Decal) -> Result<Option<Slot>, String> {
+    /// on both sides, which needs nothing. The normal is the one turned to
+    /// the viewer, but on glass (`behind`, whether its mesh is wound inside
+    /// out) the face's own, whichever side it is met from, as Tequila's
+    /// shading has it (`shade.rs`'s `printed_face`).
+    fn label_side(&mut self, shader: Shader, decal: &tequila_materials::decal::Decal, behind: Option<bool>) -> Result<Option<Slot>, String> {
         use tequila_materials::decal::DecalSide;
         if decal.side == DecalSide::Both || decal.mapping.projection != tequila_texture::projection::Projection::Planar {
             return Ok(None);
@@ -2099,7 +2158,14 @@ impl Builder<'_> {
         } else {
             -tequila_materials::decal::ONE_SIDED_COSINE
         };
-        Ok(Some(self.float_op(shader, op, Slot::Link(normal, axis), Slot::Value(Value::Float(threshold)))?))
+        let mut along = Slot::Link(normal, axis);
+        if let Some(inside_out) = behind {
+            let geometry = self.session.node(shader, "geometry")?;
+            let (front, back) = if inside_out { (-1.0, 1.0) } else { (1.0, -1.0) };
+            let turn = self.float_mix(shader, num(front), num(back), Slot::Link(geometry, "Backfacing"))?;
+            along = self.mul(shader, along, turn)?;
+        }
+        Ok(Some(self.float_op(shader, op, along, Slot::Value(Value::Float(threshold)))?))
     }
 
     /// How much each of the tri-planar planes counts at a point: its axis's
@@ -3969,18 +4035,41 @@ impl Builder<'_> {
         Ok(sum)
     }
 
+    /// The square root of a colour, channel by channel: a tint's share at
+    /// each of the two crossings of what it tints.
+    fn colour_root(&mut self, shader: Shader, colour: Slot) -> Result<Slot, String> {
+        Ok(match colour {
+            Slot::Value(colour) => {
+                let c = colour.as_color();
+                Slot::Value(Value::Color(Spectrum { r: c.r.max(0.0).sqrt(), g: c.g.max(0.0).sqrt(), b: c.b.max(0.0).sqrt() }))
+            }
+            link => {
+                let root = self.session.node(shader, "gamma")?;
+                self.feed(shader, root, "Color", link, true)?;
+                self.session.set_float(root, "Gamma", 0.5)?;
+                Slot::Link(root, "Color")
+            }
+        })
+    }
+
     /// Glass that disperses (an Abbe number), as Cycles can have it: three
     /// glasses, each passing one colour channel at the index that channel
     /// bends by (`dispersion::channel_iors`), added, so their refractions
-    /// part in fringes where Tequila's renderer has a spectrum. Each is
-    /// Cycles' principled glass, which tints what it lets through by the
-    /// square root of `base` at each crossing and reflects untinted, as the
-    /// undispersed glass does; its reflection is its own channel's, so the
-    /// three come to white. Cycles' Glass BSDF, used here before, tints its
-    /// reflections by its colour too: a garnet's face reflected red, and
-    /// every reflection inside the stone darkened it again - its middle in a
-    /// white world read 0.37, 0.095, 0.092 against the 0.41, 0.16, 0.15 a
-    /// tinted sphere passes (`tests/dispersed_glass.rs`). `None` without an
+    /// part in fringes where Tequila's renderer has a spectrum. Each lets
+    /// through its channel of the square root of `base`, so that light in
+    /// and out again is tinted once, and reflects its channel alone, so that
+    /// the three come to white.
+    ///
+    /// What they are made of has to keep a reflection to its channel at
+    /// every angle. Cycles' principled glass, used here before, does so
+    /// straight on only: its specular tint is of the reflectance there, and
+    /// at a grazing angle, or where a face turns all the light back inside,
+    /// each of the three returned all of it in every colour - a cut stone
+    /// came out brighter than the white world around it, and a garnet pink.
+    /// Cycles' Glass BSDF tints both alike, which is right for glass with no
+    /// `base` of its own; with one it darkened every reflection, and a
+    /// garnet's face reflected red, so that is a Glossy and a Refraction
+    /// BSDF by the Fresnel (`tests/dispersed_glass.rs`). `None` without an
     /// Abbe number, or for a material that is more than `plain` glass, which
     /// disperses only in Tequila's renderer.
     fn dispersed_glass(
@@ -3992,7 +4081,16 @@ impl Builder<'_> {
         roughness: Slot,
         normal: Option<(Node, &'static str)>,
     ) -> Result<Option<(Node, &'static str)>, String> {
-        if m.transmission_dispersion_abbe <= 0.0 {
+        let spreads = m.transmission_dispersion_abbe > 0.0;
+        // Every colour by its own index, where the library has what it
+        // takes; and then all clear glass has a part in it (`rainbow`). A
+        // thin film's own colours only Cycles' whole glass has.
+        if plain && m.thin_film_weight <= 0.0 && rainbow::wanted(self.session, self.scene) {
+            let clear = matches!(base, Slot::Value(Value::Color(c)) if c == Spectrum::ONE);
+            let tint = if clear { base } else { self.colour_root(shader, base)? };
+            return self.rainbow_glass(shader, m.specular_ior, m.transmission_dispersion_abbe, tint, roughness, normal).map(Some);
+        }
+        if !spreads {
             return Ok(None);
         }
         if !plain {
@@ -4001,29 +4099,57 @@ impl Builder<'_> {
         }
         let iors = tequila_materials::dispersion::channel_iors(m.specular_ior, m.transmission_dispersion_abbe);
         let channels = [Spectrum { r: 1.0, g: 0.0, b: 0.0 }, Spectrum { r: 0.0, g: 1.0, b: 0.0 }, Spectrum { r: 0.0, g: 0.0, b: 1.0 }];
+        let clear = matches!(base, Slot::Value(Value::Color(c)) if c == Spectrum::ONE);
+        // The tint of one crossing of the two.
+        let root = if clear { base } else { self.colour_root(shader, base)? };
+        if !clear && m.thin_film_weight > 0.0 {
+            self.out.warn("a thin film on tinted glass that disperses is left out");
+        }
         let mut sum: Option<(Node, &'static str)> = None;
         for (ior, channel) in iors.into_iter().zip(channels) {
-            let glass = self.session.node(shader, "principled_bsdf")?;
-            let colour = self.apply(shader, &NodeKind::Multiply, &[base, Slot::Value(Value::Color(channel))], 0)?;
-            self.feed(shader, glass, "base_color", colour, true)?;
-            self.feed(shader, glass, "roughness", roughness, false)?;
             let index = self.against_outside(shader, num(ior))?;
-            self.feed(shader, glass, "ior", index, false)?;
-            self.session.set_float3(glass, "specular_tint", rgb(channel))?;
-            self.session.set_float(glass, "transmission_weight", 1.0)?;
-            if m.thin_film_weight > 0.0 {
-                self.session.set_float(glass, "thin_film_thickness", m.thin_film_thickness * m.thin_film_weight)?;
-                self.session.set_float(glass, "thin_film_ior", m.thin_film_ior)?;
-            }
-            if let Some((node, socket)) = normal {
-                self.session.connect(shader, node, socket, glass, "Normal")?;
-            }
+            let glass = if clear {
+                let glass = self.session.node(shader, "glass_bsdf")?;
+                self.session.set_float3(glass, "Color", rgb(channel))?;
+                self.feed(shader, glass, "Roughness", roughness, false)?;
+                self.feed(shader, glass, "IOR", index, false)?;
+                if m.thin_film_weight > 0.0 {
+                    self.session.set_float(glass, "thin_film_thickness", m.thin_film_thickness * m.thin_film_weight)?;
+                    self.session.set_float(glass, "thin_film_ior", m.thin_film_ior)?;
+                }
+                if let Some((node, socket)) = normal {
+                    self.session.connect(shader, node, socket, glass, "Normal")?;
+                }
+                (glass, "BSDF")
+            } else {
+                let mirror = self.session.node(shader, "glossy_bsdf")?;
+                self.session.set_float3(mirror, "Color", rgb(channel))?;
+                let through = self.session.node(shader, "refraction_bsdf")?;
+                let colour = self.apply(shader, &NodeKind::Multiply, &[root, Slot::Value(Value::Color(channel))], 0)?;
+                self.feed(shader, through, "Color", colour, true)?;
+                self.feed(shader, through, "IOR", index, false)?;
+                let fresnel = self.session.node(shader, "fresnel")?;
+                self.feed(shader, fresnel, "IOR", index, false)?;
+                for part in [mirror, through] {
+                    self.feed(shader, part, "Roughness", roughness, false)?;
+                }
+                if let Some((node, socket)) = normal {
+                    for part in [mirror, through, fresnel] {
+                        self.session.connect(shader, node, socket, part, "Normal")?;
+                    }
+                }
+                let mix = self.session.node(shader, "mix_closure")?;
+                self.session.connect(shader, fresnel, "Fac", mix, "Fac")?;
+                self.session.connect(shader, through, "BSDF", mix, "Closure1")?;
+                self.session.connect(shader, mirror, "BSDF", mix, "Closure2")?;
+                (mix, "Closure")
+            };
             sum = Some(match sum {
-                None => (glass, "BSDF"),
+                None => glass,
                 Some((node, socket)) => {
                     let add = self.session.node(shader, "add_closure")?;
                     self.session.connect(shader, node, socket, add, "Closure1")?;
-                    self.session.connect(shader, glass, "BSDF", add, "Closure2")?;
+                    self.session.connect(shader, glass.0, glass.1, add, "Closure2")?;
                     (add, "Closure")
                 }
             });
@@ -4248,12 +4374,17 @@ impl Builder<'_> {
         let mut transmission = value(Param::TransmissionWeight, Value::Float(m.transmission_weight));
         let mut roughness = value(Param::SpecularRoughness, Value::Float(m.specular_roughness));
         let decals: &[tequila_materials::decal::Decal] = program.map(|p| p.decals.as_slice()).unwrap_or(&[]);
+        let on_glass = program.filter(|p| tequila_render_core::shade::see_through(p)).map(|_| {
+            // One shader for every part that wears it: the first one's way.
+            let worn = self.scene.instances.iter().position(|i| i.material.index() == index);
+            worn.is_some_and(|i| self.scene.inside_out(tequila_core::ids::InstanceId(i as u32)))
+        });
         for decal in decals.iter().filter(|d| d.enabled && d.opacity > 0.0) {
             let Some(label) = self.texture_node_with(shader, decal.texture, &decal.mapping, true)? else {
                 continue;
             };
             let mut alpha = self.float_op(shader, "multiply", label.alpha, Slot::Value(Value::Float(decal.opacity)))?;
-            if let Some(side) = self.label_side(shader, decal)? {
+            if let Some(side) = self.label_side(shader, decal, on_glass)? {
                 alpha = self.float_op(shader, "multiply", alpha, side)?;
             }
             let ink = if decal.ink == tequila_core::spectrum::Spectrum::ONE {
@@ -4396,7 +4527,8 @@ impl Builder<'_> {
             self.feed(shader, bsdf, "thin_film_ior", value(Param::ThinFilmIor, Value::Float(m.thin_film_ior)), false)?;
         }
         if volume && with_volume {
-            self.volume(shader, output, m, driven.contains_key(&Param::TransmissionColor))?;
+            let there = if driven.contains_key(&Param::Opacity) { 1.0 } else { m.geometry_opacity.clamp(0.0, 1.0) };
+            self.volume(shader, output, m, driven.contains_key(&Param::TransmissionColor), there)?;
         }
 
         let mut normal: Option<(Node, &'static str)> = None;
@@ -4537,9 +4669,15 @@ impl Builder<'_> {
                 None => surface,
             };
             let surface = match self.scene.pane(tequila_core::ids::MaterialId(index as u32)) {
-                Some(pane) if pane.passes(self.shadow_glass) => self.shadows_through(shader, *pane, surface)?,
+                Some(pane) if pane.passes(self.shadow_glass) => {
+                    // What the labels over the glass leave of it, one less
+                    // their ink's cover: the rest is ink to a shadow ray too.
+                    let bare = if pane.labelled { Some(self.float_op(shader, "divide", transmission, num(m.transmission_weight))?) } else { None };
+                    self.shadows_through(shader, *pane, bare, surface)?
+                }
                 _ => surface,
             };
+            let surface = self.apart_from_the_floor(shader, index, value(Param::Opacity, Value::Float(m.geometry_opacity)), surface)?;
             // Where the surface is inside a medium that wins over it - a
             // glass's inner wall under its liquid - it is no boundary.
             let surface = if transmissive { self.with_media(shader, surface)? } else { surface };
@@ -4601,18 +4739,8 @@ impl Builder<'_> {
         };
         let colour = value(Param::TransmissionColor, Value::Color(m.transmission_color));
         let surface_tint = value(Param::TransmissionTint, Value::Color(m.transmission_tint));
-        let tint = match self.apply(shader, &NodeKind::Multiply, &[colour, surface_tint], 0)? {
-            Slot::Value(colour) => {
-                let c = colour.as_color();
-                Slot::Value(Value::Color(Spectrum { r: c.r.max(0.0).sqrt(), g: c.g.max(0.0).sqrt(), b: c.b.max(0.0).sqrt() }))
-            }
-            link => {
-                let root = self.session.node(shader, "gamma")?;
-                self.feed(shader, root, "Color", link, true)?;
-                self.session.set_float(root, "Gamma", 0.5)?;
-                Slot::Link(root, "Color")
-            }
-        };
+        let tint = self.apply(shader, &NodeKind::Multiply, &[colour, surface_tint], 0)?;
+        let tint = self.colour_root(shader, tint)?;
         let roughness = value(Param::SpecularRoughness, Value::Float(m.specular_roughness));
         let through = if matches!(roughness, Slot::Value(r) if r.as_float() <= 0.02) {
             let clear = self.session.node(shader, "transparent_bsdf")?;
@@ -4623,8 +4751,9 @@ impl Builder<'_> {
         };
         let shell = self.session.node(shader, "mix_closure")?;
         self.feed(shader, shell, "Fac", reflected, false)?;
+        let glossy = self.thrown_back(shader, index, (glossy, "BSDF"))?;
         self.session.connect(shader, through.0, through.1, shell, "Closure1")?;
-        self.session.connect(shader, glossy, "BSDF", shell, "Closure2")?;
+        self.session.connect(shader, glossy.0, glossy.1, shell, "Closure2")?;
         let body = self.session.node(shader, "mix_closure")?;
         self.feed(shader, body, "Fac", transmission, false)?;
         self.session.connect(shader, principled.0, principled.1, body, "Closure1")?;
@@ -4641,6 +4770,7 @@ impl Builder<'_> {
             Some(program) => self.layered(shader, program, body, normal)?,
             None => body,
         };
+        let body = self.apart_from_the_floor(shader, index, num(1.0), body)?;
         self.session.connect(shader, body.0, body.1, cut, "Closure2")?;
         self.with_fibres(shader, index, m, (cut, "Closure"))
     }
@@ -4650,12 +4780,14 @@ impl Builder<'_> {
     /// straight on - its tint, less what its face and its coat reflect at
     /// the angle the ray meets it, and its holes clear - to shadow rays and
     /// to the diffuse bounces that are weighed against them. The camera,
-    /// glossy bounces, and rays off mirrors and glass meet `surface`.
+    /// glossy bounces, and rays off mirrors and glass meet `surface`. Only
+    /// `bare` of it, where labels are printed on it: under their ink every
+    /// ray meets `surface`, and a label casts its shadow.
     /// Cycles' glass stopped every shadow ray, and what was under a glass
     /// cover went black but for the light that happened to refract onto it,
     /// as specks. A volume behind the surface still absorbs on the way, as
     /// Cycles' transparent shadows go through it.
-    fn shadows_through(&mut self, shader: Shader, pane: tequila_render_core::scene::Pane, surface: (Node, &'static str)) -> Result<(Node, &'static str), String> {
+    fn shadows_through(&mut self, shader: Shader, pane: tequila_render_core::scene::Pane, bare: Option<Slot>, surface: (Node, &'static str)) -> Result<(Node, &'static str), String> {
         let facing = self.session.node(shader, "geometry")?;
         // What a face lets by at an index: one less its Fresnel, by the same
         // index from either side, since a ray straight through meets the far
@@ -4706,6 +4838,10 @@ impl Builder<'_> {
         // too.
         let path = self.session.node(shader, "light_path")?;
         let passes = self.float_op(shader, "maximum", Slot::Link(path, "Is Shadow Ray"), Slot::Link(path, "Is Diffuse Ray"))?;
+        let passes = match bare {
+            Some(bare) => self.mul(shader, passes, bare)?,
+            None => passes,
+        };
         let mix = self.session.node(shader, "mix_closure")?;
         self.feed(shader, mix, "Fac", passes, false)?;
         self.session.connect(shader, surface.0, surface.1, mix, "Closure1")?;
@@ -4917,16 +5053,6 @@ impl Builder<'_> {
         let dome = !scene.environment.dome().is_infinite();
         self.out.background_under = (behind || dome || scene.instances.iter().any(|i| i.shadow_catcher.is_some())) && !view.transparent;
         self.world(view.transparent || self.out.background_under, reuse)?;
-        // Tequila's renderer shows a backplate or a colour along the whole
-        // of a camera ray's run through smooth glass, not the environment
-        // the glass would refract: Cycles' transparent glass, which counts
-        // such a run as seeing through, to what goes under the image.
-        let clear_glass = behind && self.out.background_under;
-        let background = self.session.scene_node("background")?;
-        self.session.set_bool(background, "transparent_glass", clear_glass)?;
-        if clear_glass {
-            self.session.set_float(background, "transparent_roughness_threshold", 0.02)?;
-        }
         Ok(())
     }
 
@@ -4953,13 +5079,13 @@ impl Builder<'_> {
         // environment's own.
         let angle = environment_turn(&environment.rotation());
 
-        let lighting = self.environment_node(shader, environment.image(), angle)?;
+        let lighting = self.environment_node(shader, environment.image(), angle, None)?;
         let background = self.session.node(shader, "background")?;
         self.session.set_float(background, "strength", environment.intensity())?;
 
         let camera_sees: Option<Slot> = match &self.scene.background {
             Background::Environment => match environment.camera_image() {
-                Some(image) => Some(self.environment_node(shader, image, angle)?),
+                Some(image) => Some(self.environment_node(shader, image, angle, None)?),
                 None => None,
             },
             Background::Color(colour) => {
@@ -5010,7 +5136,16 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn environment_node(&mut self, shader: Shader, image: &std::sync::Arc<tequila_texture::Image>, angle: f32) -> Result<Slot, String> {
+    /// `image` of the environment, turned by `angle`, looked up `along` a
+    /// direction in Cycles' axes: the ray's own where there is none, which
+    /// only the world's shader knows as that.
+    fn environment_node(
+        &mut self,
+        shader: Shader,
+        image: &std::sync::Arc<tequila_texture::Image>,
+        angle: f32,
+        along: Option<(Node, &'static str)>,
+    ) -> Result<Slot, String> {
         let key = std::sync::Arc::as_ptr(image) as usize;
         let id = match self.images.get(key) {
             Some(id) => id,
@@ -5025,11 +5160,14 @@ impl Builder<'_> {
         };
         let node = self.session.node(shader, "environment_texture")?;
         self.session.set_image(node, id)?;
-        let coords = self.session.node(shader, "texture_coordinate")?;
+        let along = match along {
+            Some(along) => along,
+            None => (self.session.node(shader, "texture_coordinate")?, "Generated"),
+        };
         let map = self.session.node(shader, "mapping")?;
         self.session.set_string(map, "mapping_type", "vector")?;
         self.session.set_float3(map, "rotation", [0.0, 0.0, angle])?;
-        self.session.connect(shader, coords, "Generated", map, "Vector")?;
+        self.session.connect(shader, along.0, along.1, map, "Vector")?;
         self.session.connect(shader, map, "Vector", node, "Vector")?;
         Ok(Slot::Link(node, "Color"))
     }

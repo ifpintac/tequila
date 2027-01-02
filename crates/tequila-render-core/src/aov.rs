@@ -287,6 +287,17 @@ impl PassBuffers {
         }
     }
 
+    /// What a pixel's passes add up to, in place of what they were.
+    pub fn set(&mut self, x: usize, y: usize, sums: &[Spectrum]) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let index = y * self.width + x;
+        for (buffer, sum) in self.sums.iter_mut().zip(sums) {
+            buffer[index] = *sum;
+        }
+    }
+
     /// The mean of one pass at one pixel.
     pub fn mean(&self, pass: usize, x: usize, y: usize, samples: u32) -> Spectrum {
         if samples == 0 || x >= self.width || y >= self.height {

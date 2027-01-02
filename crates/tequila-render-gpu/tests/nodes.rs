@@ -69,7 +69,7 @@ fn kernel_body() -> String {
     let row = |k: usize| format!("vec4<f32>(inf({k}u), inf({}u), inf({}u), inf({}u))", k + 1, k + 2, k + 3);
     format!(
         "
-    let p = GpuProgram(inp(0u), inp(1u), inp(2u), inp(3u), inp(4u), inp(5u), inp(6u), inp(7u), inp(8u), inp(9u), inp(10u), 0xFFFFFFFFu);
+    let p = GpuProgram(inp(0u), inp(1u), inp(2u), inp(3u), inp(4u), inp(5u), inp(6u), inp(7u), inp(8u), inp(9u), inp(10u), 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0.0, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu);
     var pt: ProgPoint;
     pt.object = {};
     pt.scale = inf(14u);
@@ -423,6 +423,7 @@ fn random_point(rng: &mut Pcg32, reach: f32) -> SurfacePoint {
             true_normal: if rng.next_f32() < 0.5 { normal } else { unit(rng) },
             incoming: unit(rng),
             backfacing: rng.next_f32() < 0.2,
+            from_behind: false,
             generated: vec3(rng.next_f32(), rng.next_f32(), rng.next_f32()),
             object_location: vec3(wide(rng), wide(rng), wide(rng)),
             object_random: rng.next_f32(),
@@ -976,7 +977,7 @@ fn the_newly_running_bumps_are_the_processors() {
             let mut scratch = Material::default();
             shade(program, &scene.textures, &point, &mut main, &mut scratch);
             let source = scene.bump(MaterialId(0)).expect("the preset bumps");
-            let bumped = tequila_render_core::surface_bump::bumped_normal(source, &scene, &hit, &point, shading, geometric, &main, &mut Registers::new(), &mut Material::default());
+            let bumped = tequila_render_core::surface_bump::bumped_normal(source, &scene, &hit, &point, shading, &main, &mut Registers::new(), &mut Material::default());
             let surface = Surface { normal: shading, geometric, footprint: point.footprint, derivatives: scene.uv_derivatives(&hit), transform, tangent: scene.tangent_frame(&hit) };
             let n = shading;
             let derivatives = scene.uv_derivatives(&hit);

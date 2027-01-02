@@ -76,7 +76,7 @@ fn apart(name: &str) -> (usize, usize) {
 }
 
 fn headphones() -> tequila_scene::SceneDocument {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     tequila_format::load(&path).expect("the Headphones sample loads").document
 }
 
@@ -278,7 +278,11 @@ same! {
     // Cutouts a program drives: a shadow ray of the shade meeting one sends
     // the lane back to set its segment out again, the crossing asked about.
     a_cut_out_grille_split: "cutout_grille",
+    both_kinds_of_cutout_split: "mixed_cutouts",
+    perforated_sheets_split: "perforated_sheets",
     cut_glass_split: "cut_glass",
+    half_there_split: "half_there",
+    deep_relief_split: "deep_relief",
     // Cutaways: hits that are a cutter's cap, carried with their cap.
     cutaways_split: "cutaways",
 }

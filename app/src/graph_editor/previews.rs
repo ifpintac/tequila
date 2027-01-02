@@ -115,6 +115,7 @@ pub fn evaluate(textures: &TextureTable, extent: f32, graph: &MaterialGraph, id:
                     true_normal: normal,
                     incoming: normal,
                     backfacing: false,
+                    from_behind: false,
                     generated: position * (1.0 / extent) + tequila_core::math::Vec3::splat(0.5),
                     object_location: tequila_core::math::Vec3::ZERO,
                     object_random: 0.5,

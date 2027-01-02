@@ -155,6 +155,10 @@ pub struct MeshCache {
     /// mesh: what a part asks of the scene's budget of fibres, found before
     /// any are grown.
     fuzz_areas: BTreeMap<usize, (Arc<RenderMesh>, f64)>,
+    /// What was worked out of the parts that stand in a liquid.
+    media: crate::media::MediaCache,
+    /// What was worked out of the clear parts that touch another.
+    touching: crate::touching::TouchingCache,
     /// The ground quad, with what it was asked for as and the extent it was
     /// built to.
     ///
@@ -388,6 +392,52 @@ impl MeshCache {
         Some(mesh)
     }
 
+    /// A ball standing where a round bulb is, its facets just outside the
+    /// bulb's sphere: a ray that meets the sphere meets them first, and the
+    /// renderer asks the sphere itself what of it shows.
+    fn bulb_proxy(&mut self, node: NodeId, light: &tequila_render_core::light::PointLight) -> Arc<RenderMesh> {
+        let p = light.position;
+        let key = [p.x, p.y, p.z, light.radius, 0.0, 0.0, 0.0, 0.0, 0.0];
+        if let Some((cached, mesh)) = self.proxies.get(&node) {
+            if *cached == key {
+                return mesh.clone();
+            }
+        }
+        const SIDES: u32 = 48;
+        const RINGS: u32 = 24;
+        // Out far enough that the middle of a facet, the nearest it comes to
+        // the middle of the ball, is still outside the sphere.
+        let half = |n: f32| (std::f32::consts::PI / n).cos();
+        let radius = light.radius / (half(SIDES as f32) * half(2.0 * RINGS as f32)) * (1.0 + 1e-4);
+        let mut out = Vec::new();
+        for ring in 0..=RINGS {
+            let (sin, cos) = (std::f32::consts::PI * ring as f32 / RINGS as f32).sin_cos();
+            for side in 0..SIDES {
+                let (s, c) = (std::f32::consts::TAU * side as f32 / SIDES as f32).sin_cos();
+                out.push(tequila_core::math::vec3(sin * c, cos, sin * s));
+            }
+        }
+        let mut indices = Vec::new();
+        for ring in 0..RINGS {
+            for side in 0..SIDES {
+                let next = (side + 1) % SIDES;
+                let (a, b) = (ring * SIDES + side, ring * SIDES + next);
+                let (c, d) = (a + SIDES, b + SIDES);
+                if ring > 0 {
+                    indices.extend([a, b, c]);
+                }
+                if ring + 1 < RINGS {
+                    indices.extend([b, d, c]);
+                }
+            }
+        }
+        let mut mesh = RenderMesh::new(out.iter().map(|n| p + *n * radius).collect(), indices);
+        mesh.normals = out;
+        let mesh = Arc::new(mesh);
+        self.proxies.insert(node, (key, mesh.clone()));
+        mesh
+    }
+
     /// Forget everything: for another document.
     pub fn clear(&mut self) {
         self.converted.clear();
@@ -469,6 +519,7 @@ pub fn snapshot_with(
     let mut materials: Vec<Material> = Vec::new();
     let mut programs: Vec<Option<Arc<CompiledGraph>>> = Vec::new();
     let mut material_ids: BTreeMap<MaterialKey, MaterialId> = BTreeMap::new();
+    let mut liquids: Vec<MaterialId> = Vec::new();
     let mut instances = Vec::new();
     // The document mesh behind each instance, for the displacement pass;
     // `None` for a light's stand-in.
@@ -505,20 +556,26 @@ pub fn snapshot_with(
                 .as_ref()
                 .and_then(|photometry| cache.photometry(&photometry.path));
             if let Some(light) = settings.to_render_light_with(&world, profile) {
-                // A light the camera can see needs something to see. Only an
-                // area light gets one: a point has no extent to draw, and a
-                // spot's cone is a helper rather than a surface.
+                // A light the camera can see needs something to see: a panel,
+                // or a bulb with a radius. A point has no extent to draw, and
+                // a spot's cone is a helper rather than a surface.
                 if settings.visibility.camera {
-                    if let tequila_render_core::light::LightKind::Area(area) = &light.kind {
-                        if let Some(mesh) = cache.light_proxy(node.id, area) {
+                    use tequila_render_core::light::LightKind;
+                    let shown = match &light.kind {
+                        LightKind::Area(area) => cache.light_proxy(node.id, area).map(|mesh| (mesh, area.radiance)),
+                        LightKind::Point(bulb) if bulb.radius > 0.0 => Some((cache.bulb_proxy(node.id, bulb), bulb.radiance())),
+                        _ => None,
+                    };
+                    {
+                        if let Some((mesh, radiance)) = shown {
                             let mesh_id = MeshId(meshes.len() as u32);
                             meshes.push(mesh);
                             let material_id = MaterialId(materials.len() as u32);
                             // Its colour at a luminance of one, times its
                             // luminance: the lamp's radiance. The radiance
                             // itself as the colour glowed at its square.
-                            let luminance = area.radiance.luminance().max(0.0);
-                            let colour = if luminance > 0.0 { area.radiance * (1.0 / luminance) } else { area.radiance };
+                            let luminance = radiance.luminance().max(0.0);
+                            let colour = if luminance > 0.0 { radiance * (1.0 / luminance) } else { radiance };
                             materials.push(Material::emissive(colour, luminance));
                             programs.push(None);
                             instances.push(
@@ -627,6 +684,9 @@ pub fn snapshot_with(
                         ))
                     });
                 let definition = soloed.as_ref().or(definition);
+                if definition.is_some_and(|d| d.material_type == tequila_materials::material_type::MaterialType::Liquid) {
+                    liquids.push(id);
+                }
                 materials.push(
                     definition
                         .map(|d| d.material().clone())
@@ -718,12 +778,15 @@ pub fn snapshot_with(
         programs.iter().flatten().chain(&kept).flat_map(|p| p.requirements.textures.iter().chain(&p.requirements.volumes).copied()).collect();
     cache.keep_textures(|id| asked.contains(&id));
 
+    let parts = instances.len();
     displace_instances(&mut meshes, &mut instances, &instance_meshes, &programs, &textures, cache);
+    let copied = crate::media::displace_liquids(&meshes, &mut instances, &liquids, &mut materials, &mut programs, &mut cache.media);
     occlude_instances(&mut meshes, &mut instances, &programs, cache);
     measure_closeness(&mut meshes, &mut instances, &programs, cache);
     let densities = density_fields(&meshes, &instances, &programs, &textures);
     add_bubbles(&mut meshes, &mut instances, &programs, cache);
     add_fuzz(&mut meshes, &mut instances, &materials, &programs, &textures, &mut mapping, cache);
+    crate::touching::part_touching(&mut meshes, &mut instances[..parts], &liquids, &materials, &mut cache.touching);
 
     // The ground goes in last, so its instance id is past every node's and
     // the mapping from instance to node stays a plain index. It has no node —
@@ -741,8 +804,16 @@ pub fn snapshot_with(
         }) {
             let mesh_id = MeshId(meshes.len() as u32);
             meshes.push(ground);
+            // What it is to the product where the lighting has the ground
+            // light it: a white sweep, as it is in Cycles. It was the grey
+            // plastic of a part with no material, half as bright and shiny.
+            let sweep = MaterialId(materials.len() as u32);
+            let mut white = Material::plastic(tequila_core::spectrum::Spectrum::splat(0.8), 1.0);
+            white.specular_weight = 0.0;
+            materials.push(white);
+            programs.push(None);
             instances.push(
-                Instance::new(InstanceId(instances.len() as u32), mesh_id, MaterialId(0))
+                Instance::new(InstanceId(instances.len() as u32), mesh_id, sweep)
                     .with_shadow_catcher(catcher),
             );
         }
@@ -774,6 +845,11 @@ pub fn snapshot_with(
         let mut keys = vec![None; materials.len()];
         for (key, id) in &material_ids {
             keys[id.index()] = Some(key.0);
+        }
+        // A copy for the parts that stand in a liquid is its material's, and
+        // stays so from one snapshot to the next.
+        for copied in &copied {
+            keys[copied.copy.index()] = keys[copied.of.index()].map(|key| key | 1 << 63);
         }
         let mut hidden: Vec<u64> = hidden.iter().map(|node| node.id.0).collect();
         hidden.sort_unstable();
@@ -1336,14 +1412,17 @@ fn fitted_ground_extent(document: &SceneDocument) -> f32 {
     (bounds.diagonal().length() * 3.0).max(1e-3)
 }
 
-/// A quad in the ground plane, wound so its normal points up.
+/// A quad a hair below the ground plane, for a ray to tell it from the
+/// underside of what stands there ([`SceneSnapshot::floor_gap`]), wound so its
+/// normal points up.
 fn ground_mesh(extent: f32) -> RenderMesh {
+    let height = -SceneSnapshot::floor_gap_of(extent);
     let mut mesh = RenderMesh::new(
         vec![
-            tequila_core::math::vec3(-extent, 0.0, -extent),
-            tequila_core::math::vec3(extent, 0.0, -extent),
-            tequila_core::math::vec3(extent, 0.0, extent),
-            tequila_core::math::vec3(-extent, 0.0, extent),
+            tequila_core::math::vec3(-extent, height, -extent),
+            tequila_core::math::vec3(extent, height, -extent),
+            tequila_core::math::vec3(extent, height, extent),
+            tequila_core::math::vec3(-extent, height, extent),
         ],
         vec![0, 2, 1, 0, 3, 2],
     );
@@ -1415,6 +1494,19 @@ mod tests {
         document.environment.ground.reflection_length = 0.5;
         let top = visible_bounds(&document).max.y;
         assert_eq!(floor(&document).reflection_fade, Some(top));
+    }
+
+    /// The ground is a white matte sweep to what it lights, of its own, and
+    /// not the grey plastic of a part that has no material.
+    #[test]
+    fn the_ground_is_a_white_sweep_of_its_own() {
+        let document = crate::demo::demo_document(crate::demo::DemoMaterial::Plastic, 0.2);
+        let (scene, _) = snapshot(&document, crate::environment::EnvironmentCache::new().environment(&document.environment), &mut MeshCache::new());
+        let ground = &scene.instances[scene.ground().expect("a floor")];
+        let sweep = scene.material(ground.material);
+        assert_eq!((sweep.base_color, sweep.specular_weight, sweep.base_metalness), (tequila_core::spectrum::Spectrum::splat(0.8), 0.0, 0.0));
+        assert!(scene.instances.iter().filter(|i| i.shadow_catcher.is_none()).all(|i| i.material != ground.material), "no part wears it");
+        assert!(scene.program(ground.material).is_none());
     }
 
     /// A fade distance is the same height under a product of any size, where
@@ -1682,6 +1774,24 @@ mod tests {
     /// This is asserted by pointer identity because that is exactly what the
     /// backend compares. Without it the slow path is taken silently — nothing
     /// fails, the render is just an order of magnitude more expensive.
+    /// A straw and ice in a drink are over it in the renderers' scene, and
+    /// the glass round it is not; the document is as it was; and a scene
+    /// made again gives a copied material the same key.
+    #[test]
+    fn what_stands_in_a_liquid_is_over_it_in_the_snapshot() {
+        let document = crate::parity::scene("straw_in_a_drink").expect("in the set").document();
+        let mut cache = MeshCache::new();
+        let (scene, mapping) = snapshot(&document, environment(), &mut cache);
+        let priority = |name: &str| {
+            let node = document.tree.iter().find(|n| n.name == name).expect(name).id;
+            scene.materials[scene.instances[mapping.instance_of(node).unwrap().index()].material.index()].medium_priority
+        };
+        assert_eq!(["Glass Shell", "Liquid", "Straw", "Ice"].map(priority), [0.0, 1.0, crate::media::IN_A_LIQUID, crate::media::IN_A_LIQUID]);
+        assert!(document.materials.iter().all(|(_, d)| d.material().medium_priority.fract() == 0.0), "the document's own were changed");
+        let (again, _) = snapshot(&document, environment(), &mut cache);
+        assert_eq!(scene.origins().unwrap(), again.origins().unwrap());
+    }
+
     #[test]
     fn a_transform_only_change_reuses_the_converted_meshes() {
         let (mut document, mut bus, ids) = assembly(3);

@@ -24,6 +24,7 @@
     "accessories"
   ],
   "transmission_color": [0.964, 0.9726, 0.9962],
+  "transmission_dispersion_abbe": 72,
   "type": "gem"
 }
 

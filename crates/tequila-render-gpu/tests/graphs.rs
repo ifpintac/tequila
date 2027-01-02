@@ -25,7 +25,7 @@ use tequila_core::rng::Pcg32;
 use tequila_core::spectrum::Spectrum;
 use tequila_materials::graph::{CompiledGraph, Instruction, NodeKind, Register, Requirements, SocketType, Value};
 use tequila_materials::material_type::Param;
-use tequila_materials::nodes::{InputSpec, MixData, ShaderNode};
+use tequila_materials::nodes::{InputSpec, MixData, ShaderNode, PointInput};
 use tequila_materials::openpbr::Material;
 use tequila_render_core::shade::{shade, Registers, TextureTable};
 use tequila_render_gpu::harness::Harness;
@@ -40,14 +40,14 @@ use tequila_texture::projection::{PointWorld, RayKind, SurfacePoint};
 
 /// Words an item gives back: the material (40 floats), the bump's height
 /// here, the Tangent drawn (world space), the shading normal, the bump's
-/// heights a step along, and the material's glow and transmission colour
-/// and weight (8 floats).
-const OUT: usize = 57;
+/// heights a step along, the material's glow and transmission colour and
+/// weight (8 floats), and the cutout's opacity worked out on its own.
+const OUT: usize = 58;
 /// Words an item takes: the program's header, the point, the surface, the
 /// material it is written over, the point's footprints, the mesh's tangent,
 /// the glow and transmission it is written over, and where the header's
-/// placement is.
-const IN: usize = 140;
+/// placement and cutout are.
+const IN: usize = 142;
 
 /// Everything the card needs of a point beyond the program.
 #[derive(Clone, Copy)]
@@ -81,12 +81,13 @@ fn kernel_body() -> String {
     let row = |k: usize| format!("vec4<f32>(inf({k}u), inf({}u), inf({}u), inf({}u))", k + 1, k + 2, k + 3);
     format!(
         "
-    let p = GpuProgram(inp(0u), inp(1u), inp(2u), inp(3u), inp(4u), inp(5u), inp(6u), inp(7u), inp(8u), inp(9u), inp(10u), inp(139u));
+    let p = GpuProgram(inp(0u), inp(1u), inp(2u), inp(3u), inp(4u), inp(5u), inp(6u), inp(7u), inp(8u), inp(9u), inp(10u), inp(139u), 0xFFFFFFFFu, 0xFFFFFFFFu, 0.0, 0u, inp(140u), inp(141u));
     var pt: ProgPoint;
     pt.object = {};
     pt.scale = inf(14u);
     pt.object_normal = {};
-    pt.backfacing = inf(18u);
+    pt.backfacing = f32(u32(inf(18u)) & 1u);
+    pt.from_behind = u32(inf(18u)) >> 1u;
     pt.uv = vec2<f32>(inf(19u), inf(20u));
     pt.object_random = inf(21u);
     pt.object_number = inf(22u);
@@ -129,6 +130,15 @@ fn kernel_body() -> String {
     outf(47u, r.heights.x); outf(48u, r.heights.y);
     for (var k = 0u; k < 8u; k++) {{
         outf(49u + k, f[40u + k]);
+    }}
+    // A cutout's opacity by its own program: as a walk crossing it runs it,
+    // or as the one place the interpreter runs does for one.
+    outf(57u, f[39]);
+    if ((p.flags & PROGRAM_CUTS_HERE) != 0u) {{
+        outf(57u, prog_cut_here(p, pt));
+    }} else if (p.cut_start != PROGRAM_NONE) {{
+        prog_run(p.cut_start, p.cut_end, pt);
+        outf(57u, prog_value(program_words[p.cut_end + 1u]).x);
     }}",
         v3(11),
         v3(15),
@@ -197,6 +207,7 @@ fn processor(case: &Case, textures: &TextureTable) -> [f32; OUT] {
     let mut out = [0.0f32; OUT];
     out[..40].copy_from_slice(&floats(&GpuMaterial::from_material(&material)));
     out[49..57].copy_from_slice(&glow(&GpuMaterial::from_material(&material)));
+    out[57] = out[39];
     let register = |p: Param| case.program.driven.iter().find(|(q, _)| *q == p).map(|(_, r)| *r);
     if let Some(r) = bump_param(&case.program).and_then(register) {
         out[40] = registers.value(r).as_float();
@@ -242,7 +253,7 @@ fn card(harness: &Harness, cases: &[Case], lowered: &[CardProgram], pictures: &C
         let s = &case.surface;
         let (dpdu, dpdv) = s.derivatives.unwrap_or((Vec3::ZERO, Vec3::ZERO));
         let mut f: Vec<f32> = vec![p.position.x, p.position.y, p.position.z, p.scale, p.normal.x, p.normal.y, p.normal.z];
-        f.push(if w.backfacing { 1.0 } else { 0.0 });
+        f.push((w.backfacing as u32 | (w.from_behind as u32) << 1) as f32);
         f.extend_from_slice(&[p.uv.x, p.uv.y, w.object_random, w.object_number, w.position.x, w.position.y, w.position.z]);
         inputs.extend(f.iter().map(|v| v.to_bits()));
         inputs.push(ray_code(w.ray));
@@ -268,7 +279,7 @@ fn card(harness: &Harness, cases: &[Case], lowered: &[CardProgram], pictures: &C
         let t = s.tangent.map_or([0.0; 4], |(t, sign)| [t.x, t.y, t.z, sign]);
         inputs.extend(t.iter().map(|v| v.to_bits()));
         inputs.extend(glow(&GpuMaterial::from_material(&case.program.constants)).iter().map(|v| v.to_bits()));
-        inputs.push(h.placement);
+        inputs.extend([h.placement, h.cut_start, h.cut_end]);
     }
     assert_eq!(inputs.len(), cases.len() * IN);
     let words = harness.run_wgsl_with(
@@ -455,6 +466,7 @@ fn random_point(rng: &mut Pcg32, reach: f32) -> SurfacePoint {
             true_normal: if rng.next_f32() < 0.5 { normal } else { unit(rng) },
             incoming: unit(rng),
             backfacing: rng.next_f32() < 0.2,
+            from_behind: rng.next_f32() < 0.5,
             generated: vec3(rng.next_f32(), rng.next_f32(), rng.next_f32()),
             object_location: vec3(wide(rng), wide(rng), wide(rng)),
             object_random: rng.next_f32(),
@@ -555,6 +567,111 @@ fn math_is_the_processors() {
         }
     }
     compare_all(&h, "Math", &cases, ARITHMETIC);
+}
+
+/// Sums on sums, each result read once or many times over, as a pattern's
+/// are: what the card runs in chains, with work done twice done once
+/// (`OP_CHAIN`). Each step is rounded as the processor rounds it, so the
+/// answers are the processor's to the bit.
+#[test]
+fn chains_of_sums_are_the_processors() {
+    let Some(h) = harness() else { return };
+    let mut rng = Pcg32::new(21, 1);
+    let ops = [
+        MathOp::Add, MathOp::Subtract, MathOp::Multiply, MathOp::Divide, MathOp::MultiplyAdd, MathOp::Minimum, MathOp::Maximum,
+        MathOp::LessThan, MathOp::GreaterThan, MathOp::Absolute, MathOp::Fraction, MathOp::Floor, MathOp::Sqrt,
+    ];
+    let mut cases = Vec::new();
+    for k in 0..6000 {
+        // The point's three coordinates and three numbers, then the sums,
+        // each on those before it, the last few the likelier.
+        let mut instructions = vec![Instruction::Input { dst: Register(0), input: PointInput::Object }];
+        for axis in 0..3 {
+            instructions.push(Instruction::Apply { dst: Register(1 + axis), kind: Box::new(NodeKind::Node(ShaderNode::SeparateXyz)), args: vec![Register(0)], output: axis as u8 });
+        }
+        for n in 4..7 {
+            instructions.push(Instruction::Load { dst: Register(n), value: Value::Float(if rng.next_f32() < 0.2 { 1.0 } else { uniform(&mut rng, -3.0, 3.0) }) });
+        }
+        let first = instructions.len();
+        let mut next = 7u16;
+        for _ in 0..4 + (rng.next_f32() * 20.0) as usize {
+            let pick = |rng: &mut Pcg32| Register(if rng.next_f32() < 0.6 { next - 1 - (rng.next_f32() * 2.0) as u16 } else { 1 + (rng.next_f32() * (next - 1) as f32) as u16 });
+            let node = if rng.next_f32() < 0.12 {
+                ShaderNode::MapRange { kind: MapRangeKind::Linear, clamp: rng.next_f32() < 0.7 }
+            } else {
+                ShaderNode::Math { op: ops[(rng.next_f32() * ops.len() as f32) as usize % ops.len()], clamp: rng.next_f32() < 0.15 }
+            };
+            let mut args: Vec<Register> = (0..node.inputs().len()).map(|_| pick(&mut rng)).collect();
+            if let ShaderNode::MapRange { .. } = node {
+                // Between numbers known ahead, as a pattern's edges are, and
+                // now and then not.
+                for (i, a) in args.iter_mut().enumerate().skip(1) {
+                    if rng.next_f32() < 0.95 {
+                        *a = Register(4 + (i as u16 - 1) % 3);
+                    }
+                }
+            }
+            instructions.push(Instruction::Apply { dst: Register(next), kind: Box::new(NodeKind::Node(node)), args, output: 0 });
+            // The same again now and then, as a pattern asks for a distance
+            // it has.
+            next += 1;
+            if rng.next_f32() < 0.15 {
+                let at = first + (rng.next_f32() * (instructions.len() - first) as f32) as usize;
+                if let Instruction::Apply { kind, args, output, .. } = instructions[at].clone() {
+                    instructions.push(Instruction::Apply { dst: Register(next), kind, args, output });
+                    next += 1;
+                }
+            }
+        }
+        let program = CompiledGraph {
+            decals: Vec::new(),
+            instructions,
+            registers: next as usize,
+            constants: Material::default(),
+            driven: vec![(Param::SpecularRoughness, Register(next - 2)), (Param::Opacity, Register(next - 1))],
+            requirements: Requirements::default(),
+            topology: 0,
+            layer: None,
+            placement: None,
+        };
+        let point = random_point(&mut rng, 1.0);
+        cases.push(Case { label: format!("sums {k}"), program, surface: flat_surface(&point), point, normal: None, heights: None });
+    }
+    let outside = compare(&h, "chains of sums", &cases, Bound { absolute: 0.0, relative: 0.0 }, None);
+    assert_eq!(outside, 0, "a chain's answer is the processor's to the bit");
+}
+
+/// What the library's materials cost at a hit, in instructions and the words
+/// the card reads of them: each program's once, and its bump's twice. Before
+/// repeated work was shared and sums ran in chains it was 165 instructions a
+/// material and 902 words, and a grille took ten times Cycles' time. And
+/// every cutout of the library is worked out by the walk that crosses it.
+#[test]
+fn the_librarys_programs_stay_short() {
+    let mut run = [0usize; 2];
+    let (mut materials, mut cutouts) = (0usize, Vec::new());
+    for (name, graph) in library() {
+        let Ok(Some(card)) = program::lower(&graph) else { continue };
+        materials += 1;
+        for (words, times) in [(&card.main, 1), (&card.bump, 2)] {
+            let mut pc = 0;
+            while pc < words.len() {
+                pc += 2 + (words[pc] >> 24) as usize;
+                run[0] += times;
+            }
+            run[1] += times * words.len();
+        }
+        let header = ProgramTable::new(&[Some(card)]).headers[0];
+        if header.flags & program::PROGRAM_CUTS != 0 {
+            cutouts.push((name, header.asks_to_cut()));
+        }
+    }
+    let each = run.map(|n| n as f64 / materials as f64);
+    eprintln!("the library: {materials} programs; {:.1} instructions of {:.1} words run at a hit; {} cutouts", each[0], each[1], cutouts.len());
+    let asked: Vec<&String> = cutouts.iter().filter(|(_, asks)| *asks).map(|(name, _)| name).collect();
+    assert!(cutouts.len() >= 12 && asked.is_empty(), "{} cutouts, of which walks have to ask for {asked:?}", cutouts.len());
+    assert!(each[0] <= 98.0, "{:.1} instructions at a hit", each[0]);
+    assert!(each[1] <= 515.0, "{:.1} words at a hit", each[1]);
 }
 
 #[test]
@@ -801,6 +918,48 @@ fn harness_main(@builtin(global_invocation_id) id: vec3<u32>) {{
     }
     println!("the walk in three dimensions against the general walk: {apart} of {count} apart");
     assert_eq!(apart, 0, "the walk in three dimensions is not the general walk's to the bit");
+}
+
+/// Perlin's noise in three dimensions as a pattern in space reads it
+/// (`cy_perlin3`, for speed) is the general one's to the bit, over points
+/// within a cell, on its walls and corners, and as far out as it is used.
+#[test]
+fn the_noise_in_three_dimensions_is_the_general_one() {
+    let Some(h) = harness() else { return };
+    let count = 200_000u32;
+    let kernel = format!(
+        "//#include nodes
+@group(0) @binding(0) var<storage, read> harness_input: array<u32>;
+@group(0) @binding(1) var<storage, read_write> harness_output: array<u32>;
+@compute @workgroup_size(64)
+fn harness_main(@builtin(global_invocation_id) id: vec3<u32>) {{
+    let i = id.x;
+    if (i >= {count}u) {{ return; }}
+    let at = i * 4u;
+    cy_zero = harness_input[at + 3u];
+    let p = vec3<f32>(bitcast<f32>(harness_input[at]), bitcast<f32>(harness_input[at + 1u]), bitcast<f32>(harness_input[at + 2u]));
+    harness_output[i * 2u] = bitcast<u32>(cy_perlin(vec4<f32>(p, 0.0), 3u));
+    harness_output[i * 2u + 1u] = bitcast<u32>(cy_perlin3(p));
+}}
+"
+    );
+    let mut rng = Pcg32::new(13, 5);
+    let mut inputs = Vec::new();
+    for i in 0..count as usize {
+        let reach = [2.0f32, 40.0, 3000.0, 100_000.0][i % 4];
+        for _ in 0..3 {
+            let v = uniform(&mut rng, -reach, reach);
+            // One lane in eight on a wall between two cells.
+            inputs.push(if rng.next_f32() < 0.125 { v.round() } else { v }.to_bits());
+        }
+        inputs.push(0);
+    }
+    let out = h.run_kernel(&tequila_render_gpu::shader::with_includes(&kernel), "harness_main", &inputs, count as usize * 2, (count.div_ceil(64), 1));
+    let apart = out.chunks(2).filter(|v| v[0] != v[1]).count();
+    let lively = out.chunks(2).filter(|v| f32::from_bits(v[0]).abs() > 0.1).count();
+    println!("the noise in three dimensions against the general one: {apart} of {count} apart, {lively} past a tenth");
+    assert!(lively > count as usize / 2, "the noise is noise");
+    assert_eq!(apart, 0, "the noise in three dimensions is not the general one's to the bit");
 }
 
 /// Every point input, through Texture Coordinate, Geometry, Object Info and
@@ -1051,7 +1210,7 @@ fn bumped_normals_are_the_processors() {
             let mut scratch = Material::default();
             shade(program, &scene.textures, &point, &mut main, &mut scratch);
             let source = scene.bump(MaterialId(0)).expect("the preset bumps");
-            let bumped = tequila_render_core::surface_bump::bumped_normal(source, &scene, &hit, &point, shading, geometric, &main, &mut Registers::new(), &mut Material::default());
+            let bumped = tequila_render_core::surface_bump::bumped_normal(source, &scene, &hit, &point, shading, &main, &mut Registers::new(), &mut Material::default());
             let surface = Surface { normal: shading, geometric, footprint: point.footprint, derivatives: scene.uv_derivatives(&hit), transform, tangent: scene.tangent_frame(&hit) };
             // The heights bumped_normal differences, worked out as it works
             // them out.
@@ -1312,7 +1471,7 @@ fn bumps_from_pictures_are_the_processors() {
         let mut scratch = Material::default();
         shade(&program, &scene.textures, &point, &mut main, &mut scratch);
         let source = scene.bump(MaterialId(0)).expect("the material bumps");
-        let bumped = tequila_render_core::surface_bump::bumped_normal(source, &scene, &hit, &point, shading, geometric, &main, &mut Registers::new(), &mut Material::default());
+        let bumped = tequila_render_core::surface_bump::bumped_normal(source, &scene, &hit, &point, shading, &main, &mut Registers::new(), &mut Material::default());
         let surface = Surface { normal: shading, geometric, footprint: point.footprint, derivatives: scene.uv_derivatives(&hit), transform, tangent: scene.tangent_frame(&hit) };
         let label = format!("{} {:?}", ["height", "normal map, tangents", "normal map, mirrored tangents", "projected normal map"][kind], mapping.map(|m| m.projection));
         cases.push(Case { label, program, point, surface, normal: Some(bumped), heights: None });

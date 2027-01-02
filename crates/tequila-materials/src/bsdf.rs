@@ -32,6 +32,8 @@ bitflags::bitflags! {
         /// Crosses into, or out of, a part's subsurface medium: the path is
         /// starting or ending a random walk (`docs/01` §6.4).
         const SUBSURFACE   = 1 << 5;
+        /// Off fuzz: a glossy lobe by its shape, and matte to the eye.
+        const FUZZ         = 1 << 6;
     }
 }
 

@@ -184,6 +184,8 @@ struct Surface {
 #[derive(Clone, Copy, Debug)]
 struct Crossing {
     at: Surface,
+    /// The hit `at` was made of, for what lies on the glass there.
+    hit: Option<Hit>,
     instance: InstanceId,
     material: MaterialId,
     /// The index on the lamp's side over the index on the receiver's.
@@ -213,6 +215,7 @@ impl Crossing {
             dn_dv: Vec3::ZERO,
             magnitude: 0.0,
         },
+        hit: None,
         instance: InstanceId(0),
         material: MaterialId(0),
         eta: 1.0,
@@ -555,12 +558,12 @@ fn walk(intersector: &dyn Intersector, receiver: Vec3, normal: Vec3, end: End, c
                 p = current.at.p + along * beta;
             }
             let (from, from_normal) = if i == 0 { (receiver, normal) } else { (crossings[i - 1].at.p, crossings[i - 1].at.ng) };
-            let Some(at) = project(intersector, from, from_normal, p, current.instance).and_then(|hit| surface(scene, &hit)) else {
+            let Some((at, hit)) = project(intersector, from, from_normal, p, current.instance).and_then(|hit| Some((surface(scene, &hit)?, hit))) else {
                 reduce = true;
                 break;
             };
             moved = moved.max((at.p - current.at.p).length());
-            tentative[i] = Crossing { at, ..current };
+            tentative[i] = Crossing { at, hit: Some(hit), ..current };
         }
         // None of them moving as far as asked: stuck against the edge of the
         // mesh, most likely. Measured against the step, which gets as small
@@ -676,8 +679,8 @@ struct Lamp<'a> {
 /// the dimensions next event estimation draws them on: the same lamp and
 /// point its own sample took, which is no matter - the two count different
 /// paths - and keeps a caustic as well stratified as a shadow is.
-fn lamp<'a>(scene: &'a SceneSnapshot, at: Vec3, normal: Vec3, two_sided: bool, receiver: InstanceId, sampler: &mut Sampler) -> Option<Lamp<'a>> {
-    let (id, chosen) = scene.lights.select_at(at, normal, two_sided, sampler.light_select())?;
+fn lamp<'a>(scene: &'a SceneSnapshot, at: Vec3, normal: Vec3, takes: crate::light::Takes, receiver: InstanceId, sampler: &mut Sampler) -> Option<Lamp<'a>> {
+    let (id, chosen) = scene.lights.select_at(at, normal, takes, receiver.0, sampler.light_select())?;
     let light = scene.lights.get(id)?;
     let u = sampler.light_sample();
     // A lamp that casts no shadow passes glass already, unbent, and one kept
@@ -710,13 +713,11 @@ fn lamp<'a>(scene: &'a SceneSnapshot, at: Vec3, normal: Vec3, two_sided: bool, r
                 sun: Spectrum::ZERO,
             })
         }
-        // A point light with a radius is a point drawn on its sphere, as
-        // its own sample draws one; a spot's and a profile's light leaves
-        // from where they are, whichever way the path turns out to leave.
-        LightKind::Point(p) if p.radius > 0.0 => {
-            let sample = light.sample(at, u)?;
-            point(at + sample.direction * sample.distance)
-        }
+        // A point light with a radius is a point drawn anywhere on its
+        // sphere: the path may leave it any way, not only towards here. A
+        // spot's and a profile's light leaves from where they are, whichever
+        // way the path turns out to leave.
+        LightKind::Point(p) if p.radius > 0.0 => point(p.point_on(u)),
         LightKind::Point(p) => point(p.position),
         LightKind::Spot(spot) => point(spot.position),
         LightKind::Ies(ies) => point(ies.position),
@@ -812,7 +813,7 @@ pub(super) fn solve(
     config: &IntegratorConfig,
     at: &Hit,
     normal: Vec3,
-    two_sided: bool,
+    takes: crate::light::Takes,
     media: &MediumStack,
     bounce: u32,
     transmission_bounces: u32,
@@ -822,7 +823,7 @@ pub(super) fn solve(
     if !config.shadows || scene.lights.is_empty() || !scene.has_panes() {
         return None;
     }
-    let lamp = lamp(scene, at.position, normal, two_sided, at.instance, sampler)?;
+    let lamp = lamp(scene, at.position, normal, takes, at.instance, sampler)?;
     let light = lamp.light;
     let unit = scene.bounds().bounding_radius().max(1e-3);
 
@@ -886,6 +887,7 @@ pub(super) fn solve(
                 let at = surface(scene, &hit)?;
                 crossings[count] = Crossing {
                     at,
+                    hit: Some(hit),
                     instance: hit.instance,
                     material: hit.material,
                     eta,
@@ -968,7 +970,11 @@ pub(super) fn solve(
     for crossing in crossings.iter() {
         let wi = (previous - crossing.at.p).try_normalize()?;
         let eta = crossing.eta_towards(wi);
+        // Clear glass where the path crosses it, not a label printed there.
         let pane = scene.pane(crossing.material)?;
+        if pane.labelled && !crossing.hit.is_some_and(|hit| super::bare_at(scene, pane, &hit, -wi, &mut None)) {
+            return None;
+        }
         through *= pane.refracted(wi.dot(crossing.at.n), eta) * (1.0 / (eta * eta));
         previous = crossing.at.p;
     }
@@ -1051,7 +1057,7 @@ pub(super) fn sample_caustic(
 ) -> (Lit, crate::lpe::LightGroup, usize) {
     // Off the surface only, as Cycles has it: light reaching a surface
     // through its own far side is a transmission's, which this leaves be.
-    let Some(caustic) = solve(intersector, config, hit, geometric_normal, bsdf.flags().contains(BsdfFlags::TRANSMISSION), media, bounce, transmission_bounces, sampler) else {
+    let Some(caustic) = solve(intersector, config, hit, geometric_normal, crate::light::Takes::of(bsdf.flags()), media, bounce, transmission_bounces, sampler) else {
         return (Lit::default(), 0, 0);
     };
     let wi = onb.to_local(caustic.direction);
@@ -1080,7 +1086,7 @@ pub(super) fn on_catcher(
     bounce: u32,
     sampler: &mut Sampler,
 ) -> Spectrum {
-    let Some(caustic) = solve(intersector, config, hit, normal, false, media, bounce, 0, sampler) else {
+    let Some(caustic) = solve(intersector, config, hit, normal, crate::light::Takes::MATTE, media, bounce, 0, sampler) else {
         return Spectrum::ZERO;
     };
     // A lamp kept off the diffuse lights none of a matte floor.

@@ -3,7 +3,7 @@
 // filters it - level.rs's decode, mip.rs's bilinear and trilinear lookup
 // and its level for a footprint, texture.rs's lookups through a mapping
 // and at a place the graph worked out, projection.rs's projections - and
-// shade.rs's colour_of. One instruction (program.rs's OP_TEXTURE) reaches
+// shade.rs's colour_of. One arm (program.rs's OP_TEXTURE and OP_LABEL) reaches
 // all of it from one call: the projection is called from one place (in a
 // loop for a normal map's moved points), the lookup from one (in a loop
 // over the contributions), a level's bilinear lookup from one (over one or
@@ -37,6 +37,8 @@ const TEX_MODE_COLOUR: u32 = 0u;
 const TEX_MODE_ALPHA: u32 = 1u;
 const TEX_MODE_PROJECT: u32 = 2u;
 const TEX_MODE_NORMAL: u32 = 3u;
+// A label's: that it is printed on a see-through part (LABEL_ON_GLASS).
+const TEX_LABEL_ON_GLASS: u32 = 0x200u;
 const TEX_FLIP_U: u32 = 0x800u;
 const TEX_FLIP_V: u32 = 0x1000u;
 const TEX_REAL_WORLD: u32 = 0x2000u;
@@ -328,9 +330,10 @@ fn tex_powf(x: f32, k: f32) -> f32 {
     return ldexp(r, i32(n));
 }
 
-// MipPyramid::sample: the level whose texels match the footprint `width`
-// (level_for), bilinear within it, blended with the next where the level is
-// between two.
+// MipPyramid::sample: the level whose texels match the share of the pixel's
+// footprint `width` one lookup averages (TextureCoords::lookup_width, the
+// share in the record's resolution; level_for), bilinear within it, blended
+// with the next where the level is between two.
 fn tex_pyramid_sample(pyramid: u32, u: f32, v: f32, width: f32, wrap: u32) -> vec3<f32> {
     let record = TEX_PYRAMIDS + 4u * pyramid;
     let first = texture_header[record];
@@ -353,6 +356,73 @@ fn tex_pyramid_sample(pyramid: u32, u: f32, v: f32, width: f32, wrap: u32) -> ve
         return c[0];
     }
     return cy_exact3(c[0] * (1.0 - blend)) + cy_exact3(c[1] * blend);
+}
+
+// Level::rgba: (x, y) as linear RGB and alpha, which never had the sRGB
+// curve; 1 for the alpha of a level without one.
+fn tex_rgba(level: vec4<u32>, x: u32, y: u32) -> vec4<f32> {
+    let stored = level.w >> 8u;
+    let at = (y * level.y + x) * stored;
+    let has_alpha = (stored & 1u) == 0u;
+    let colours = stored - select(0u, 1u, has_alpha);
+    var c = array<f32, 4>(0.0, 0.0, 0.0, 1.0);
+    for (var k = 0u; k < stored; k++) {
+        var straight = level;
+        if (k == colours && (level.w & 0xFFu) == 0u) {
+            straight.w = level.w + 1u;
+        }
+        c[select(k, 3u, k == colours)] = tex_value(straight, at + k);
+    }
+    if (colours < 3u) {
+        return vec4<f32>(vec3<f32>(c[0]), c[3]);
+    }
+    return vec4<f32>(c[0], c[1], c[2], c[3]);
+}
+
+// MipPyramid::sample_rgba_border: premultiplied, nothing beyond the
+// picture's edges, the four taps weighed one by one.
+fn tex_label_sample(pyramid: u32, u: f32, v: f32, width: f32) -> vec4<f32> {
+    if (!(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0)) {
+        return vec4<f32>(0.0);
+    }
+    let record = TEX_PYRAMIDS + 4u * pyramid;
+    let first = texture_header[record];
+    let count = texture_header[record + 1u];
+    let resolution = bitcast<f32>(texture_header[record + 2u]);
+    let wide = width * resolution;
+    let texels = select(1e-8, wide, wide > 1e-8);
+    let level = min(max(tex_log2(texels), 0.0), f32(count - 1u));
+    let lower = floor(level);
+    let blend = level - lower;
+    var c: array<vec4<f32>, 2>;
+    let two = blend > 0.0;
+    for (var k = 0u; k < select(1u, 2u, two); k++) {
+        let at = first + 4u * min(u32(lower) + k, count - 1u);
+        let rec = vec4<u32>(texture_header[at], texture_header[at + 1u], texture_header[at + 2u], texture_header[at + 3u]);
+        let x = cy_exact(u * f32(rec.y)) - 0.5;
+        let y = cy_exact(v * f32(rec.z)) - 0.5;
+        let x0 = floor(x);
+        let y0 = floor(y);
+        let fx = x - x0;
+        let fy = y - y0;
+        var sum = vec4<f32>(0.0);
+        for (var t = 0u; t < 4u; t++) {
+            let right = (t & 1u) == 1u;
+            let below = t >= 2u;
+            let tx = i32(x0) + select(0, 1, right);
+            let ty = i32(y0) + select(0, 1, below);
+            if (tx < 0 || ty < 0 || tx >= i32(rec.y) || ty >= i32(rec.z)) {
+                continue;
+            }
+            let weight = cy_exact(select(1.0 - fx, fx, right) * select(1.0 - fy, fy, below));
+            sum = sum + cy_exact4(tex_rgba(rec, u32(tx), u32(ty)) * weight);
+        }
+        c[k] = sum;
+    }
+    if (!two) {
+        return c[0];
+    }
+    return cy_exact4(c[0] * (1.0 - blend)) + cy_exact4(c[1] * blend);
 }
 
 // texture.rs's sample_axes: one wrap for both axes, or each axis wrapped
@@ -536,6 +606,97 @@ fn tex_project(settings: u32, scale_offset: vec4<f32>, turn: vec4<f32>, sharpnes
     return out;
 }
 
+// How much of a texel is ink, 0 to 1: tex_rgba's last value alone, 1 for a
+// level without one.
+fn tex_ink(level: vec4<u32>, x: u32, y: u32) -> f32 {
+    let stored = level.w >> 8u;
+    if ((stored & 1u) == 1u) {
+        return 1.0;
+    }
+    let i = (y * level.y + x) * stored + stored - 1u;
+    let encoding = level.w & 0xFFu;
+    if (encoding <= 1u) {
+        return f32((texture_texels[level.x + (i >> 2u)] >> ((i & 3u) * 8u)) & 0xFFu) / 255.0;
+    }
+    if (encoding == 4u) {
+        return bitcast<f32>(texture_texels[level.x + i]);
+    }
+    let h = (texture_texels[level.x + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu;
+    return select(unpack2x16float(h).x, f32(h) / 65535.0, encoding == 2u);
+}
+
+// How much ink a label lays at a point: tex_instruction's `w` for a label,
+// for a walk that asks only whether there is any (crossing_inked). The same
+// projection, the same level and the same taps, but in the card's own
+// arithmetic, a digit or two short of the processor's, and no colour:
+// inlined where the shadow rays are walked, the whole of the instruction
+// cost a labelled bottle a fifth of its speed.
+fn tex_label_ink(settings: u32, pyramid: u32, scale_offset: vec4<f32>, turn: vec4<f32>, sharpness: f32, pt: TexPoint) -> f32 {
+    let projection = (settings >> 2u) & 7u;
+    var p = pt.position;
+    var fp = pt.footprint;
+    if ((settings & TEX_REAL_WORLD) != 0u && projection != 0u) {
+        p = p * pt.scale;
+        fp = fp * pt.scale;
+    }
+    let q = tex_across((settings >> 5u) & 3u, p);
+    let record = TEX_PYRAMIDS + 4u * pyramid;
+    let first = texture_header[record];
+    let last = texture_header[record + 1u] - 1u;
+    let resolution = bitcast<f32>(texture_header[record + 2u]);
+    // Tri-planar artwork is three planes, weighed by how squarely the face
+    // looks along each; any other is one.
+    let planes = projection > 3u;
+    var weights = vec3<f32>(1.0, 0.0, 0.0);
+    if (planes) {
+        // One at a time: the kernel with its own maths has a power of one number.
+        let along = abs(pt.normal);
+        weights = vec3<f32>(pow(along.x, sharpness), pow(along.y, sharpness), pow(along.z, sharpness));
+        weights = weights / max(weights.x + weights.y + weights.z, 1e-12);
+    }
+    var ink = 0.0;
+    for (var k = 0u; k < select(1u, 3u, planes); k++) {
+        // Where the point is on the picture before the mapping's own scale,
+        // turn and offset, and its footprint along each side.
+        var raw = vec4<f32>(q.xy, fp, fp);
+        if (projection == 0u) {
+            raw = vec4<f32>(pt.uv, select(vec2<f32>(fp), pt.uv_footprint, pt.has_uv_footprint));
+        } else if (projection == 2u) {
+            raw = vec4<f32>(atan2(q.y, q.x) / CY_TAU + 0.5, q.z, fp / (max(length(q.xy), 1e-6) * CY_TAU), fp);
+        } else if (projection == 3u) {
+            let wide = fp / (max(length(p), 1e-6) * CY_TAU);
+            raw = vec4<f32>(atan2(p.z, p.x) / CY_TAU + 0.5, atan2(length(p.xz), p.y) / CY_PI, wide, wide * 2.0);
+        } else if (planes) {
+            raw = vec4<f32>(select(select(p.xy, p.xz, k == 1u), p.zy, k == 0u), fp, fp);
+        }
+        let at = tex_finish(settings, scale_offset, turn, raw.x, raw.y, raw.z, raw.w);
+        let weight = weights[k];
+        if (!(at.x >= 0.0 && at.x <= 1.0 && at.y >= 0.0 && at.y <= 1.0) || weight <= 1e-4) {
+            continue;
+        }
+        let level = clamp(log2(max(at.z * resolution, 1.0)), 0.0, f32(last));
+        let blend = fract(level);
+        for (var up = 0u; up < select(1u, 2u, blend > 0.0); up++) {
+            let of_level = first + 4u * min(u32(level) + up, last);
+            let rec = vec4<u32>(texture_header[of_level], texture_header[of_level + 1u], texture_header[of_level + 2u], texture_header[of_level + 3u]);
+            let place = at.xy * vec2<f32>(rec.yz) - 0.5;
+            let corner = vec2<i32>(floor(place));
+            let f = fract(place);
+            let share = weight * select(1.0 - blend, blend, up == 1u);
+            for (var t = 0u; t < 4u; t++) {
+                let step = vec2<u32>(t & 1u, t >> 1u);
+                let texel = corner + vec2<i32>(step);
+                if (any(texel < vec2<i32>(0)) || any(texel >= vec2<i32>(rec.yz))) {
+                    continue;
+                }
+                let near = select(1.0 - f, f, step == vec2<u32>(1u));
+                ink += share * near.x * near.y * tex_ink(rec, u32(texel.x), u32(texel.y));
+            }
+        }
+    }
+    return clamp(ink, 0.0, 1.0);
+}
+
 // Vec3::dot, left to right as Rust adds it.
 fn tex_dot(a: vec3<f32>, b: vec3<f32>) -> f32 {
     return cy_exact(cy_exact(a.x * b.x) + cy_exact(a.y * b.y)) + cy_exact(a.z * b.z);
@@ -622,8 +783,9 @@ fn tex_acescg(v: vec3<f32>) -> vec3<f32> {
 // (Texture::sample_normal_with: each contribution decoded in the frame the
 // projection's coordinates run in, read off the projection a step along
 // each axis; the normal in the part's space and 1, or nought where none
-// lands).
-fn tex_instruction(settings: u32, place: vec4<f32>, scale_offset: vec4<f32>, turn: vec4<f32>, extra: vec4<f32>, pt: TexPoint) -> vec4<f32> {
+// lands). With `label`, an OP_LABEL's artwork (Texture::sample_decal): its
+// colour, premultiplied, and its coverage.
+fn tex_instruction(settings: u32, label: bool, place: vec4<f32>, scale_offset: vec4<f32>, turn: vec4<f32>, extra: vec4<f32>, pt: TexPoint) -> vec4<f32> {
     let mode = settings & 3u;
     var coords: array<vec4<f32>, 3>;
     var count = 1u;
@@ -665,6 +827,14 @@ fn tex_instruction(settings: u32, place: vec4<f32>, scale_offset: vec4<f32>, tur
     var total = vec3<f32>(0.0);
     var weight = 0.0;
     var any = false;
+    if (label) {
+        var printed = vec4<f32>(0.0);
+        for (var k = 0u; k < count; k++) {
+            printed = printed + cy_exact4(tex_label_sample(pyramid, coords[k].x, coords[k].y, coords[k].z) * coords[k].w);
+        }
+        let colour = select(printed.xyz, tex_acescg(printed.xyz), (settings & TEX_MANAGED) != 0u);
+        return vec4<f32>(colour, clamp(printed.w, 0.0, 1.0));
+    }
     for (var k = 0u; k < count; k++) {
         let c = coords[k];
         if (!tex_inside(wrap_u, c.x) || !tex_inside(wrap_v, c.y)) {

@@ -35,6 +35,9 @@ override FEATURE_CUTOUTS: bool = true;
 // Cutouts whose opacity a program drives: a walk asking the program, and a
 // segment run again once it knows.
 override FEATURE_CUT_PROGRAMS: bool = true;
+// Cutouts whose opacity a program drives by numbers and the point alone: a
+// walk works it out where it crosses them (program.wgsl's prog_run_here).
+override FEATURE_CUTS_HERE: bool = true;
 // The glowing triangles as lights: their light sample down the tree, and
 // the weight of a glow a bounce hits against it.
 override FEATURE_EMITTERS: bool = true;
@@ -49,6 +52,15 @@ override FEATURE_LAMPS: bool = true;
 override FEATURE_FLOOR: bool = true;
 // The material programs.
 override FEATURE_PROGRAMS: bool = true;
+// A program's height bump: its two runs more a step along the surface
+// (program.wgsl's prog_shade).
+override FEATURE_BUMPS: bool = true;
+// A material mixed with another (Mix and Add Shader): the choice of the
+// surface a path sees at a hit.
+override FEATURE_LAYERS: bool = true;
+// Labels printed on clear glass: the ink a walk meets where it crosses the
+// glass (crossing_inked).
+override FEATURE_GLASS_LABELS: bool = true;
 // Which of the interpreter's instructions the programs hold, a bit each by
 // opcode (program.wgsl's prog_holds): an arm of prog_run that no program
 // holds is left out.
@@ -60,7 +72,7 @@ override FEATURE_TEXTURES: bool = true;
 override FEATURE_ATTRIBUTES: bool = true;
 // Rounded edges: the bevel's probes at the surface a path meets first.
 override FEATURE_BEVEL: bool = true;
-// A background colour or backplate past the parts, along a specular chain.
+// A background colour or backplate past the parts, as the camera sees it.
 override FEATURE_BACKGROUND: bool = true;
 // The backplate's picture, read at the film point.
 override FEATURE_BACKPLATE: bool = true;

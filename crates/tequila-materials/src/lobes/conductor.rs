@@ -27,6 +27,9 @@ pub struct Conductor {
     /// it. Multiplying keeps the metal's spectral character — the reason to
     /// ship measured data at all — while letting the colour control mean
     /// something.
+    ///
+    /// The tint is the reflectance's seen straight on, and fades to none at
+    /// grazing angles ([`Self::tint_at`]).
     pub tint: Spectrum,
     /// An interference film over this interface, §2.2's thin film.
     ///
@@ -58,13 +61,37 @@ impl Conductor {
         self
     }
 
-    /// Reflectance at a microfacet, coated or bare.
+    /// The tint on a microfacet seen at `cos_theta`: the whole of it straight
+    /// on, less and less of it towards grazing angles, as Schlick's
+    /// reflectance rises to one there whatever it is straight on.
+    ///
+    /// What darkens or colours a metal lies in or under something clear - an
+    /// anodised metal's dye in its oxide, a PVD coat's own index - whose
+    /// surface at a grazing angle turns back nearly all the light before the
+    /// colour sees any. It is OpenPBR's metal and Cycles' too. The tint at
+    /// every angle alike left black anodising without the bright rim it has
+    /// against a light.
+    #[inline]
+    fn tint_at(&self, cos_theta: f32) -> Spectrum {
+        let away = 1.0 - cos_theta.clamp(0.0, 1.0);
+        let squared = away * away;
+        self.tint + (Spectrum::ONE - self.tint) * (squared * squared * away)
+    }
+
+    /// Reflectance at a microfacet, coated or bare, and tinted.
     #[inline]
     fn reflectance(&self, cos_theta: f32) -> Spectrum {
-        match &self.film {
+        let metal = match &self.film {
             Some(film) => film.over_conductor(cos_theta, self.ior),
             None => fresnel::conductor(cos_theta, self.ior.n, self.ior.k),
-        }
+        };
+        metal * self.tint_at(cos_theta)
+    }
+
+    /// The reflectance straight on, tinted.
+    #[inline]
+    fn normal_incidence(&self) -> Spectrum {
+        self.ior.normal_incidence_reflectance() * self.tint
     }
 
     /// Build from the artist-facing controls the Metal material exposes.
@@ -97,7 +124,7 @@ impl Conductor {
     /// so that a coloured one saturates with each additional bounce the way a
     /// real rough metal does.
     fn compensation_scale(&self, e_avg: f32) -> Spectrum {
-        let f_avg = fresnel::conductor_average(self.ior.normal_incidence_reflectance());
+        let f_avg = fresnel::conductor_average(self.normal_incidence());
         energy::multiple_scattering_scale(f_avg, e_avg)
     }
 }
@@ -124,7 +151,7 @@ impl Bsdf for Conductor {
         let e_avg = table.white_average(alpha);
         let multi = self.compensation_scale(e_avg) * multiple_scattering_value(e_o, e_i, e_avg);
 
-        (single + multi) * self.tint
+        single + multi
     }
 
     fn pdf(&self, wo: Vec3, wi: Vec3) -> f32 {
@@ -157,7 +184,7 @@ impl Bsdf for Conductor {
                 // Pre-divided by the cosine: the integrator multiplies by
                 // |cos| and by 1/pdf, and for a delta lobe both are formally
                 // absorbed into the value.
-                f: f * self.tint / wi.z.abs(),
+                f: f / wi.z.abs(),
                 pdf: 1.0,
                 is_delta: true,
                 is_transmission: false,
@@ -202,9 +229,9 @@ impl Bsdf for Conductor {
         // by 1 so Russian roulette keeps terminating.
         let mu = shading::abs_cos_theta(wo);
         if self.distribution.is_smooth() {
-            return (self.reflectance(mu) * self.tint).clamp(0.0, 1.0);
+            return self.reflectance(mu).clamp(0.0, 1.0);
         }
-        let f0 = self.ior.normal_incidence_reflectance();
+        let f0 = self.normal_incidence();
         let alpha = self.distribution.average_alpha();
         let table = energy::table();
         // The split-sum term accounts for the *microfacet* Fresnel rather
@@ -213,7 +240,7 @@ impl Bsdf for Conductor {
         let single = table.conductor_directional(mu, alpha, f0);
         let e_o = table.white_directional(mu, alpha);
         let e_avg = table.white_average(alpha);
-        ((single + self.compensation_scale(e_avg) * (1.0 - e_o)) * self.tint).clamp(0.0, 1.0)
+        (single + self.compensation_scale(e_avg) * (1.0 - e_o)).clamp(0.0, 1.0)
     }
 
     fn flags(&self) -> BsdfFlags {
@@ -390,6 +417,41 @@ mod tests {
             compensated.b / compensated.r < polished.b / polished.r,
             "rough gold desaturated instead of saturating"
         );
+    }
+
+    /// A metal's colour is what it returns straight on; at a grazing angle
+    /// it is a mirror whatever its colour, as black anodising is against a
+    /// light. A mirror-smooth one and a satin one alike, and the share the
+    /// layers above are told is what the lobe returns.
+    #[test]
+    fn a_dark_metal_is_bright_at_a_grazing_angle() {
+        let dark = Spectrum::splat(0.05);
+        // A satin one shows its facets less squarely than the whole of it is
+        // seen, and so more of its colour.
+        for (roughness, at_least) in [(0.0f32, 0.75), (0.3, 0.35)] {
+            let bare = Conductor::new(Ggx::from_roughness(roughness, 0.0), metals::ALUMINIUM);
+            let anodised = bare.with_tint(dark);
+            let (straight, grazing) = (wo_at(1.0), wo_at(0.05));
+            assert!(
+                (mean_energy(&anodised, straight) / mean_energy(&bare, straight) - 0.05).abs() < 0.01,
+                "at roughness {roughness} its colour straight on is {:.4} of the bare metal's",
+                mean_energy(&anodised, straight) / mean_energy(&bare, straight)
+            );
+            assert!(
+                mean_energy(&anodised, grazing) > at_least * mean_energy(&bare, grazing),
+                "at roughness {roughness} it returns {:.4} at a grazing angle, the bare metal {:.4}",
+                mean_energy(&anodised, grazing),
+                mean_energy(&bare, grazing)
+            );
+            for mu in [0.1f32, 0.3, 0.6, 1.0] {
+                // The table has a metal's reflectance rise to one as Schlick's
+                // does, where aluminium's dips on the way: told that much
+                // more, bare or anodised.
+                let (told, returned) = (anodised.albedo(wo_at(mu)).luminance(), mean_energy(&anodised, wo_at(mu)));
+                let bare_apart = (bare.albedo(wo_at(mu)).luminance() - mean_energy(&bare, wo_at(mu))).abs();
+                assert!((told - returned).abs() < bare_apart + 0.01, "at roughness {roughness}, cosine {mu}: told {told:.4}, returned {returned:.4}");
+            }
+        }
     }
 
     #[test]

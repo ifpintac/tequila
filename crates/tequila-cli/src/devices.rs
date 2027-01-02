@@ -151,9 +151,7 @@ pub fn plan(catalogue: &Catalogue, choice: &Choice, lists: bool) -> tequila_rend
 pub fn card_for(catalogue: &Catalogue, choice: &Choice) -> Option<(String, usize)> {
     let Choice::Chosen(keys) = choice else { return None };
     let key = keys.iter().find(|k| *k != PROCESSOR)?;
-    let card = catalogue.card(key)?;
-    let ordinal = catalogue.cards.iter().take_while(|c| c.key != card.key).filter(|c| c.name == card.name).count();
-    Some((card.name.clone(), ordinal))
+    catalogue.adapter(key)
 }
 
 /// What Preferences › Rendering chose for final renders on this computer,

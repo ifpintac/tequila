@@ -6,13 +6,13 @@
 
 use tequila_render_core::framebuffer::Framebuffer;
 use tequila_render_gpu::device::{self, Needs};
-use tequila_render_gpu::transport::{FrameSettings, GpuRenderer};
+use tequila_render_gpu::transport::{FrameSettings, GpuRenderer, Whole};
 use tequila_render_gpu::variants::KernelFeatures;
 use tequila_scene::parity;
 use tequila_scene::snapshot::{snapshot, MeshCache};
 
 fn headphones() -> tequila_scene::SceneDocument {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/Headphones.tequila");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tequila-format/tests/data/first_headphones.tequila");
     tequila_format::load(&path).expect("the Headphones sample loads").document
 }
 
@@ -46,9 +46,10 @@ fn each_scene_keeps_the_parts_it_reaches() {
     chosen.push(("headphones", features));
     let of = |name: &str| chosen.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("no {name}")).1;
     // Exactly what each needs: the Headphones' programs hold Point Input,
-    // Math, Vector Math, Map Range, Mix, Noise, Voronoi, Mapping, Gradient
-    // and Tequila's own nodes, the textured product's only pictures.
-    let headphones_ops = [1, 2, 3, 4, 5, 6, 7, 9, 12, 13].into_iter().fold(F::NONE, |f, op| f | F::op(op));
+    // Vector Math, Map Range, Mix, Noise, Voronoi, Mapping, Gradient,
+    // Tequila's own nodes and chains of sums, which all their Math is in;
+    // the textured product's only pictures.
+    let headphones_ops = [1, 3, 4, 5, 6, 7, 9, 12, 13, 31].into_iter().fold(F::NONE, |f, op| f | F::op(op));
     for (name, wanted) in [
         ("grey_product", F::NONE),
         ("product_materials", F::NONE),
@@ -56,23 +57,28 @@ fn each_scene_keeps_the_parts_it_reaches() {
         ("lamp_lit", F::LAMPS | F::GLOW),
         ("glass_ball", F::GLASS | F::PANES),
         ("liquid_in_glass", F::GLASS | F::PANES),
+        ("straw_in_a_drink", F::GLASS | F::PANES),
         ("textured_product", F::PROGRAMS | F::op(24)),
-        ("headphones", F::FLOOR | F::PRODUCT_LIGHT | F::PROGRAMS | headphones_ops),
+        ("headphones", F::FLOOR | F::PRODUCT_LIGHT | F::PROGRAMS | F::BUMPS | headphones_ops),
     ] {
         assert_eq!(of(name), wanted, "{name}");
     }
     // And only a scene with a volume that scatters keeps the walk.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::SCATTERING), ["milk_in_glass", "scattering_volumes", "split_shell"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::SCATTERING), ["milk_in_glass", "scattering_volumes", "split_shell", "spectral_media", "looks_over_a_lit_floor"].contains(name), "{name}: {}", features.names());
     }
     // And only a scene with subsurface scattering keeps the walk under a
     // surface.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::SUBSURFACE), ["subsurface_product", "backlit_translucency"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::SUBSURFACE), ["subsurface_product", "backlit_translucency", "mixed_product", "spectral_media", "half_there", "deep_relief", "looks_over_a_lit_floor"].contains(name), "{name}: {}", features.names());
     }
     // And only a scene that rounds its edges keeps the bevel.
     for (name, features) in &chosen {
-        assert_eq!(features.contains(F::BEVEL), name.starts_with("bevel"), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::BEVEL), name.starts_with("bevel") || *name == "mixed_product", "{name}: {}", features.names());
+    }
+    // And only a scene whose programs drive a bump keeps the bump's runs.
+    for (name, features) in &chosen {
+        assert_eq!(features.contains(F::BUMPS), ["bumped_product", "bevelled_product", "headphones", "mixed_product", "perforated_sheets", "mixed_cutouts", "deep_relief"].contains(name), "{name}: {}", features.names());
     }
     // Only a scene with a background colour or a backplate keeps the
     // background, and only the backplate's its picture; the camera's parts
@@ -82,16 +88,18 @@ fn each_scene_keeps_the_parts_it_reaches() {
         assert_eq!(features.contains(F::BACKPLATE), *name == "backplate", "{name}: {}", features.names());
         assert_eq!(features.contains(F::DOME), *name == "finite_dome", "{name}: {}", features.names());
         assert_eq!(features.contains(F::FLAKES), *name == "metallic_paint", "{name}: {}", features.names());
-        assert_eq!(features.contains(F::FILM), *name == "thin_film", "{name}: {}", features.names());
-        assert_eq!(features.contains(F::DISPERSION), name.starts_with("dispersion") || *name == "spectral_floor", "{name}: {}", features.names());
+        assert_eq!(features.contains(F::FILM), ["thin_film", "mixed_product"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::DISPERSION), name.starts_with("dispersion") || ["spectral_floor", "spectral_media"].contains(name), "{name}: {}", features.names());
         let frame_parts = F::THIN_LENS | F::BLADES | F::SHIFT | F::ORTHOGRAPHIC | F::EQUIRECTANGULAR | F::FILTER;
         assert!(F::of_frame(u32::MAX).contains(frame_parts) && !F::of_frame(u32::MAX).contains(F::DOME));
         assert!(features.without(frame_parts) == *features, "{name}: {}", features.names());
     }
     // At least what each is in the set for.
     for (name, wanted) in [
-        ("bumped_product", F::PROGRAMS | F::TEXTURES | F::op(24)),
+        ("bumped_product", F::PROGRAMS | F::TEXTURES | F::BUMPS | F::op(24)),
         ("cutout_grille", F::CUTOUTS | F::CUT_PROGRAMS | F::PROGRAMS),
+        ("perforated_sheets", F::CUTOUTS | F::CUTS_HERE | F::PROGRAMS | F::BUMPS),
+        ("mixed_cutouts", F::CUTOUTS | F::CUTS_HERE | F::CUT_PROGRAMS | F::PROGRAMS),
         ("glowing_screen", F::EMITTERS | F::GLOW),
         ("glowing_volume", F::GLASS | F::VOLUME_GLOW),
         ("glow_under_glass", F::GLASS | F::PANES | F::EMITTERS | F::GLOW),
@@ -104,8 +112,11 @@ fn each_scene_keeps_the_parts_it_reaches() {
         ("ies_lamps", F::IES | F::FLOOR | F::LAMPS),
         ("milk_in_glass", F::GLASS | F::PANES | F::SCATTERING),
         ("scattering_volumes", F::GLASS | F::LAMPS | F::SCATTERING),
+        ("spectral_media", F::GLASS | F::LAMPS | F::SCATTERING | F::SUBSURFACE | F::DISPERSION | F::PROGRAMS),
         ("product_light", F::FLOOR | F::PRODUCT_LIGHT | F::EMITTERS | F::GLOW),
         ("cutaways", F::CUTAWAYS | F::FLOOR | F::GLASS),
+        ("half_there", F::CUTOUTS | F::GLASS | F::SUBSURFACE),
+        ("deep_relief", F::BUMPS | F::GLASS | F::SUBSURFACE | F::EMITTERS | F::LAMPS),
     ] {
         assert!(of(name).contains(wanted), "{name} keeps {}, not all of {}", of(name).names(), wanted.names());
     }
@@ -117,10 +128,19 @@ fn each_scene_keeps_the_parts_it_reaches() {
         assert_eq!(features.contains(F::PASSES_PARTS), ["shadow_links", "shadowless_parts", "spectral_options"].contains(name), "{name}: {}", features.names());
         assert_eq!(features.contains(F::IES), ["ies_lamps", "spectral_options"].contains(name), "{name}: {}", features.names());
         assert_eq!(features.contains(F::CUTAWAYS), *name == "cutaways", "{name}: {}", features.names());
+        assert_eq!(features.contains(F::LAYERS), *name == "mixed_product", "{name}: {}", features.names());
+        // A label on clear glass is looked up where a walk crosses it, and
+        // a cutout whose program is sums is worked out there; only one that
+        // asks for more has every segment keep a copy of its path to be run
+        // again with, which took a grille ten times Cycles' time.
+        assert_eq!(features.contains(F::GLASS_LABELS), *name == "labelled_product", "{name}: {}", features.names());
+        assert_eq!(features.contains(F::CUT_PROGRAMS), ["cutout_grille", "mixed_cutouts"].contains(name), "{name}: {}", features.names());
+        assert_eq!(features.contains(F::CUTS_HERE), ["perforated_sheets", "mixed_cutouts"].contains(name), "{name}: {}", features.names());
     }
-    // And no scene that is not glass keeps glass.
+    // And no scene that is not glass keeps glass. The labelled product, the
+    // mixed one and the looks over a lit floor have a glass ball.
     for (name, features) in &chosen {
-        if !["glass", "liquid", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways"].iter().any(|g| name.contains(g)) {
+        if !["glass", "liquid", "straw_in_a_drink", "pane", "cut_glass", "glow_under_glass", "glowing_volume", "film", "transmission", "background", "backplate", "all_round", "dome", "hidden", "dispersion", "spectral", "scattering", "shell", "cutaways", "labelled", "mixed", "half_there", "deep_relief", "looks_over"].iter().any(|g| name.contains(g)) {
             assert!(!features.contains(F::GLASS), "{name} keeps glass");
         }
     }
@@ -253,7 +273,8 @@ fn parity_shot(name: &str) -> (tequila_render_core::scene::SceneSnapshot, FrameS
 /// scene, whose variant the machine has not built, starts at once with the
 /// whole kernel, split, and takes its variant up once it is built -
 /// mid-render, with the picture the variant alone gives; and a scene whose
-/// variant is kept starts with it.
+/// variant is kept starts with it. A card never given the whole kernel
+/// (`Whole::Never`) builds each scene's own variant, and nothing aside.
 #[test]
 fn a_kept_kernel_starts_the_next_scene_at_once() {
     use tequila_render_gpu::variants::KernelCache;
@@ -261,6 +282,18 @@ fn a_kept_kernel_starts_the_next_scene_at_once() {
     let dir = std::env::temp_dir().join(format!("tequila-kernels-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cache = KernelCache::new(&dir, &gpu.info);
+
+    if Whole::on(&gpu) == Whole::Never {
+        for name in ["grey_product", "lamp_lit"] {
+            let (scene, _, _, _) = parity_shot(name);
+            let renderer = GpuRenderer::with_cache(gpu.clone(), &scene, &cache);
+            assert!(renderer.kernel == renderer.features && !renderer.is_split(), "{name}");
+            renderer.wait_for_aside();
+            assert!(cache.knows(renderer.features) && !cache.knows(KernelFeatures::ALL) && !cache.knows_split(KernelFeatures::ALL), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
 
     // Nothing built: the grey product's own variant, the whole kernel aside.
     let (grey, _, _, _) = parity_shot("grey_product");

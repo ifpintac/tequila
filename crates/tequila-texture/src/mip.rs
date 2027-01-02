@@ -11,17 +11,18 @@
 //! hair and a different texel wins. In a still frame that reads as sparkling
 //! noise on distant detail; in an animation it crawls and shimmers, and no
 //! amount of extra samples per pixel removes it, because every sample is
-//! answering a slightly different question. Path tracing does average many rays
-//! per pixel, which softens it — but a checkerboard at a distance converges to a
-//! grey mush of the wrong brightness rather than to the correct average, because
-//! the sample distribution across the footprint is not uniform.
+//! answering a slightly different question. That is one ray to a pixel. A path
+//! tracer averages many, spread over the pixel, and they come to the right
+//! average however sharply each one looks; what a sharp look costs is noise,
+//! until there are enough of them.
 //!
 //! The fix is to pre-average. Each level of the pyramid halves the resolution
 //! and stores the average of four texels; a lookup picks the level whose texels
-//! are about the size of the ray's footprint on the surface and blends between
-//! the two nearest levels. That footprint comes from ray differentials, which
-//! the integrator already tracks — the same quantity §5.4 uses to keep bump
-//! mapping from strengthening as you zoom out.
+//! are about the size it is asked for on the surface and blends between the two
+//! nearest levels. The ray's footprint there comes from ray differentials,
+//! which the integrator already tracks — the same quantity §5.4 uses to keep
+//! bump mapping from strengthening as you zoom out — and how much of it one
+//! lookup averages is [`crate::projection::LOOKUP_SHARE`].
 //!
 //! ## What this is not
 //!

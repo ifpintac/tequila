@@ -15,10 +15,18 @@ authors.workspace = true
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
+rayon = "1"
 tequila-core = { path = "../tequila-core" }
 tequila-materials = { path = "../tequila-materials" }
 tequila-render-core = { path = "../tequila-render-core" }
 tequila-texture = { path = "../tequila-texture" }
+
+# The card's memory as its driver counts it (src/memory.rs), read through the
+# Vulkan wgpu opened: wgpu-hal's own version of ash, whose types they share.
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["std"] }
+# NVIDIA's own count of it, from the library its driver installs.
+libloading = "0.8"
 
 [dev-dependencies]
 tequila-format = { path = "../tequila-format" }

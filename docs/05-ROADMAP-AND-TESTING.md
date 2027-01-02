@@ -1210,8 +1210,9 @@ Where the two still part, by design (each held by a test in `app/src/batch.rs`):
   lamp is. *Since November 5* a mirror shows it, and every mirror-smooth
   surface on every path shows the area lamps, as Cycles' do (§01 §5.1).
   The camera does not see a sun with a disc straight on, nor through
-  glass, where Cycles' escaping camera rays can; and through glass
-  Tequila's renderer shows a lamp by its Camera visibility, where Cycles'
+  glass, where Cycles' escaping camera rays can. Through glass that bends
+  light both show a lamp hidden from the camera (*since January 1, 2027*);
+  through a thin window Tequila's renderer keeps it hidden, where Cycles'
   transmission rays see every lamp.
 - **The sky behind a part that casts no shadow.** Both pass such a part
   for every lamp on every ray (Cycles by shadow linking, since November 5);

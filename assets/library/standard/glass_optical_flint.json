@@ -1,0 +1,31 @@
+{
+  "category": "Glass & Clear Plastic",
+  "description": "A heavy, highly refractive optical glass with strong rainbow edges and a trace of yellow, for prisms, lenses and optical instruments.",
+  "name": "Glass Optical Flint",
+  "specular_ior": 1.785,
+  "tags": [
+    "glass",
+    "optical",
+    "lens",
+    "prism",
+    "flint glass",
+    "dense flint",
+    "high index",
+    "transparent",
+    "camera lens",
+    "rainbow",
+    "dispersion",
+    "caustics",
+    "fire",
+    "glossy",
+    "electronics",
+    "medical",
+    "lighting",
+    "jewellery"
+  ],
+  "transmission_color": [0.985, 0.982, 0.945],
+  "transmission_depth": 0.05,
+  "transmission_dispersion_abbe": 25.7,
+  "type": "dielectric"
+}
+

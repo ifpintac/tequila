@@ -107,6 +107,7 @@ mod spacemouse;
 mod procedural_gpu;
 mod solid_gpu;
 mod start_screen;
+mod thrown_light;
 mod uv_editor;
 mod studio_tab;
 mod studio_shelf;
