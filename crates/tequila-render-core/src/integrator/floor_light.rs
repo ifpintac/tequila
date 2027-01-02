@@ -277,14 +277,21 @@ impl Open {
 /// The light on a floor facing up at `place` with nothing in the way: the
 /// sky's, and that of the lamps which light instance `ground`.
 pub fn light_in_the_open(scene: &SceneSnapshot, ground: usize, place: Vec3) -> Spectrum {
-    let lamps = scene.lights.lights().iter().filter(|light| light.enabled && light.visibility.diffuse && light.links.lights(ground as u32));
-    lamps.fold(scene.environment.light_onto_a_floor(), |sum, lamp| sum + light_of(lamp, place))
+    lamps_over(scene, ground).fold(scene.environment.light_onto_a_floor(), |sum, lamp| sum + light_of(lamp, place))
+}
+
+/// The lamps which light instance `ground`.
+pub fn lamps_over(scene: &SceneSnapshot, ground: usize) -> impl Iterator<Item = &crate::light::Light> {
+    scene.lights.lights().iter().filter(move |light| light.enabled && light.visibility.diffuse && light.links.lights(ground as u32))
 }
 
 /// The light `lamp` brings onto a floor facing up at `place`, with nothing in
 /// the way.
-fn light_of(lamp: &crate::light::Light, place: Vec3) -> Spectrum {
+pub fn light_of(lamp: &crate::light::Light, place: Vec3) -> Spectrum {
     const SIDE: usize = 4;
+    if let Some(panel) = aimed(lamp) {
+        return light_of_aimed(panel, place);
+    }
     let mut sum = Spectrum::ZERO;
     for i in 0..SIDE * SIDE {
         let u = vec2(((i % SIDE) as f32 + 0.5) / SIDE as f32, ((i / SIDE) as f32 + 0.5) / SIDE as f32);
@@ -298,6 +305,75 @@ fn light_of(lamp: &crate::light::Light, place: Vec3) -> Spectrum {
         }
     }
     sum * (1.0 / (SIDE * SIDE) as f32)
+}
+
+/// `lamp` as a panel that aims its light, if it is one: what it lights has an
+/// edge, sharper the less it spreads.
+pub fn aimed(lamp: &crate::light::Light) -> Option<&crate::light::AreaLight> {
+    match &lamp.kind {
+        crate::light::LightKind::Area(panel) if panel.spread < 1.0 => Some(panel),
+        _ => None,
+    }
+}
+
+/// How far to the side `panel`'s light goes for each metre ahead.
+fn sideways(panel: &crate::light::AreaLight) -> f32 {
+    (0.5 * panel.spread.max(1e-3)).tan()
+}
+
+/// The light an aimed panel brings onto a floor facing up at `place`, from
+/// the part of it whose light gets there. That can be a small one: of a panel
+/// of 80 cm that spreads its light over a degree, 5 cm at three metres, which
+/// the places [`light_of`] looks from fell beside or hit, in dots.
+fn light_of_aimed(panel: &crate::light::AreaLight, place: Vec3) -> Spectrum {
+    const SIDE: usize = 8;
+    let (wide, high) = (panel.half_u.length(), panel.half_v.length());
+    let (u, v) = (panel.half_u * (1.0 / wide.max(1e-12)), panel.half_v * (1.0 / high.max(1e-12)));
+    let from = place - panel.position;
+    let ahead = from.dot(panel.normal());
+    let ahead = if panel.two_sided { ahead.abs() } else { ahead };
+    if ahead <= 1e-6 {
+        return Spectrum::ZERO;
+    }
+    let reach = ahead * sideways(panel);
+    let part = |at: f32, half: f32| ((at - reach).max(-half), (at + reach).min(half));
+    let ((left, right), (bottom, top)) = (part(from.dot(u), wide), part(from.dot(v), high));
+    if left >= right || bottom >= top {
+        return Spectrum::ZERO;
+    }
+    let mut sum = 0.0;
+    for i in 0..SIDE * SIDE {
+        let along = |k: usize, from: f32, to: f32| from + (to - from) * (k as f32 + 0.5) / SIDE as f32;
+        let (a, b) = (along(i % SIDE, left, right), along(i / SIDE, bottom, top));
+        let (su, sv) = (a / wide, b / high);
+        if panel.disc && su * su + sv * sv > 1.0 {
+            continue;
+        }
+        let way = u * a + v * b - from;
+        let far = way.length();
+        let cos = ahead / far;
+        sum += panel.spread_attenuation(cos) * panel.face(su, sv) * cos * way.y.max(0.0) / (far * far * far);
+    }
+    panel.radiance * (sum * (right - left) * (top - bottom) / (SIDE * SIDE) as f32)
+}
+
+/// The part of a floor at `height` that an aimed panel lights, from its
+/// lowest X and Z to its highest, or `None` where that has no end.
+pub fn pool_of(panel: &crate::light::AreaLight, height: f32) -> Option<(Vec2, Vec2)> {
+    let (low, high) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+    let (u, v) = (panel.half_u.normalize() * sideways(panel), panel.half_v.normalize() * sideways(panel));
+    let corners = (0..16).map(|i| {
+        let side = |bit: u32| if i & bit == 0 { -1.0 } else { 1.0 };
+        let from = panel.position + panel.half_u * side(1) + panel.half_v * side(2);
+        let along = panel.normal() + u * side(4) + v * side(8);
+        let far = (height - from.y) / along.y;
+        // Level, upwards, or from under the floor.
+        (!panel.two_sided && along.y < -1e-3 && far >= 0.0).then(|| from + along * far)
+    });
+    corners.into_iter().try_fold((low, high), |(low, high), at| {
+        let at = at.map(|at| vec2(at.x, at.z))?;
+        Some((vec2(low.x.min(at.x), low.y.min(at.y)), vec2(high.x.max(at.x), high.y.max(at.y))))
+    })
 }
 
 /// Whether the floor of `scene` is to show what rough glass and metal send
@@ -472,4 +548,86 @@ fn bright(landed: &[Landed], low: Vec2, high: Vec2, open: &Open) -> (Vec2, Vec2)
     }
     let room = (to - from) * (FADE * 1.3);
     ((from - room).max(low), (to + room).min(high))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::light::{AreaLight, Light, LightKind};
+
+    /// Three metres up, turned and leaning, `degrees` its light's spread.
+    fn panel(degrees: f32, disc: bool) -> AreaLight {
+        let (half_u, half_v) = (vec3(0.4, 0.05, 0.1), vec3(0.1, 0.05, 0.4));
+        let half_v = half_v - half_u * (half_v.dot(half_u) / half_u.length_squared());
+        let (half_u, half_v) = if half_u.cross(half_v).y < 0.0 { (half_u, half_v) } else { (half_v, half_u) };
+        AreaLight { position: vec3(1.0, 3.0, -0.5), half_u, half_v, radiance: Spectrum { r: 30.0, g: 20.0, b: 10.0 }, disc, two_sided: false, spread: degrees.to_radians(), falloff: 0.5, fade: 0.3 }
+    }
+
+    /// The light of `panel` at `place`, from a million and a half places on it.
+    fn by_hand(panel: &AreaLight, place: Vec3) -> f32 {
+        const SIDE: usize = 1200;
+        let sum: f64 = (0..SIDE * SIDE)
+            .into_par_iter()
+            .map(|i| {
+                let along = |k: usize| (2 * k + 1) as f32 / SIDE as f32 - 1.0;
+                let point = panel.position + panel.half_u * along(i % SIDE) + panel.half_v * along(i / SIDE);
+                let way = point - place;
+                let far = way.length();
+                let direction = way * (1.0 / far);
+                f64::from(panel.shown_at(point, direction) * -direction.dot(panel.normal()) * direction.y / (far * far))
+            })
+            .sum();
+        panel.radiance.g * sum as f32 * 4.0 * panel.half_u.length() * panel.half_v.length() / (SIDE * SIDE) as f32
+    }
+
+    /// The light of a panel that aims it, at the middle of its pool, at the
+    /// edge and past it, is what the whole panel sums to. Looked for from
+    /// places all over the panel, that of a narrow beam came out as dots, and
+    /// chrome showed them on a floor that was even.
+    #[test]
+    fn an_aimed_panel_lights_the_floor_as_all_of_it_does() {
+        for (degrees, disc) in [(1.0, false), (5.0, false), (5.0, true), (20.0, false), (50.0, true)] {
+            let panel = panel(degrees, disc);
+            let lamp = Light::new(LightKind::Area(panel));
+            let (low, high) = pool_of(&panel, 0.0).expect("its light ends on the floor");
+            let along = |t: f32| vec3(low.x + t * (high.x - low.x), 0.0, low.y + t * (high.y - low.y));
+            let wanted: Vec<f32> = (0..24).map(|i| by_hand(&panel, along((i as f32 + 0.37) / 24.0))).collect();
+            let most = wanted.iter().fold(0.0f32, |a, &b| a.max(b));
+            assert!(most > 0.0 && wanted[0] < 0.2 * most, "the line does not cross the pool's edge: {wanted:?}");
+            for (i, want) in wanted.into_iter().enumerate() {
+                let is = light_of(&lamp, along((i as f32 + 0.37) / 24.0)).g;
+                assert!((is - want).abs() < 0.03 * most, "{degrees} degrees, disc {disc}, place {i}: {is} and not {want}, of {most} at most");
+            }
+        }
+    }
+
+    /// None of a panel's light is past its pool, and the pool is not much
+    /// wider than that takes: a square is laid around what its beam is round
+    /// in. Light that reaches the horizon has none.
+    #[test]
+    fn a_pool_ends_where_the_light_does() {
+        for degrees in [1.0, 5.0, 20.0, 50.0] {
+            let panel = panel(degrees, false);
+            let lamp = Light::new(LightKind::Area(panel));
+            let (low, high) = pool_of(&panel, 0.0).expect("its light ends on the floor");
+            let size = high - low;
+            let lit = |x: f32, z: f32| light_of(&lamp, vec3(low.x + x * size.x, 0.0, low.y + z * size.y)).g > 0.0;
+            let line = |to: &dyn Fn(f32) -> (f32, f32)| {
+                (0..=400).any(|i| {
+                    let (x, z) = to(i as f32 / 200.0 - 0.5);
+                    lit(x, z)
+                })
+            };
+            for (side, past, within) in [("left", -0.002, 0.2), ("right", 1.002, 0.8)] {
+                assert!(!line(&|t| (past, t)), "{degrees} degrees: there is light past the {side}");
+                assert!(line(&|t| (within, t)), "{degrees} degrees: the pool is too wide on the {side}");
+            }
+            for (side, past, within) in [("far", -0.002, 0.2), ("near", 1.002, 0.8)] {
+                assert!(!line(&|t| (t, past)), "{degrees} degrees: there is light past the {side} end");
+                assert!(line(&|t| (t, within)), "{degrees} degrees: the pool is too long at the {side} end");
+            }
+        }
+        let level = AreaLight { half_u: Vec3::X * 0.4, half_v: Vec3::Y * 0.4, ..panel(20.0, false) };
+        assert!(pool_of(&level, 0.0).is_none(), "light that goes along the floor ends on it");
+    }
 }

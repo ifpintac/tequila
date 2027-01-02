@@ -12,8 +12,8 @@
 //! ratio the camera sees, and the one Tequila's own renderer shows a mirror
 //! (`integrator::catch_shadow`). A diffuse surface is lit by what reaches it,
 //! so its colour does the rest: the environment along the ray, over the
-//! light an open floor gets there ([`Builder::floor_gain`]). In the open the
-//! two cancel to the environment, and the floor has no edge.
+//! light an open floor gets there ([`open_floor`]). In the open the two cancel
+//! to the environment, and the floor has no edge.
 //!
 //! Only along a path of reflections. To a ray off a matte surface, and to one
 //! that met a matte surface on its way, the floor is what is past it and no
@@ -31,6 +31,9 @@
 //! twice, once unshadowed.)
 
 use super::*;
+use tequila_core::math::{vec2, Vec2};
+use tequila_render_core::integrator::floor_light;
+use tequila_render_core::light::{Light, LightKind, SpotLight};
 use tequila_render_core::scene::Instance;
 use tequila_texture::Image;
 
@@ -39,12 +42,18 @@ use tequila_texture::Image;
 /// fortieth of that.
 const LIT_BY_LAMPS: usize = 256;
 
+/// How many spots the floor's shader works out for itself, at most, a dozen
+/// steps each, and how many panels that aim their light have a picture each.
+/// Any more are in the one of the whole floor, with the edge of their light
+/// as coarse as it is, among that of all the others.
+const APART: usize = 16;
+
 /// The floor's shader in the session.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Floor {
     shader: Node,
-    /// The address of the picture of the light on it, in [`Images`].
-    picture: Option<usize>,
+    /// The addresses of the pictures of the light on it, in [`Images`].
+    pictures: Vec<usize>,
 }
 
 /// Whether what stands on `instance` sees it as this module has it: the
@@ -68,11 +77,19 @@ pub(super) fn placed(instance: &Instance, mesh: &tequila_render_core::scene::Mes
     Y_UP_TO_Z_UP * Mat4::translation(vec3(0.0, -SceneSnapshot::floor_to_lower(mesh), 0.0)) * matrix
 }
 
-/// How much more of a reflection's view a floor returns than the light on it:
-/// the same all over, or a picture of it.
-enum Gain {
-    Even(Spectrum),
-    Picture(thrown::Picture),
+/// The radiance of a white floor in the open: the sum of these.
+///
+/// A lamp's pool of light can have an edge, and the floor has to know it as
+/// exactly as Cycles draws it. It was in one picture with everything else, in
+/// texels wider than it, and a spot's as Tequila's renderer fades one, which
+/// is not quite how Cycles does: within the edge the floor had more light
+/// than it was said to have in the open, up to many times as much under a dim
+/// sky, and a bright line ran through glass and chrome where they showed it.
+struct Open {
+    /// What is the same all over: the sky's, if no picture has it.
+    even: Spectrum,
+    pictures: Vec<thrown::Picture>,
+    spots: Vec<SpotLight>,
 }
 
 impl Builder<'_> {
@@ -81,7 +98,7 @@ impl Builder<'_> {
     /// every other ray what is past it, or with ground illumination on a
     /// white floor.
     pub(super) fn floor_shader(&mut self, ground: usize, view: &View, reuse: Option<Floor>) -> Result<Node, String> {
-        let shader = self.open("ground", reuse.map(|floor| floor.shader))?;
+        let shader = self.open("ground", reuse.as_ref().map(|floor| floor.shader))?;
         let catcher = self.scene.instances[ground].shadow_catcher.unwrap_or_default();
         let camera = self.session.node(shader, "diffuse_bsdf")?;
         self.session.set_float3(camera, "color", [0.8, 0.8, 0.8])?;
@@ -99,8 +116,8 @@ impl Builder<'_> {
                 seen = (node, socket);
             }
         }
-        let mut picture = None;
-        let shadowed = self.floor_in_a_mirror(shader, ground, seen, catcher.shadow_color, &mut picture)?;
+        let mut pictures = Vec::new();
+        let shadowed = self.floor_in_a_mirror(shader, ground, seen, catcher.shadow_color, &mut pictures)?;
         let unshadowed = self.glow(shader, seen)?;
         // A path at its last bounce sees what glows and nothing that is lit,
         // so a mirror that ends one would show a black floor.
@@ -128,10 +145,10 @@ impl Builder<'_> {
         let output = self.session.node(shader, "output")?;
         self.session.connect(shader, look.0, look.1, output, "Surface")?;
         let shader = self.session.commit(shader)?;
-        if let Some(old) = reuse.and_then(|floor| floor.picture) {
+        for old in reuse.into_iter().flat_map(|floor| floor.pictures) {
             self.images.forget(self.session, old);
         }
-        self.out.floor = Some(Floor { shader, picture });
+        self.out.floor = Some(Floor { shader, pictures });
         Ok(shader)
     }
 
@@ -176,7 +193,7 @@ impl Builder<'_> {
         ground: usize,
         mut past: (Node, &'static str),
         tint: Spectrum,
-        picture: &mut Option<usize>,
+        pictures: &mut Vec<usize>,
     ) -> Result<(Node, &'static str), String> {
         // Of a tinted shadow the tint is always there, up to what is past the
         // floor, and the light brings the rest.
@@ -192,15 +209,27 @@ impl Builder<'_> {
 
         let lit = self.session.node(shader, "diffuse_bsdf")?;
         let colour = self.session.node(shader, "vector_math")?;
-        self.session.set_string(colour, "math_type", "multiply")?;
         self.session.connect(shader, past.0, past.1, colour, "Vector1")?;
-        match floor_gain(self.scene, ground) {
-            Gain::Even(gain) => self.session.set_float3(colour, "Vector2", rgb(gain))?,
-            Gain::Picture(light) => {
-                *picture = Some(std::sync::Arc::as_ptr(&light.image) as usize);
-                let (node, socket) = self.from_above(shader, "light in the open", &light)?;
-                self.session.connect(shader, node, socket, colour, "Vector2")?;
+        let open = open_floor(self.scene, ground);
+        if open.pictures.is_empty() && open.spots.is_empty() {
+            let over = |light: f32| if light > 0.0 { 1.0 / light } else { 0.0 };
+            self.session.set_string(colour, "math_type", "multiply")?;
+            self.session.set_float3(colour, "Vector2", rgb(open.even).map(over))?;
+        } else {
+            let mut light = Slot::Value(Value::Color(open.even));
+            for picture in &open.pictures {
+                pictures.push(std::sync::Arc::as_ptr(&picture.image) as usize);
+                let more = self.from_above(shader, "light in the open", picture)?;
+                light = self.brighter(shader, light, more)?;
             }
+            for spot in &open.spots {
+                let more = self.pool(shader, spot)?;
+                light = self.brighter(shader, light, more)?;
+            }
+            // None where there is none: what Cycles divides by nothing is
+            // nothing.
+            self.session.set_string(colour, "math_type", "divide")?;
+            self.feed(shader, colour, "Vector2", light, true)?;
         }
         self.session.connect(shader, colour, "Vector", lit, "Color")?;
         let Some(glow) = glow else { return Ok((lit, "BSDF")) };
@@ -209,39 +238,126 @@ impl Builder<'_> {
         self.session.connect(shader, lit, "BSDF", both, "Closure2")?;
         Ok((both, "Closure"))
     }
+
+    /// The sum of `light` and `more`.
+    fn brighter(&mut self, shader: Shader, light: Slot, more: (Node, &'static str)) -> Result<Slot, String> {
+        let sum = self.session.node(shader, "vector_math")?;
+        self.session.set_string(sum, "math_type", "add")?;
+        self.feed(shader, sum, "Vector1", light, true)?;
+        self.session.connect(shader, more.0, more.1, sum, "Vector2")?;
+        Ok(Slot::Link(sum, "Vector"))
+    }
+
+    /// The radiance `spot` gives a white floor where it is being shaded, with
+    /// nothing in the way: as Cycles has a spot (`kernel/light/spot.h`), whose
+    /// edge [`spot_blend`] sets.
+    fn pool(&mut self, shader: Shader, spot: &SpotLight) -> Result<(Node, &'static str), String> {
+        let (at, along) = (Y_UP_TO_Z_UP.transform_point(spot.position), Y_UP_TO_Z_UP.transform_vector(spot.direction));
+        let geometry = self.session.node(shader, "geometry")?;
+        let way = self.session.node(shader, "vector_math")?;
+        self.session.set_string(way, "math_type", "subtract")?;
+        self.session.connect(shader, geometry, "Position", way, "Vector1")?;
+        self.session.set_float3(way, "Vector2", [at.x, at.y, at.z])?;
+        let way = (way, "Vector");
+        let far = self.vector_op(shader, "length", way, None, None)?;
+        let far = Slot::Link(far.0, far.1);
+        let axis = self.session.node(shader, "vector_math")?;
+        self.session.set_string(axis, "math_type", "dot_product")?;
+        self.session.connect(shader, way.0, way.1, axis, "Vector1")?;
+        self.session.set_float3(axis, "Vector2", [along.x, along.y, along.z])?;
+        let cos = self.float_op(shader, "divide", Slot::Link(axis, "Value"), far)?;
+        // A sharp edge is a step, which a map range is not: one from a value
+        // to itself is nothing anywhere. It is given the least of a width,
+        // outwards, so what rounding leaves between the two is no light with
+        // none said to be due, which would be as bright as can be.
+        let (edge, whole) = faded_over(spot);
+        let there = self.smoothstep(shader, num(edge.min(whole - 1e-6)), num(whole), cos)?;
+        // By the square of how far it is, and the cosine on the floor.
+        let down = self.split(shader, way)?;
+        let down = self.float_op(shader, "minimum", Slot::Link(down, "Z"), num(0.0))?;
+        let near = self.float_op(shader, "power", far, num(-3.0))?;
+        let near = self.mul(shader, near, num(-std::f32::consts::FRAC_1_PI))?;
+        let near = self.mul(shader, near, down)?;
+        let share = self.mul(shader, near, there)?;
+        let light = self.session.node(shader, "vector_math")?;
+        self.session.set_string(light, "math_type", "scale")?;
+        self.session.set_float3(light, "Vector1", rgb(spot.intensity))?;
+        self.feed(shader, light, "Scale", share, false)?;
+        Ok((light, "Vector"))
+    }
 }
 
-/// One over the radiance of a white floor in the open, all over `ground`:
-/// what a diffuse floor's colour is times, for the light on it to come out as
-/// a share. Channel by channel, so that a floor under warm lamps shows the
+/// The cosines at which Cycles has `spot` at nothing, and at its full
+/// brightness.
+fn faded_over(spot: &SpotLight) -> (f32, f32) {
+    let edge = spot.outer_angle.max(1e-3).cos();
+    (edge, edge + (1.0 - edge) * spot_blend(spot))
+}
+
+/// The radiance of a white floor in the open, all over `ground`: what a
+/// diffuse floor's colour is divided by, for the light on it to come out as a
+/// share. Channel by channel, so that a floor under warm lamps shows the
 /// environment as it is and not warmed by them.
-fn floor_gain(scene: &SceneSnapshot, ground: usize) -> Gain {
+fn open_floor(scene: &SceneSnapshot, ground: usize) -> Open {
+    let (mut spots, mut panels, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    for lamp in floor_light::lamps_over(scene, ground) {
+        match &lamp.kind {
+            LightKind::Spot(spot) if spots.len() < APART => spots.push(*spot),
+            LightKind::Spot(spot) => {
+                let inner_angle = faded_over(spot).1.clamp(-1.0, 1.0).acos();
+                others.push(Light::new(LightKind::Spot(SpotLight { inner_angle, falloff: 1.0, ..*spot })));
+            }
+            _ => match floor_light::aimed(lamp) {
+                Some(panel) if panels.len() < APART => panels.push((panel, lamp)),
+                _ => others.push(lamp.clone()),
+            },
+        }
+    }
     let sky = scene.environment.light_onto_a_floor();
-    let over = |e: f32| if e > 0.0 { std::f32::consts::PI / e } else { 0.0 };
-    let gain = |light: Spectrum| Spectrum { r: over(light.r), g: over(light.g), b: over(light.b) };
-    let lit = scene.lights.lights().iter().any(|light| light.enabled && light.visibility.diffuse && light.links.lights(ground as u32));
+    let mut open = Open { even: sky * std::f32::consts::FRAC_1_PI, pictures: Vec::new(), spots };
     let instance = &scene.instances[ground];
     let corners = scene.meshes.get(instance.mesh.index()).map(|mesh| {
         let all = mesh.positions.iter().map(|&p| instance.transform.matrix.transform_point(p));
         all.fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |(low, high), p| (low.min(p), high.max(p)))
     });
-    let Some((low, high)) = corners.filter(|(low, high)| lit && low.x < high.x && low.z < high.z) else {
-        return Gain::Even(gain(sky));
+    let Some((low, high)) = corners.filter(|(low, high)| low.x < high.x && low.z < high.z) else {
+        return open;
     };
-    // Each lamp's light on each place of the floor, from all over the lamp.
+    let height = 0.5 * (low.y + high.y);
+    let (low, high) = (vec2(low.x, low.z), vec2(high.x, high.z));
+    for (panel, lamp) in panels {
+        // Its own pool, as far as it is on the floor, and a little around it,
+        // where there is none of its light: past its edge a picture is as at
+        // the edge.
+        let (from, to) = floor_light::pool_of(panel, height).unwrap_or((low, high));
+        let (from, to) = (vec2(from.x.max(low.x), from.y.max(low.y)), vec2(to.x.min(high.x), to.y.min(high.y)));
+        if from.x < to.x && from.y < to.y {
+            let around = (to - from) * (2.0 / LIT_BY_LAMPS as f32);
+            open.pictures.push(from_lamps(height, from - around, to + around, |place| floor_light::light_of(lamp, place)));
+        }
+    }
+    if !others.is_empty() {
+        open.even = Spectrum::ZERO;
+        open.pictures.push(from_lamps(height, low, high, |place| others.iter().fold(sky, |sum, lamp| sum + floor_light::light_of(lamp, place))));
+    }
+    open
+}
+
+/// A picture of the radiance of a white floor at `height` from `low` to
+/// `high`, X and Z, where each place gets the `light` it does.
+fn from_lamps(height: f32, low: Vec2, high: Vec2, light: impl Fn(Vec3) -> Spectrum + Sync) -> thrown::Picture {
     use rayon::prelude::*;
     let n = LIT_BY_LAMPS;
     let mut data = vec![0.0f32; n * n * 3];
     data.par_chunks_mut(n * 3).enumerate().for_each(|(row, line)| {
         for (column, texel) in line.chunks_exact_mut(3).enumerate() {
             let at = |i: usize| (i as f32 + 0.5) / n as f32;
-            let place = tequila_core::math::vec3(low.x + at(column) * (high.x - low.x), 0.5 * (low.y + high.y), low.z + at(row) * (high.z - low.z));
-            let light = tequila_render_core::integrator::floor_light::light_in_the_open(scene, ground, place);
-            texel.copy_from_slice(&rgb(gain(light)));
+            let place = vec3(low.x + at(column) * (high.x - low.x), height, low.y + at(row) * (high.y - low.y));
+            texel.copy_from_slice(&rgb(light(place) * std::f32::consts::FRAC_1_PI));
         }
     });
     // The first row is the picture's top, which Cycles reads at one: the end
     // of the floor furthest along its own Y, against Tequila's Z.
     let image = Image { width: n, height: n, channels: 3, data, color_space: tequila_texture::ColorSpace::Raw };
-    Gain::Picture(thrown::Picture { image: std::sync::Arc::new(image), low: [low.x, -high.z], high: [high.x, -low.z] })
+    thrown::Picture { image: std::sync::Arc::new(image), low: [low.x, -high.y], high: [high.x, -low.y] }
 }
