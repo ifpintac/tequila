@@ -113,8 +113,10 @@ The viewport has Blender's four shadings, chosen on the island at the viewport's
 
 - **Wireframe**: every edge of every mesh over a dark ground. The edges behind the model show faint, so its structure reads through itself. Selected parts are drawn in the accent colour.
 - **Solid**: form and colour under a flat studio rig. A metal shows as the colour it is seen to be (its measured reflectance times its tint), not its tint alone.
-- **Material Preview**: the materials lit by the scene's own environment, with the backdrop the render would show behind them.
-  - Lighting is the split-sum approximation: a mipmapped radiance map for reflections that blur with roughness, and nine spherical-harmonic coefficients for the diffuse light.
+- **Material Preview**: the materials lit by the scene's own environment and lights, with the backdrop the render would show behind them.
+  - The environment's light is the split-sum approximation: a mipmapped radiance map for reflections that blur with roughness, and nine spherical-harmonic coefficients for the diffuse light.
+  - *As built, January 3:* the scene's lights light it too - panels, bulbs, spots, measured fittings and suns (`PreviewLights`) - where a product lit by lights in a dark studio came out nearly black. Each one's diffuse light and its reflection, blurred with the roughness, are worked out at once per pixel, with no samples and no noise. A panel keeps its shape in a gloss, its falloff, its fade and its grid's spread; a fitting keeps its beam, averaged round its axis. A light turned off, or kept from a part, does not light it, and a light hidden from reflections or from matte surfaces is left out there. With more than 16 lights, the 16 that bring the product the most are drawn with. They cast no shadows here, so a part behind another is brighter than in the render.
+  - The depth of the 128 largest parts is drawn before any is shaded, so a pixel is not shaded for what they hide. With the lights to work out, a car of 921 parts took the graphics card 36 ms a frame without this and 19 with it, where the view without lights took 17; a sneaker of 1,621 parts 50, 27 and 28.
   - It shows the clear coat, and lets the environment through transmissive parts.
   - The result goes through the render's own exposure and display transform.
   - It casts no shadows on the model itself; a metal or a gloss under the studio's softboxes looks as it will in the render.

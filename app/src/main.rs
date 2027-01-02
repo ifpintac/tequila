@@ -4369,7 +4369,7 @@ impl TequilaApp {
             view_mode::ViewMode::Solid => ("Solid", "studio light".to_string()),
             view_mode::ViewMode::MaterialPreview => (
                 "Material Preview",
-                if self.gpu_solid() { "environment light, no shadows" } else { "studio light" }.to_string(),
+                if self.gpu_solid() { "scene light, no shadows" } else { "studio light" }.to_string(),
             ),
             view_mode::ViewMode::Rendered => (
                 "Rendered",
@@ -8750,7 +8750,7 @@ mod selection_and_screenshot_tests {
     /// the tools beside it.
     #[test]
     fn the_chip_is_cut_short_where_the_tools_leave_no_room() {
-        // "Material Preview" and "environment light, no shadows", about.
+        // "Material Preview" and "scene light, no shadows", about.
         let (title, detail) = (100.0, 170.0);
         assert!(chip_has_room(900.0, title, detail, false), "a wide view shows both");
         assert!(!chip_has_room(520.0, title, detail, false), "a narrow one ran the detail under the tools");
