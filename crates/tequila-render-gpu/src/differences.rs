@@ -5,7 +5,7 @@
 //! instead, since a picture the card would make otherwise is not the card's
 //! to make. Empty, the card's picture is the processor's.
 
-use tequila_render_core::camera::Camera;
+use tequila_render_core::camera::{Camera, Projection};
 use tequila_render_core::scene::SceneSnapshot;
 use tequila_render_core::settings::IntegratorConfig;
 
@@ -25,8 +25,8 @@ pub struct Difference {
 /// Each way the card, with `limits`, would render a `width` by `height`
 /// frame of `scene` from `camera` under `config` otherwise than the
 /// processor: what each material's graph asks that the card does not run
-/// (`crate::program::lower`), each of the `*_limits`, and a frame too large
-/// for the card's buffers.
+/// (`crate::program::lower`), each of the `*_limits`, a camera in a surface
+/// ([`of_the_eye`]), and a frame too large for the card's buffers.
 pub fn differences(scene: &SceneSnapshot, camera: &Camera, config: &IntegratorConfig, limits: &wgpu::Limits, width: usize, height: usize) -> Vec<Difference> {
     let mut found = Vec::new();
     let pictures = CardPictures::measured(scene);
@@ -43,8 +43,24 @@ pub fn differences(scene: &SceneSnapshot, camera: &Camera, config: &IntegratorCo
         .chain(part_limits(scene, config));
     found.extend(said.map(|what| Difference { material: None, what: what.to_string() }));
     found.extend(trees_too_large(scene, limits).map(|what| Difference { material: None, what }));
+    found.extend(of_the_eye(scene, camera));
     found.extend(of_the_frame(camera, config, limits, width, height));
     found
+}
+
+/// A camera exactly in a surface - Front, turned about a plane added as a
+/// floor - is the processor's: the card's rays meet the surface at no
+/// distance at all, and draw it over the product in speckles and rings
+/// ([`SceneSnapshot::in_a_surface`]). No kernel is to be judged by such a
+/// picture either ([`crate::check`]). A parallel camera's rays start all over
+/// its film, not at its eye.
+///
+/// What changes with the camera alone: a view asks it of every frame, beside
+/// [`of_frame`].
+pub fn of_the_eye(scene: &SceneSnapshot, camera: &Camera) -> Option<Difference> {
+    let parallel = matches!(camera.projection, Projection::Orthographic { .. });
+    (!parallel && scene.in_a_surface(camera.position()))
+        .then(|| Difference { material: None, what: "the camera is exactly in a surface, such as the floor: a hair above it, the card draws".to_string() })
 }
 
 /// Why a device that walks trees (one that asked for no structures of the

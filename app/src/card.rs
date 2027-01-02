@@ -588,6 +588,11 @@ impl CardView {
     /// card `devices` chooses (Preferences › Rendering's view devices)
     /// getting ready for it if it is not yet.
     pub fn state(&mut self, scene: &Arc<SceneSnapshot>, context: &RenderContext, (width, height): (usize, usize), devices: &Choice) -> ViewCard {
+        // Before the card is got ready from such a camera too: why it does not
+        // draw would be kept for the scene, and this goes as the camera does.
+        if let Some(found) = tequila_render_gpu::differences::of_the_eye(scene, &context.camera) {
+            return ViewCard::Refused(said(&[found], &|_| "a material".to_string()));
+        }
         if let Some((kept, why, room)) = &mut self.refused {
             if same(kept, scene) {
                 let room_now = room.as_mut().is_some_and(|room| {
@@ -943,10 +948,8 @@ mod tests {
             return;
         }
         let scene = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.2);
-        // From above the floor: the default camera lies in it, where the ball
-        // touches it, and what its rays meet at no distance at all is the
-        // ray tracer's own to say. A card not tried yet is then taken for one
-        // that draws wrongly (`check`).
+        // From above the floor, which the default camera lies in: a picture
+        // from there is the processor's, whatever room there is.
         let context = RenderContext {
             camera: tequila_render_core::camera::Camera::look_at(vec3(2.0, 1.5, 3.0), vec3(0.0, 0.5, 0.0), Vec3::Y),
             config: tequila_render_core::settings::IntegratorConfig::product(),
@@ -964,6 +967,32 @@ mod tests {
         let why = with(Some(&set), 1 << 30).expect_err("a gigabyte for a picture and passes that need more");
         assert!(why.contains("graphics card's memory, and 1.0 GB is free"), "{why}");
         assert_eq!(with(Some(&set), 1 << 40), Ok(()));
+    }
+
+    /// A camera exactly in a floor is the processor's, and says so: what its
+    /// rays meet at no distance at all is each ray tracer's rounding to say.
+    /// It is no word on the card, which draws the same scene from above and
+    /// was turned away from it for good, on a card not tried yet
+    /// (2027-01-02), and is the processor's again once the card draws it.
+    #[test]
+    fn a_camera_in_a_floor_does_not_turn_the_card_away() {
+        if let Err(why) = card_here() {
+            if std::env::var("TEQUILA_REQUIRE_RAY_QUERIES").is_ok_and(|v| v == "1") {
+                panic!("TEQUILA_REQUIRE_RAY_QUERIES is set and {why}");
+            }
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let scene = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.2);
+        let from = |height: f32| {
+            let camera = tequila_render_core::camera::Camera::look_at(vec3(0.3, height, 4.0), vec3(0.0, 0.8, 0.0), Vec3::Y);
+            let context = RenderContext { camera, config: tequila_render_core::settings::IntegratorConfig::product(), ..Default::default() };
+            CardPass::start(&scene, &context, (96, 64), None, &Choice::default(), &|_| "a material".to_string()).map(|_| ())
+        };
+        let why = from(0.0).expect_err("the card's picture from in the floor is not the processor's");
+        assert!(why.contains("the camera is exactly in a surface"), "{why}");
+        assert_eq!(from(1e-3), Ok(()), "a thousandth above it the card draws");
+        assert_eq!(from(0.0), Err(why), "and never from in it");
     }
 
     /// A card says what a scene's structures take before any buffer of them is
@@ -1000,7 +1029,12 @@ mod tests {
             return;
         }
         let scene = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.2);
-        let context = RenderContext { config: tequila_render_core::settings::IntegratorConfig::product(), ..Default::default() };
+        // From above the floor, which the default camera lies in.
+        let context = RenderContext {
+            camera: tequila_render_core::camera::Camera::look_at(vec3(2.0, 1.5, 3.0), vec3(0.0, 0.5, 0.0), Vec3::Y),
+            config: tequila_render_core::settings::IntegratorConfig::product(),
+            ..Default::default()
+        };
         let why = CardPass::start_with(&scene, &context, (96, 64), None, &Choice::default(), &|_| "a material".to_string(), &|_| panic!("the driver would not say")).map(|_| ()).expect_err("the driver failed");
         assert_eq!(why, "the graphics card failed working out the room the scene takes: the driver would not say");
     }

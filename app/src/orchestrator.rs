@@ -3565,6 +3565,41 @@ mod tests {
         assert!((a - b).abs() < 1.5, "the card's view is not the processor's picture: {a:.2} against {b:.2}");
     }
 
+    /// A view from exactly in a floor - Front, turned about a plane added as
+    /// one - is the processor's while the camera stays there, and says why;
+    /// the card draws it once the camera leaves, and hands it back when it
+    /// returns.
+    #[test]
+    fn a_view_from_in_a_floor_is_the_processors_until_the_camera_leaves() {
+        use tequila_core::math::vec3;
+        if no_card() {
+            return;
+        }
+        let _turn = CardTurn::take();
+        let renderer = Orchestrator::new();
+        let from = |height: f32| {
+            let mut req = card_request();
+            req.camera = Camera::look_at(vec3(0.3, height, 4.0), vec3(0.0, 0.8, 0.0), Vec3::Y);
+            req
+        };
+        let scene = from(0.0).scene;
+        let show = |height: f32| renderer.submit(RenderRequest { scene: scene.clone(), ..from(height) });
+        let on_card = |i: &DisplayImage| i.engine == tequila_scene::render::RenderEngine::TequilaGpu;
+        let in_the_floor = || {
+            show(0.0);
+            pictures_until(&renderer, 30, |i| !on_card(i) && i.width == 96 && i.samples >= 32);
+            match renderer.engine_note() {
+                Some(EngineNote::FellBack { why, .. }) => assert!(why.contains("the camera is exactly in a surface"), "{why}"),
+                note => panic!("the view says why the processor draws it: {note:?}"),
+            }
+        };
+        in_the_floor();
+        show(0.5);
+        pictures_until(&renderer, 30, |i| on_card(i) && i.width == 96 && i.samples >= 32);
+        assert_eq!(renderer.engine_note(), None);
+        in_the_floor();
+    }
+
     /// A view the card would draw otherwise than the processor - manifold
     /// caustics, which the card does not look for - is the processor's, and
     /// the view says why.

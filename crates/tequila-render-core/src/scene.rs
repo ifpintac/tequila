@@ -1335,6 +1335,47 @@ impl SceneSnapshot {
         (Self::floor_gap(mesh) + top.min(0.0)).max(0.0)
     }
 
+    /// Whether `eye` is in a surface the camera sees, as near as numbers of
+    /// their size can tell: within a millionth of how far the part and the
+    /// eye go from the origin. The document's floor is fifteen times as far
+    /// below what stands on it ([`Self::floor_gap`]): an eye at the product's
+    /// foot is over it.
+    ///
+    /// Which rays from such an eye meet the surface, at no distance at all,
+    /// is each ray tracer's own rounding to say, and no two say the same. An
+    /// M3 Max and Embree did as soon as the eye was half an ulp of that size
+    /// off the plane (planes 10 cm to 80 m across, turned, up to 100 m away),
+    /// a sixteenth of what is allowed for here.
+    pub fn in_a_surface(&self, eye: Vec3) -> bool {
+        use rayon::prelude::*;
+        let size = |p: Vec3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+        self.instances.iter().filter(|i| i.visible_to_camera).any(|instance| {
+            let mesh = self.mesh(instance.mesh);
+            let bounds = mesh.bounds().transformed(&instance.transform);
+            if bounds.is_empty() {
+                return false;
+            }
+            let near = 1e-6 * size(bounds.min).max(size(bounds.max)).max(size(eye));
+            let (below, above) = (bounds.min - eye, bounds.max - eye);
+            if below.x.max(below.y).max(below.z) > near || above.x.min(above.y).min(above.z) < -near {
+                return false;
+            }
+            // Its triangles, most of them passed by in the part's own space,
+            // where `near` is at most `reach`.
+            let local = instance.transform.inv_point(eye);
+            let reach = near * [Vec3::X, Vec3::Y, Vec3::Z].map(|v| instance.transform.inv_vector(v).length_squared()).iter().sum::<f32>().sqrt();
+            mesh.indices.par_chunks(3 * 4096).any(|some| {
+                some.chunks_exact(3).any(|t| {
+                    let corners = [t[0], t[1], t[2]].map(|v| mesh.positions[v as usize]);
+                    let (low, high) = (corners[0].min(corners[1]).min(corners[2]) - local, corners[0].max(corners[1]).max(corners[2]) - local);
+                    low.x.max(low.y).max(low.z) <= reach
+                        && high.x.min(high.y).min(high.z) >= -reach
+                        && holds_the_origin(corners.map(|p| instance.transform.point(p) - eye), near)
+                })
+            })
+        })
+    }
+
     pub fn with_lights(mut self, lights: Arc<LightSet>) -> Self {
         self.lights = lights;
         self
@@ -1783,11 +1824,56 @@ impl SceneSnapshot {
     }
 }
 
+/// Whether the origin is within `near` of the triangle `a`, `b`, `c`: of its
+/// plane, and of the inside of each of its edges.
+fn holds_the_origin([a, b, c]: [Vec3; 3], near: f32) -> bool {
+    let normal = (b - a).cross(c - a);
+    let length = normal.length();
+    length > 0.0
+        && normal.dot(a).abs() <= near * length
+        && [(a, b), (b, c), (c, a)].iter().all(|&(p, q)| p.cross(q).dot(normal) >= -near * (q - p).length() * length)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tequila_core::math::{vec3, Mat4};
     use tequila_core::spectrum::Spectrum;
+
+    /// An eye in a plane is told from one over it, under it or past its
+    /// edge, whatever the plane's size, turn and place: a part's the camera
+    /// sees, and not the floor's from where the product stands.
+    #[test]
+    fn an_eye_in_a_surface_is_told() {
+        let plane = |half: f32, height: f32| Mesh::new([(-half, -half), (half, -half), (half, half), (-half, half)].map(|(x, z)| vec3(x, height, z)).to_vec(), vec![0, 2, 1, 0, 3, 2]);
+        let scene = |mesh: Mesh, instance: Instance| SceneSnapshot::new(vec![Arc::new(mesh)], vec![instance], vec![Material::default()], Arc::new(Environment::uniform(Spectrum::splat(1.0))));
+        let part = || Instance::new(InstanceId(0), MeshId(0), MaterialId(0));
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        for half in [0.05, 2.0, 40.0] {
+            for away in [0.0, 1.0, 100.0] {
+                for _ in 0..200 {
+                    let axis = vec3(next(), next(), next());
+                    let t = Transform::translation(vec3(next(), next(), next()) * away) * Transform::rotation(axis.normalize(), next() * 3.0);
+                    let scene = scene(plane(half, 0.0), part().with_transform(t));
+                    let on = vec3(next(), 0.0, next()) * (0.99 * half);
+                    let step = 1e-5 * (2.0 * half + 2.0 * away);
+                    assert!(scene.in_a_surface(t.point(on)), "{on:?} of a plane {half} each way, by {t:?}");
+                    for off in [vec3(0.0, step, 0.0), vec3(0.0, -step, 0.0), vec3(2.0 * half + step, 0.0, 0.0)] {
+                        assert!(!scene.in_a_surface(t.point(on + off)), "{on:?} and {off:?} of a plane {half} each way, by {t:?}");
+                    }
+                }
+            }
+        }
+        assert!(scene(plane(1.0, 0.0), part()).in_a_surface(Vec3::ZERO), "on the edge its two triangles share");
+        let unseen = Instance { visible_to_camera: false, ..part() };
+        assert!(!scene(plane(1.0, 0.0), unseen).in_a_surface(Vec3::ZERO), "the camera's rays pass it");
+        let floor = scene(plane(1.0, -SceneSnapshot::floor_gap_of(1.0)), part());
+        assert!(!floor.in_a_surface(Vec3::ZERO), "the document's floor is a gap below");
+    }
 
     fn quad() -> Mesh {
         Mesh::new(

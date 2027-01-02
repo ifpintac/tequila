@@ -50,6 +50,23 @@ fn what_the_card_leaves_out_is_said() {
     assert!(differences(&snap, &camera, &config, &limits(), 3840, 2160).is_empty(), "a 4K picture fits");
 }
 
+/// A camera exactly in a surface is the processor's: there the card draws
+/// the surface over what stands on it. A hair above, or with its rays all
+/// one way, it is the card's.
+#[test]
+fn a_camera_in_a_surface_is_said() {
+    use tequila_core::math::{vec3, Vec3};
+    use tequila_render_core::camera::{Camera, Projection};
+    let scene = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.2);
+    let config = tequila_render_core::settings::IntegratorConfig::product();
+    let found = |camera: &Camera| differences(&scene, camera, &config, &limits(), 64, 48);
+    let at = |height: f32| Camera::look_at(vec3(0.3, height, 4.0), vec3(0.0, 0.8, 0.0), Vec3::Y);
+    let said = found(&at(0.0));
+    assert!(matches!(&said[..], [d] if d.material.is_none() && d.what.starts_with("the camera is exactly in a surface")), "{said:?}");
+    assert_eq!(found(&at(1e-3)), []);
+    assert_eq!(found(&Camera { projection: Projection::Orthographic { scale: 2.0 }, ..at(0.0) }), []);
+}
+
 /// A card that walks trees holds them in one buffer; one that traces rays in
 /// hardware has the driver's structures, whatever they take.
 #[test]
