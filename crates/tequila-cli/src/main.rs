@@ -1591,11 +1591,16 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
             photons.build(&kernels);
         }
         // On a kind of card Tequila has not been tried on, a small picture
-        // first, drawn by the processor too.
-        let agrees = tequila_render_gpu::check::agrees(&renderer, &kernels, &settings, &|small, samples| {
-            let context = RenderContext { region: None, ..context.clone() };
-            render_pass(&intersector, small, &context, &schedule, samples);
-        });
+        // first, drawn by the processor too; not from in a surface, where the
+        // two part however right the card is.
+        let eye = tequila_render_gpu::differences::of_the_eye(tequila_render_core::intersect::Intersector::scene(&intersector), &context.camera);
+        let agrees = match eye.filter(|_| !tequila_render_gpu::check::tried(&renderer.gpu)) {
+            Some(found) => Err(format!("the graphics card can't make this picture as the processor does ({})", found.what)),
+            None => tequila_render_gpu::check::agrees(&renderer, &kernels, &settings, &|small, samples| {
+                let context = RenderContext { region: None, ..context.clone() };
+                render_pass(&intersector, small, &context, &schedule, samples);
+            }),
+        };
         match agrees {
             Ok(()) => Some((renderer, settings)),
             Err(why) if project_card => {
