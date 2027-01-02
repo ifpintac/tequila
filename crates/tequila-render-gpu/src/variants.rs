@@ -579,6 +579,9 @@ impl KernelCache {
                 let photons = PHOTONS.get_or_init(|| {
                     let mut hash = Fnv::default();
                     hash.write(crate::shader::photons_source("transport", true).as_bytes());
+                    // What puts them in order is a program of its own, and
+                    // as much a part of the picture a verdict is on.
+                    hash.write(crate::shader::source("photon_grid").as_bytes());
                     hash.0
                 });
                 self.dir.join(format!("{}-{}-photons{stage}-{photons:016x}.bin", self.prefix, kernel.key()))

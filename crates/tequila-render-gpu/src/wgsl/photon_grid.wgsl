@@ -36,26 +36,27 @@ fn count_main(@builtin(global_invocation_id) id: vec3<u32>) {
     atomicAdd(&counts[bucket_of(photons[grid.raw + 3u * id.x].xyz)], 1u);
 }
 
-@compute @workgroup_size(256)
-fn place_main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= grid.buckets) {
-        return;
-    }
-    let held = atomicLoad(&counts[id.x]);
+// Bucket `bucket`'s stretch of the order: its first place, and how many it
+// holds.
+fn given(bucket: u32) -> vec2<f32> {
+    let held = atomicLoad(&counts[bucket]);
     var first = 0u;
     if (held > 0u) {
         first = atomicAdd(&counts[2u * grid.buckets], held);
     }
-    atomicStore(&counts[grid.buckets + id.x], first);
-    let run = vec2<f32>(f32(first), f32(held));
-    let at = grid.starts + id.x / 2u;
-    if ((id.x & 1u) == 0u) {
-        photons[at].x = run.x;
-        photons[at].y = run.y;
-    } else {
-        photons[at].z = run.x;
-        photons[at].w = run.y;
+    atomicStore(&counts[grid.buckets + bucket], first);
+    return vec2<f32>(f32(first), f32(held));
+}
+
+// Two buckets a thread, the two that share a vec4: a write to part of a
+// vector may write all of it (WGSL's memory model), and on Apple's chips it
+// does. From a thread each, every second bucket lost its photons.
+@compute @workgroup_size(256)
+fn place_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= grid.buckets / 2u) {
+        return;
     }
+    photons[grid.starts + id.x] = vec4<f32>(given(2u * id.x), given(2u * id.x + 1u));
 }
 
 @compute @workgroup_size(256)

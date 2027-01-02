@@ -234,7 +234,7 @@ impl<'a> Photons<'a> {
         let grid = PhotonGrid { raw, sorted, starts, total, buckets, cell: self.cell(pass), pad: [0; 2] };
         queue.write_buffer(&self.grid, 0, bytemuck::bytes_of(&grid));
         encoder.clear_buffer(&self.counts, 0, None);
-        for (pipeline, items) in [(&self.tools.count, total), (&self.tools.place, buckets), (&self.tools.sort, total)] {
+        for (pipeline, items) in [(&self.tools.count, total), (&self.tools.place, buckets / 2), (&self.tools.sort, total)] {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("photon grid"), timestamp_writes: None });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.group, &[]);
@@ -261,5 +261,76 @@ mod tests {
             assert!(room.buckets >= 2 * room.total && room.buckets.is_power_of_two());
             assert!(room.total.div_ceil(PHOTON_GROUP) <= 65_535 && room.buckets.div_ceil(256) <= 65_535);
         }
+    }
+
+    /// Every photon that landed is once, and whole, in the stretch its
+    /// cell's bucket is given. By compute alone, so GitHub's Macs run it,
+    /// which have no ray queries and skip every picture with a caustic:
+    /// Apple's compiler once lost every second bucket (`photon_grid.wgsl`'s
+    /// `place_main`).
+    #[test]
+    fn every_photon_is_where_its_bucket_says() {
+        use std::sync::Arc;
+        use tequila_core::ids::{InstanceId, MaterialId, MeshId};
+        use tequila_core::math::vec3;
+        use tequila_core::spectrum::Spectrum;
+        use tequila_materials::material_type::MaterialType;
+        use tequila_render_core::environment::Environment;
+        use tequila_render_core::scene::Instance;
+
+        let Some(gpu) = crate::device::for_test(crate::device::Needs::Compute) else { return };
+        let ball = Instance::new(InstanceId(0), MeshId(0), MaterialId(0));
+        let scene = SceneSnapshot::new(vec![Arc::new(tequila_scene::demo::uv_sphere(0.6, 16, 8))], vec![ball], vec![MaterialType::GlassSolid.defaults()], Arc::new(Environment::uniform(Spectrum::splat(1.0))));
+        let plan = PhotonPlan::of(&scene).expect("it throws light");
+        let tools = GridTools::new(&gpu.device);
+        let room = Photons::room(&plan, 16, 1);
+        let buffer = |usage| gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("photons"), size: room.bytes(), usage, mapped_at_creation: false });
+        let samples = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+        let back = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let photons = Photons::new(&gpu.device, &gpu.queue, &tools, &plan, room, &samples);
+
+        // In 40 cells a side, well inside them, so that no rounding moves
+        // one to the next; each ninth nowhere; each carrying its own number.
+        let cell = photons.cell(0);
+        let mut state = 1u32;
+        let mut draw = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let (mut raw, mut landed_in) = (Vec::new(), Vec::new());
+        for i in 0..room.total {
+            let mut side = || (draw() * 40.0).floor() - 20.0;
+            let c = vec3(side(), side(), side());
+            let at = (c + vec3(0.1 + 0.8 * draw(), 0.1 + 0.8 * draw(), 0.1 + 0.8 * draw())) * cell;
+            let landed = i % 9 != 0;
+            let number = i as f32;
+            raw.push([at.x, at.y, at.z, 0.25, number, 0.5, 0.75, 1.0, if landed { number } else { -1.0 }, 2.0, 3.0, 4.0f32]);
+            let hash = (c.x as i32 as u32).wrapping_mul(73_856_093) ^ (c.y as i32 as u32).wrapping_mul(19_349_663) ^ (c.z as i32 as u32).wrapping_mul(83_492_791);
+            landed_in.push(landed.then_some(hash & (room.buckets - 1)));
+        }
+        gpu.queue.write_buffer(&samples, photons.raw().0, bytemuck::cast_slice(&raw));
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("photons") });
+        photons.sort(&gpu.queue, &mut encoder, 0);
+        encoder.copy_buffer_to_buffer(&samples, 0, &back, 0, room.bytes());
+        gpu.queue.submit(Some(encoder.finish()));
+        back.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("the photons map"));
+        gpu.wait();
+        let view = back.slice(..).get_mapped_range().expect("the photons are mapped");
+        let held: &[[f32; 4]] = bytemuck::cast_slice(&view[..]);
+
+        let mut found = vec![0u32; room.total as usize];
+        for bucket in 0..room.buckets {
+            let pair = held[(room.starts + bucket / 2) as usize];
+            let (first, count) = if bucket % 2 == 0 { (pair[0], pair[1]) } else { (pair[2], pair[3]) };
+            for i in (room.sorted + first as u32..).take(count as usize) {
+                let whole = [held[i as usize], held[(i + room.total) as usize], held[(i + 2 * room.total) as usize]];
+                let number = whole[1][0] as usize;
+                assert_eq!(landed_in[number], Some(bucket), "photon {number} is in bucket {bucket}");
+                assert_eq!(bytemuck::cast_slice::<[f32; 4], f32>(&whole), &raw[number][..], "photon {number}");
+                found[number] += 1;
+            }
+        }
+        let (landed, lost) = (landed_in.iter().flatten().count(), landed_in.iter().zip(&found).filter(|(at, &times)| times != u32::from(at.is_some())).count());
+        assert_eq!(lost, 0, "{lost} of {landed} photons are lost, or there twice, on {}", gpu.info.name);
     }
 }

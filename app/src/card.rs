@@ -165,7 +165,10 @@ fn checked_with_passes(renderer: &GpuRenderer, cache: &KernelCache, scene: &Scen
 }
 
 /// `samples` samples of `scene` from `context` into every pixel of
-/// `framebuffer`, by the processor.
+/// `framebuffer`, by the processor: into those that have settled as well,
+/// as the card's small picture takes them. With caustics it draws a sample
+/// at a time, and a pixel settled after 16 of the 32 is not the card's,
+/// however right the card is.
 fn on_processor(scene: &SceneSnapshot, context: &RenderContext, framebuffer: &mut Framebuffer, samples: u32) {
     on_processor_with(scene, context, framebuffer, None, samples);
 }
@@ -174,7 +177,8 @@ fn on_processor(scene: &SceneSnapshot, context: &RenderContext, framebuffer: &mu
 fn on_processor_with(scene: &SceneSnapshot, context: &RenderContext, framebuffer: &mut Framebuffer, passes: Option<(&mut AovBuffers, &AovSet)>, samples: u32) {
     let device = tequila_render_cpu::Device::shared().expect("the processor's ray tracer");
     let intersector = tequila_render_cpu::EmbreeIntersector::build(&device, scene.clone()).expect("the scene set up for the processor");
-    let context = RenderContext { region: None, ..context.clone() };
+    let mut context = RenderContext { region: None, ..context.clone() };
+    context.config.adaptive_sampling_threshold = 0.0;
     let mut schedule = tequila_render_core::scheduler::ProgressiveSchedule::default();
     schedule.update(60_000);
     tequila_render_cpu::render_pass_with_aovs(&intersector, framebuffer, passes, &context, &schedule, samples);
@@ -911,6 +915,21 @@ fn failure(doing: &str, why: Box<dyn std::any::Any + Send>) -> String {
 mod tests {
     use super::*;
     use tequila_core::math::{vec3, Vec3};
+
+    /// The processor's small picture, which a card's first is held to, has
+    /// every sample in every pixel, as the card's has, with caustics too:
+    /// those it draws a sample at a time, and would leave the settled pixels
+    /// be.
+    #[test]
+    fn the_small_picture_takes_every_sample() {
+        let scene = tequila_scene::demo::demo_scene(tequila_scene::demo::DemoMaterial::Plastic, 0.2);
+        let config = tequila_render_core::settings::IntegratorConfig { caustics: true, adaptive_sampling_threshold: 0.5, ..tequila_render_core::settings::IntegratorConfig::product() };
+        let context = RenderContext { camera: tequila_render_core::camera::Camera::look_at(vec3(2.0, 1.5, 3.0), vec3(0.0, 0.5, 0.0), Vec3::Y), config, ..Default::default() };
+        let mut picture = Framebuffer::new(check::WIDTH, check::HEIGHT);
+        on_processor(&scene, &context, &mut picture, check::SAMPLES);
+        let short = picture.pixels().iter().filter(|p| p.samples != check::SAMPLES).count();
+        assert_eq!(short, 0, "{short} pixels were left at fewer samples");
+    }
 
     /// A final render the card's memory has no room for is not started on
     /// it, and the reason is what the render says; with room, it is.

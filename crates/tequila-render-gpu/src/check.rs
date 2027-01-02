@@ -93,7 +93,8 @@ pub fn wanted_with_passes(renderer: &GpuRenderer, cache: &KernelCache, settings:
 /// Whether the kernel a frame of `settings` renders with draws the
 /// processor's picture, or why the processor is to draw instead. `draw`
 /// draws a frame of the same scene, camera, configuration and seed on the
-/// processor, so many samples a pixel.
+/// processor, so many samples a pixel: every pixel, settled or not
+/// (`adaptive_sampling_threshold` at nought), as the card does here.
 ///
 /// The card may be lost on the way, which panics as any render's does; the
 /// next time knows it was tried.

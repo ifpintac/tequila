@@ -1584,6 +1584,11 @@ fn render_one(options: &Options, document: &tequila_scene::SceneDocument, output
             clamp_direct: context.clamp_direct,
             clamp_indirect: context.clamp_indirect,
         };
+        // The processor's half of the small picture below, if one is drawn,
+        // takes every sample, as the card's does: with caustics it draws one
+        // at a time, and would leave the settled pixels be.
+        let mut context = context.clone();
+        context.config.adaptive_sampling_threshold = 0.0;
         let kernels = tequila_render_gpu::variants::KernelCache::new(tequila_format::library::cache_directory().join("kernels"), &gpu.info);
         let renderer = tequila_render_gpu::transport::GpuRenderer::new(gpu, tequila_render_core::intersect::Intersector::scene(&intersector));
         // Caustic photons have kernels of their own.
